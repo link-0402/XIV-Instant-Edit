@@ -9,6 +9,19 @@ Penumbra mods.
 
 **The [wiki](https://github.com/link-0402/XIV-Instant-Edit/wiki) explains every feature step by step.**
 
+## Installation
+
+1. In FFXIV, run `/xlsettings`, open **Experimental** and add this under **Custom Plugin Repositories**:
+   ```
+   https://raw.githubusercontent.com/link-0402/DalamudPlugins/main/repo.json
+   ```
+2. Save, open `/xlplugins` and install **XIV Instant Edit**.
+3. Open it with `/ie`. The first-time setup picks a cache folder, then finds Blender, your image editors and
+   Substance Painter and sets them up, including the Blender add-on.
+
+To install the Blender add-on by hand, add this remote repository under **Edit > Preferences > Get Extensions >
+Repositories** and turn on **Check for Updates on Startup**, so the add-on stays in step with the plugin:
+
 ## Features
 
 - **Models in Blender**: send any model on your character (or minions, mounts, summons) to Blender with one click, then export it back in place, into another mod option, a new mod, or automatically create a mashup of several mods. Imports automatically generate a compatible skeleton.\
@@ -51,20 +64,7 @@ Penumbra mods.
 - [Blender](https://www.blender.org/) 4.5.0 or newer for model editing
 - Optional: an image editor that saves 32-bit TGA files, and [Substance 3D Painter](https://www.adobe.com/products/substance3d/apps/painter.html)
   10.0.1 or newer
-
-## Installation
-
-1. In FFXIV, run `/xlsettings`, open **Experimental** and add this under **Custom Plugin Repositories**:
-   ```
-   https://raw.githubusercontent.com/link-0402/DalamudPlugins/main/repo.json
-   ```
-2. Save, open `/xlplugins` and install **XIV Instant Edit**.
-3. Open it with `/ie`. The first-time setup picks a cache folder, then finds Blender, your image editors and
-   Substance Painter and sets them up, including the Blender add-on.
-
-To install the Blender add-on by hand, add this remote repository under **Edit > Preferences > Get Extensions >
-Repositories** and turn on **Check for Updates on Startup**, so the add-on stays in step with the plugin:
-
+  
 ```
 https://raw.githubusercontent.com/link-0402/XIV-Instant-Edit/main/Blender-Addon/blender_repo/index.json
 ```
