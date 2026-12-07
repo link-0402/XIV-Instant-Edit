@@ -1,0 +1,8 @@
+# playback trace 1
+start | timeline=3124
+0 ToggleLive | available actor=202 drawn shown target clip(match=Matched key=Same decoded newmotion playhead=8 sought=8 clipline=3124 bound=A clipbound=A filebound=A) | timeline=3124 live | 
+1 Update.Live | available actor=202 drawn shown target clip(match=Matched key=Same decoded newmotion playhead=8 sought=8 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 live livestarted started | Play@LiveOwnFile(3124 A 202 body); StartDisplay@StartDisplay(202 A)
+1 Update.Looks | available actor=202 drawn shown target active timeline=3124 control end=0 display clip(match=Matched key=Same decoded playhead=8 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 live livestarted started | 
+18 Group.TakeStarted | available actor=202 drawn shown target active timeline=3124 control end=0 display clip(match=Matched key=Same decoded playhead=1 sought=1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 live livestarted | 
+51 Group.PlayAgain | available actor=202 drawn shown target active timeline=3124 control end=0 display grouped clip(match=Matched key=Same decoded playhead=2 sought=2 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 live livestarted | Play@PlayAgain(3124 A 202 body)
+1634 ToggleLive | available actor=202 drawn shown target active timeline=3124 control end=0 display grouped clip(match=Matched key=Same decoded playhead=44 sought=44 clipline=3124 bound=A clipbound=A filebound=A) | timeline=3124 | StopDisplay@StopLive(); StopPlayback@StopLive()

@@ -136,14 +136,14 @@ public sealed partial class MaterialPreviewBundleBuilder
                     materialPath, resources, MaxMaterialBytes, resourceCache, cancellationToken).ConfigureAwait(false);
                 if (resolvedMaterial is null)
                 {
-                    warnings.Add($"Could not read material dependency: {materialPath}");
+                    warnings.Add($"Could not read material: {materialPath}");
                     return null;
                 }
                 var mtrl = LooseLuminaFile.Load<MtrlFile>(resolvedMaterial.Value.Bytes);
                 var materialLocator = CreateLocator(materialPath, resolvedMaterial.Value, candidates);
                 if (materialLocator is null)
                 {
-                    warnings.Add($"Could not preserve the source location for material: {materialPath}");
+                    warnings.Add($"Could not record the source of material: {materialPath}");
                     return null;
                 }
 
@@ -153,7 +153,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                     var storedPath = NormaliseGamePath(ReadString(mtrl.Strings, textureOffset.Offset));
                     if (!IsSafeGameResourcePath(storedPath, ".tex"))
                     {
-                        warnings.Add($"Material contains an unsafe texture path: {storedPath}");
+                        warnings.Add($"Material has an invalid texture path: {storedPath}");
                         return null;
                     }
                     var effectivePath = Dx11TexturePath(storedPath, textureOffset.Flags);
@@ -170,13 +170,13 @@ public sealed partial class MaterialPreviewBundleBuilder
                     }
                     if (resolvedTexture is null)
                     {
-                        warnings.Add($"Could not read texture dependency: {effectivePath}");
+                        warnings.Add($"Could not read texture: {effectivePath}");
                         return null;
                     }
                     var textureLocator = CreateLocator(resourceGamePath, resolvedTexture.Value, candidates);
                     if (textureLocator is null)
                     {
-                        warnings.Add($"Could not preserve the source location for texture: {resourceGamePath}");
+                        warnings.Add($"Could not record the source of texture: {resourceGamePath}");
                         return null;
                     }
                     textures.Add(new TextureDependency
@@ -206,7 +206,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         catch (Exception e) when (e is not OperationCanceledException)
         {
             _log.Warning(e, "Could not capture mashup resource dependencies.");
-            warnings.Add($"Dependency capture failed: {e.Message}");
+            warnings.Add($"Could not collect dependencies: {e.Message}");
             return null;
         }
     }
@@ -249,7 +249,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                         : candidate.OptionLabel!)
                     .Distinct(StringComparer.OrdinalIgnoreCase);
                 warnings.Add(
-                    $"Ambiguous dependency {group.Key} in options: {string.Join(", ", labels)}");
+                    $"Multiple files match {group.Key} in options: {string.Join(", ", labels)}");
             }
             scoped.AddRange(selected);
         }
@@ -279,13 +279,13 @@ public sealed partial class MaterialPreviewBundleBuilder
                 .Take(MaxMaterials + 1)
                 .ToArray();
             if (materialNames.Length > MaxMaterials)
-                throw new InvalidDataException($"The model references more than {MaxMaterials} materials.");
+                throw new InvalidDataException($"The model uses more than {MaxMaterials} materials.");
             var excludedMaterials = excludeBodyAndGeneralMaterials
                 ? materialNames.Where(IsBodyOrGeneralMaterial).ToArray()
                 : [];
             var excludedMaterialKeys = excludedMaterials.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
-            var manifestMaterials = new List<object>();
+            var manifestMaterials = new List<(string ModelMaterial, object Entry)>();
             var textureCount = 0;
             long decodedBytes = 0;
             var writtenTextures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -316,7 +316,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                 }
                 catch (Exception e)
                 {
-                    warnings.Add($"Could not parse {FileName(modelMaterial)}: {e.Message}");
+                    warnings.Add($"Could not read {FileName(modelMaterial)}: {e.Message}");
                     continue;
                 }
 
@@ -357,14 +357,14 @@ public sealed partial class MaterialPreviewBundleBuilder
                         var width = (int)tex.Header.Width;
                         var height = (int)tex.Header.Height;
                         if (width is < 1 or > MaxDimension || height is < 1 or > MaxDimension)
-                            throw new InvalidDataException("texture dimensions are outside the supported range");
+                            throw new InvalidDataException("texture size is not supported");
                         var rgba = tex.GetRgbaImageData();
                         var expected = checked(width * height * 4);
                         if (rgba.Length != expected)
-                            throw new InvalidDataException("decoded texture byte count is invalid");
+                            throw new InvalidDataException("unexpected texture size");
                         decodedBytes += rgba.Length;
                         if (decodedBytes > MaxDecodedBytes)
-                            throw new InvalidDataException("decoded preview data exceeds 512 MiB");
+                            throw new InvalidDataException("preview textures exceed 512 MiB");
 
                         var hash = Convert.ToHexString(SHA256.HashData(rgba)).ToLowerInvariant();
                         if (!writtenTextures.TryGetValue(hash, out var relativeFile))
@@ -394,7 +394,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                     }
                 }
 
-                manifestMaterials.Add(new
+                manifestMaterials.Add((modelMaterial, new
                 {
                     modelMaterial,
                     gamePath = materialPath,
@@ -405,21 +405,13 @@ public sealed partial class MaterialPreviewBundleBuilder
                     shaderConstants = metadata.ShaderConstants,
                     colorSet = ReadColorSet(materialBytes, mtrl),
                     textures,
-                });
+                }));
             }
 
-            var safeWarnings = BoundWarnings(warnings);
-            var manifest = new
-            {
-                schema = Schema,
-                version = Version,
-                modelGamePath = NormaliseGamePath(modelGamePath),
-                materials = manifestMaterials,
-                excludedMaterials,
-                warnings = safeWarnings,
-            };
+            var (json, safeWarnings) = SerializeManifest(
+                modelGamePath, manifestMaterials, excludedMaterials, warnings);
             var manifestPath = Path.Combine(bundleDirectory, "materials.json");
-            await WriteManifestAsync(manifestPath, manifest, cancellationToken).ConfigureAwait(false);
+            await File.WriteAllBytesAsync(manifestPath, json, cancellationToken).ConfigureAwait(false);
             return new MaterialPreviewBundleResult(manifestPath, safeWarnings);
         }
         catch (Exception e) when (e is not OperationCanceledException)
@@ -433,19 +425,8 @@ public sealed partial class MaterialPreviewBundleBuilder
             {
                 Directory.CreateDirectory(bundleDirectory);
                 var manifestPath = Path.Combine(bundleDirectory, "materials.json");
-                var safeWarnings = BoundWarnings(warnings);
-                await WriteManifestAsync(
-                    manifestPath,
-                    new
-                    {
-                        schema = Schema,
-                        version = Version,
-                        modelGamePath = NormaliseGamePath(modelGamePath),
-                        materials = Array.Empty<object>(),
-                        excludedMaterials = Array.Empty<string>(),
-                        warnings = safeWarnings,
-                    },
-                    cancellationToken).ConfigureAwait(false);
+                var (json, safeWarnings) = SerializeManifest(modelGamePath, [], [], warnings);
+                await File.WriteAllBytesAsync(manifestPath, json, cancellationToken).ConfigureAwait(false);
                 return new MaterialPreviewBundleResult(manifestPath, safeWarnings);
             }
             catch (Exception manifestError) when (manifestError is not OperationCanceledException)
@@ -463,12 +444,71 @@ public sealed partial class MaterialPreviewBundleBuilder
             .Take(256)
             .ToArray();
 
-    private static async Task WriteManifestAsync(string path, object manifest, CancellationToken cancellationToken)
+    /// <summary>
+    /// Serializes the manifest as compact UTF-8 JSON (no BOM) of at most <paramref name="maxBytes"/>,
+    /// the Blender add-on's cap. Materials are kept in order until the next one would not fit; the
+    /// rest are named in a warning, so one oversized import still previews its first materials.
+    /// </summary>
+    internal static (byte[] Json, IReadOnlyList<string> Warnings) SerializeManifest(
+        string modelGamePath,
+        IReadOnlyList<(string ModelMaterial, object Entry)> materials,
+        IReadOnlyList<string> excludedMaterials,
+        IReadOnlyList<string> warnings,
+        int maxBytes = MaxManifestBytes)
     {
-        var json = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
-        if (Encoding.UTF8.GetByteCount(json) > MaxManifestBytes)
-            throw new InvalidDataException("The material preview manifest exceeds 1 MiB.");
-        await File.WriteAllTextAsync(path, json, Encoding.UTF8, cancellationToken).ConfigureAwait(false);
+        // Compact JSON writes an array element exactly as it writes the value on its own, so the
+        // manifest's size is the envelope's plus each kept material's plus the commas between them.
+        var sizes = materials
+            .Select(material => (long)JsonSerializer.SerializeToUtf8Bytes(material.Entry).Length)
+            .ToArray();
+        var kept = materials.Count;
+        while (true)
+        {
+            var safeWarnings = BoundWarnings(kept < materials.Count
+                ? warnings.Prepend(SkippedMaterialsWarning(materials.Skip(kept).Select(m => m.ModelMaterial).ToArray()))
+                : warnings);
+            long total = SerializeManifestJson(modelGamePath, [], excludedMaterials, safeWarnings).Length;
+            if (total > maxBytes)
+                throw new InvalidDataException("The material preview data exceeds 1 MiB.");
+            var fit = 0;
+            for (; fit < kept && total + sizes[fit] + (fit > 0 ? 1 : 0) <= maxBytes; fit++)
+                total += sizes[fit] + (fit > 0 ? 1 : 0);
+            if (fit < kept)
+            {
+                // The skipped-materials warning grows the envelope, so measure again.
+                kept = fit;
+                continue;
+            }
+
+            var json = SerializeManifestJson(
+                modelGamePath, materials.Take(kept).Select(m => m.Entry).ToArray(), excludedMaterials, safeWarnings);
+            if (json.Length > maxBytes)
+                throw new InvalidDataException("The material preview data exceeds 1 MiB.");
+            return (json, safeWarnings);
+        }
+    }
+
+    private static byte[] SerializeManifestJson(
+        string modelGamePath,
+        object[] materials,
+        IReadOnlyList<string> excludedMaterials,
+        IReadOnlyList<string> warnings)
+        => JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = Schema,
+            version = Version,
+            modelGamePath = NormaliseGamePath(modelGamePath),
+            materials,
+            excludedMaterials,
+            warnings,
+        });
+
+    private static string SkippedMaterialsWarning(IReadOnlyList<string> skipped)
+    {
+        const int maxNames = 8;
+        var names = string.Join(", ", skipped.Take(maxNames).Select(FileName));
+        var more = skipped.Count > maxNames ? $" (+{skipped.Count - maxNames} more)" : string.Empty;
+        return $"Preview limit reached; skipped {skipped.Count} material(s): {names}{more}";
     }
 
     private static Dictionary<string, List<string>> BuildResourceMap(
@@ -488,7 +528,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                 actualPaths.Add(actualPath);
         }
         foreach (var (gamePath, actualPaths) in result.Where(pair => pair.Value.Count > 1))
-            warnings.Add($"Ambiguous resolved resource: {FileName(gamePath)}");
+            warnings.Add($"Multiple files match {FileName(gamePath)}");
         return result;
     }
 
@@ -508,7 +548,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         const int maxStringBytes = 16 * 1024 * 1024;
 
         if (bytes.Length < fileHeaderSize + stringHeaderSize)
-            throw new InvalidDataException("MDL is too short to contain its string table.");
+            throw new InvalidDataException("The MDL file is incomplete.");
         var version = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(0, 4));
         if (version is not (mdlV5 or mdlV6))
             throw new InvalidDataException($"Unsupported MDL version 0x{version:X8}.");
@@ -516,16 +556,16 @@ public sealed partial class MaterialPreviewBundleBuilder
         var declarationCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12, 2));
         var materialCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(14, 2));
         if (declarationCount > maxVertexDeclarations || materialCount > MaxMaterials)
-            throw new InvalidDataException("MDL header counts exceed the supported limits.");
+            throw new InvalidDataException("The MDL file exceeds supported limits.");
 
         var stringHeaderOffset = checked(fileHeaderSize + declarationCount * vertexDeclarationSize);
         if (stringHeaderOffset > bytes.Length - stringHeaderSize)
-            throw new InvalidDataException("MDL string-table header is outside the file.");
+            throw new InvalidDataException("The MDL file is damaged.");
         var stringCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(stringHeaderOffset, 2));
         var stringSize = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(stringHeaderOffset + 4, 4));
         if (stringCount > maxStrings || stringSize > maxStringBytes ||
             stringSize > bytes.Length - stringHeaderOffset - stringHeaderSize)
-            throw new InvalidDataException("MDL string table exceeds the supported bounds.");
+            throw new InvalidDataException("The MDL file is damaged or too large.");
 
         var tableStart = stringHeaderOffset + stringHeaderSize;
         var start = tableStart;
@@ -537,7 +577,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         {
             var terminator = Array.IndexOf(bytes, (byte)0, start, end - start);
             if (terminator < 0)
-                throw new InvalidDataException("MDL string table contains an unterminated string.");
+                throw new InvalidDataException("The MDL file is damaged.");
             var value = strictUtf8.GetString(bytes, start, terminator - start);
             stringsByOffset[start - tableStart] = value;
             if (value.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase) &&
@@ -571,7 +611,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         }
 
         throw new InvalidDataException(
-            $"MDL declares {materialCount} materials but its string table contains {materials.Count} safe material paths.");
+            $"The MDL lists {materialCount} materials, but only {materials.Count} valid material paths were found.");
     }
 
     /// <summary>
@@ -703,7 +743,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         {
             if (exactPaths.Count == 1)
                 return normalizedMaterial;
-            warnings.Add($"Material path is ambiguous: {FileName(normalizedMaterial)}");
+            warnings.Add($"Multiple files match material {FileName(normalizedMaterial)}");
             return null;
         }
 
@@ -715,7 +755,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             return candidates[0];
         if (candidates.Length > 0)
         {
-            warnings.Add($"Material path is ambiguous: {fileName}");
+            warnings.Add($"Multiple files match material {fileName}");
             return null;
         }
 
@@ -731,7 +771,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                 return racialCandidates[0];
             if (racialCandidates.Length > 0)
             {
-                warnings.Add($"Material path is ambiguous after racial remapping: {fileName}");
+                warnings.Add($"Multiple files match material {fileName} after race remapping");
                 return null;
             }
         }
@@ -741,7 +781,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             return null;
         if (resources.TryGetValue(fallback, out var fallbackPaths) && fallbackPaths.Count != 1)
         {
-            warnings.Add($"Material path is ambiguous: {fileName}");
+            warnings.Add($"Multiple files match material {fileName}");
             return null;
         }
         return fallback;
@@ -914,7 +954,7 @@ public sealed partial class MaterialPreviewBundleBuilder
 
         var headerOffset = checked(DataSetOffset(mtrl) + mtrl.FileHeader.DataSetSize);
         if (headerOffset < 0 || headerOffset + materialHeaderSize > bytes.Length)
-            throw new InvalidDataException("material shader header is outside the file");
+            throw new InvalidDataException("shader data is incomplete");
 
         var shaderValueByteSize = BitConverter.ToUInt16(bytes, headerOffset);
         var shaderKeyCount = BitConverter.ToUInt16(bytes, headerOffset + 2);
@@ -922,9 +962,9 @@ public sealed partial class MaterialPreviewBundleBuilder
         var samplerCount = BitConverter.ToUInt16(bytes, headerOffset + 6);
         var flags = BitConverter.ToUInt32(bytes, headerOffset + 8);
         if (shaderKeyCount > maxShaderKeys || constantCount > maxConstants || samplerCount > maxSamplers)
-            throw new InvalidDataException("material shader metadata exceeds the supported limits");
+            throw new InvalidDataException("shader data exceeds supported limits");
         if (shaderValueByteSize % sizeof(float) != 0)
-            throw new InvalidDataException("material shader value data is not float-aligned");
+            throw new InvalidDataException("shader data is damaged");
 
         var cursor = checked(headerOffset + materialHeaderSize);
         var requiredSize = checked(
@@ -933,7 +973,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             + samplerCount * samplerSize
             + shaderValueByteSize);
         if (cursor + requiredSize > bytes.Length)
-            throw new InvalidDataException("material shader metadata is truncated");
+            throw new InvalidDataException("shader data is incomplete");
 
         var shaderKeys = new object[shaderKeyCount];
         for (var i = 0; i < shaderKeyCount; i++, cursor += shaderKeySize)
@@ -968,7 +1008,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             var constant = constants[i];
             if (constant.Offset % sizeof(float) != 0 || constant.Size % sizeof(float) != 0 ||
                 constant.Offset + constant.Size > shaderValueByteSize)
-                throw new InvalidDataException("material shader constant points outside the value data");
+                throw new InvalidDataException("shader data is damaged");
             var count = constant.Size / sizeof(float);
             var values = new float[count];
             for (var j = 0; j < count; j++)
@@ -1132,7 +1172,7 @@ public sealed partial class MaterialPreviewBundleBuilder
         public static T Load<T>(byte[] bytes) where T : FileResource, new()
         {
             if (bytes.Length == 0)
-                throw new InvalidDataException("resource is empty");
+                throw new InvalidDataException("file is empty");
             var file = new T();
             DataProperty.SetValue(file, bytes);
             ReaderProperty.SetValue(file, new LuminaBinaryReader(bytes, PlatformId.Win32));

@@ -19,6 +19,8 @@ internal sealed unsafe class LiveColorTable : IDisposable
     private readonly List<Slot> slots = [];
     private ColorTable? pending;
     private RowHighlight? pendingHighlight;
+    // Every row lit in this colour instead of the pending rows (the On Screen hover).
+    private System.Numerics.Vector3? solid;
     private bool dirty;
     private bool warned;
 
@@ -74,20 +76,30 @@ internal sealed unsafe class LiveColorTable : IDisposable
     {
         pending = table;
         pendingHighlight = highlight;
+        solid = null;
+        dirty = true;
+    }
+
+    /// <summary>Asks for every row to pulse in <paramref name="colour"/>, whatever the material's own rows are.</summary>
+    public void SetSolid(System.Numerics.Vector3 colour)
+    {
+        pending = null;
+        pendingHighlight = null;
+        solid = colour;
         dirty = true;
     }
 
     /// <summary>Builds and swaps in the asked-for table once per call; a highlight pulses, so it is rebuilt every frame while shown.</summary>
     public void Update(float seconds)
     {
-        if (!dirty || pending == null || slots.Count == 0)
+        if (!dirty || (pending == null && solid == null) || slots.Count == 0)
             return;
-        dirty = pendingHighlight != null;
+        dirty = pendingHighlight != null || solid != null;
         Revalidate();
         Half[] halves;
         try
         {
-            halves = ColorTablePacking.Pack(pending, pendingHighlight, seconds);
+            halves = solid is { } colour ? ColorTablePacking.Solid(colour, seconds) : ColorTablePacking.Pack(pending!, pendingHighlight, seconds);
         }
         catch (InvalidOperationException)
         {
@@ -120,7 +132,7 @@ internal sealed unsafe class LiveColorTable : IDisposable
                 previous->DecRef();
             slot.Current = (nint)texture;
         }
-        LastUpdate = pendingHighlight is { } lit ? $"rows with rows {lit.RowA + 1} and {lit.RowB + 1} lit" : "rows";
+        LastUpdate = solid != null ? "every row lit" : pendingHighlight is { } lit ? $"rows with rows {lit.RowA + 1} and {lit.RowB + 1} lit" : "rows";
     }
 
     /// <summary>Puts the game's own table textures back where ours still sit, and lets go of everything.</summary>
@@ -149,6 +161,7 @@ internal sealed unsafe class LiveColorTable : IDisposable
         slots.Clear();
         pending = null;
         pendingHighlight = null;
+        solid = null;
         dirty = false;
     }
 
@@ -193,7 +206,7 @@ internal sealed unsafe class LiveColorTable : IDisposable
                     (*pointer)->IncRef();
                     slot.Original = holding;
                     slot.Current = 0;
-                    dirty = pending != null;
+                    dirty = pending != null || solid != null;
                     continue;
             }
         }

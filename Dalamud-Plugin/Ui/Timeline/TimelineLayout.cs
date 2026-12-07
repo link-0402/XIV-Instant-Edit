@@ -12,8 +12,8 @@ internal readonly record struct TimelineLaneRows(TimelineLane Lane, int FirstRow
 }
 
 /// <summary>
-/// One bone layer row: the layer at <paramref name="Layer"/> in the document's layers (-1 for the empty
-/// row a first layer goes into), or with <paramref name="Bone"/> one bone's keys of it, under its row.
+/// One bone layer row: the layer at <paramref name="Layer"/> in the document's layers (-1 for the row under the
+/// layers, "+ Add layer"), or with <paramref name="Bone"/> one bone's keys of it, under its row.
 /// </summary>
 internal readonly record struct TimelineMotionRow(int Layer, string? Bone = null);
 
@@ -29,12 +29,17 @@ internal sealed class TimelineLayout
     public static readonly ImmutableArray<TimelineLane> FixedLanes =
         [TimelineLane.Motion, TimelineLane.Expression, TimelineLane.LipSync, TimelineLane.Sound, TimelineLane.Effect, TimelineLane.Prop];
 
+    /// <summary>How many rows tall the clip band and each layer's own row are; every other row is one.</summary>
+    public const float TallRow = 1.5f;
+
     private readonly Dictionary<string, int> indexByKey;
     private readonly int[] rows;
     private readonly int[] ends;
     private readonly TimelineEvent[] shown;
     private readonly ImmutableArray<TimelineMotionRow> motionRows;
     private readonly int[] layerRows;
+    // Where each row starts, in rows from the first, and the total after the last (RowCount + 1 entries).
+    private readonly float[] tops;
 
     public TimelineDocument Document { get; }
     public ImmutableArray<TimelineLaneRows> Lanes { get; }
@@ -47,14 +52,14 @@ internal sealed class TimelineLayout
 
     /// <summary>
     /// The bone layer rows: one per layer, in the order they apply, each unfolded layer followed by one
-    /// row per bone its keys name; or one empty row to add the first to. None on an expression's own
+    /// row per bone its keys name, then the row a new layer is added from. None on an expression's own
     /// timeline, whose face takes no bone layers.
     /// </summary>
     public int MotionRows => motionRows.Length;
 
     private TimelineLayout(TimelineDocument document, ImmutableArray<TimelineLaneRows> lanes, int rowCount,
         int[] rows, int[] ends, TimelineEvent[] shown, Dictionary<string, int> indexByKey, int motionFirstRow,
-        ImmutableArray<TimelineMotionRow> motionRows, int[] layerRows)
+        ImmutableArray<TimelineMotionRow> motionRows, int[] layerRows, int tallRow = -1)
     {
         Document = document;
         Lanes = lanes;
@@ -66,7 +71,16 @@ internal sealed class TimelineLayout
         this.indexByKey = indexByKey;
         this.motionRows = motionRows;
         this.layerRows = layerRows;
+        tops = new float[rowCount + 1];
+        for (var row = 0; row < rowCount; row++)
+            tops[row + 1] = tops[row] + (LayerIndexAt(row) >= 0 || row == tallRow ? TallRow : 1);
     }
+
+    /// <summary>The row of a prop view's Motion band, which says what the prop's motion starts from: its first.</summary>
+    public const int MotionBandRow = 0;
+
+    /// <summary>Whether <paramref name="row"/> is the Motion band of a prop's view (<see cref="TimelineDocument.Prop"/>); never on another document.</summary>
+    public bool IsMotionBand(int row) => Document.Prop != null && row == MotionBandRow;
 
     /// <summary>Whether <paramref name="row"/> is a bone layer row, a layer's own or one of its bones'.</summary>
     public bool IsMotionRow(int row) => row >= MotionFirstRow && row < MotionFirstRow + MotionRows;
@@ -87,22 +101,28 @@ internal sealed class TimelineLayout
     public int LayerRow(int index) => layerRows[index];
 
     /// <summary>How many bone rows the layer at <paramref name="index"/> shows under it: none while it is folded.</summary>
-    public int BoneRows(int index) => (index + 1 < layerRows.Length ? layerRows[index + 1] : MotionFirstRow + MotionRows) - layerRows[index] - 1;
+    public int BoneRows(int index) => (index + 1 < layerRows.Length ? layerRows[index + 1] : MotionFirstRow + MotionRows - 1) - layerRows[index] - 1;
 
-    /// <summary>Whether the layer can unfold into bone rows: an offset or pose with keys. Amplitudes have none.</summary>
-    public static bool Unfolds(MotionLayer layer) => layer.Kind != MotionLayerKind.Amplitude && layer.Keys.Any(key => !key.Bones.IsEmpty);
+    /// <summary>Whether the layer can unfold into bone rows: an offset or pose with keys, or the Motion keys layer. Amplitudes, fixes, swings, smooth motions, noises, links, repeats, balances and penetrations have none.</summary>
+    public static bool Unfolds(MotionLayer layer) => layer.Kind is not (MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Swing or MotionLayerKind.Smooth or
+        MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.Penetration) &&
+        (MotionEdits.IsMotionKeys(layer) || layer.Keys.Any(key => !key.Bones.IsEmpty));
 
     /// <summary>
     /// Lays out <paramref name="doc"/>. <paramref name="visibleLength"/> gives the frames an event
-    /// visibly takes beyond its duration (a sound's play length, a label); null counts only durations.
+    /// visibly takes beyond its duration (a sound's play length, a label); null counts only durations
+    /// and Async VFX stops (<see cref="TimelineEffectEdit.Stop"/>).
     /// <paramref name="motionFrames"/> gives facial motions' own lengths by name (see
     /// <see cref="TimelineDocument.PlayedFrames"/>); without it they count what they store. The layers
     /// keyed in <paramref name="unfolded"/> get a row per bone, in <paramref name="boneOrder"/> (see
-    /// <see cref="MotionEdits.KeyBones"/>).
+    /// <see cref="MotionEdits.KeyBones"/>). The Motion keys layer also gets a row for each of
+    /// <paramref name="markerBones"/> its keys don't cover, all its rows in <paramref name="boneOrder"/>, those it doesn't
+    /// know last (keyed ones first, then the rest as given). The row of the event <paramref name="tallEvent"/> (lips whose weight is
+    /// edited) is <see cref="TallRow"/> tall too.
     /// </summary>
     public static TimelineLayout Build(TimelineDocument doc, Func<TimelineEvent, int>? visibleLength = null,
         IReadOnlyDictionary<string, int>? motionFrames = null, IReadOnlySet<string>? unfolded = null,
-        IReadOnlyDictionary<string, int>? boneOrder = null)
+        IReadOnlyDictionary<string, int>? boneOrder = null, IReadOnlyList<string>? markerBones = null, string? tallEvent = null)
     {
         var events = doc.Events.IsDefault ? [] : doc.Events;
         var rows = new int[events.Length];
@@ -118,16 +138,19 @@ internal sealed class TimelineLayout
             if (doc.PlayedFrames(ev, motionFrames) is var played && played != ev.Duration)
                 ev = ev with { Duration = played };
             shown[index] = ev;
-            // Saturating: mods use int32 durations such as 9999999 for "until the end".
-            ends[index] = (int)Math.Min(int.MaxValue, (long)ev.Start + Math.Max(Math.Max(ev.Duration, visibleLength?.Invoke(ev) ?? 0), 1));
+            // Saturating: mods use int32 durations such as 9999999 for "until the end". An Async VFX with a stop shows a bar to it.
+            var stop = ev.Magic == "C173" && ev.Look?.Stop is { } frames ? frames : 0;
+            ends[index] = (int)Math.Min(int.MaxValue, (long)ev.Start + Math.Max(Math.Max(Math.Max(ev.Duration, visibleLength?.Invoke(ev) ?? 0), stop), 1));
             indexByKey.TryAdd(ev.Key, index);
             present[LaneIndex(ev.Lane)] = true;
         }
 
         var lanes = ImmutableArray.CreateBuilder<TimelineLaneRows>();
-        var next = 0;
+        // A prop's view has no event lanes: its first row is the Motion band, and its layers follow.
+        var prop = doc.Prop != null;
+        var next = prop ? MotionBandRow + 1 : 0;
         var subRowEnds = new List<int>();
-        for (var lane = TimelineLane.Motion; lane <= TimelineLane.Other; lane++)
+        for (var lane = TimelineLane.Motion; lane <= TimelineLane.Other && !prop; lane++)
         {
             if (lane == TimelineLane.Other && !present[(int)lane])
                 continue;
@@ -152,20 +175,31 @@ internal sealed class TimelineLayout
         }
         var motionFirst = next;
         var motion = ImmutableArray.CreateBuilder<TimelineMotionRow>();
-        var layerRows = new int[doc.Expression ? 0 : doc.Motion.Length];
+        // An expression's own timeline has no motion; a face session's layers are the face's.
+        var layered = doc.Layered;
+        var layerRows = new int[layered ? doc.Motion.Length : 0];
         for (var index = 0; index < layerRows.Length; index++)
         {
             var layer = doc.Motion[index];
             layerRows[index] = motionFirst + motion.Count;
             motion.Add(new TimelineMotionRow(index));
             if (unfolded != null && unfolded.Contains(layer.Key) && Unfolds(layer))
-                foreach (var bone in MotionEdits.KeyBones(layer, boneOrder))
+            {
+                var bones = MotionEdits.KeyBones(layer, boneOrder);
+                if (markerBones is { Count: > 0 } && MotionEdits.IsMotionKeys(layer))
+                    bones = [.. bones.Concat(markerBones).Distinct(StringComparer.Ordinal)
+                        .Select((bone, at) => (bone, at)).OrderBy(item => boneOrder != null && boneOrder.TryGetValue(item.bone, out var place) ? place : int.MaxValue)
+                        .ThenBy(item => item.at).Select(item => item.bone)];
+                foreach (var bone in bones)
                     motion.Add(new TimelineMotionRow(index, bone));
+            }
         }
-        if (!doc.Expression && motion.Count == 0)
+        // The row under the layers, which "+ Add layer" names.
+        if (layered)
             motion.Add(new TimelineMotionRow(-1));
+        var tallRow = prop ? MotionBandRow : tallEvent != null && indexByKey.TryGetValue(tallEvent, out var tall) ? rows[tall] : -1;
         return new TimelineLayout(doc, lanes.ToImmutable(), next + motion.Count, rows, ends, shown, indexByKey, motionFirst,
-            motion.ToImmutable(), layerRows);
+            motion.ToImmutable(), layerRows, tallRow);
     }
 
     /// <summary>The index of the event with <paramref name="key"/> in the document's events, or -1.</summary>
@@ -202,20 +236,36 @@ internal sealed class TimelineLayout
         return null;
     }
 
-    /// <summary>The top of <paramref name="row"/> below a ruler of <paramref name="rulerHeight"/>, with the rows scrolled up by <paramref name="scrollY"/>.</summary>
-    public static float RowTop(int row, float rowHeight, float rulerHeight, float scrollY = 0) => rulerHeight + row * rowHeight - scrollY;
+    /// <summary>
+    /// The top of <paramref name="row"/> below a ruler of <paramref name="rulerHeight"/>, with the rows scrolled up by
+    /// <paramref name="scrollY"/>; a layer's own row is <see cref="TallRow"/> rows of <paramref name="rowHeight"/> tall.
+    /// </summary>
+    public float RowTop(int row, float rowHeight, float rulerHeight, float scrollY = 0) => rulerHeight + Offset(row) * rowHeight - scrollY;
+
+    /// <summary>How tall <paramref name="row"/> is: <see cref="TallRow"/> rows for a layer's own row, else one.</summary>
+    public float RowHeight(int row, float rowHeight) => (row >= 0 && row < RowCount ? tops[row + 1] - tops[row] : 1) * rowHeight;
+
+    /// <summary>The height of every row together.</summary>
+    public float RowsHeight(float rowHeight) => tops[RowCount] * rowHeight;
+
+    // Rows past either end count one each.
+    private float Offset(int row) => row <= 0 ? row : row >= RowCount ? tops[RowCount] + (row - RowCount) : tops[row];
 
     /// <summary>The row at <paramref name="y"/>, or -1 on the ruler or below the last row.</summary>
     public int RowAt(float y, float rowHeight, float rulerHeight, float scrollY = 0)
     {
         if (y < rulerHeight || rowHeight <= 0 || !float.IsFinite(y))
             return -1;
-        var row = (int)MathF.Floor((y - rulerHeight + scrollY) / rowHeight);
-        return row >= 0 && row < RowCount ? row : -1;
+        var at = (y - rulerHeight + scrollY) / rowHeight;
+        if (!(at >= 0) || at >= tops[RowCount])
+            return -1;
+        // The last row starting at or above it.
+        var found = Array.BinarySearch(tops, 0, RowCount, at);
+        return found >= 0 ? found : ~found - 1;
     }
 
     /// <summary>The height of the ruler and every row.</summary>
-    public float Height(float rowHeight, float rulerHeight) => rulerHeight + RowCount * rowHeight;
+    public float Height(float rowHeight, float rulerHeight) => rulerHeight + RowsHeight(rowHeight);
 
     /// <summary>The top and bottom of a lane's rows, or (0, 0) when the lane is not shown.</summary>
     public (float Top, float Bottom) LaneSpan(TimelineLane lane, float rowHeight, float rulerHeight, float scrollY = 0) =>

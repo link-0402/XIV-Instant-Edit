@@ -115,7 +115,7 @@ def backup_name(original_name: str, now: datetime | None = None) -> str:
 def create_backup(folder: Path, original_name: str) -> Path | None:
     """Copy an existing MDL/FBX before replacement; return None if absent."""
     if Path(original_name).name != original_name or Path(original_name).suffix.lower() not in {".mdl", ".fbx"}:
-        raise ValueError("unsupported model filename")
+        raise ValueError("unsupported model file name")
     source = _safe_child(folder, original_name)
     if not source.is_file():
         return None
@@ -126,19 +126,19 @@ def create_backup(folder: Path, original_name: str) -> Path | None:
         if not destination.exists():
             shutil.copyfile(source, destination)
             return destination
-    raise FileExistsError("could not allocate a unique backup filename")
+    raise FileExistsError("could not create a unique backup file name")
 
 
 def restore_local(folder: Path, entry: BackupEntry) -> Path:
     entry_path = _safe_child(folder, entry.path.name)
     marker = _safe_child(folder, ".target.json")
     if not marker.is_file():
-        raise ValueError("managed backup target metadata is missing")
+        raise ValueError("backup target information is missing")
     import json
     target = Path(json.loads(marker.read_text(encoding="utf-8"))["targetPath"]).resolve()
     from .instant_edit.cache import backup_directory
     if target.name != entry.original_name or backup_directory(target).resolve() != folder.resolve():
-        raise ValueError("managed backup target does not match this backup")
+        raise ValueError("backup target does not match this backup")
     if not entry_path.is_file():
         raise FileNotFoundError(entry.path.name)
     if target.exists():

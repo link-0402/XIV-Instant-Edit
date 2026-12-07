@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using InstantEdit.Services.Animations;
+using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Studio.Models;
 
 namespace InstantEdit.Studio.Services;
@@ -16,7 +18,10 @@ public sealed class ModCarrier
     public List<ModEqpOverride>  Eqp  { get; } = new();
     public List<ModEstOverride>  Est  { get; } = new();
 
-    public bool HasManipulations => Eqdp.Count + Imc.Count + Eqp.Count + Est.Count > 0;
+    /// <summary>Where props attach for a race (Penumbra's Atch manipulation).</summary>
+    internal List<AtchManipulation> Atch { get; } = new();
+
+    public bool HasManipulations => Eqdp.Count + Imc.Count + Eqp.Count + Est.Count + Atch.Count > 0;
     public bool IsEmpty => Files.Count == 0 && !HasManipulations;
 }
 
@@ -27,6 +32,16 @@ public sealed class ModGroupOut
     public required string Name { get; init; }
     public string Description { get; init; } = string.Empty;
     public bool Multi { get; init; }
+
+    /// <summary>Penumbra picks a higher priority group's entries over a lower one's.</summary>
+    public int Priority { get; init; }
+
+    /// <summary>Which options are on before the player picks: single, the option's index; multi and IMC, one bit per option.</summary>
+    public long DefaultSettings { get; init; }
+
+    /// <summary>Set for an IMC group, whose options switch attribute bits instead of carrying files.</summary>
+    public ModImcGroupOut? Imc { get; init; }
+
     public List<ModOptionOut> Options { get; } = new();
 }
 
@@ -36,6 +51,22 @@ public sealed class ModOptionOut
     public required string Name { get; init; }
     public string Description { get; init; } = string.Empty;
     public ModCarrier Contents { get; init; } = new();
+
+    /// <summary>An IMC group's option: the attribute bits it switches.</summary>
+    public ushort AttributeMask { get; init; }
+}
+
+/// <summary>
+/// The IMC entry an IMC group writes to every variant of a gear model, with the group's mask.
+/// <see cref="OnlyAttributes"/> keeps each variant's own entry and changes only its mask; otherwise
+/// every variant gets <see cref="Entry"/>, with the v0001 material the build writes to.
+/// </summary>
+public sealed class ModImcGroupOut
+{
+    public required EquipSlot      Slot           { get; init; }
+    public required ushort         SetId          { get; init; }
+    public required ModImcOverride Entry          { get; init; }
+    public bool                    OnlyAttributes { get; init; }
 }
 
 /// <summary>
@@ -54,8 +85,8 @@ public sealed class ModEqdpOverride
     public required ushort     Entry      { get; init; }
 }
 
-/// <summary>What an IMC override is for: an equipment or accessory slot, or one hand of a weapon.</summary>
-public enum ImcObject { Equipment, MainHand, OffHand }
+/// <summary>What an IMC override is for: an equipment or accessory slot, one hand of a weapon, or a monster or demihuman (part) model.</summary>
+public enum ImcObject { Equipment, MainHand, OffHand, Monster, Demihuman }
 
 /// <summary>
 /// An Imc override: forces a single dye/recolor variant's MaterialId back to 1 (the
@@ -66,7 +97,10 @@ public enum ImcObject { Equipment, MainHand, OffHand }
 /// </summary>
 public sealed class ModImcOverride
 {
-    /// <summary>Gear or a weapon hand. Weapons ignore <see cref="Slot"/> and carry their body in <see cref="SecondaryId"/>.</summary>
+    /// <summary>
+    /// Gear, a weapon hand, or a monster or demihuman. Weapons and monsters ignore <see cref="Slot"/> and carry
+    /// their body in <see cref="SecondaryId"/>; a demihuman carries its equipment id there and its part in <see cref="Slot"/>.
+    /// </summary>
     public ImcObject          Object               { get; init; } = ImcObject.Equipment;
     public EquipSlot          Slot                 { get; init; }
     public required ushort    SetId                { get; init; }
@@ -184,13 +218,15 @@ public static class ModMetaWriter
     private static void WriteGroup(Utf8JsonWriter j, ModGroupOut group)
     {
         j.WriteStartObject();
-        j.WriteString("Type", group.Multi ? "Multi" : "Single");
+        j.WriteString("Type", group.Imc != null ? "Imc" : group.Multi ? "Multi" : "Single");
         j.WriteString("Id", group.Id.ToString());
         j.WriteString("Name", group.Name);
         j.WriteString("Description", group.Description);
-        j.WriteNumber("Priority", 0);
+        j.WriteNumber("Priority", group.Priority);
         j.WriteNumber("Page", 0);
-        j.WriteNumber("DefaultSettings", 0); // single: the first option; multi: none picked
+        j.WriteNumber("DefaultSettings", group.DefaultSettings);
+        if (group.Imc is { } imc)
+            WriteImcGroup(j, imc);
 
         j.WriteStartArray("Options");
         foreach (var option in group.Options)
@@ -199,11 +235,37 @@ public static class ModMetaWriter
             j.WriteString("Id", option.Id.ToString());
             j.WriteString("Name", option.Name);
             j.WriteString("Description", option.Description);
-            WriteContents(j, option.Contents);
+            if (group.Imc != null)
+                j.WriteNumber("AttributeMask", option.AttributeMask);
+            else
+                WriteContents(j, option.Contents);
             j.WriteEndObject();
         }
         j.WriteEndArray();
 
+        j.WriteEndObject();
+    }
+
+    /// <summary>An IMC group's identifier and entry, as Penumbra's ImcModGroup writes them; the mask is the options' alone.</summary>
+    private static void WriteImcGroup(Utf8JsonWriter j, ModImcGroupOut imc)
+    {
+        j.WriteBoolean("AllVariants", true);
+        j.WriteBoolean("OnlyAttributes", imc.OnlyAttributes);
+        j.WriteStartObject("Identifier");
+        j.WriteNumber("PrimaryId", imc.SetId);
+        j.WriteNumber("SecondaryId", 0);
+        j.WriteNumber("Variant", 1);
+        j.WriteString("ObjectType", SlotInfo.IsAccessory(imc.Slot) ? "Accessory" : "Equipment");
+        j.WriteString("EquipSlot", SlotInfo.LabelMap[imc.Slot]);
+        j.WriteString("BodySlot", "Unknown");
+        j.WriteEndObject();
+        j.WriteStartObject("DefaultEntry");
+        j.WriteNumber("MaterialId", 1); // the v0001 folder this tool writes to
+        j.WriteNumber("DecalId", imc.Entry.DecalId);
+        j.WriteNumber("VfxId", imc.Entry.VfxId);
+        j.WriteNumber("MaterialAnimationId", imc.Entry.MaterialAnimationId);
+        j.WriteNumber("AttributeMask", 0);
+        j.WriteNumber("SoundId", imc.Entry.SoundId);
         j.WriteEndObject();
     }
 
@@ -217,80 +279,153 @@ public static class ModMetaWriter
             j.WriteEndObject();
         }
         if (contents.HasManipulations)
-            WriteManipulations(j, contents.Eqdp, contents.Imc, contents.Eqp, contents.Est);
+            WriteManipulations(j, contents.Eqdp, contents.Imc, contents.Eqp, contents.Est, contents.Atch);
+    }
+
+    /// <summary>One Atch manipulation as meta.json carries it, compact: what an animation save adds to an existing mod.</summary>
+    internal static string AtchJson(AtchManipulation manipulation)
+    {
+        using var stream = new MemoryStream();
+        using (var j = new Utf8JsonWriter(stream))
+            WriteAtch(j, manipulation);
+        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    /// <summary>As Penumbra's AtchManipulation serialises: the entry, then the identifier (gender, race, point code, state).</summary>
+    private static void WriteAtch(Utf8JsonWriter j, AtchManipulation o)
+    {
+        var (gender, race) = AnimationMetadata.GenderRaceNames(o.GenderRace);
+        j.WriteStartObject();
+        j.WriteString("Type", "Atch");
+        j.WriteStartObject("Manipulation");
+        j.WriteStartObject("Entry");
+        j.WriteString("Bone", o.Entry.Bone);
+        j.WriteNumber("Scale", o.Entry.Scale);
+        j.WriteNumber("OffsetX", o.Entry.Offset.X);
+        j.WriteNumber("OffsetY", o.Entry.Offset.Y);
+        j.WriteNumber("OffsetZ", o.Entry.Offset.Z);
+        j.WriteNumber("RotationX", o.Entry.Rotation.X);
+        j.WriteNumber("RotationY", o.Entry.Rotation.Y);
+        j.WriteNumber("RotationZ", o.Entry.Rotation.Z);
+        j.WriteEndObject();
+        j.WriteString("Gender", gender);
+        j.WriteString("Race", race);
+        j.WriteString("Type", o.Code);
+        j.WriteNumber("Index", o.State);
+        j.WriteEndObject();
+        j.WriteEndObject();
+    }
+
+    /// <summary>One compact JSON per entry, as <see cref="WriteManipulations"/> writes them: what live saving puts into an existing mod.</summary>
+    internal static List<string> ManipulationJsons(IReadOnlyList<ModEqdpOverride> eqdp, IReadOnlyList<ModImcOverride> imc,
+        IReadOnlyList<ModEqpOverride> eqp, IReadOnlyList<ModEstOverride> est)
+    {
+        var jsons = new List<string>();
+        foreach (var o in eqp)  jsons.Add(Compact(j => WriteEqp(j, o)));
+        foreach (var o in est)  jsons.Add(Compact(j => WriteEst(j, o)));
+        foreach (var o in eqdp) jsons.Add(Compact(j => WriteEqdp(j, o)));
+        foreach (var o in imc)  jsons.Add(Compact(j => WriteImc(j, o)));
+        return jsons;
+    }
+
+    /// <summary>One group as compact JSON, as <see cref="WriteGroup"/> writes it.</summary>
+    internal static string GroupJson(ModGroupOut group) => Compact(j => WriteGroup(j, group));
+
+    private static string Compact(Action<Utf8JsonWriter> write)
+    {
+        using var stream = new MemoryStream();
+        using (var j = new Utf8JsonWriter(stream))
+            write(j);
+        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
     }
 
     private static void WriteManipulations(Utf8JsonWriter j, IReadOnlyList<ModEqdpOverride> eqdpOverrides,
         IReadOnlyList<ModImcOverride> imcOverrides, IReadOnlyList<ModEqpOverride> eqpOverrides,
-        IReadOnlyList<ModEstOverride> estOverrides)
+        IReadOnlyList<ModEstOverride> estOverrides, IReadOnlyList<AtchManipulation> atchOverrides)
     {
         j.WriteStartArray("Manipulations");
-
         foreach (var o in eqpOverrides)
-        {
-            j.WriteStartObject();
-            j.WriteString("Type", "Eqp");
-            j.WriteStartObject("Manipulation");
-            j.WriteNumber("Entry", o.Entry);
-            j.WriteNumber("SetId", o.SetId);
-            j.WriteString("Slot", SlotInfo.LabelMap[o.Slot]);
-            j.WriteEndObject();
-            j.WriteEndObject();
-        }
-
+            WriteEqp(j, o);
         foreach (var o in estOverrides)
-        {
-            j.WriteStartObject();
-            j.WriteString("Type", "Est");
-            j.WriteStartObject("Manipulation");
-            j.WriteNumber("Entry", o.SkeletonId);
-            j.WriteString("Gender", o.RaceGender.PenumbraGender);
-            j.WriteString("Race", o.RaceGender.PenumbraRace);
-            j.WriteNumber("SetId", o.SetId);
-            j.WriteString("Slot", o.Slot);
-            j.WriteEndObject();
-            j.WriteEndObject();
-        }
-
+            WriteEst(j, o);
         foreach (var o in eqdpOverrides)
-        {
-            j.WriteStartObject();
-            j.WriteString("Type", "Eqdp");
-            j.WriteStartObject("Manipulation");
-            j.WriteNumber("Entry", o.Entry);
-            j.WriteString("Gender", o.RaceGender.PenumbraGender);
-            j.WriteString("Race", o.RaceGender.PenumbraRace);
-            j.WriteNumber("SetId", o.SetId);
-            j.WriteString("Slot", SlotInfo.LabelMap[o.Slot]);
-            j.WriteEndObject();
-            j.WriteEndObject();
-        }
-
+            WriteEqdp(j, o);
         foreach (var o in imcOverrides)
-        {
-            j.WriteStartObject();
-            j.WriteString("Type", "Imc");
-            j.WriteStartObject("Manipulation");
-            bool weapon = o.Object != ImcObject.Equipment;
-            j.WriteNumber("PrimaryId", o.SetId);
-            j.WriteNumber("SecondaryId", weapon ? o.SecondaryId : 0);
-            j.WriteNumber("Variant", o.Variant);
-            j.WriteString("ObjectType", weapon ? "Weapon" : SlotInfo.IsAccessory(o.Slot) ? "Accessory" : "Equipment");
-            // As Penumbra writes them: a weapon entry has no equipment slot and the Body body slot.
-            j.WriteString("EquipSlot", weapon ? "Unknown" : SlotInfo.LabelMap[o.Slot]);
-            j.WriteString("BodySlot", weapon ? "Body" : "Unknown");
-            j.WriteStartObject("Entry");
-            j.WriteNumber("MaterialId", 1); // always force the v0001 folder this tool writes to
-            j.WriteNumber("DecalId", o.DecalId);
-            j.WriteNumber("VfxId", o.VfxId);
-            j.WriteNumber("MaterialAnimationId", o.MaterialAnimationId);
-            j.WriteNumber("AttributeMask", o.AttributeMask);
-            j.WriteNumber("SoundId", o.SoundId);
-            j.WriteEndObject();
-            j.WriteEndObject();
-            j.WriteEndObject();
-        }
-
+            WriteImc(j, o);
+        foreach (var o in atchOverrides)
+            WriteAtch(j, o);
         j.WriteEndArray();
+    }
+
+    private static void WriteEqp(Utf8JsonWriter j, ModEqpOverride o)
+    {
+        j.WriteStartObject();
+        j.WriteString("Type", "Eqp");
+        j.WriteStartObject("Manipulation");
+        j.WriteNumber("Entry", o.Entry);
+        j.WriteNumber("SetId", o.SetId);
+        j.WriteString("Slot", SlotInfo.LabelMap[o.Slot]);
+        j.WriteEndObject();
+        j.WriteEndObject();
+    }
+
+    private static void WriteEst(Utf8JsonWriter j, ModEstOverride o)
+    {
+        j.WriteStartObject();
+        j.WriteString("Type", "Est");
+        j.WriteStartObject("Manipulation");
+        j.WriteNumber("Entry", o.SkeletonId);
+        j.WriteString("Gender", o.RaceGender.PenumbraGender);
+        j.WriteString("Race", o.RaceGender.PenumbraRace);
+        j.WriteNumber("SetId", o.SetId);
+        j.WriteString("Slot", o.Slot);
+        j.WriteEndObject();
+        j.WriteEndObject();
+    }
+
+    private static void WriteEqdp(Utf8JsonWriter j, ModEqdpOverride o)
+    {
+        j.WriteStartObject();
+        j.WriteString("Type", "Eqdp");
+        j.WriteStartObject("Manipulation");
+        j.WriteNumber("Entry", o.Entry);
+        j.WriteString("Gender", o.RaceGender.PenumbraGender);
+        j.WriteString("Race", o.RaceGender.PenumbraRace);
+        j.WriteNumber("SetId", o.SetId);
+        j.WriteString("Slot", SlotInfo.LabelMap[o.Slot]);
+        j.WriteEndObject();
+        j.WriteEndObject();
+    }
+
+    private static void WriteImc(Utf8JsonWriter j, ModImcOverride o)
+    {
+        j.WriteStartObject();
+        j.WriteString("Type", "Imc");
+        j.WriteStartObject("Manipulation");
+        // As Penumbra writes them: weapon and monster entries have a body and no equipment slot,
+        // demihuman entries an equipment id and a part, gear only its slot.
+        bool bodied = o.Object is ImcObject.MainHand or ImcObject.OffHand or ImcObject.Monster;
+        j.WriteNumber("PrimaryId", o.SetId);
+        j.WriteNumber("SecondaryId", o.Object == ImcObject.Equipment ? 0 : o.SecondaryId);
+        j.WriteNumber("Variant", o.Variant);
+        j.WriteString("ObjectType", o.Object switch
+        {
+            ImcObject.MainHand or ImcObject.OffHand => "Weapon",
+            ImcObject.Monster                       => "Monster",
+            ImcObject.Demihuman                     => "DemiHuman",
+            _                                       => SlotInfo.IsAccessory(o.Slot) ? "Accessory" : "Equipment",
+        });
+        j.WriteString("EquipSlot", bodied ? "Unknown" : SlotInfo.LabelMap[o.Slot]);
+        j.WriteString("BodySlot", bodied ? "Body" : "Unknown");
+        j.WriteStartObject("Entry");
+        j.WriteNumber("MaterialId", 1); // always force the v0001 folder this tool writes to
+        j.WriteNumber("DecalId", o.DecalId);
+        j.WriteNumber("VfxId", o.VfxId);
+        j.WriteNumber("MaterialAnimationId", o.MaterialAnimationId);
+        j.WriteNumber("AttributeMask", o.AttributeMask);
+        j.WriteNumber("SoundId", o.SoundId);
+        j.WriteEndObject();
+        j.WriteEndObject();
+        j.WriteEndObject();
     }
 }

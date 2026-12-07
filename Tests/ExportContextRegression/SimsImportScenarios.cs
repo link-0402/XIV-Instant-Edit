@@ -25,6 +25,151 @@ internal static class SimsImportScenarios
         NamesFromThePackageStayInsideTheOutputFolder(root);    // sims-6
         ReExtractingReplacesOnlyItsOwnFiles(root);             // sims-4
         SimsWorkStopsWhenCancelled(root);                      // sims-8
+        BodyTypeIsFoundByShape();
+        HairKeepsTheFullMeshOfEachShader();
+        HairKeepsTheLightestGreyDiffuse();
+        HairIsCutToItsPartOfTheSheet();
+        SwatchPackageTakesTheMeshPackagesCut();
+    }
+
+    /// <summary>
+    /// A mesh package and its swatch package extracted together: the swatches get the mesh package's cut.
+    /// Tested on the sharing step, since no test builds a hair CAS part to scan.
+    /// </summary>
+    private static void SwatchPackageTakesTheMeshPackagesCut()
+    {
+        var geom = new SimsResourceKey(SimsResourceType.Geom, 0, 0x1234);
+        SimsScanResult Package(string name, bool withMesh, params SimsResourceKey[] meshKeys)
+        {
+            var scan = new SimsScanResult { PackagePath = $@"C:\cc\{name}.package" };
+            scan.HairStyleMeshes[0] = meshKeys.ToHashSet();
+            if (withMesh)
+                scan.Assets.Add(new SimsAsset { Kind = SimsAssetKind.Mesh, HairStyle = 0, LodLevel = 0 });
+            scan.Assets.Add(new SimsAsset { Kind = SimsAssetKind.Texture, Role = SimsTextureRole.Diffuse, HairStyle = 0 });
+            return scan;
+        }
+        var cut = new UvRegion(0f, 0f, 0.5f, 0.25f);
+        var other = new UvRegion(0.5f, 0f, 0.5f, 0.25f);
+        Dictionary<int, UvRegion>[] Share(SimsScanResult[] scans, Dictionary<int, UvRegion>[] regions)
+        {
+            SimsPackageInspector.ShareHairRegions(scans, regions, scans.Select(_ => new StringBuilder()).ToList());
+            return regions;
+        }
+
+        var shared = Share([Package("hair", true, geom), Package("swatches", false, geom)], [new() { [0] = cut }, new()]);
+        Require(shared[1].TryGetValue(0, out var got) && got == cut,
+            "a swatch package's hairstyle takes the cut of the package holding the meshes its parts list");
+
+        var stranger = new SimsResourceKey(SimsResourceType.Geom, 0, 0x9999);
+        shared = Share([Package("hair", true, geom), Package("swatches", false, stranger)], [new() { [0] = cut }, new()]);
+        Require(shared[1].GetValueOrDefault(0) == cut, "with no mesh in common, the batch's only cut is used");
+        shared = Share([Package("a", true, geom), Package("b", true, stranger), Package("swatches", false, new SimsResourceKey(SimsResourceType.Geom, 0, 7))],
+            [new() { [0] = cut }, new() { [0] = other }, new()]);
+        Require(shared[2].Count == 0, "with no mesh in common and two cuts in the batch, the swatches stay whole");
+        shared = Share([Package("hair", true, geom), Package("hair2", true, geom)], [new() { [0] = cut }, new()]);
+        Require(shared[1].Count == 0, "a hairstyle with meshes of its own keeps what they measured");
+        shared = Share([Package("swatches", false, geom)], [new()]);
+        Require(shared[0].Count == 0, "a package extracted alone is left as it was");
+    }
+
+    private static void HairIsCutToItsPartOfTheSheet()
+    {
+        static System.Numerics.Vector2 Px(float x, float y) => new(x / 1024f, y / 2048f);
+
+        // A hair on the usual 1024×2048 sheet that reaches 497×500 pixels from the top left.
+        var region = SimsHairDefaults.HairRegion([Px(3, 0), Px(497, 120), Px(250, 500)], 1024, 2048);
+        Require(region is { } r && r.Pixels(1024, 2048) == (0, 0, 512, 512),
+            "a hair in the top left of the sheet is cut to the 512×512 square holding it");
+        Require(region!.Value.Map(Px(512, 512)) == new System.Numerics.Vector2(1, 1) && region.Value.Map(Px(256, 128)) == new System.Numerics.Vector2(0.5f, 0.25f),
+            "its UVs are stretched over the whole cut-out");
+        Require(region.Value.Pixels(512, 1024) == (0, 0, 256, 256), "a half-size normal of the same sheet is cut to the same part");
+
+        Require(SimsHairDefaults.HairRegion([Px(520, 10), Px(700, 300)], 1024, 2048)?.Pixels(1024, 2048) == (512, 0, 512, 512),
+            "a hair in another square of the grid is cut there");
+        Require(SimsHairDefaults.HairRegion([Px(400, 10), Px(700, 300)], 1024, 2048)?.Pixels(1024, 2048) == (0, 0, 1024, 1024),
+            "a hair across two squares takes the larger square holding both");
+        Require(SimsHairDefaults.HairRegion([Px(0, 0), Px(1024, 2048)], 1024, 2048) == null, "a hair using the whole sheet is left as it is");
+        Require(SimsHairDefaults.HairRegion([Px(0, 0), Px(1100, 10)], 1024, 2048) == null, "UVs off the sheet leave it as it is");
+        Require(SimsHairDefaults.HairRegion([], 1024, 2048) == null, "without UVs nothing is cut");
+
+        var rgba = new byte[4 * 4 * 4];
+        for (int i = 0; i < 16; i++)
+            rgba[i * 4] = (byte)i;
+        var cut = new UvRegion(0.5f, 0.25f, 0.5f, 0.5f).Crop(rgba, 4, 4, out var w, out var h);
+        Require(w == 2 && h == 2 && cut.Where((_, i) => i % 4 == 0).SequenceEqual(new byte[] { 6, 7, 10, 11 }),
+            "cutting an image keeps exactly the region's pixels, row by row");
+    }
+
+    /// <summary>The CAS part's body type, after a run of version-gated fields, a tag list and three keys.</summary>
+    private static byte[] CasMiddle(int gap, int tagSize, int tags, uint bodyType, uint ageGender, int afterTags)
+    {
+        var bytes = new List<byte>();
+        bytes.AddRange(new byte[14 + gap]);                          // sort priority .. flags
+        bytes.AddRange(BitConverter.GetBytes(tags));
+        for (int i = 0; i < tags; i++)
+        {
+            bytes.AddRange(BitConverter.GetBytes((ushort)(0x44 + i % 3)));
+            bytes.AddRange(tagSize == 6 ? BitConverter.GetBytes(0x54u + (uint)i) : BitConverter.GetBytes((ushort)(0x54 + i)));
+        }
+        bytes.AddRange(Enumerable.Repeat((byte)0x7A, afterTags));   // price, title and description keys
+        bytes.AddRange(BitConverter.GetBytes(bodyType));
+        bytes.AddRange(BitConverter.GetBytes(0u));                    // body sub-type
+        bytes.AddRange(BitConverter.GetBytes(ageGender));
+        bytes.AddRange(new byte[32]);
+        return bytes.ToArray();
+    }
+
+    private static void BodyTypeIsFoundByShape()
+    {
+        Require(CasPartReader.LocateBodyType(CasMiddle(40, 6, 32, 2, 0x2078, 17), 0) == 2,
+            "a current CAS part (6-byte tags, create-description key) reads as a hair");
+        Require(CasPartReader.LocateBodyType(CasMiddle(18, 6, 25, 5, 0x2078, 13), 0) == 5,
+            "a CAS part without the create-description key reads as a full body");
+        Require(CasPartReader.LocateBodyType(CasMiddle(12, 4, 28, 5, 0x2078, 13), 0) == 5,
+            "an old CAS part with 4-byte tags reads its body type");
+        Require(CasPartReader.LocateBodyType(CasMiddle(40, 6, 32, 2, 0x12345678, 17), 0) == 0,
+            "a body type without valid age and gender flags behind it is not taken");
+        Require(CasPartReader.LocateBodyType(new byte[200], 0) == 0, "a CAS part without a tag list has no body type");
+    }
+
+    private static void HairKeepsTheFullMeshOfEachShader()
+    {
+        const uint glass = 0x5EDA9CDE, skin = 0x548394B9;
+        // Buffy: hair cards and cap, each as the full mesh and two hat versions, whose tops are cut off.
+        var hat = SimsHairDefaults.HatVersions(new[]
+        {
+            ("cards hat 1", glass, 16504, 1.817f), ("cards hat 2", glass, 16795, 1.848f), ("cards", glass, 21456, 1.893f),
+            ("cap hat 1", skin, 1768, 1.818f), ("cap hat 2", skin, 1610, 1.836f), ("cap", skin, 2882, 1.877f),
+        });
+        Require(hat.SetEquals(new[] { "cards hat 1", "cards hat 2", "cap hat 1", "cap hat 2" }),
+            "a hair keeps the mesh with the most vertices of each shader; the smaller ones cut below its top are hat versions");
+        Require(SimsHairDefaults.HatVersions(new[] { ("a", glass, 100, 1.9f), ("b", skin, 50, 1.8f) }).Count == 0,
+            "meshes of different shaders are never hat versions of each other");
+        Require(SimsHairDefaults.HatVersions(new[] { ("back", glass, 9000, 1.89f), ("bangs", glass, 4000, 1.885f) }).Count == 0,
+            "a smaller mesh of the shader that reaches the top is another part of the hair, not a hat version");
+        Require(SimsHairDefaults.HatVersions(new[] { ("a", glass, 100, 1.9f), ("b", glass, 100, 1.8f) }).SetEquals(new[] { "b" }),
+            "of two meshes with as many vertices the first is the full one");
+    }
+
+    private static void HairKeepsTheLightestGreyDiffuse()
+    {
+        Require(SimsHairDefaults.PickDiffuse(new (float, float)[] { (176, 35), (128, 2.5f), (209, 4.9f), (13, 2) }) == 2,
+            "the lightest grey diffuse is kept");
+        Require(SimsHairDefaults.PickDiffuse(new (float, float)[] { (176, 35), (128, 2.5f), (40, 1) }) == 1,
+            "a lighter tinted swatch loses to a grey one");
+        Require(SimsHairDefaults.PickDiffuse(new (float, float)[] { (150, 40), (176, 35) }) == 1,
+            "without a grey swatch the lightest is kept");
+        Require(SimsHairDefaults.PickDiffuse(new (float, float)[] { (-1, 0) }) == -1 && SimsHairDefaults.PickDiffuse([]) == -1,
+            "a diffuse without opaque pixels is never picked");
+        var rgba = new byte[4 * 70];
+        for (int i = 0; i < 70; i++)
+            (rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]) = i % 2 == 0 ? ((byte)200, (byte)200, (byte)200, (byte)255) : ((byte)0, (byte)0, (byte)0, (byte)0);
+        var (lightness, saturation) = SimsHairDefaults.Measure(rgba);
+        Require(Math.Abs(lightness - 200) < 0.01 && saturation == 0, "only opaque pixels count towards a diffuse's lightness");
+
+        var map = SimsHairDefaults.AlphaMap(new byte[] { 90, 60, 30, 255, 200, 10, 10, 0, 5, 5, 5, 100 });
+        Require(map.SequenceEqual(new byte[] { 255, 255, 255, 255, 0, 0, 0, 255, 100, 100, 100, 255 }),
+            "a hair diffuse's alpha map is its alpha as opaque grey: strands white, background black, soft edges grey");
     }
 
     private const long Megabyte = 1024 * 1024;
@@ -164,6 +309,13 @@ internal static class SimsImportScenarios
             "a GEOM with five UV channels");
         RequireCheapRejection(() => SimsGeom.Parse(Geom(3, new[] { Position }, new byte[36], 2, Array.Empty<uint>(), indexCount: 1_000_000)),
             "a GEOM claiming a million face points it does not hold");
+
+        // Every byte of a 1-byte index becomes a 4-byte one: a forged resource of mostly zeros, which
+        // compresses to a few hundred kilobytes, must not turn into gigabytes of face list.
+        var forged = Geom(0, Array.Empty<(uint, uint, byte)>(), Array.Empty<byte>(), 1, new uint[7_000_000]);
+        RequireCheapRejection(() => SimsGeom.Parse(forged), "a GEOM holding seven million face points");
+        var plausible = Geom(0, Array.Empty<(uint, uint, byte)>(), Array.Empty<byte>(), 1, new uint[300_000]);
+        Require(SimsGeom.Parse(plausible).Indices.Length == 300_000, "a GEOM with a large but real face list still parses");
 
         var mesh = SimsGeom.Parse(Geom(3, new[] { Position, Uv }, new byte[60], 2, new uint[] { 0, 1, 2 }));
         Require(mesh.VertexCount == 3 && mesh.FaceCount == 1 && mesh.UvChannels.Count == 1, "a well-formed GEOM still parses");
@@ -434,6 +586,7 @@ internal static class SimsImportScenarios
         foreach (var index in indices)
         {
             if (bytesPerIndex == 4) bw.Write(index);
+            else if (bytesPerIndex == 1) bw.Write((byte)index);
             else bw.Write((ushort)index);
         }
         bw.Write(0);                    // tail block 1

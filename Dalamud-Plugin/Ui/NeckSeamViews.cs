@@ -25,7 +25,7 @@ internal static class NeckSeamViews
         var parts = new List<string>();
         if (problems > 0) parts.Add(problems == 1 ? "1 difference shows as a seam" : $"{problems} differences show as a seam");
         if (warnings > 0) parts.Add(warnings == 1 ? "1 smaller difference" : $"{warnings} smaller differences");
-        return string.Join(", ", parts) + (report.AnyFix ? "." : "; none of them can be fixed here.");
+        return string.Join(", ", parts) + (report.AnyFix ? "." : "; cannot be fixed here.");
     }
 
     /// <summary> One line summing up a measured body seam. </summary>
@@ -45,7 +45,7 @@ internal static class NeckSeamViews
         var parts = new List<string>();
         if (problems > 0) parts.Add(problems == 1 ? "1 difference shows as a seam" : $"{problems} differences show as a seam");
         if (warnings > 0) parts.Add(warnings == 1 ? "1 smaller difference" : $"{warnings} smaller differences");
-        return string.Join(", ", parts) + (seam.AnyFix ? "." : "; none of them can be fixed here.");
+        return string.Join(", ", parts) + (seam.AnyFix ? "." : "; cannot be fixed here.");
     }
 
     private static bool Covered(IReadOnlyList<NeckSeamFinding> findings) => findings.Any(f => f.Title == BodySeamAnalyzer.CoveredTitle);
@@ -67,7 +67,7 @@ internal static class NeckSeamViews
         var models = preview.Files.Where(f => f.Kind.EndsWith(" model", StringComparison.Ordinal)).ToList();
         if (models.Count == 0)
             return null;
-        return "Changing a model changes it for every character, outfit and collection that uses it: " +
+        return "Editing a model affects every character, outfit and collection that uses it: " +
                string.Join(", ", models.Select(m => m.Source.IsModFile ? $"{m.Source.ModName}: {m.Source.RelativePath}" : m.GamePath)) + ".";
     }
 
@@ -81,13 +81,16 @@ internal static class NeckSeamViews
         {
             if (was is { } w && now is { } n && MathF.Abs(w.Face - n.Face) > 0.002f)
                 lines.Add($"{label} (face / body): {w.Face:0.000} / {w.Body:0.000} → {n.Face:0.000} / {n.Body:0.000}");
+            // A difference on one side of the neck barely moves the averages.
+            else if (was is { } wide && now is { } narrow && wide.MaxDifference - narrow.MaxDifference > 0.002f)
+                lines.Add($"{label}, largest difference along the seam: {wide.MaxDifference:0.000} → {narrow.MaxDifference:0.000}");
         }
         Pair("Roughness", fix.Before.Roughness, fix.After.Roughness);
         Pair("Specular strength", fix.Before.Specular, fix.After.Specular);
         Pair("Subsurface scattering", fix.Before.Subsurface, fix.After.Subsurface);
         Pair("Skin tone influence", fix.Before.SkinInfluence, fix.After.SkinInfluence);
         if (fix.Before.Diffuse is { } colourBefore && fix.After.Diffuse is { } colourAfter && colourBefore.MaxDifference - colourAfter.MaxDifference > 0.002f)
-            lines.Add($"Largest colour difference along the seam: {colourBefore.MaxDifference * 255:0} → {colourAfter.MaxDifference * 255:0} of 255");
+            lines.Add($"Largest colour difference along the seam: {colourBefore.MaxDifference * 255:0} → {colourAfter.MaxDifference * 255:0} out of 255");
         return lines;
     }
 
@@ -96,10 +99,10 @@ internal static class NeckSeamViews
         => preview.Files.Select(file => file.NewFile
                 ? file.Source.IsModFile
                     ? $"Add {FileName(file.GamePath)} to {file.Source.ModName} ({file.Kind}), mapped wherever {FileName(file.Source.RelativePath)} is"
-                    : $"Put the new {file.Kind} {file.GamePath} in a new mod (its material is game data)"
+                    : $"Save the new {file.Kind} {file.GamePath} in a new mod (its material is a game file)"
                 : file.Source.IsModFile
                     ? $"Overwrite {file.Source.ModName}: {file.Source.RelativePath} ({file.Kind})"
-                    : $"Put the {file.Kind} for {file.GamePath} in a new mod (it is game data)")
+                    : $"Save the {file.Kind} for {file.GamePath} in a new mod (game file)")
             .ToList();
 
     /// <summary> One line summing up a tone comparison. </summary>
@@ -111,20 +114,20 @@ internal static class NeckSeamViews
         if (problems == 0 && warnings == 0)
             return $"The {target} matches the {@base}.";
         var parts = new List<string>();
-        if (problems > 0) parts.Add(problems == 1 ? "1 difference shows" : $"{problems} differences show");
+        if (problems > 0) parts.Add(problems == 1 ? "1 visible difference" : $"{problems} visible differences");
         if (warnings > 0) parts.Add(warnings == 1 ? "1 smaller difference" : $"{warnings} smaller differences");
-        return $"{string.Join(", ", parts)} between the {target} and the {@base}" + (comparison.AnyFix ? "." : "; none of them can be fixed here.");
+        return $"{string.Join(", ", parts)} between the {target} and the {@base}" + (comparison.AnyFix ? "." : "; cannot be fixed here.");
     }
 
     /// <summary> Where a tone comparison read the two skins. </summary>
     public static string ToneWhere(SkinToneComparison comparison) => comparison.Touching
-        ? $"Read where the {comparison.TargetName} touches the {comparison.BaseName}, at {comparison.Points:N0} points within " +
-          $"{SkinToneAnalyzer.Reach * 1000:0} mm of it."
-        : $"The {comparison.TargetName} doesn't touch the {comparison.BaseName}, so each is read over its whole surface.";
+        ? $"Measured where the {comparison.TargetName} touches the {comparison.BaseName} ({comparison.Points:N0} points " +
+          $"within {SkinToneAnalyzer.Reach * 1000:0} mm)."
+        : $"The {comparison.TargetName} doesn't touch the {comparison.BaseName}, so each was measured across its whole surface.";
 
     /// <summary> A skin material's picker tooltip: its path, the models that draw it and its skin type. </summary>
     public static string PartTooltip(SkinTonePart part)
-        => $"{part.MaterialPath}\n{(part.Skin.IsFaceSkin ? "Face" : "Body")} skin, drawn by {string.Join(", ", part.Models.Select(FileName))}";
+        => $"{part.MaterialPath}\n{(part.Skin.IsFaceSkin ? "Face" : "Body")} skin, used by {string.Join(", ", part.Models.Select(FileName))}";
 
     /// <summary> What the ticked parts of a tone match change on the target, one line each. </summary>
     public static IReadOnlyList<string> TonePlan(SkinToneComparison comparison, bool colour, bool influence, bool shine, bool settings)
@@ -133,13 +136,13 @@ internal static class NeckSeamViews
         string target = comparison.TargetName, @base = comparison.BaseName;
         influence &= comparison.InfluenceDiffers;
         if (colour && comparison.ColourDiffers && comparison.Gain(settings) is { } gain)
-            lines.Add($"Colour: the {target}'s diffuse × {gain.X:0.00} red, × {gain.Y:0.00} green, × {gain.Z:0.00} blue");
+            lines.Add($"Colour: {target} diffuse × {gain.X:0.00} red, × {gain.Y:0.00} green, × {gain.Z:0.00} blue");
         if (influence && comparison.TargetSample.Influence is { } from && comparison.BaseSample.Influence is { } to)
             lines.Add($"Skin tone influence: {from:0.00} → {to:0.00}" + (to < 0.05f
-                ? $", so your skin colour no longer tints the {target}, like the {@base}"
-                : $", so your skin colour tints the {target} like the {@base}"));
+                ? $", matching the {@base} so your skin colour no longer tints the {target}"
+                : $", so your skin colour tints the {target} to match the {@base}"));
         else if (colour && comparison.InfluenceDiffers)
-            lines.Add($"While the skin tone influence differs, the colours match for one skin colour only.");
+            lines.Add($"Because skin tone influence differs, the colours will only match for one skin colour.");
         if (shine && comparison.ShineDiffers)
         {
             var offset = comparison.MaskOffset;
@@ -201,5 +204,5 @@ internal static class NeckSeamViews
     }
 
     public static string PreviewLine(NeckSeamPreview preview)
-        => $"Preview mod \"{preview.ModDirectory}\" is enabled in {preview.CollectionName}. Look at the character in game, then apply the fix to your mods or discard it.";
+        => $"Preview mod \"{preview.ModDirectory}\" is enabled in {preview.CollectionName}. Check the character in game, then apply or discard the fix.";
 }

@@ -117,7 +117,7 @@ internal static unsafe class MainSkeletonFixture
               { State: SkeletonResolutionState.Matched, Candidates.Length: 1, Selected.Source.LeadingBones: 0 },
             "a whole skeleton that fits is used without offering any skeleton's first bones");
         // A quantized clip made on IVCS before it appended n_hara_noanim_trans, such as
-        // [Noff][IVCS] Idle Pussy Lick [Shiver]: 167 reference bones against IVCS 2.3's 168.
+        // an IVCS idle mod's loop: 167 reference bones against IVCS 2.3's 168.
         var quantized = predictive with { ExactReferenceModel = true };
         check(AnimationSkeletonIndex.Rank(quantized, [candidate], described, GamePath) is
               { State: SkeletonResolutionState.Matched, Selected: { Source.LeadingBones: 167, Skeleton.Bones.Length: 167 } } matchedQuantized &&

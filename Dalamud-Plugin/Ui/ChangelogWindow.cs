@@ -5,7 +5,7 @@ using Dalamud.Interface.Windowing;
 
 namespace InstantEdit.Ui;
 
-public sealed class ChangelogWindow : Window
+public sealed class ChangelogWindow : LinkUi.ToolWindow
 {
     private readonly Configuration _config;
     private readonly Action _saveConfiguration;
@@ -43,7 +43,7 @@ public sealed class ChangelogWindow : Window
 
     public void Close() => IsOpen = false;
 
-    public override void Draw()
+    protected override void DrawContent()
     {
         ImGui.TextColored(Theme.Accent, "XIV INSTANT EDIT");
         ImGui.SameLine();

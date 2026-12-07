@@ -86,19 +86,17 @@ internal sealed class SendCharacterCard
     public bool Listens => _config.CharacterSendPose == CharacterPose.Animation && QuickActionsTab.Shown(_config, SendCharacterKey);
 
     private QuickAction BuildCard() => new(SendCharacterKey, FontAwesomeIcon.Cubes, "Send my character to Blender",
-        "Sends your character to Blender as the game shows it now. " +
-        "Each model keeps its own context, so Quick Export still writes it back whole. " +
-        "Models made for another race, such as the c0201 gear most female races wear, are reshaped for yours as the game " +
-        "shows them. Quick Export can save those only as your race's own model, not back into the other race's file.",
+        "Sends your character to Blender as currently shown. Models from another " +
+        "race are reshaped for yours, and Quick Export saves them for your race only.",
         DrawSendCharacterAction);
 
     private void DrawSendCharacterAction()
     {
         if (SendCharacterTarget() is not { } character)
         {
-            Widgets.HintWrapped(_onScreen.IsRefreshing
+            Lu.HintWrapped(_onScreen.IsRefreshing
                 ? "Looking for your character"
-                : "Your character is not in the On Screen list. Refresh the list once your character is drawn.");
+                : "Your character isn't in the On Screen list. Refresh the list once your character has loaded.");
             return;
         }
 
@@ -135,7 +133,7 @@ internal sealed class SendCharacterCard
             ImGui.SameLine();
             if (ImGui.Button("Cancel##quick-send-character"))
                 _characterSendCancellation?.Cancel();
-            Widgets.Spinner();
+            Lu.Spinner();
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, _characterSendProgress);
@@ -148,7 +146,7 @@ internal sealed class SendCharacterCard
             using var wrap = ImRaii.TextWrapPos(0f);
             ImGui.TextUnformatted(message.Text);
         }
-        Widgets.HintWrapped("Sending again replaces what your last send of this character left in Blender: its armature and models.");
+        Lu.HintWrapped("Sending again replaces the armature and models from your last send.");
     }
 
     private void CharacterPoseChoice(string label, CharacterPose pose)
@@ -168,7 +166,7 @@ internal sealed class SendCharacterCard
         // The Draw loop keeps the listener running while this card needs it.
         service.StartObservation();
         var capture = PlayingAnimation(service.Observer.History);
-        Widgets.HintWrapped(capture is null
+        Lu.HintWrapped(capture is null
             ? "No animation detected yet: play an emote, idle or walk outside combat."
             : $"Playing: {AnimationPresentation.AnimationName(capture)}");
         return capture;
@@ -199,7 +197,7 @@ internal sealed class SendCharacterCard
             if (_recorder.Recorder is null)
                 return "The live pose recorder is unavailable.";
             if (_recorder.Recorder.Active)
-                return "A recording is running. Send your character once it is done.";
+                return "A recording is running. Wait until it finishes.";
         }
         if (_config.CharacterSendPose == CharacterPose.Animation)
         {
@@ -209,8 +207,8 @@ internal sealed class SendCharacterCard
                 return "No animation is playing.";
             if (!AnimationPresentation.Ready(capture))
                 return capture.Clip.Resolution is { State: SkeletonResolutionState.Ambiguous }
-                    ? "Several skeletons fit this animation. Choose the one it was made for under Source in the Timeline window."
-                    : capture.Clip.Resolution?.Reason ?? "Finding the skeleton the animation was made for.";
+                    ? "Several skeletons fit this animation. Choose the one it was made for in the Bones window."
+                    : capture.Clip.Resolution?.Reason ?? "Finding the skeleton for this animation.";
         }
         return null;
     }
@@ -256,7 +254,7 @@ internal sealed class SendCharacterCard
             var importOptions = BlenderImportOptions.GeneratedWithPreview(_config.ApplyTexturesAndMaterials);
             var models = CharacterSendPlan.Models(character.ResourceRoots, request.Weapons);
             if (models.Count == 0)
-                throw new InvalidOperationException("Your character shows no model that can be sent. Refresh the On Screen list and try again.");
+                throw new InvalidOperationException("Your character has no models that can be sent. Refresh the On Screen list and try again.");
             if (_models.Skeletons is not { } resolver)
                 throw new InvalidOperationException("The game skeleton reader did not start.");
             await _blenderConnection.EnsureReadyForImportAsync(port, importOptions,
@@ -269,12 +267,12 @@ internal sealed class SendCharacterCard
 
             _characterSendProgress = "Reading your character";
             var snapshot = await resolver.CharacterSnapshotAsync(character.ObjectIndex, character.Address, request.Weapons).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("Your character changed since the On Screen list was made. Refresh it and try again.");
+                ?? throw new InvalidOperationException("Your character changed since the last refresh. Refresh the On Screen list and try again.");
             // What the game draws now: the models the character's draw object holds, and their parts and shapes.
             var plan = CharacterDrawState.Plan(models, character.ResourceRoots, await ReadCharacterDrawStateAsync(character).ConfigureAwait(false),
                 path => Path.IsPathRooted(path) && _resourceSources.AttributionFor(path).State != ResourceSourceState.LoadedMod);
             if (plan.Models.Count == 0)
-                throw new InvalidOperationException("Your character draws none of the models in the On Screen list. Refresh it and try again.");
+                throw new InvalidOperationException("None of the models in the On Screen list are currently on your character. Refresh the list and try again.");
             var skeletonResult = await resolver.ResolveCharacterAsync(character.ObjectIndex, character.Address, token).ConfigureAwait(false);
             var skeleton = skeletonResult.Skeleton
                 ?? throw new InvalidOperationException(skeletonResult.Problem ?? "Your character's skeleton could not be read.");
@@ -342,7 +340,7 @@ internal sealed class SendCharacterCard
                 }
             }
             if (sent.Count == 0)
-                throw new InvalidOperationException($"No model reached Blender. {failed.FirstOrDefault() ?? "Your character shows no part of its models now."}");
+                throw new InvalidOperationException($"No model reached Blender. {failed.FirstOrDefault() ?? "None of your character's model parts are currently visible."}");
 
             string? poseResult = null, poseError = null;
             if (take is not null)
@@ -369,12 +367,12 @@ internal sealed class SendCharacterCard
                 LeftOut = leftOut, HiddenParts = hiddenParts, Missing = plan.Missing, External = plan.External, DrawStateKnown = plan.Known,
             });
             ReportCharacterSend(summary.Text, summary.Warned ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
-            _chat.Print($"XIV Instant Edit: {sent.Count} models of {snapshot.Name} sent to Blender.");
+            _chat.Print($"XIV Instant Edit: Sent {sent.Count} models for {snapshot.Name} to Blender.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
             if (!_lifetime.IsCancellationRequested)
-                ReportCharacterSend("Sending your character was cancelled. Models that reached Blender stay there.", FeedbackSeverity.Warning);
+                ReportCharacterSend("Character send cancelled. Models already sent remain in Blender.", FeedbackSeverity.Warning);
         }
         catch (Exception e)
         {

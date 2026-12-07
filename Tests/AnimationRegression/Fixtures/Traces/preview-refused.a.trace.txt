@@ -1,0 +1,3 @@
+# playback trace 1
+start | timeline=3182 loop
+0 QueuePreview | clip(match=Matched key=Same decoded newmotion playhead=45 sought=45 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 loop previewerror | 

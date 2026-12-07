@@ -11,8 +11,22 @@ namespace InstantEdit.Services.Animations;
 /// <summary>
 /// What the Timeline asks Blender for when it reads a motion back: samples per second, the clip
 /// (so Blender's reply can say whether its action was made from it) and the clip's skeleton.
+/// <see cref="Action"/> is the action picked in the Timeline, which Blender shows first; null reads the one it shows.
 /// </summary>
-internal sealed record AnimationReadRequest(double Rate, string GamePath, string ClipName, SkeletonDescription Skeleton);
+internal sealed record AnimationReadRequest(double Rate, string GamePath, string ClipName, SkeletonDescription Skeleton, string? Action = null);
+
+/// <summary>
+/// An animation the Timeline's picker offers: an action that keys the armature's bones, how long a read of it lasts, whether
+/// Blender shows it now and whether it was sent from the clip being edited.
+/// </summary>
+internal sealed record BlenderAction(string Name, double Duration, bool Shown, bool FromClip)
+{
+    /// <summary>Its length in the Timeline's frames.</summary>
+    public int Frames => (int)Math.Round(Duration * Timeline.TimelineDocument.Fps);
+}
+
+/// <summary>The picker's animations, for the armature a read reads.</summary>
+internal sealed record BlenderActionList(string Armature, ImmutableArray<BlenderAction> Actions);
 
 /// <summary>A bone Blender read: its index in the request's skeleton, and the index of the nearest ancestor it read too (-1 for none).</summary>
 internal sealed record AnimationReadBone(int Index, int Ancestor);
@@ -43,10 +57,12 @@ internal static class AnimationReadFormat
 {
     public const string RequestSchema = "instant-edit.animation-read-request";
     public const string Schema = "instant-edit.animation-read";
+    public const string ActionsRequestSchema = "instant-edit.animation-actions-request";
+    public const string ActionsSchema = "instant-edit.animation-actions";
     public const int Version = 1;
     public const long MaximumBytes = 192L * 1024 * 1024;
     private const string Unreadable = "Blender's reply can't be read. Update the add-on and restart Blender.";
-    private const string Unfit = "Blender's reply doesn't fit this animation.";
+    private const string Unfit = "The data from Blender doesn't match this animation.";
     private static ReadOnlySpan<byte> Magic => "XIEA"u8;
 
     private sealed record Bone(
@@ -67,7 +83,53 @@ internal static class AnimationReadFormat
         [property: JsonPropertyName("clip")] Clip Clip,
         [property: JsonPropertyName("bones")] Bone[] Bones,
         [property: JsonPropertyName("targetCharacter"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        string? TargetCharacter = null,
+        [property: JsonPropertyName("action"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        string? Action = null);
+
+    private sealed record ActionsRequest(
+        [property: JsonPropertyName("schema")] string Schema,
+        [property: JsonPropertyName("version")] int Version,
+        [property: JsonPropertyName("pluginVersion")] string PluginVersion,
+        [property: JsonPropertyName("targetObject")] string TargetObject,
+        [property: JsonPropertyName("clip")] Clip Clip,
+        [property: JsonPropertyName("targetCharacter"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         string? TargetCharacter = null);
+
+    /// <summary>The JSON body asking Blender for the picker's animations: those of the armature a read of <paramref name="targetObject"/> reads.</summary>
+    public static byte[] WriteActionsRequest(string gamePath, string targetObject, string? targetCharacter, string pluginVersion) =>
+        JsonSerializer.SerializeToUtf8Bytes(new ActionsRequest(ActionsRequestSchema, Version, pluginVersion, targetObject.Trim(),
+            new Clip(gamePath, ""), targetCharacter));
+
+    /// <summary>Reads Blender's list of animations; throws <see cref="InvalidDataException"/> when it can't be read.</summary>
+    public static BlenderActionList ParseActions(ReadOnlySpan<byte> body)
+    {
+        JsonElement root;
+        try
+        {
+            using var document = JsonDocument.Parse(body.ToArray());
+            root = document.RootElement.Clone();
+        }
+        catch (JsonException)
+        {
+            throw new InvalidDataException(Unreadable);
+        }
+        if (root.ValueKind != JsonValueKind.Object || Text(root, "schema") != ActionsSchema || Number(root, "version") != Version ||
+            !root.TryGetProperty("actions", out var list) || list.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException(Unreadable);
+        var actions = ImmutableArray.CreateBuilder<BlenderAction>();
+        foreach (var item in list.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || Text(item, "name") is not { Length: > 0 } name ||
+                !item.TryGetProperty("duration", out var duration) || duration.ValueKind != JsonValueKind.Number ||
+                !double.IsFinite(duration.GetDouble()) || duration.GetDouble() < 0)
+                throw new InvalidDataException(Unreadable);
+            actions.Add(new BlenderAction(name, duration.GetDouble(), Flag(item, "shown"), Flag(item, "fromClip")));
+        }
+        return new BlenderActionList(Text(root, "armature") ?? "", actions.ToImmutable());
+
+        static bool Flag(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+    }
 
     /// <summary>The JSON body of a read of <paramref name="targetObject"/>, or of the armature of the character send <paramref name="targetCharacter"/>.</summary>
     public static byte[] WriteRequest(AnimationReadRequest request, string targetObject, string? targetCharacter, string pluginVersion)
@@ -76,11 +138,11 @@ internal static class AnimationReadFormat
         {
             var reference = new float[AnimationTake.Stride];
             AnimationTake.Write(b.Reference, reference);
-            if (reference.Any(v => !float.IsFinite(v))) throw new InvalidDataException($"Bone {b.Name} has a reference pose that is not finite.");
+            if (reference.Any(v => !float.IsFinite(v))) throw new InvalidDataException($"Bone {b.Name} has an invalid reference pose.");
             return new Bone(b.Name, b.Parent, reference);
         }).ToArray();
         return JsonSerializer.SerializeToUtf8Bytes(new Request(RequestSchema, Version, pluginVersion, targetObject.Trim(), request.Rate,
-            new Clip(request.GamePath, request.ClipName), bones, targetCharacter));
+            new Clip(request.GamePath, request.ClipName), bones, targetCharacter, request.Action));
     }
 
     /// <summary>Reads Blender's reply to <paramref name="request"/>; throws <see cref="InvalidDataException"/> when it doesn't fit.</summary>

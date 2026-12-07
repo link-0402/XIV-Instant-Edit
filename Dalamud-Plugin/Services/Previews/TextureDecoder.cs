@@ -23,7 +23,7 @@ public static class TextureDecoder
         if (bytes.Length < HeaderSize || bytes.Length > TextureFiles.MaxBytes)
             throw new InvalidDataException("The texture file is empty, truncated or too large.");
         if ((BinaryPrimitives.ReadUInt32LittleEndian(bytes) & TextureTypeMask) != TextureType2D)
-            throw new NotSupportedException("Only ordinary 2D textures can be previewed.");
+            throw new NotSupportedException("Only standard 2D textures can be previewed.");
         if (BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12)) > 1 || bytes[15] > 1)
             throw new NotSupportedException("Texture arrays, cubes and volumes cannot be previewed.");
         RequireFirstMip(bytes);

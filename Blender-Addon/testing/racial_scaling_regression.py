@@ -6,6 +6,7 @@ import math
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import bpy
@@ -218,10 +219,25 @@ def check_reshape() -> None:
         require(racial.simple_export_warning([body]) == "" and racial.shaped_race(body) == 801,
                 "Simple Export doesn't warn about a reshaped mesh, which is shaped for the race it was reshaped for")
         top = "chara/equipment/e6000/model/c0201e6000_top.mdl"
-        require("can't go into a c0201 model" in racial.mismatch_refusal([body], top) and
+        require("can't be exported to a c0201 model" in racial.mismatch_refusal([body], top) and
                 racial.mismatch_refusal([body], "chara/equipment/e6000/model/c0801e6000_top.mdl") == "" and
                 racial.race_model([body], top) == (801, ""),
                 "Quick Export writes a reshaped mesh as the race's own model only, not back into the c0201 model")
+        race_top = "chara/equipment/e6000/model/c0801e6000_top.mdl"
+        require(racial.own_race([body], race_top) == 801 and racial.own_race([body], top) is None and
+                racial.own_race([body], "chara/equipment/e6000/model/c1401e6000_top.mdl") is None,
+                "exports of a reshaped mesh into its race's own model name that race, for its EQDP entry")
+        ops = module("instant_edit.ops")
+        ref = SimpleNamespace(plugin_instance_id="plugin", context_id="context", capability="capability")
+        props = SimpleNamespace(create_attribute_groups=False)
+        scaled = ops.build_export_payload(ref, "export", Path("model.mdl"), 1, "0" * 64, props, None,
+                                          setup_in_penumbra=False, racial_scaling_race=801)
+        plain = ops.build_export_payload(ref, "export", Path("model.mdl"), 1, "0" * 64, props, None,
+                                         setup_in_penumbra=False)
+        sizes = ops.build_sizes_payload(ref, "export", [], "M", props, "Sizes", None, racial_scaling_race=801)
+        require(scaled["racialScalingRace"] == 801 and "racialScalingRace" not in plain and
+                sizes["racialScalingRace"] == 801,
+                "Quick Export and sizes exports send the race the meshes are shaped for")
 
         def error_from(points):
             return max((Vector(vertex.co) - point).length for vertex, point in zip(body.data.vertices, points))
@@ -281,11 +297,12 @@ def check_reshape() -> None:
         with patch.object(plugin_http, "post_json", post):
             bpy.ops.xiv_ie.apply_racial_scaling(model_race="201", race="801")
 
-        check_export(body, world)
+        check_export(body)
 
 
-def check_export(body, world) -> None:
-    """The reshaped mesh goes through a real Simple Export to MDL and comes back in its new shape."""
+def check_export(body) -> None:
+    """The reshaped mesh goes through a real Simple Export to MDL and comes back in its new shape;
+    the export applies the mesh's own transforms, so it is compared where it is afterwards."""
     import_module = module("io.model")
     with tempfile.TemporaryDirectory(prefix="xiv-ie-racial-") as folder:
         settings = bpy.context.scene.xiv_ie_settings
@@ -303,7 +320,9 @@ def check_export(body, world) -> None:
         # Export splits vertices along normal seams, so compare the distinct positions.
         points = sorted({tuple(round(c, 3) for c in obj.matrix_world @ Vector(v.co)) for obj in meshes
                          for v in obj.data.vertices})
-        want = sorted({tuple(round(c, 3) for c in world @ Vector(v.co)) for v in body.data.vertices})
+        require(tuple(body.scale) == (1.0, 1.0, 1.0) and tuple(body.location) == (0.0, 0.0, 0.0),
+                "Simple Export applies the mesh's transforms")
+        want = sorted({tuple(round(c, 3) for c in body.matrix_world @ Vector(v.co)) for v in body.data.vertices})
         require(len(points) == len(want) and all((Vector(a) - Vector(b)).length < 2e-3 for a, b in zip(points, want)),
                 "the exported file keeps the reshaped shape")
         for obj in created:
@@ -364,7 +383,7 @@ def check_skips_and_errors() -> None:
                 message = str(error)
             else:
                 message = ""
-        require("sent racially scaled for preview" in message, "a preview-scaled import alone is refused with a reason")
+        require("imported with racial scaling for preview" in message, "a preview-scaled import alone is refused with a reason")
         mesh = part("0.2 Shared", armature, WEIGHTS)
         twin = mesh.copy()
         bpy.context.scene.collection.objects.link(twin)
@@ -393,7 +412,7 @@ def check_skips_and_errors() -> None:
               "error": "Race 0201 is not an ancestor of 0101 in the racial deformer file."}, 422,
              "can't reshape c0201 models for Male Midlander", "a race the deformer can't reach"),
             ({"ok": True, "race": 801, "bones": [{"name": "j_kosi", "matrix": [1, 2]}]}, 200,
-             "malformed", "a malformed answer"),
+             "deformer data is invalid", "a malformed answer"),
         ):
             post, _requests = reply(payload, status)
             with patch.object(plugin_http, "post_json", post):
@@ -420,6 +439,48 @@ def check_skips_and_errors() -> None:
         with patch.object(plugin_http, "post_json", post):
             result = bpy.ops.xiv_ie.apply_racial_scaling(model_race="201", race="0")
         require(result == {"CANCELLED"}, "a model already of the target race is left alone")
+
+
+def check_custom_bones() -> None:
+    """Earrings weighted to custom bones the deformer doesn't list move with the listed bone they hang from."""
+    racial = module("instant_edit.racial_scaling")
+    plugin_http = module("instant_edit.plugin_http")
+    with temporary_scene_data():
+        armature = rig()
+        bpy.context.view_layer.objects.active = armature
+        bpy.ops.object.mode_set(mode="EDIT")
+        bones = armature.data.edit_bones
+        parent = None
+        for index, name in enumerate(("j_kao", "j_ex_earring_a_r", "j_ex_earring_b_r")):
+            bone = bones.new(name)
+            bone.head = (0.0, 0.0, 3.0 - 0.1 * index)
+            bone.tail = (0.0, 0.0, 2.9 - 0.1 * index)
+            bone.parent = parent
+            parent = bone
+        bpy.ops.object.mode_set(mode="OBJECT")
+        weights = ({"j_ex_earring_a_r": 1.0}, {"j_ex_earring_b_r": 1.0},
+                   {"j_ex_earring_a_r": 0.5, "j_ex_earring_b_r": 0.5}, {"j_kosi": 1.0})
+        earring = part("0.0 Earring", armature, weights)
+        bpy.context.view_layer.update()
+        to_game = GAME_TO_BLENDER.inverted() @ earring.matrix_world
+        before = [Vector(vertex.co) for vertex in earring.data.vertices]
+        select_only(earring)
+        with patch.object(plugin_http, "post_json", reply(response())[0]):
+            result = bpy.ops.xiv_ie.apply_racial_scaling(model_race="201", race="0")
+        kao = {"j_kao": 1.0}
+        error = max((Vector(earring.data.vertices[index].co)
+                     - to_game.inverted() @ (expected_matrix(kao) @ (to_game @ co))).length for index, co in enumerate(before[:3]))
+        require(result == {"FINISHED"} and error < 1e-5,
+                f"custom bones move with their nearest listed parent, j_kao (error {error:.2e})")
+        require((Vector(earring.data.vertices[3].co) - before[3]).length < 1e-6,
+                "a bone without a listed parent still stays put")
+        stored = racial.applied_matrices(earring)
+        require(stored is not None and np.allclose(stored["j_ex_earring_b_r"], np.array(BONES["j_kao"]).reshape(3, 4)),
+                "the inherited matrices are kept with the mark, so undoing takes off the same")
+        with patch.object(plugin_http, "post_json", reply(response(race=201, bones={}))[0]):
+            bpy.ops.xiv_ie.apply_racial_scaling(model_race="201", race="201")
+        error = max((Vector(vertex.co) - co).length for vertex, co in zip(earring.data.vertices, before))
+        require(error < 1e-5 and racial.applied(earring) is None, "the model's own race takes the inherited scaling off")
 
 
 def check_race_detection() -> None:
@@ -450,6 +511,7 @@ def run() -> None:
     with addon_session(PACKAGE):
         check_reshape()
         check_skips_and_errors()
+        check_custom_bones()
         check_race_detection()
         check_undo()
 

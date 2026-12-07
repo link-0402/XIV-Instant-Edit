@@ -5,27 +5,43 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Build;
 
 /// <summary>
-/// Build mode's Overview: the mod the modpack builds, and every item in it as a grid of larger tiles
-/// (a tile opens its set-up). Its inspector is the mod's details — name, description, author, version
-/// and website, written into the built mod's meta.json.
+/// The Overview of a mod window, for the modpack being built and for an open mod: the mod, then every
+/// item, every group of options and (in an open mod) the files no item takes, as a grid of larger
+/// tiles that open what they hold. Its inspector is the mod's details (<see cref="IModDetails"/>), then
+/// what is in the mod. The grid is virtualised, so a mod with thousands of entries draws only what is in view.
 /// </summary>
 internal sealed class PackOverview
 {
-    private readonly StudioHost _host;
     private readonly PortSession _session;
-    private readonly PackStructureView _structure;
+    private readonly IContentsActions _actions;
+    private readonly IModDetails _details;
+    private readonly ContentsFolding _folding = new();
+    private string _newTag = string.Empty;
 
-    public PackOverview(StudioHost host, PortSession session, PackStructureView structure)
+    private enum CellKind { Item, Group, Root, AddItem, AddGroup }
+    private sealed record Cell(CellKind Kind, PortItem? Item = null, ContentsGroup? Group = null, ContentsRow? Root = null);
+    private sealed record GridRow(float Height, string? Text = null, FontAwesomeIcon Icon = default, Vector4 Color = default, string? Tooltip = null,
+        bool IsHint = false, IReadOnlyList<Cell>? Cells = null);
+
+    // The Other files part of the grid, laid out again only when its entries or the column count change.
+    private IReadOnlyList<ResourceRoot>? _othersOf;
+    private int _othersColumns;
+    private (float Heading, float Tile) _othersHeights;
+    private List<GridRow> _others = new();
+
+    /// <param name="session">The items listed (an open mod's as the builder edits them).</param>
+    public PackOverview(PortSession session, IContentsActions actions, IModDetails details)
     {
-        _host    = host;
-        _session   = session;
-        _structure = structure;
+        _session = session;
+        _actions = actions;
+        _details = details;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -34,89 +50,119 @@ internal sealed class PackOverview
 
     public void DrawCanvas()
     {
-        var cfg  = _host.Configuration;
-        var name = string.IsNullOrWhiteSpace(_session.ModName) ? _session.DefaultModName() : _session.ModName.Trim();
-        var description = _session.ModDescription.Replace("\r", string.Empty).Split('\n').FirstOrDefault(l => l.Trim().Length > 0);
-
-        Tile.Draw(new TileSpec
-        {
-            Id          = "overview",
-            Title       = name,
-            TitleColor  = string.IsNullOrWhiteSpace(_session.ModName) ? Theme.Muted : null,
-            Subtitle    = string.Join(" · ", new[] { cfg.ModAuthor, string.IsNullOrWhiteSpace(cfg.ModVersion) ? null : $"v{cfg.ModVersion}",
-                              PortSession.SanitizeFolderName(name) }.Where(s => !string.IsNullOrWhiteSpace(s))),
-            Detail      = description ?? "No description yet — set one on the right.",
-            DetailColor = description != null ? Theme.Muted : Theme.Faint,
-            Icon        = FontAwesomeIcon.BoxOpen,
-            IconColor   = Theme.Accent,
-            Large       = true,
-            Selected    = true,
-            Tooltip     = "One build makes one Penumbra mod out of every item below.",
-        }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
-        if (SubjectDrop.Target() is { } dropped)
-            _session.AddItem(dropped);
-
+        _actions.DrawOverviewHeader(new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
         ImGui.Spacing();
-        if (!_session.Loaded)
+        if (!_actions.Ready)
         {
-            Gui.Hint("Reading the game's item list");
+            _actions.DrawWaiting();
             return;
         }
 
-        if (!ImGui.BeginChild("##overview", new Vector2(-1, -1), false))
+        if (ImGui.BeginChild("##overview", new Vector2(-1, -1), false))
         {
-            ImGui.EndChild();
-            return;
+            float width   = ImGui.GetContentRegionAvail().X;
+            float spacing = ImGui.GetStyle().ItemSpacing.X;
+            int columns   = Math.Max(1, (int)((width + spacing) / (Theme.T(290) + spacing)));
+            var cardW     = (width - spacing * (columns - 1)) / columns;
+
+            var rows = Layout(columns);
+            VirtualRows.Draw(rows.Select(r => r.Height).ToList(), i => DrawRow(rows[i], cardW, spacing));
         }
-
-        float width   = ImGui.GetContentRegionAvail().X;
-        float spacing = ImGui.GetStyle().ItemSpacing.X;
-        int columns   = Math.Max(1, (int)((width + spacing) / (Theme.T(290) + spacing)));
-        var size      = new Vector2((width - spacing * (columns - 1)) / columns, Tile.Height(detail: true));
-
-        ImGui.Dummy(new Vector2(0, Theme.S(2)));
-        Gui.Icon(FontAwesomeIcon.Boxes, Theme.Accent);
-        ImGui.SameLine();
-        ImGui.TextColored(Theme.Accent, $"In this modpack  ({_session.Items.Count})");
-
-        var items = _session.Items.ToList();
-        for (int i = 0; i < items.Count; i++)
-        {
-            if (i % columns != 0) ImGui.SameLine(0, spacing);
-            DrawItemTile(items[i], size);
-        }
-
-        if (items.Count % columns != 0) ImGui.SameLine(0, spacing);
-        var zone = DropZone.Draw("+item", items.Count == 0 ? "Add gear or a feature from the game" : "Add more from the game",
-            FontAwesomeIcon.Plus, size, null);
-        if (zone.Clicked)
-            _session.GoToStage(StageId.Browse);
-        if (SubjectDrop.Target() is { } subject)
-            _session.AddItem(subject);
-
-        // The mod's groups of options, a tile each.
-        ImGui.Spacing();
-        ImGui.Dummy(new Vector2(0, Theme.S(6)));
-        Gui.Icon(FontAwesomeIcon.ListUl, Theme.Accent);
-        ImGui.SameLine();
-        ImGui.TextColored(Theme.Accent, $"Groups of options  ({_session.Groups.Count})");
-        Gui.Tooltip("What players pick between in Penumbra. Everything not put into an option is in the default files.");
-        var groups = _session.Groups.ToList();
-        for (int i = 0; i < groups.Count; i++)
-        {
-            if (i % columns != 0) ImGui.SameLine(0, spacing);
-            DrawGroupTile(groups[i], size);
-        }
-        if (groups.Count % columns != 0) ImGui.SameLine(0, spacing);
-        if (DropZone.Draw("+group", "New group of options", FontAwesomeIcon.FolderPlus, size, null).Clicked)
-            _structure.BeginNewGroup();
-
         ImGui.EndChild();
-        if (SubjectDrop.Target() is { } onPage)
-            _session.AddItem(onPage);
+        _actions.DropOnList();
     }
 
-    private void DrawItemTile(PortItem item, Vector2 size)
+    private List<GridRow> Layout(int columns)
+    {
+        float headingH = ImGui.GetFrameHeightWithSpacing() + Theme.S(6);
+        float cardH    = Tile.Height(detail: true);
+        var rows = new List<GridRow>();
+
+        var items = _session.Items;
+        rows.Add(new GridRow(headingH, $"{_actions.OverviewItemsLabel}  ({items.Count})", FontAwesomeIcon.Boxes, Theme.Accent));
+        if (_actions.ItemsNote is { } note)
+            rows.Add(new GridRow(ImGui.GetTextLineHeightWithSpacing(), note, IsHint: true));
+        AddCells(rows, items.Select(i => new Cell(CellKind.Item, Item: i)).Append(new Cell(CellKind.AddItem)).ToList(), columns, cardH);
+
+        var groups = _actions.OverviewGroups;
+        rows.Add(new GridRow(headingH, $"Option groups  ({groups.Count})", FontAwesomeIcon.ListUl, Theme.Accent,
+            "Choices players pick in Penumbra. Anything outside an option is a default file."));
+        AddCells(rows, groups.Select(g => new Cell(CellKind.Group, Group: g)).Append(new Cell(CellKind.AddGroup)).ToList(), columns, cardH);
+
+        var others = _actions.OtherFiles;
+        var tileH = Tile.Height(detail: false);
+        if (!ReferenceEquals(_othersOf, others) || _othersColumns != columns || _othersHeights != (headingH, tileH))
+        {
+            _othersOf      = others;
+            _othersColumns = columns;
+            _othersHeights = (headingH, tileH);
+            _others = new List<GridRow>();
+            if (others.Count > 0)
+            {
+                _others.Add(new GridRow(headingH, $"Other files  ({others.Count})", FontAwesomeIcon.FolderOpen, Theme.Accent,
+                    "Mod files not belonging to any item."));
+                foreach (var section in others.GroupBy(r => r.Section).OrderBy(g => g.Key))
+                {
+                    var roots = section.ToList();
+                    _others.Add(new GridRow(headingH, $"{ResourceKinds.SectionLabel(section.Key)}  ({roots.Count})", ResourceStyle.SectionIcon(section.Key), Theme.Muted));
+                    AddCells(_others, roots.Select(r => new Cell(CellKind.Root, Root: new ContentsRow(ContentsRowKind.Root, Section: r.Section, Root: r))).ToList(),
+                        columns, tileH);
+                }
+            }
+        }
+        rows.AddRange(_others);
+        return rows;
+    }
+
+    private static void AddCells(List<GridRow> rows, List<Cell> cells, int columns, float height)
+    {
+        for (int i = 0; i < cells.Count; i += columns)
+            rows.Add(new GridRow(height, Cells: cells.GetRange(i, Math.Min(columns, cells.Count - i))));
+    }
+
+    private void DrawRow(GridRow row, float cardW, float spacing)
+    {
+        if (row.Cells == null)
+        {
+            if (row.IsHint)
+            {
+                Lu.Hint(row.Text ?? string.Empty);
+                return;
+            }
+            ImGui.Dummy(new Vector2(0, Theme.S(6)));
+            Lu.Icon(row.Icon, row.Color);
+            ImGui.SameLine();
+            ImGui.TextColored(row.Color, row.Text ?? string.Empty);
+            if (row.Tooltip != null)
+                Lu.Tooltip(row.Tooltip);
+            return;
+        }
+
+        var size = new Vector2(cardW, row.Height);
+        for (int c = 0; c < row.Cells.Count; c++)
+        {
+            if (c > 0) ImGui.SameLine(0, spacing);
+            var cell = row.Cells[c];
+            switch (cell.Kind)
+            {
+                case CellKind.Item:  DrawItemCard(cell.Item!, size); break;
+                case CellKind.Group: _actions.DrawGroupCard(cell.Group!, size); break;
+                case CellKind.Root:  _actions.DrawTile(cell.Root!, size, 0, _actions.IsPicked(cell.Root!), _folding); break;
+                case CellKind.AddItem:
+                    if (DropZone.Draw("+item", _session.Items.Count == 0 ? "Add gear or a feature from the game" : "Add more from the game",
+                            FontAwesomeIcon.Plus, size, null).Clicked)
+                        _actions.AddFromGame();
+                    _actions.DropOnList();
+                    break;
+                case CellKind.AddGroup:
+                    if (DropZone.Draw("+group", "New option group", FontAwesomeIcon.FolderPlus, size, null).Clicked)
+                        _actions.BeginNewGroup();
+                    break;
+            }
+        }
+    }
+
+    private void DrawItemCard(PortItem item, Vector2 size)
     {
         var subject = item.Subject;
         var target  = new Target(TargetKind.Item, item.Key);
@@ -125,7 +171,7 @@ internal sealed class PackOverview
 
         var badges = new List<Badge>();
         if (!item.HasWork)
-            badges.Add(new Badge("not set up", Theme.Faint, "Nothing is set for it yet: a build leaves it out."));
+            badges.Add(new Badge("not set up", Theme.Faint, "Not set up yet, so building will skip it."));
 
         var result = Tile.Draw(new TileSpec
         {
@@ -143,95 +189,93 @@ internal sealed class PackOverview
         }, size);
 
         if (result.Clicked)
-            _session.Focus(target);
-    }
-
-    private void DrawGroupTile(PackGroup group, Vector2 size)
-    {
-        var result = Tile.Draw(new TileSpec
-        {
-            Id        = $"group{group.Id}",
-            Title     = group.Name,
-            Subtitle  = group.Multi ? "Players pick any number" : "Players pick one",
-            Detail    = group.Options.Count == 0 ? "no options yet" : string.Join(", ", group.Options.Select(o => o.Name)),
-            Icon      = group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
-            IconColor = Theme.Accent,
-            Tooltip   = "Click to see its options and what goes into each.",
-        }, size);
-        if (result.Clicked)
-            _session.Focus(Target.ForPackGroup(group.Id));
+            _actions.Pick(new ContentsRow(ContentsRowKind.Item, Item: item), fromKeys: false);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Inspector — the mod's details
+    // Inspector: the mod's details
     // ─────────────────────────────────────────────────────────────────────────
 
     public void DrawInspector()
     {
-        var cfg = _host.Configuration;
+        Lu.SectionHeader("Mod");
+        Lu.Tooltip(_details.SavedHint);
 
-        Gui.SectionHeader("Mod", "Written into the built mod's meta.json. One build makes one mod out of every item in the modpack.");
+        string name = _details.Get(ModDetail.Name);
+        if (Lu.LabeledInput("Name", "##ModName", ref name, 128, _details.NameHint, _details.NameHelp))
+            _details.Set(ModDetail.Name, name);
 
-        string modName = _session.ModName;
-        if (Gui.LabeledInput("Name", "##ModName", ref modName, 128, _session.DefaultModName(),
-                "Name of the mod folder created under Penumbra's mod directory."))
-        {
-            _session.ModName = modName;
-            _session.MarkDirty();
-        }
-
-        Gui.Label("Description");
-        string description = _session.ModDescription;
-        if (ImGui.InputTextMultiline("##ModDescription", ref description, 2048,
-                new Vector2(-1, ImGui.GetTextLineHeight() * 5 + ImGui.GetStyle().FramePadding.Y * 2)))
-        {
-            _session.ModDescription = description;
-            _session.MarkDirty();
-        }
+        Lu.Label("Description");
+        string description = _details.Get(ModDetail.Description);
+        if (ImGui.InputTextMultiline("##ModDescription", ref description, 8192,
+                new Vector2(-1, ImGui.GetTextLineHeight() * 6 + ImGui.GetStyle().FramePadding.Y * 2)))
+            _details.Set(ModDetail.Description, description);
         if (string.IsNullOrEmpty(description))
-            Gui.Tooltip("Empty: the mod has no description.");
+            Lu.Tooltip("This mod has no description.");
 
-        string author = cfg.ModAuthor, version = cfg.ModVersion, website = cfg.ModWebsite;
-        bool changed = false;
-        changed |= Gui.LabeledInput("Author",  "##ModAuthor",  ref author,  128, "", "Shared by every mod you build.");
-        changed |= Gui.LabeledInput("Version", "##ModVersion", ref version, 32,  "1.0", "Shared by every mod you build.", Theme.S(120));
-        changed |= Gui.LabeledInput("Website", "##ModWebsite", ref website, 256, "https://", "Shared by every mod you build.");
-        if (changed)
-        {
-            cfg.ModAuthor  = author;
-            cfg.ModVersion = version;
-            cfg.ModWebsite = website;
-            _session.MarkDirty();   // saved with the next session flush
-        }
+        string author = _details.Get(ModDetail.Author), version = _details.Get(ModDetail.Version), website = _details.Get(ModDetail.Website);
+        if (Lu.LabeledInput("Author", "##ModAuthor", ref author, 128, "", _details.SharedHelp))
+            _details.Set(ModDetail.Author, author);
+        if (Lu.LabeledInput("Version", "##ModVersion", ref version, 32, "1.0", _details.SharedHelp, Theme.S(120)))
+            _details.Set(ModDetail.Version, version);
+        if (Lu.LabeledInput("Website", "##ModWebsite", ref website, 256, "https://", _details.SharedHelp))
+            _details.Set(ModDetail.Website, website);
+
+        if (_details.Tags is { } tags)
+            DrawTags(tags);
 
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader("What gets built");
-        var items = _session.Items;
-        int models    = items.Sum(i => i.Models.Count);
-        int modelsSet = items.Sum(i => i.Models.Count(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy));
-        int materials = items.Sum(i => i.Materials.Count);
-        int textures  = items.Sum(i => i.Materials.Sum(m => m.Textures.Count));
-        Row(FontAwesomeIcon.Boxes,   $"{items.Count} item(s), {items.Count(i => i.HasWork)} set up");
-        Row(FontAwesomeIcon.Cube,    $"{modelsSet} of {models} race model(s) set");
-        Row(FontAwesomeIcon.Palette, $"{materials} material(s), {textures} texture(s)");
-        Row(FontAwesomeIcon.ListUl,  _session.Groups.Count == 0 ? "No groups of options: everything is in the default files" : $"{_session.Groups.Count} group(s) of options, {_session.Groups.Sum(g => g.Options.Count)} option(s)");
-
-        int errors   = _session.Issues.Count(i => i.Severity == Severity.Error);
-        int warnings = _session.Issues.Count(i => i.Severity == Severity.Warning);
-        if (errors + warnings > 0)
-        {
-            ImGui.Spacing();
-            Gui.IssueBadge(errors, warnings);
-            ImGui.SameLine();
-            if (ImGui.Button("Pre-flight checklist"))
-                _session.GoToStage(StageId.Build);
-        }
+        _actions.DrawSummary();
     }
 
-    private static void Row(FontAwesomeIcon icon, string text)
+    private void DrawTags(IReadOnlyList<string> tags)
     {
-        Gui.Icon(icon, Theme.Muted);
+        Lu.Label("Tags", "Tags used to filter mods in Penumbra.");
+        string? remove = null;
+        float right = ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X;
+        for (int i = 0; i < tags.Count; i++)
+        {
+            var tag = tags[i];
+            float w = ImGui.CalcTextSize(tag).X + Theme.S(28);
+            if (i > 0)
+            {
+                ImGui.SameLine();
+                if (ImGui.GetCursorPosX() + w > right)
+                {
+                    ImGui.NewLine();
+                    ImGui.SetCursorPosX(Theme.LabelWidth);
+                }
+            }
+            ImGui.PushID(i);
+            ImGui.PushStyleColor(ImGuiCol.Button, Theme.Accent with { W = 0.18f });
+            if (ImGui.SmallButton($"{tag}  ×"))
+                remove = tag;
+            ImGui.PopStyleColor();
+            Lu.Tooltip("Remove this tag");
+            ImGui.PopID();
+        }
+        if (tags.Count > 0)
+        {
+            ImGui.NewLine();
+            ImGui.SetCursorPosX(Theme.LabelWidth);
+        }
+        ImGui.SetNextItemWidth(Theme.S(160));
+        bool enter = ImGui.InputTextWithHint("##newtag", "New tag", ref _newTag, 64, ImGuiInputTextFlags.EnterReturnsTrue);
+        ImGui.SameLine();
+        if ((enter || ImGui.SmallButton("Add tag")) && _newTag.Trim().Length > 0)
+        {
+            _details.SetTags(tags.Append(_newTag.Trim()).ToList());
+            _newTag = string.Empty;
+        }
+        if (remove != null)
+            _details.SetTags(tags.Where(t => t != remove).ToList());
+    }
+
+    /// <summary>One line of a summary: an icon and a text.</summary>
+    public static void Row(FontAwesomeIcon icon, string text)
+    {
+        Lu.Icon(icon, Theme.Muted);
         ImGui.SameLine(Theme.S(28));
         ImGui.TextUnformatted(text);
     }

@@ -32,6 +32,8 @@ internal static class NeckSeamScenarios
         CheckModel(face);
         CheckDeformer();
         CheckAnalysis(testRoot, face, body);
+        CheckUnevenRing(testRoot, Tube("/mt_c0801f0002_fac_a.mtrl", [1.40f, 1.425f, 1.45f], vStart: 0.2f, vEnd: 0.8f, split: true),
+            Tube("/mt_c0801b0001_a.mtrl", [1.35f, 1.375f, 1.40f], vStart: 0.2f, vEnd: 0.8f, split: true));
         CheckNames(testRoot);
     }
 
@@ -145,16 +147,18 @@ internal static class NeckSeamScenarios
     // ---- Models ---------------------------------------------------------------------------------------
 
     /// <summary> An open tube of ten-vertex rings at <paramref name="heights"/>, weighted to j_kubi/j_sebo_c. </summary>
-    internal static byte[] Tube(string material, float[] heights, float vStart, float vEnd)
+    /// <param name="split">Gives each ring an eleventh vertex on its first, with the UVs' far end: a UV seam, so the last quad doesn't run back across the texture.</param>
+    internal static byte[] Tube(string material, float[] heights, float vStart, float vEnd, bool split = false)
     {
         const int stride = 56;
-        var vertices = heights.Length * RingSize;
+        var columns = split ? RingSize + 1 : RingSize;
+        var vertices = heights.Length * columns;
         var vertexBuffer = new byte[vertices * stride];
         for (var ring = 0; ring < heights.Length; ring++)
-            for (var i = 0; i < RingSize; i++)
+            for (var i = 0; i < columns; i++)
             {
-                var angle = i * MathF.Tau / RingSize;
-                var at = (ring * RingSize + i) * stride;
+                var angle = i % RingSize * MathF.Tau / RingSize;
+                var at = (ring * columns + i) * stride;
                 var normal = new Vector3(MathF.Sin(angle), 0, MathF.Cos(angle));
                 var position = normal * Radius + new Vector3(0, heights[ring], 0);
                 WriteFloats(vertexBuffer, at, position.X, position.Y, position.Z);
@@ -179,8 +183,8 @@ internal static class NeckSeamScenarios
         for (var ring = 0; ring + 1 < heights.Length; ring++)
             for (var i = 0; i < RingSize; i++)
             {
-                ushort a = (ushort)(ring * RingSize + i), b = (ushort)(ring * RingSize + (i + 1) % RingSize);
-                ushort c = (ushort)(a + RingSize), d = (ushort)(b + RingSize);
+                ushort a = (ushort)(ring * columns + i), b = (ushort)(ring * columns + (i + 1) % columns);
+                ushort c = (ushort)(a + columns), d = (ushort)(b + columns);
                 indices.AddRange([a, b, c, b, d, c]);
             }
         var indexBuffer = indices.SelectMany(BitConverter.GetBytes).ToArray();
@@ -287,6 +291,15 @@ internal static class NeckSeamScenarios
                 BinaryPrimitives.ReadUInt32LittleEndian(withMorphs.AsSpan(8)) == BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(8)) + 64 &&
                 BinaryPrimitives.ReadUInt32LittleEndian(withMorphs.AsSpan(lod + 52)) == BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(lod + 52)) + 64,
             "neck seam: the mesh header and LOD 0 count the morphs, and the geometry offsets move past them");
+        // Like many mod faces: one LOD, with the header's LOD 1 and 2 vertex and index offsets at the end of LOD 0's index data.
+        var padded = (byte[])bytes.Clone();
+        // The header's slots, then the unused LOD table entries' edge, vertex and index data offsets.
+        int[] unused = [16 + 4, 16 + 8, 28 + 4, 28 + 8, lod + 60 + 32, lod + 60 + 52, lod + 60 + 56, lod + 120 + 52, lod + 120 + 56];
+        foreach (var at in unused)
+            BinaryPrimitives.WriteUInt32LittleEndian(padded.AsSpan(at), (uint)padded.Length);
+        var paddedMorphs = SkinModel.Read(padded).WithNeckMorphs(morphs);
+        Require(unused.All(at => BinaryPrimitives.ReadUInt32LittleEndian(paddedMorphs.AsSpan(at)) == paddedMorphs.Length),
+            "neck seam: a single-LOD face's unused LOD offsets in the header and LOD table move past the morphs");
         var threw = false;
         try { reread.WithNeckMorphs(morphs); }
         catch (InvalidOperationException) { threw = true; }
@@ -409,6 +422,11 @@ internal static class NeckSeamScenarios
             "neck seam: texture channels that differ at the seam are problems, matching ones are fine");
         Require(report.TexturesToBlend.SetEquals([SkinMaterial.DiffuseSampler, SkinMaterial.MaskSampler]),
             "neck seam: only the textures that differ are marked for blending");
+        var nearMatch = new Dictionary<string, byte[]>(files, StringComparer.OrdinalIgnoreCase) { [F("body_base.tex")] = Texture(172, 142, 122, 255) };
+        var faint = NeckSeamAnalyzer.Analyze(NeckSeamCapture.Capture(roots, path => nearMatch.GetValueOrDefault(path), null).Input);
+        Require(faint.TexturesToBlend.Contains(SkinMaterial.DiffuseSampler) &&
+                faint.Findings.Single(f => f.Title == "Skin colour at the seam").Severity == NeckSeamSeverity.Problem,
+            "neck seam: a colour step of 2 of 255 at the seam is blended, since steps that small show on smooth skin");
         var match = report.Material;
         Require(match.TileScaleOff && match.TileAlphaOff && !match.TileIndexOff && match.Other.Count == 0 && MathF.Abs(match.BodyNormalAlpha - 1) < 0.01f,
             "neck seam: the tile size and strength differ between the materials, the pattern doesn't");
@@ -454,6 +472,72 @@ internal static class NeckSeamScenarios
             "neck seam: the blend takes the face's roughness to the body's at the seam and leaves it alone higher up");
         Require(fix.After.Roughness is { } after && MathF.Abs(after.Face - after.Body) < 0.01f && NeckSeamViews.Expected(fix).Any(l => l.StartsWith("Roughness")),
             "neck seam: measured again, the roughness matches and the dialog lists the change");
+    }
+
+    /// <summary> A texture whose colour depends on the texel column only, so it changes around the neck. </summary>
+    private static byte[] Texture(int size, Func<int, (byte R, byte G, byte B, byte A)> column)
+    {
+        var bytes = Texture(0, 0, 0, 0, size);
+        for (var i = 80; i < bytes.Length; i += 4)
+        {
+            var (r, g, b, a) = column((i - 80) / 4 % size);
+            bytes[i] = b;
+            bytes[i + 1] = g;
+            bytes[i + 2] = r;
+            bytes[i + 3] = a;
+        }
+        return bytes;
+    }
+
+    /// <summary> Textures that differ on part of the neck only: what a ring-wide average, one smoothing pass or an added offset leaves at the sides and back. </summary>
+    private static void CheckUnevenRing(string testRoot, byte[] faceModel, byte[] bodyModel)
+    {
+        var folder = Path.Combine(testRoot, "NeckSeamUneven");
+        string F(string name) => Path.Combine(folder, name);
+        ResourceNode[] roots =
+        [
+            Node(FaceModelPath, F("face.mdl"), "Face Mod",
+                [Node(FaceMaterialPath, F("face.mtrl"), "Face Mod",
+                [
+                    Node(FaceTextures[0], F("face_base.tex"), "Face Mod"), Node(FaceTextures[1], F("face_norm.tex"), "Face Mod"),
+                    Node(FaceTextures[2], F("face_mask.tex"), "Face Mod"),
+                ])]),
+            Node(BodyModelPath, F("body.mdl"), "Body Mod",
+                [Node(BodyMaterialPath, F("body.mtrl"), "Body Mod",
+                [
+                    Node(BodyTextures[0], F("body_base.tex"), "Body Mod"), Node(BodyTextures[1], F("body_norm.tex"), "Body Mod"),
+                    Node(BodyTextures[2], F("body_mask.tex"), "Body Mod"),
+                ])]),
+        ];
+        (NeckSeamReport Report, NeckSeamFix Fix) Fixed(string texture, byte[] bytes)
+        {
+            var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                [F("face.mdl")] = faceModel, [F("face.mtrl")] = FaceMaterial(), [F("body.mdl")] = bodyModel, [F("body.mtrl")] = BodyMaterial(),
+                [F("face_base.tex")] = Texture(170, 140, 120, 255), [F("body_base.tex")] = Texture(170, 140, 120, 255),
+                [F("face_norm.tex")] = Texture(128, 128, 255, 0), [F("body_norm.tex")] = Texture(128, 128, 255, 255),
+                [F("face_mask.tex")] = Texture(160, 130, 150, 255), [F("body_mask.tex")] = Texture(160, 130, 150, 255),
+                [F(texture)] = bytes,
+            };
+            var report = NeckSeamAnalyzer.Analyze(NeckSeamCapture.Capture(roots, path => files.GetValueOrDefault(path), null).Input);
+            return (report, NeckSeamFixer.Build(report, new NeckSeamFixOptions(false, false, true)));
+        }
+
+        // The body's skin tone influence is lower on a quarter of the ring; averaged over the ring it is within 0.03 of the face's.
+        var (local, localFix) = Fixed("body_norm.tex", Texture(32, x => (128, 128, (byte)(x is >= 10 and < 16 ? 235 : 255), 255)));
+        var influenceLeft = local.TexturesToBlend.Contains(SkinMaterial.NormalSampler) ? localFix.After.SkinInfluence!.Value.MaxDifference : 1f;
+        Require(influenceLeft < 0.01f,
+            $"neck seam: a skin tone influence difference on one side of the neck is blended, though the ring's average hides it ({influenceLeft:0.000} left)");
+
+        // The face is painted another colour around half of the neck, with a sharp edge.
+        var (_, painted) = Fixed("face_base.tex", Texture(128, x => ((byte)(x < 64 ? 170 : 100), 140, 120, 255)));
+        var colourLeft = painted.After.Diffuse!.Value.MaxDifference * 255;
+        Require(colourLeft < 2f, $"neck seam: where the face's colour changes along the neck, the blend still meets the body ({colourLeft:0.0} of 255 left)");
+
+        // A face with its colour baked in: uneven, low skin tone influence, which an added offset would push past white.
+        var (_, baked) = Fixed("face_norm.tex", Texture(32, x => (128, 128, (byte)(x % 2 == 0 ? 0 : 100), 0)));
+        Require(baked.After.SkinInfluence is { } influence && MathF.Abs(influence.Face - influence.Body) < 0.01f,
+            $"neck seam: uneven skin tone influence reaches the body's at the seam ({baked.After.SkinInfluence?.Face:0.000} against {baked.After.SkinInfluence?.Body:0.000})");
     }
 
     // ---- Names, store and backups ---------------------------------------------------------------------

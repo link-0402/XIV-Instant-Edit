@@ -133,7 +133,7 @@ public static class SimsTextureDecoder
         br.ReadUInt16();                      // unknown / always zero
 
         if (mipCount <= 0)
-            throw new InvalidDataException("RLE texture declares no mip levels.");
+            throw new InvalidDataException("RLE texture has no mip levels.");
         CheckDimensions(width, height);
 
         bool isRles = tag == TagRles;
@@ -236,7 +236,7 @@ public static class SimsTextureDecoder
 
         if (blockIndex != blockLimit)
             throw new InvalidDataException(
-                $"RLE command stream covers {blockIndex:N0} of {blockLimit:N0} blocks.");
+                $"RLE texture is incomplete ({blockIndex:N0} of {blockLimit:N0} blocks).");
 
         return BuildDds(blocks, mipWidth, mipHeight, fourCc);
     }
@@ -245,7 +245,7 @@ public static class SimsTextureDecoder
     private static void CheckDimensions(int width, int height)
     {
         if (width <= 0 || height <= 0)
-            throw new InvalidDataException("Texture declares zero dimensions.");
+            throw new InvalidDataException("Texture has zero width or height.");
         if (width > MaxTextureSide || height > MaxTextureSide)
             throw new InvalidDataException(
                 $"Texture is {width}x{height}; the largest supported side is {MaxTextureSide}.");
@@ -389,7 +389,7 @@ public static class SimsTextureDecoder
         // texture tiled at shrinking scales rather than as an error.
         long mip0Length = BlockDataLength(width, height, format);
         if (dataOffset + mip0Length > dds.Length)
-            throw new InvalidDataException("DDS is truncated: it does not hold a complete first mip level.");
+            throw new InvalidDataException("DDS texture is truncated (incomplete first mip level).");
 
         var blockData = new byte[mip0Length];
         Buffer.BlockCopy(dds, dataOffset, blockData, 0, (int)mip0Length);
@@ -424,7 +424,7 @@ public static class SimsTextureDecoder
         int bytesPerPixel = rgbBits / 8;
         int pixelCount = width * height;            // at most MaxTextureSide squared, so no overflow
         if (dataOffset + (long)pixelCount * bytesPerPixel > dds.Length)
-            throw new InvalidDataException("DDS is truncated: it does not hold every pixel of the first mip level.");
+            throw new InvalidDataException("DDS texture is truncated (incomplete first mip level).");
 
         var rgba = new byte[(long)pixelCount * 4];
 

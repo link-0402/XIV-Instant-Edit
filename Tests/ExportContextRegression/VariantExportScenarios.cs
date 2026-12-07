@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -18,6 +19,107 @@ internal static class VariantExportScenarios
         AttributeGroupsAreGeneratedAndUpdated(Path.Combine(testRoot, "AttributeGroups"));
         AttributeGroupsWithoutACapture(testRoot);
         ExportReceiptsMatchOperation();
+        VariantFileIsNeverTaken(Path.Combine(testRoot, "VariantFileTaken"));
+        ImportsAreAlwaysBackedUp(Path.Combine(testRoot, "ImportHistory"));
+        FirstVanillaExportsIgnoreBackups();
+    }
+
+    /// <summary>An import over a model the mod has is backed up without being asked, and goes in the history; a new file does neither.</summary>
+    private static void ImportsAreAlwaysBackedUp(string root)
+    {
+        // The mod's folder sits in a folder standing in for Penumbra's, named after the mod's directory.
+        var mod = Path.Combine(Path.GetFullPath(root), "Ring Mod");
+        Directory.CreateDirectory(Path.Combine(mod, "Files"));
+        File.WriteAllText(Path.Combine(mod, "meta.json"), ModMetadata.CreateV4ModMetadata("Ring Mod Display", "", "", "",
+            new JsonObject { ["Files"] = new JsonObject { [GamePath] = "Files/ring.mdl" } }).ToJsonString());
+        var target = Path.Combine(mod, "Files", "ring.mdl");
+        var exported = Path.Combine(root, "export.mdl");
+        File.WriteAllText(target, "old model");
+        File.WriteAllText(exported, "new model");
+        var store = new ModelBackupStore(Path.Combine(root, "Config"));
+        var writer = new ModelFileWriter(store);
+        var changed = new List<HistoryFile>();
+        Require(writer.WriteModelToOriginalLocation(mod, target, exported, "Ring Mod", "Files/ring.mdl", changed: changed) is null,
+            "model import: the export is written over the mod's model");
+        var backups = store.List("Ring Mod", "Files/ring.mdl");
+        Require(backups.Count == 1 && changed.Count == 1 &&
+                File.ReadAllText(store.Resolve(backups[0].TargetId, backups[0].Name)) == "old model" &&
+                File.ReadAllText(target) == "new model" &&
+                changed[0] is { RelativePath: "Files/ring.mdl", ModDirectory: "Ring Mod" } file &&
+                file.BeforeHash == TextureFiles.Hash("old model"u8) && file.AfterHash == TextureFiles.Hash("new model"u8) &&
+                file.BackupTargetId == backups[0].TargetId && file.BackupName == backups[0].Name &&
+                file.FullPath == target,
+            "model import: with no backup asked for, the model it replaces gets one backup and one history file, old and new hashes");
+
+        var history = new HistoryLog(null);
+        var stableId = Guid.Parse("4b9e2c71-8a3d-4f60-b5e1-0c7d9a2f6e83");
+        ModelFileWriter.AddToHistory(history, HistorySource.ModelImport, "Imported from Blender", changed, mod, GamePath, stableId,
+            error => throw error);
+        Require(history.Entries.Single() is { Source: HistorySource.ModelImport, Label: "Imported from Blender", ModName: "Ring Mod Display" } entry &&
+                entry.Files.Single() is { GamePath: GamePath, ModName: "Ring Mod Display" } recorded && recorded.ModStableId == stableId,
+            "model import: one entry, named after the mod, whose file carries the game path and mod id a restore needs");
+
+        var created = Path.Combine(mod, "Files", "ring_b.mdl");
+        var none = new List<HistoryFile>();
+        Require(writer.WriteModelToOriginalLocation(mod, created, exported, "Ring Mod", "Files/ring_b.mdl", changed: none) is null &&
+                File.Exists(created) && store.List("Ring Mod", "Files/ring_b.mdl").Count == 0 && none.Count == 0,
+            "model import: an export that creates its file makes no backup and no history file");
+        ModelFileWriter.AddToHistory(history, HistorySource.ModelImport, "Imported from Blender", none, mod, GamePath, stableId,
+            error => throw error);
+        Require(history.Entries.Count == 1, "model import: an export that replaced nothing adds no entry");
+
+        File.WriteAllText(Path.Combine(mod, "meta.json"), "not json");
+        ModelFileWriter.AddToHistory(history, HistorySource.ModelImport, "Imported from Blender", changed, mod, GamePath, stableId,
+            error => throw error);
+        Require(history.Entries.Count == 2 && history.Entries.Count(entry => entry.ModName == "Ring Mod") == 1,
+            "model import: a meta.json that can't be read still adds the entry, named after the mod's folder");
+    }
+
+    /// <summary>The add-on's old backup flag no longer refuses a game model's first export.</summary>
+    private static void FirstVanillaExportsIgnoreBackups()
+    {
+        Require(ExportServer.FirstVanillaRefusal(new ExportServer.ExportRequest { NewModName = "Ring Mod", BackupExisting = true }) is null,
+            "first vanilla export: a request still sending backupExisting is not refused for it");
+        Require(ExportServer.FirstVanillaRefusal(new ExportServer.ExportRequest { NewModName = "Ring Mod", VariantName = "Blue" }) is
+                { Success: false, Code: ResultCode.InvalidPendingExport } refusal && !refusal.Message.Contains("backup"),
+            "first vanilla export: a variant is still refused, without mentioning backups");
+    }
+
+    private static void VariantFileIsNeverTaken(string root)
+    {
+        var file = Path.Combine(root, "Files", "Large.mdl");
+        var groupId = Guid.NewGuid();
+        var sizes = Group(groupId, "Sizes");
+        var meta = Metadata(sizes);
+        Require(!ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", "Sizes", null),
+            "variant save: an existing Large.mdl no option maps is never written over by a save set up in Penumbra");
+        Require(ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", null, null),
+            "variant save: not set up in Penumbra, a Large.mdl no option maps is written over, so it can be saved again");
+        var unrelated = new JsonObject
+        {
+            ["Id"] = Guid.NewGuid(), ["Name"] = "Other", ["Type"] = "Single",
+            ["Options"] = new JsonArray(new JsonObject
+            {
+                ["Id"] = Guid.NewGuid(), ["Name"] = "Large",
+                ["Files"] = new JsonObject { ["chara/equipment/e0002/model/c0101e0002_top.mdl"] = "Files/Large.mdl" },
+            }),
+        };
+        meta["Groups"]!.AsArray().Add(unrelated);
+        Require(!ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", "Sizes", null) &&
+                !ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", null, null),
+            "variant save: Large.mdl mapped by an option named Large in another group is never written over");
+        meta["Groups"]!.AsArray().Remove(unrelated);
+        sizes["Options"]!.AsArray().Add(new JsonObject
+        {
+            ["Id"] = Guid.NewGuid(), ["Name"] = "Large", ["Files"] = new JsonObject { [GamePath] = "Files/Large.mdl" },
+        });
+        // As read from disk, where IDs are strings.
+        meta = JsonNode.Parse(meta.ToJsonString())!.AsObject();
+        Require(ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", "Sizes", null) &&
+                ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Large", "", $"group:{groupId:D}"),
+            "variant save: the same variant saved again into its own option writes over its file");
+        Require(!ModOptionGroups.MayOverwriteVariantFile(meta, root, file, GamePath, "Small", "Sizes", null),
+            "variant save: another variant name never takes that file");
     }
 
     private static JsonObject Metadata(params JsonObject[] groups) => new()
@@ -433,7 +535,7 @@ internal static class VariantExportScenarios
         var unknownBefore = File.ReadAllText(Path.Combine(unknownRoot, "meta.json"));
         Require(AttributeGroupService.WriteAttributeGroupsForRegression(
                     unknownRoot, path, ["atr_cape"], new Dictionary<string, int>())?
-                    .Contains("must use the atrx_ prefix", StringComparison.Ordinal) == true &&
+                    .Contains("must start with atrx_", StringComparison.Ordinal) == true &&
                 File.ReadAllText(Path.Combine(unknownRoot, "meta.json")) == unknownBefore,
             "attribute groups: a custom attribute without the atrx_ prefix is still refused");
 
@@ -503,6 +605,14 @@ internal static class VariantExportScenarios
                 swapGroup["DefaultEntry"]!["AttributeMask"]!.GetValue<int>() == 0 &&
                 swapGroup["Options"]!.AsArray().Select(option => option!["AttributeMask"]!.GetValue<int>()).SequenceEqual([1, 2, 4, 8]),
             "accessory attribute groups: a swap that gives every variant material 1 keeps it, instead of the game's materials 2 to 4");
+
+        // Sera Yura's top: the swap kept the game's leftover VfxId on one variant.
+        var leftoverVfx = Folder("NecklaceSwapLeftoverVfx");
+        Require(AttributeGroupService.WriteAttributeGroupsForRegression(leftoverVfx, necklace, tags, masks,
+                    Imc((2, Entry(1)), (3, Entry(1)), (4, Entry(1, vfx: 4))), game) is null &&
+                ImcGroup(leftoverVfx)["DefaultEntry"]!["MaterialId"]!.GetValue<int>() == 1 &&
+                ImcGroup(leftoverVfx)["DefaultEntry"]!["VfxId"]!.GetValue<int>() == 0,
+            "accessory attribute groups: variants that differ only in their effect still get a group, with the most common effect");
 
         var plain = Folder("NecklacePlain");
         Require(AttributeGroupService.WriteAttributeGroupsForRegression(plain, necklace, tags, masks, Imc((1, Entry(1))), game) is null &&

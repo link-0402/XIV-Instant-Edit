@@ -54,7 +54,7 @@ internal sealed class OptionInspector
         var meta = project.Meta;
         if (!meta.OptionExists(option))
         {
-            Gui.Hint("This option is no longer in the mod.");
+            Lu.Hint("This option is no longer in the mod.");
             return;
         }
         var group = option.IsDefault ? null : meta.FindGroupView(option.Group);
@@ -62,16 +62,17 @@ internal sealed class OptionInspector
         bool named = group is { Type: ModGroupType.Single or ModGroupType.Multi };
         Sync(meta, $"opt:{option.Serialize()}", meta.OptionName(option), meta.OptionDescription(option));
 
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextUnformatted(option.IsDefault ? "Default files" : meta.OptionName(option));
-        ImGui.TextColored(Theme.Muted, option.IsDefault ? "Always in use while the mod is enabled." : $"An option of {group?.Name}");
+        ImGui.TextColored(Theme.Muted, option.IsDefault ? "Always in use while the mod is enabled." : $"Option in {group?.Name}");
         ImGui.Separator();
         ImGui.Spacing();
 
         if (named)
         {
-            Gui.SectionHeader("Option", "Written into the mod's meta.json when you leave the field; Penumbra reads it again then.");
-            Gui.Label("Name");
+            Lu.SectionHeader("Option");
+            Lu.Tooltip("Saved when you leave the field.");
+            Lu.Label("Name");
             ImGui.SetNextItemWidth(-1);
             ImGui.InputText("##optname", ref _name, 128);
             if (ImGui.IsItemDeactivatedAfterEdit() && _name.Trim().Length > 0 && _name.Trim() != meta.OptionName(option))
@@ -82,36 +83,36 @@ internal sealed class OptionInspector
                     _session.RenameOption(option, _name);
             }
 
-            Gui.Label("Description", "What Penumbra shows for the option when it is hovered.");
+            Lu.Label("Description", "Shown in Penumbra when hovering over this option.");
             ImGui.InputTextMultiline("##optdescription", ref _description, 4096,
                 new Vector2(-1, ImGui.GetTextLineHeight() * 4 + ImGui.GetStyle().FramePadding.Y * 2));
             if (ImGui.IsItemDeactivatedAfterEdit())
                 _session.SetOptionDescription(option, _description);
 
-            Gui.Label("Group");
+            Lu.Label("Group");
             if (ImGui.Selectable($"{group!.Name}##opengroup", false, ImGuiSelectableFlags.None, new Vector2(0, 0)))
                 _session.FocusGroup(group.Id);
-            Gui.Tooltip($"{ResourceStyle.GroupTypeHelp(group.Type)}\nClick to see all of its options.");
+            Lu.Tooltip($"{ResourceStyle.GroupTypeHelp(group.Type)}\nClick to view all options in this group.");
             ImGui.Spacing();
         }
         else if (group != null)
         {
-            Gui.LabeledValue("Group", group.Name, ResourceStyle.GroupTypeHelp(group.Type));
-            ImGui.TextColored(Theme.Faint, "Options of this kind of group are named and arranged in Penumbra.");
+            Lu.LabeledValue("Group", group.Name, ResourceStyle.GroupTypeHelp(group.Type));
+            ImGui.TextColored(Theme.Faint, "Options in this type of group are named and arranged in Penumbra.");
             ImGui.Spacing();
         }
 
         var settings = _editor.Settings;
         if (settings.IsOn(option) is { } on)
         {
-            Gui.Label("For you");
+            Lu.Label("Status");
             ImGui.TextColored(on ? Theme.Good : Theme.Muted, on
-                ? $"in use, in {settings.Collection}"
-                : settings.Enabled == false ? $"not in use — the mod is disabled in {settings.Collection}" : $"not picked in {settings.Collection}");
+                ? $"In use in {settings.Collection}"
+                : settings.Enabled == false ? $"Not in use: mod is disabled in {settings.Collection}" : $"Not selected in {settings.Collection}");
         }
 
         ImGui.Spacing();
-        Gui.SectionHeader("In it");
+        Lu.SectionHeader("Contents");
         Row(FontAwesomeIcon.File, $"{root?.FileCount ?? 0} file(s)");
         if (root is { SwapCount: > 0 })
             Row(FontAwesomeIcon.ExchangeAlt, $"{root.SwapCount} file swap(s)");
@@ -119,38 +120,38 @@ internal sealed class OptionInspector
             Row(FontAwesomeIcon.SlidersH, $"{root.ManipulationCount} manipulation(s)");
         int yours = project.Sidecar.Replacements.Count(r => OptionRef.Parse(r.Option) == option);
         if (yours > 0)
-            Row(FontAwesomeIcon.CheckCircle, $"{yours} file(s) of your own replacing or added");
+            Row(FontAwesomeIcon.CheckCircle, $"{yours} file(s) added or replaced by you");
         foreach (var item in project.Sidecar.AddedItems.Where(i => OptionRef.Parse(i.Option) == option))
             Row(FontAwesomeIcon.Tshirt, $"{item.Name}, added from the game");
         if (root is { MissingCount: > 0 })
         {
-            Gui.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Bad);
+            Lu.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Bad);
             ImGui.SameLine(Theme.S(28));
-            ImGui.TextColored(Theme.Bad, $"{root.MissingCount} referenced file(s) neither the mod nor the game has");
+            ImGui.TextColored(Theme.Bad, $"{root.MissingCount} referenced file(s) not found in the mod or game");
         }
 
         ImGui.Spacing();
         ImGui.Spacing();
-        var zone = DropZone.Draw("optionadd", "Drop files to add them here, or click to pick", FontAwesomeIcon.Plus,
+        var zone = DropZone.Draw("optionadd", "Drop files here to add them, or click to browse", FontAwesomeIcon.Plus,
             new Vector2(ImGui.GetContentRegionAvail().X, Theme.T(56)), new FileDropRule(UI.FileDrop.RejectForAdding, _ => { }));
         if (zone.Dropped is { } dropped)
             _actions.BeginAdd(dropped.Files, root, option);
         else if (zone.Clicked)
             _actions.BrowseAdd(root, option);
 
-        if (ImGui.Button("Add gear from the game here", new Vector2(-1, 0)))
+        if (ImGui.Button("Add items from the game here", new Vector2(-1, 0)))
         {
             _session.AddInto = option;
             _session.GoToView(StudioView.Browse);
         }
-        Gui.Tooltip("Opens the game's items: what you add is listed here, ready for files of your own.");
+        Lu.Tooltip("Browse game items to add here, ready for your files.");
 
         if (named)
         {
             ImGui.Spacing();
             ImGui.Spacing();
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-            if (ImGui.Button("Take this option out of the mod"))
+            if (ImGui.Button("Remove option from mod"))
                 _actions.AskRemoveOption(option);
             ImGui.PopStyleColor();
         }
@@ -163,14 +164,15 @@ internal sealed class OptionInspector
         var meta = project.Meta;
         Sync(meta, $"grp:{group.Id}", group.Name, string.Empty);
 
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextUnformatted(group.Name);
         ImGui.TextColored(Theme.Muted, ResourceStyle.GroupTypeHelp(group.Type));
         ImGui.Separator();
         ImGui.Spacing();
 
-        Gui.SectionHeader("Group", "Written into the mod's meta.json when you leave the field; Penumbra reads it again then.");
-        Gui.Label("Name");
+        Lu.SectionHeader("Group");
+        Lu.Tooltip("Saved when you leave the field.");
+        Lu.Label("Name");
         ImGui.SetNextItemWidth(-1);
         ImGui.InputText("##groupname", ref _name, 128);
         if (ImGui.IsItemDeactivatedAfterEdit() && _name.Trim().Length > 0 && _name.Trim() != group.Name)
@@ -180,18 +182,18 @@ internal sealed class OptionInspector
             else
                 _session.RenameGroup(group.Id, _name);
         }
-        Gui.Tooltip("Collections remember what is picked in a group by its name: after a rename it may need picking again.");
-        Gui.LabeledValue("Players pick", ResourceStyle.GroupTypeLabel(group.Type), ResourceStyle.GroupTypeHelp(group.Type));
+        Lu.Tooltip("Collections store selections by group name, so renaming may reset them.");
+        Lu.LabeledValue("Selection type", ResourceStyle.GroupTypeLabel(group.Type), ResourceStyle.GroupTypeHelp(group.Type));
 
         ImGui.Spacing();
-        Gui.SectionHeader(group.Type == ModGroupType.Combining ? $"Combinations ({group.FileSets.Count})" : $"Options ({group.Options.Count})");
+        Lu.SectionHeader(group.Type == ModGroupType.Combining ? $"Combinations ({group.FileSets.Count})" : $"Options ({group.Options.Count})");
         var settings = _editor.Settings;
         var sets = group.Type == ModGroupType.Imc ? group.Options : group.FileSets;
         foreach (var set in sets.Take(300))
         {
             ImGui.PushID(set.Ref.Serialize());
             bool? on = settings.IsOn(set.Ref);
-            Gui.Icon(ResourceStyle.OptionIcon(group.Type), on == true ? Theme.Good : Theme.Faint);
+            Lu.Icon(ResourceStyle.OptionIcon(group.Type), on == true ? Theme.Good : Theme.Faint);
             ImGui.SameLine(Theme.S(28));
             if (ImGui.Selectable(set.Name, false) && group.Type != ModGroupType.Imc)
                 _session.FocusOption(set.Ref);
@@ -207,9 +209,9 @@ internal sealed class OptionInspector
 
         ImGui.Spacing();
         var why = PenumbraModMeta.WhyNoNewOption(group);
-        using (Gui.Disabled(why != null))
+        using (Lu.Disabled(why != null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Plus, "Add an option", why))
+            if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add option", why))
                 _actions.BeginNewOption(group.Id);
         }
         if (why != null)
@@ -217,7 +219,7 @@ internal sealed class OptionInspector
         else
         {
             ImGui.Spacing();
-            var zone = DropZone.Draw("groupadd", "Drop files to make one new option of each, or click to pick", FontAwesomeIcon.Plus,
+            var zone = DropZone.Draw("groupadd", "Drop files to create a new option for each, or click to browse", FontAwesomeIcon.Plus,
                 new Vector2(ImGui.GetContentRegionAvail().X, Theme.T(56)), new FileDropRule(UI.FileDrop.RejectForAdding, _ => { }));
             if (zone.Dropped is { } dropped)
                 _actions.BeginAddToGroup(dropped.Files, group.Id);
@@ -228,14 +230,14 @@ internal sealed class OptionInspector
         ImGui.Spacing();
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (ImGui.Button("Take this group out of the mod"))
+        if (ImGui.Button("Remove group from mod"))
             _actions.AskRemoveGroup(group.Id);
         ImGui.PopStyleColor();
     }
 
     private static void Row(FontAwesomeIcon icon, string text)
     {
-        Gui.Icon(icon, Theme.Muted);
+        Lu.Icon(icon, Theme.Muted);
         ImGui.SameLine(Theme.S(28));
         ImGui.TextUnformatted(text);
     }

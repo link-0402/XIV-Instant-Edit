@@ -46,8 +46,8 @@ internal static class RecordingScale
 
     /// <summary>What to tell the user about the <paramref name="bones"/> a recording shows scaled, as <see cref="Describe"/> wrote them.</summary>
     public static string Warning(string bones, bool keyScale) =>
-        $"Something the recorder can't pause scaled {bones}: Customize+ from Brio or Mare, the Customize+ editor, " +
-        "or a pose tool. If it's Customize+, turn MagicFit's Customize+ off for this recording" +
+        $"Something the recorder couldn't pause scaled {bones} (Customize+ from Brio or Mare, the Customize+ editor, " +
+        "or a pose tool). If it's Customize+, turn off MagicFit's Customize+ for this recording" +
         (keyScale ? "." : " and send it again with Key bone scale on.");
 
     private static bool ScaledByGame(string name) =>

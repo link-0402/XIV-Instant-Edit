@@ -28,8 +28,8 @@ has no game install, so the physics checks against vanilla files are skipped.
 
 `run_blender_suites.py` runs `bridge_regression`, `smoke_export`,
 `correctness_regression`, `animation_regression`, `skeleton_regression`,
-`character_regression`, `vertex_tools_regression`, `racial_scaling_regression`
-and `sizes_regression`, or the suite names and script paths you pass, as
+`character_regression`, `vertex_tools_regression`, `racial_scaling_regression`,
+`sizes_regression` and `split_by_material_menu_regression`, or the suite names and script paths you pass, as
 `blender --background --factory-startup --python-exit-code 1 --python <script>`.
 Pass `--blender <path>` to test a Blender that is not on PATH. Each script gets
 a new temporary Blender user profile. The fixtures call
@@ -49,8 +49,8 @@ The Blender fixtures register a test add-on with an isolated temporary cache,
 point `APPDATA` into the same temporary directory so cache settings and
 diagnostic reports stay out of the Dalamud plugin's configuration folder, stub
 listener startup, and clean scene data after each run. HTTP contracts are
-tested through explicit transport stubs. The bridge suite now lives under
-`Blender-Addon/testing`, which packaging already excludes. None of these commands
+tested through explicit transport stubs. The bridge suite is in
+`Blender-Addon/testing`, which packaging excludes. None of these commands
 updates the distribution archives or extension repository index.
 
 ## Coverage organization
@@ -75,7 +75,8 @@ updates the distribution archives or extension repository index.
   arbitrary rest orientations, a scaled and rotated armature object, reparented and
   missing bones, and Euler and axis-angle bones), resampling to the scene frame
   rate, target armature selection, rollback of a failed keying, and the
-  `/animation` endpoint.
+  `/animation` endpoint. Motion reads back on moved, turned and scaled armature
+  objects, and a read without a name takes the active armature when there are two.
 - `skeleton_regression.py`: the game skeleton sent with imports. Skeleton
   validation, rest matrices (the bind pose turned Z up, including bones pointing
   along -Y and bones below a bone scaled to nothing), the generated armature's
@@ -107,13 +108,14 @@ updates the distribution archives or extension repository index.
   `ToolSetupScenarios.cs` covers setup's tool detection and installers without
   touching the machine: Steam library lists, open commands, Painter's log (install
   and plugin folders), the add-on copies in Blender's extension folders and the
-  Blender setup script's report, `kritarc` edits, and that the Blender setup script
+  Blender setup script's report, Magic Fit's package and Blender 5.2 gate, `kritarc` edits, and that the Blender setup script
   and the Photoshop, GIMP and Krita save scripts are embedded byte for byte. The
   real Blender install (`install_blender_addon.py`) is checked by hand against a
   throwaway profile: create the folder first and point `BLENDER_USER_RESOURCES`
   at it, since Blender falls back to your real preferences when that folder
   doesn't exist yet. The Mod Browser's scenarios are named by feature: `ModLibrary`,
-  `ModBuild`, `ModEditing`, `ModResource`, `SimsImport`, `ModCheck` and `ModCleanUp`.
+  `ModBuild`, `ModEditing`, `ModResource`, `SimsImport`, `ModCheck`, `ModCleanUp` and
+  `FreeSet` (modded items and the free set finder).
 - `BlenderStatusRegression`: grouped connection states and bridge response,
   import handoff, diagnostic behavior, cache synchronization, and texture-session
   regressions in `TextureEditScenarios.cs`. Texture tests exercise the production
@@ -134,10 +136,12 @@ updates the distribution archives or extension repository index.
   and PAP backup conflict protection, plus the binary take sent to Blender and the
   resampling of recordings, On Screen rows for detected animations, and action
   names for Mod Browser files. Native Havok and actual IPC acceptance are
-  documented in [animation editing acceptance](AnimationEditing.md). Also the
+  checked by hand in game. Also the
   game skeletons sent with imports: which skeleton files a model uses, EST tables
   and a collection's EST edits, the connect bone in skeleton file headers, merging
   partial skeletons, and the JSON the add-on reads.
+  `PlaybackTraceFixture`: the Timeline playback trace, what it stores, calls from a job's thread, and its text read back.
+  `PlaybackRulesFixture`: the Timeline playback rules' state, the loop that carries their orders out, the port's call text, and the recorded traces replayed through the loop: phase 1's version 1 recordings (`Fixtures/Traces`), the same scenarios as version 2 (`Fixtures/Traces2`), which replay with nothing inferred, and every scenario recorded again on phase 3's rules in its second run in game (`Fixtures/Traces3`, no superseded lines). Its row cases reach the rows no recording does (`RowsOnly`). Set `IE_TRACE_COMPARE` to a folder of new recordings to compare them with `Fixtures/Traces3`.
 - `ChangelogRegression`: release catalog ordering and uniqueness, version-aware
   auto-open behavior, and configuration persistence for the last-seen release.
 
@@ -156,12 +160,7 @@ an import request carries it, for `skeleton.parse_skeleton` and
 
 The automated suites check compilation, serialized contracts, validation,
 state transitions, export/import results, authorization, path safety, backup
-protection, and failure restoration. They intentionally avoid exact UI labels,
-tooltips, display formatting, icons, and status-message wording. Live
-FFXIV/Penumbra integration remains a separate manual check.
-
-See [texture editing acceptance checks](TextureEditing.md) for the Photoshop and
-live-game scenarios required before releasing texture editing.
-
-See [Mod Browser acceptance checks](ModBrowserEditing.md) for the mod windows, the
-build window and Instant Edit's hand-offs from them in the live game.
+protection, and failure restoration. They mostly leave UI labels, tooltips,
+display formatting and icons alone, but many checks look for a phrase of a
+refusal reason, hint or summary, so grep `Tests/` for the old text before
+rewording a string. Live FFXIV/Penumbra integration is checked by hand.

@@ -52,6 +52,10 @@ internal sealed class GameFileNames(
         _ => null,
     };
 
+    /// <summary>The face models players of <paramref name="race"/> can pick in character creation; null while the sheets haven't been read.</summary>
+    public IReadOnlySet<ushort>? PlayerFaces(ushort race) =>
+        HasFaces ? faces.TryGetValue(race, out var ids) ? ids : ImmutableHashSet<ushort>.Empty : null;
+
     /// <summary>
     /// Whether the model is one a player character can wear: its race code is a player race's and,
     /// for faces, players can pick it (the face number limit stands in until the sheets are read).

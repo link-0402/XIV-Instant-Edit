@@ -86,14 +86,14 @@ internal sealed class GameSoundPlayer : IDisposable
             try
             {
                 if (added != PenumbraApiEc.Success)
-                    throw new IOException($"Penumbra could not serve the sound ({added}).");
+                    throw new IOException($"Penumbra couldn't load the sound ({added}).");
                 // Penumbra's collections take the new path on the frames after it was added.
                 await framework.DelayTicks(2, token);
                 await framework.RunOnFrameworkThread(() =>
                 {
                     // Only a path Penumbra serves from the file just written is played, as VFXEditor only plays files that exist.
                     if (disposed || !TimelineListen.Served(penumbra.ResolveInterfacePathOnFramework(plan.GamePath), file))
-                        throw new IOException("Penumbra doesn't serve the sound yet, so it wasn't played. Try again.");
+                        throw new IOException("Penumbra hasn't loaded the sound yet. Try again.");
                     Play(plan.GamePath);
                 });
             }
@@ -132,6 +132,18 @@ internal sealed class GameSoundPlayer : IDisposable
         {
             gate.Release();
         }
+    }
+
+    /// <summary>Plays sound 0 of a sound file the game has at <paramref name="gamePath"/>, as Penumbra serves it.</summary>
+    public Task PlayGamePathAsync(string gamePath)
+    {
+        if (Problem is { } problem)
+            throw new InvalidOperationException(problem);
+        return framework.RunOnFrameworkThread(() =>
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            Play(gamePath);
+        });
     }
 
     private void EndExpiry()

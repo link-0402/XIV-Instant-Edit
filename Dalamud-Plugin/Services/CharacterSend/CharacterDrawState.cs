@@ -35,8 +35,8 @@ internal sealed record CharacterDrawPlan(IReadOnlyList<CharacterDrawnModel> Mode
 internal static class CharacterDrawState
 {
     public const string LowPolyReason = "the low-poly body the game never shows";
-    public const string SmallclothesReason = "smallclothes under the gear in its slot";
-    public const string NotDrawnReason = "not drawn any more";
+    public const string SmallclothesReason = "smallclothes under equipped gear";
+    public const string NotDrawnReason = "no longer shown";
     public const string HiddenByGearReason = "hidden by your other gear";
     public const string NoPartReason = "every part is turned off";
 

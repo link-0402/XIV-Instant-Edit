@@ -4,7 +4,10 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services;
 using InstantEdit.Services.Materials;
+using InstantEdit.Services.Materials.Presets;
 using InstantEdit.Services.PenumbraMods;
+using DroppedPaths = InstantEdit.Studio.Windows.UI.DroppedPaths;
+using FileDrop = InstantEdit.Studio.Windows.UI.FileDrop;
 
 namespace InstantEdit.Ui.Material;
 
@@ -18,6 +21,8 @@ internal sealed partial class MaterialWindow
 
     private readonly Dictionary<int, string> pathEdits = [];
     private Task<Dictionary<string, string?>>? resolving;
+    /// <summary>Asked again while a resolve ran (a save wrote the files, say): its answer may be from before, so it runs once more.</summary>
+    private bool resolveAgain;
     private IReadOnlyList<string> resolveWanted = [];
     private Dictionary<string, string?> resolvedTextures = new(StringComparer.OrdinalIgnoreCase);
 
@@ -27,7 +32,11 @@ internal sealed partial class MaterialWindow
         var paths = doc.TexturePaths.Where(path => path.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         resolveWanted = paths;
         if (resolving != null)
+        {
+            resolveAgain = true;
             return;
+        }
+        resolveAgain = false;
         if (collection is not { } id)
         {
             resolvedTextures = paths.ToDictionary(path => path, path => (string?)path, StringComparer.OrdinalIgnoreCase);
@@ -53,9 +62,11 @@ internal sealed partial class MaterialWindow
         }
         else
             log.Debug(done.Exception!, "Could not resolve the material's textures.");
-        if (resolveWanted.Any(path => !resolvedTextures.ContainsKey(path)) && session != null)
+        if (session == null)
+            resolveAgain = false;
+        else if (resolveAgain || resolveWanted.Any(path => !resolvedTextures.ContainsKey(path)))
             ResolveTextures(session.Current);
-        else if (session != null)
+        else
             RefreshUsage(session.Current);
     }
 
@@ -74,17 +85,17 @@ internal sealed partial class MaterialWindow
 
     private void DrawTextures(MaterialSession current, MaterialDocument doc)
     {
-        Widgets.SectionHeader("Textures");
+        Lu.SectionHeader("Textures");
         var facts = ShaderPackages.Get(doc.ShaderPackage);
         for (var i = 0; i < doc.Slots.Count; i++)
             DrawSlot(current, doc, facts, i);
-        if (facts == null || working != null)
-            return;
+        if (facts == null || working != null || !doc.Editable)
+            return;   // a material whose shader section is read-only keeps its sampler table: only paths can change
         var missing = facts.Samplers.Where(sampler => doc.Slots.All(slot => slot.SamplerId != sampler.Id)).ToList();
         if (missing.Count == 0)
             return;
         ImGui.SetNextItemWidth(-1);
-        using var combo = ImRaii.Combo("##material-add-slot", "Add a texture slot");
+        using var combo = ImRaii.Combo("##material-add-slot", "Add texture slot");
         if (!combo.Success)
             return;
         foreach (var sampler in missing)
@@ -93,8 +104,16 @@ internal sealed partial class MaterialWindow
             if (ImGui.Selectable($"{ShaderLabels.Sampler(sampler.Id)}{(read ? string.Empty : " (not read with these keys)")}##{sampler.Id:X8}"))
             {
                 var path = SuggestedPath(doc, sampler.Id);
-                _ = current.Apply(d => d.WithAddedSlot(sampler.Id, path), "Add texture slot");
-                Say(FeedbackSeverity.Info, $"Added a {ShaderLabels.Sampler(sampler.Id)} slot at {path}. Change the path if that texture lives elsewhere.");
+                var source = current.Source;
+                var context = new PresetContext(doc, facts, usage, selectedPair, mask, source.GamePath) { PathTaken = p => TextureTaken(current, source, p) };
+                var notes = new List<string>();
+                var textures = new List<PresetTexture>();
+                var added = PresetChecks.WithNewSlot(context, doc, sampler.Id, path, notes, textures);
+                foreach (var texture in textures)
+                    current.AddNewFile(texture.GamePath, texture.Bytes);
+                _ = current.Apply(_ => added, "Add texture slot");
+                Say(FeedbackSeverity.Info, notes.Count > 0 ? string.Join(" ", notes)
+                    : $"Added {ShaderLabels.Sampler(sampler.Id)} slot at {path}. Change the path if the texture is elsewhere.");
             }
         }
     }
@@ -104,6 +123,14 @@ internal sealed partial class MaterialWindow
         var slot = doc.Slots[index];
         using var id = ImRaii.PushId($"slot-{index}");
         ImGui.Separator();
+        using (ImRaii.Group())
+            DrawSlotCard(current, doc, facts, index, slot);
+        if (FileDrop.Target(TextureDropBlock, out var dropped))
+            DropTexture(current, doc, index, dropped.Files[0]);
+    }
+
+    private void DrawSlotCard(MaterialSession current, MaterialDocument doc, ShaderPackageFacts? facts, int index, MaterialSlot slot)
+    {
         var thumb = Theme.Scaled(56);
         DrawThumbnail(slot.Path, thumb);
         ImGui.SameLine(0, Theme.Gap);
@@ -117,9 +144,9 @@ internal sealed partial class MaterialWindow
             }
             ImGui.SameLine();
             ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - ImGui.GetFrameHeight()));
-            using (ImRaii.Disabled(working != null))
+            using (ImRaii.Disabled(working != null || !doc.Editable))
             {
-                if (Widgets.GhostIconButton("##remove-slot", FontAwesomeIcon.Trash, "Remove this texture slot"))
+                if (Lu.GhostIconButton("##remove-slot", FontAwesomeIcon.Trash, "Remove this texture slot"))
                 {
                     _ = current.Apply(d => d.WithoutSlot(index), "Remove texture slot");
                     pathEdits.Clear();
@@ -136,16 +163,95 @@ internal sealed partial class MaterialWindow
                 pathEdits.Remove(index);
                 var path = PathRules.NormalizeGamePath(text.Trim());
                 if (!ModPaths.IsSafeGameResourcePath(path, ".tex"))
-                    Say(FeedbackSeverity.Warning, "A texture path is a game path ending in .tex, such as chara/equipment/e0001/texture/v01_c0101e0001_top_norm.tex.");
+                    Say(FeedbackSeverity.Warning, "Enter a game path ending in .tex, such as chara/equipment/e0001/texture/v01_c0101e0001_top_norm.tex.");
                 else if (!string.Equals(path, slot.Path, StringComparison.Ordinal))
                     _ = current.Apply(d => d.WithSlot(index, slot with { Path = path }), "Texture path");
             }
             else if (!ImGui.IsItemActive())
                 pathEdits.Remove(index);
             Tip(resolvedTextures.TryGetValue(slot.Path, out var file) && file != null && Path.IsPathRooted(file)
-                ? $"The game path. The character loads it from:\n{file}"
-                : "The game path. No mod replaces it for the character.");
+                ? $"Game path for this texture. Currently loaded from:\n{file}"
+                : "Game path for this texture. No mod replaces it on this character.");
+            if (slot.SamplerId == DiffuseSampler && DyeableConversion.CanConvert(doc))
+            {
+                using (ImRaii.Disabled(working != null))
+                {
+                    if (ImGui.Button("Make dyeable"))
+                        OpenDyeable(current);
+                }
+            }
         }
+    }
+
+    /// <summary>Why the dragged files can't go on a texture slot, or null when they can.</summary>
+    private string? TextureDropBlock(DroppedPaths paths)
+    {
+        if (paths.Files.Count != 1 || paths.Folders.Count != 0)
+            return "Drop a single image file.";
+        if (!FileDrop.IsImage(paths.Files[0]))
+            return $"{Path.GetFileName(paths.Files[0])} is not a PNG, JPEG, TGA, DDS or .tex image.";
+        return working != null ? "Wait for the current change to finish." : null;
+    }
+
+    /// <summary>
+    /// Makes a texture of the dropped image and points the slot at it, at a new path beside its old one, as one
+    /// undo step. The texture is shown on the character and saved with the material, like a preset's textures.
+    /// </summary>
+    private void DropTexture(MaterialSession current, MaterialDocument doc, int index, string file)
+    {
+        var slot = doc.Slots[index];
+        var source = current.Source;
+        var name = Path.GetFileName(file);
+        var near = slot.Path.Length > 0 ? slot.Path : SuggestedPath(doc, slot.SamplerId);
+        byte[]? made = null;
+        var path = near;
+        Run(() =>
+        {
+            made = DroppedTexture(file);
+            path = MaterialSession.DroppedTexturePath(near, taken => TextureTaken(current, source, taken));
+            return Task.FromResult<string?>(null);
+        }, ignored =>
+        {
+            // The slot may have changed while the image was read.
+            if (current.Current.Slots.ElementAtOrDefault(index) is not { } now || now != slot)
+                return $"The {ShaderLabels.Sampler(slot.SamplerId)} slot changed, so {name} wasn't used.";
+            current.AddNewFile(path, made!);
+            _ = current.Apply(d => d.WithSlot(index, now with { Path = path }), "Drop texture");
+            pathEdits.Remove(index);
+            return $"{ShaderLabels.Sampler(slot.SamplerId)} now uses {name}.";
+        });
+    }
+
+    /// <summary>The dropped image as a texture file: png, jpeg and dds are converted, tga made uncompressed, a .tex taken as it is.</summary>
+    private static byte[] DroppedTexture(string file)
+    {
+        var name = Path.GetFileName(file);
+        var info = new FileInfo(file);
+        if (!info.Exists)
+            throw new IOException($"{name} no longer exists.");
+        if (info.Length is <= 0 or > TextureFiles.MaxBytes)
+            throw new IOException($"{name} is empty or too large.");
+        byte[] tex;
+        switch (Path.GetExtension(file).ToLowerInvariant())
+        {
+            case ".tex":
+                tex = TextureFiles.NormalizeMipOffsets(File.ReadAllBytes(file));
+                break;
+            case ".tga":
+                var image = InstantEdit.Services.Painter.TgaImage.Read(File.ReadAllBytes(file));
+                var bgra = (byte[])image.Pixels.Clone();
+                for (var i = 0; i < bgra.Length; i += 4)
+                    (bgra[i], bgra[i + 2]) = (bgra[i + 2], bgra[i]);
+                tex = TextureFiles.BgraTexWithMips(bgra, image.Width, image.Height);
+                break;
+            default:
+                if (!InstantEdit.Studio.Services.TextureConverter.Convert(file, InstantEdit.Studio.Models.TextureCompression.None, out tex, out var error))
+                    throw new InvalidDataException($"{name} couldn't be read. {error}");
+                break;
+        }
+        var header = TextureFiles.ReadTex(tex);
+        TextureFiles.ValidateSaveSize(header.Width, header.Height);
+        return tex;
     }
 
     private void DrawThumbnail(string path, float size)
@@ -161,12 +267,12 @@ internal sealed partial class MaterialWindow
             return;
         }
         var entry = previews.GetTexture(previews.KeyFor(file, !Path.IsPathRooted(file)));
-        Widgets.PreviewImage(entry, box);
-        if (ImGui.IsItemHovered() && Widgets.HoverDelay("material-thumb:" + file))
+        LocalWidgets.PreviewImage(entry, box);
+        if (ImGui.IsItemHovered() && Lu.HoverDelay("material-thumb:" + file))
         {
             using var tooltip = ImRaii.Tooltip();
-            Widgets.PreviewImage(entry, new Vector2(Theme.Scaled(256)));
-            Widgets.PreviewCaption(entry);
+            LocalWidgets.PreviewImage(entry, new Vector2(Theme.Scaled(256)));
+            LocalWidgets.PreviewCaption(entry);
         }
     }
 

@@ -1,0 +1,6 @@
+# playback trace 2
+start | timeline=3124 loop
+0 QueuePreview | available actor=202 drawn shown target building clip(match=Matched key=Same decoded newmotion playhead=46 sought=46 clipline=3124 bound=A clipbound=A filebound=A) | PreviewQueued actor=202 sought=46 displayerror=- | timeline=3124 loop waiting | 
+0 Poll | available actor=202 drawn shown target building clip(match=Matched key=Same decoded newmotion busy playhead=46 sought=46 clipline=3124 bound=A clipbound=A filebound=A) | Poll actor=202 sought=46 displayerror=- | timeline=3124 loop waiting | 
+183 Poll | available actor=202 drawn shown target clip(match=Matched key=Same decoded newmotion busy playhead=46 sought=46 clipline=3124 bound=A clipbound=A filebound=A) | Poll now=187 actor=202 sought=46 displayerror=- | timeline=3124 loop previewerror | 
+384 Poll | available actor=202 drawn shown target clip(match=Matched key=Same decoded newmotion playhead=46 sought=46 clipline=3124 bound=A clipbound=A filebound=A) | Poll now=375 actor=202 sought=46 displayerror=- | timeline=3124 loop previewerror | 

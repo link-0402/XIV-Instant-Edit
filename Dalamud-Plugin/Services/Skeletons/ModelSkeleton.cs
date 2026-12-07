@@ -123,7 +123,7 @@ internal static partial class ModelSkeletonPaths
         }
         else if (extra is { Slot: EstSlot.Face or EstSlot.Hair })
         {
-            warnings.Add($"The game names no {extra.Slot.ToString().ToLowerInvariant()} skeleton for {key.Id} set {extra.Set}.");
+            warnings.Add($"The game has no {extra.Slot.ToString().ToLowerInvariant()} skeleton for {key.Id} set {extra.Set}.");
         }
         return new SkeletonFileSet(files.ToImmutable(), extra, extra != null ? estEntry : (ushort)0, warnings.ToImmutable());
     }
@@ -154,6 +154,9 @@ internal sealed class VanillaSkeletonFiles(Func<string, byte[]?> read)
         return ModelSkeletonPaths.Files(key, entry);
     }
 
+    /// <summary>The face skeleton (and face animation folder) the game gives a race's face model; 0 for none, null when the EST table can't be read.</summary>
+    public ushort? FaceSkeleton(ushort genderRace, ushort face) => Table(EstSlot.Face) is { } table ? table[genderRace, face] : null;
+
     private EstTable? Table(EstSlot slot)
     {
         lock (tables)
@@ -180,6 +183,10 @@ internal sealed class EstTable
     private EstTable(Dictionary<(ushort, ushort), ushort> entries) => this.entries = entries;
 
     public int Count => entries.Count;
+
+    /// <summary>Every (gender-race, set) lookup the table holds, with its skeleton ID.</summary>
+    public IEnumerable<(ushort GenderRace, ushort Set, ushort Entry)> Rows
+        => entries.Select(pair => (pair.Key.GenderRace, pair.Key.Set, pair.Value));
 
     public static string GamePath(EstSlot slot) => slot switch
     {
@@ -274,9 +281,12 @@ internal static class SkeletonFileHeader
 /// </summary>
 internal sealed record SkeletonPart(string Path, SkeletonDescription Skeleton, int ConnectedParent = -1);
 
-/// <summary>A model's game skeleton, as Blender builds its armature from it.</summary>
+/// <summary>
+/// A model's game skeleton, as Blender builds its armature from it, with the hair rig of a custom hair
+/// skeleton among its files.
+/// </summary>
 internal sealed record ModelSkeleton(string Source, string Race, ImmutableArray<string> Skeletons,
-    ImmutableArray<AnimationTakeBone> Bones, ImmutableArray<string> Warnings)
+    ImmutableArray<AnimationTakeBone> Bones, ImmutableArray<string> Warnings, HairSkeletonRig? HairRig = null)
 {
     public const string Schema = "instant-edit.skeleton";
     public const int Version = 1;
@@ -291,13 +301,14 @@ internal sealed record ModelSkeleton(string Source, string Race, ImmutableArray<
             if (reference.Any(value => !float.IsFinite(value)))
                 throw new InvalidDataException($"Bone {bone.Name} has a reference pose that is not finite.");
             return new ModelSkeletonPayloadBone(bone.Name, bone.Parent, reference);
-        }).ToArray());
+        }).ToArray(), HairRig?.ToPayload());
 }
 
 /// <summary>
 /// The <c>skeleton</c> field of an import request: bones in hierarchy order with their parent index
 /// (-1 for roots) and reference transform relative to it (translation, rotation x/y/z/w, scale),
-/// in the game's Y-up model space, as in an animation take. See Blender-Addon/instant_edit/skeleton.py.
+/// in the game's Y-up model space, as in an animation take, and the hair rig of a custom hair
+/// skeleton among them, left out without one. See Blender-Addon/instant_edit/skeleton.py.
 /// </summary>
 public sealed record ModelSkeletonPayload(
     [property: JsonPropertyName("schema")] string Schema,
@@ -306,7 +317,9 @@ public sealed record ModelSkeletonPayload(
     [property: JsonPropertyName("race")] string Race,
     [property: JsonPropertyName("skeletons")] IReadOnlyList<string> Skeletons,
     [property: JsonPropertyName("warnings")] IReadOnlyList<string> Warnings,
-    [property: JsonPropertyName("bones")] IReadOnlyList<ModelSkeletonPayloadBone> Bones);
+    [property: JsonPropertyName("bones")] IReadOnlyList<ModelSkeletonPayloadBone> Bones,
+    [property: JsonPropertyName("hairRig"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    HairSkeletonRigPayload? HairRig = null);
 
 public sealed record ModelSkeletonPayloadBone(
     [property: JsonPropertyName("name")] string Name,
@@ -393,10 +406,10 @@ internal static class ModelSkeletonMerge
                 models.Add(own[i]);
             }
             if (loose > 0)
-                warnings.Add($"{Path.GetFileName(part.Path)} has {loose} root bone{(loose == 1 ? "" : "s")} that no body bone connects.");
+                warnings.Add($"{Path.GetFileName(part.Path)} has {loose} root bone{(loose == 1 ? "" : "s")} not connected to any body bone.");
         }
         if (bones.Count > AnimationTake.MaximumBones)
-            throw new InvalidDataException($"The merged skeleton has {bones.Count} bones, more than {AnimationTake.MaximumBones}.");
+            throw new InvalidDataException($"The merged skeleton has {bones.Count} bones, over the limit of {AnimationTake.MaximumBones}.");
         return bones.ToImmutable();
     }
 }

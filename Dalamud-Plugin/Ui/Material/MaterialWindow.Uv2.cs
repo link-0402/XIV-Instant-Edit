@@ -25,7 +25,7 @@ internal sealed partial class MaterialWindow
     private static IReadOnlyList<PreviewSource> ModelsFor(ResourceView row, ActorView actor)
     {
         var gamePath = PathRules.NormalizeGamePath(row.GamePath);
-        return actor.Roots.SelectMany(root => root.Flattened)
+        return actor.RootsByModel.SelectMany(root => root.Flattened)
             .Where(node => node.IsModel && node.Children.Any(child => string.Equals(PathRules.NormalizeGamePath(child.GamePath), gamePath, StringComparison.OrdinalIgnoreCase)))
             .Select(node => new PreviewSource
             {
@@ -110,12 +110,12 @@ internal sealed partial class MaterialWindow
             return;
         }
         if (uv2?.Any(state => current.HasModelChange(state.Model.GamePath)) == true && current.ModelChangesFor(current.Current).Count > 0)
-            ImGui.TextColored(Theme.Muted, "The model has a new second UV map; Save writes it.");
+            ImGui.TextColored(Theme.Muted, "A new second UV map is ready; click Save to write it.");
         // A model whose meshes name this material otherwise (another race's skin), or that couldn't be read.
         foreach (var state in uv2?.Where(state => state.Check.Meshes == 0) ?? [])
             ImGui.TextColored(Theme.Muted, state.Check.Blocked is { } why
-                ? $"{Path.GetFileName(state.Model.GamePath)}: its second UV map can't be checked. {why}"
-                : $"{Path.GetFileName(state.Model.GamePath)}: no mesh names this material, so its second UV map can't be checked.");
+                ? $"{Path.GetFileName(state.Model.GamePath)}: can't check its second UV map. {why}"
+                : $"{Path.GetFileName(state.Model.GamePath)}: no mesh uses this material, so its second UV map can't be checked.");
         var missing = Uv2Missing(current);
         if (missing.Count == 0)
             return;
@@ -123,13 +123,12 @@ internal sealed partial class MaterialWindow
         if (fixable.Count > 0)
         {
             ImGui.Checkbox("Add a second UV map to the model##material-uv2", ref addUv2);
-            Tip("The pattern follows the model's second UV map, which it doesn't have, so the part would flash instead. "
-                + "This copies the first UV map into it. Save writes the model too, with a backup; Undo last save puts it back.");
+            Tip("The pattern needs a second UV map or the part will flash. Copies the first UV map and saves the model with a backup.");
         }
         foreach (var state in missing.Except(fixable))
             ImGui.TextColored(Theme.Warning, state.Check.Blocked is { } why
-                ? $"No second UV map, so the pattern flashes. {why}"
-                : "No second UV map, so the pattern flashes. Only a mod's model can get one here.");
+                ? $"No second UV map, so the pattern will flash. {why}"
+                : "No second UV map, so the pattern will flash. Only mod models can have one added here.");
     }
 
     /// <summary>After Scrolling pattern: adds the second UV maps when asked (a change), or says the part will flash (a warning).</summary>
@@ -139,9 +138,9 @@ internal sealed partial class MaterialWindow
         var removed = !addUv2 && current.RemoveModelChanges();
         var fixable = Uv2Fixable(current);
         if (fixable.Count == 0 || !addUv2)
-            return (removed ? "The model's new second UV map is left out again." : null, Uv2Missing(current).Count > 0
+            return (removed ? "Removed the pending second UV map from the model." : null, Uv2Missing(current).Count > 0
                 ? "The model has no second UV map, so the part flashes instead of showing the pattern."
-                  + (fixable.Count > 0 ? " Tick Add a second UV map and apply again." : string.Empty)
+                  + (fixable.Count > 0 ? " Tick Add a second UV map to the model and apply again." : string.Empty)
                 : null);
         // Every model is changed or none: a failure on one leaves no change on the others.
         var changes = fixable.Select(state => (state.Model, ModelUv2.Add(state.Bytes, current.Source.FileName))).ToList();
@@ -149,6 +148,6 @@ internal sealed partial class MaterialWindow
         var meshes = fixable.Sum(state => state.Check.WithoutUv2);
         // The change shows through the preview, even when the material itself didn't change.
         previewDue = Environment.TickCount64 + PreviewDelayMs;
-        return ($"Added a second UV map to {(meshes == 1 ? "1 mesh" : $"{meshes} meshes")} of {string.Join(", ", fixable.Select(state => Path.GetFileName(state.Model.GamePath)))}. Save writes it.", null);
+        return ($"Added a second UV map to {(meshes == 1 ? "1 mesh" : $"{meshes} meshes")} of {string.Join(", ", fixable.Select(state => Path.GetFileName(state.Model.GamePath)))}. Click Save to write it.", null);
     }
 }

@@ -79,7 +79,7 @@ internal static class RacialScalingModel
         int declarationCount = U16(bytes, 12);
         int lodCount = bytes[64];
         if (lodCount is < 1 or > 3)
-            throw new InvalidDataException("The model has no valid LOD count.");
+            throw new InvalidDataException("The model has an invalid LOD count.");
         var dataOffset = checked(FileHeaderSize + (long)stackSize + runtimeSize);
         Require(dataOffset <= bytes.Length, "geometry");
 
@@ -124,7 +124,7 @@ internal static class RacialScalingModel
         var faceDataCount = U32(bytes, meshHeader + 48);
         // Face models keep neck morph positions and face data outside the vertex buffers.
         if (neckMorphCount > 0 || faceDataCount > 0)
-            throw new NotSupportedException("Face models (with neck morphs or face data) can't be scaled.");
+            throw new NotSupportedException("Face models can't be scaled.");
 
         long cursor = meshHeader + MeshHeaderSize + elementIdCount * ElementIdSize;
         var lodTable = (int)cursor;
@@ -143,7 +143,7 @@ internal static class RacialScalingModel
         var boxes = cursor;
         cursor += (4 + boneCount) * BoxSize;
         if (cursor > dataOffset)
-            throw new InvalidDataException("The model's tables run into its geometry.");
+            throw new InvalidDataException("The model's tables overlap its geometry.");
 
         var bones = ReadNames(bytes, boneNameTable, boneCount, stringBlock, stringSize);
         var tables = new int[boneTableCount][];
@@ -156,7 +156,7 @@ internal static class RacialScalingModel
             tables[t] = new int[count];
             for (var i = 0; i < count; i++)
                 if ((tables[t][i] = U16(bytes, start + i * 2)) >= boneCount)
-                    throw new InvalidDataException("A bone table names a bone outside the bone list.");
+                    throw new InvalidDataException("A bone table references a bone outside the bone list.");
         }
         var boneMatrices = bones.Select(deformer.For).ToArray();
 
@@ -200,7 +200,7 @@ internal static class RacialScalingModel
         if (count == 0)
             return;
         if (!elements.TryGetValue(UsagePosition, out var position))
-            throw new NotSupportedException("A mesh has no position stream.");
+            throw new NotSupportedException("A mesh has no position data.");
         var positionAt = Locate(bytes, vertexOffset, mesh, position, count, position.Type switch
         {
             TypeSingle3 => 12, TypeSingle4 => 16, TypeHalf4 => 8,
@@ -282,7 +282,7 @@ internal static class RacialScalingModel
     private static Func<int, int> Locate(byte[] bytes, uint vertexOffset, int mesh, Element element, int count, int size)
     {
         if (element.Stream > 2)
-            throw new InvalidDataException("A vertex element names an invalid stream.");
+            throw new InvalidDataException("A vertex element references an invalid stream.");
         var streamOffset = U32(bytes, mesh + 20 + element.Stream * 4);
         int stride = bytes[mesh + 32 + element.Stream];
         if (stride < size || element.Offset + size > stride)

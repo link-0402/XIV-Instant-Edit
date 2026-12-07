@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PreviewMods;
 
@@ -12,7 +13,7 @@ namespace InstantEdit.Ui.Main;
 
 /// <summary>
 /// The skin seam check opened from Quick Actions: measures where your character's skin parts meet, builds a
-/// preview mod with the ticked fixes, and applies, discards or restores it. One task runs at a time (<see cref="Busy"/>).
+/// preview mod with the ticked fixes, and applies or discards it. One task runs at a time (<see cref="Busy"/>). The History tab undoes an applied fix.
 /// </summary>
 internal sealed class SkinSeamDialog
 {
@@ -49,11 +50,10 @@ internal sealed class SkinSeamDialog
     /// <summary> The tone match's picks by material path: the skin that changes and the one it should match. Kept across measurements while both are drawn. </summary>
     private string _skinToneTargetPath = string.Empty, _skinToneBasePath = string.Empty;
     private bool _skinToneColour, _skinToneInfluence, _skinToneShine, _skinToneSettings;
-    /// <summary> Kept backups of the measured files, by the apply that made them; read with each measurement. </summary>
-    private IReadOnlyList<PreviewBackupGroup> _skinSeamBackups = [];
-    /// <summary> The backup group waiting for its restore to be confirmed. </summary>
-    private PreviewBackupGroup? _skinSeamRestore;
+    /// <summary> The mod folders of the files the last measurement read, kept after an apply: an undo from the save history over them measures again. </summary>
+    private IReadOnlySet<string> _measuredMods = new HashSet<string>();
     private bool _skinSeamRemeasure;
+    private HistoryUndoFlow? _history;
 
     /// <summary> One body seam's ticked fixes and where its two parts meet (0 keeps the first part, 1 the second). </summary>
     private sealed class BodySeamChoice
@@ -75,15 +75,41 @@ internal sealed class SkinSeamDialog
     /// <summary> The skin seam tools, once the plugin has started them. </summary>
     public NeckSeamService? Service => _neckSeam;
 
-    /// <summary> Set while a measurement, preview, apply, discard or restore runs. </summary>
+    /// <summary> Set while a measurement, preview, apply or discard runs. </summary>
     public BusyFlag Busy { get; } = new();
 
     public void Attach(NeckSeamService service) => _neckSeam = service;
+
+    /// <summary> Undoing a skin or neck seam fix from the save history over the measured mods measures again; once. </summary>
+    public void AttachHistory(HistoryUndoFlow flow)
+    {
+        if (_history is not null)
+            return;
+        _history = flow;
+        flow.Finished += OnHistoryFinished;
+    }
+
+    public void Detach()
+    {
+        if (_history is not null)
+            _history.Finished -= OnHistoryFinished;
+        _history = null;
+    }
+
+    // On the framework thread (the flow posts it there), like the draw that reads the flag.
+    private void OnHistoryFinished(HistoryEntry entry, HistoryRunResult result)
+    {
+        if (result.Undone > 0 && entry.Source is (HistorySource.SkinSeam or HistorySource.NeckSeam) &&
+            entry.Files.Any(file => _measuredMods.Contains(file.ModDirectory)))
+            _skinSeamRemeasure = true;
+    }
 
     public void Open(OnScreenObject actor)
     {
         _neckSeamActor = actor;
         _neckSeamConfirmApply = false;
+        // Opening measures anyway.
+        _skinSeamRemeasure = false;
         _openNeckSeamDialog = true;
         _skinSeamIncluded.Clear();
         _skinToneTargetPath = _skinToneBasePath = string.Empty;
@@ -126,13 +152,8 @@ internal sealed class SkinSeamDialog
                     }
                     ResetSkinToneChoices(tone);
                 }
-                try { _skinSeamBackups = service.Backups(analysis); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-                {
-                    _log.Debug(e, "Could not list the skin seam backups.");
-                    _skinSeamBackups = [];
-                }
-                _skinSeamRestore = null;
+                _measuredMods = analysis.Captured.Sources.Values.Where(source => source.IsModFile)
+                    .Select(source => source.ModDirectory).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _neckSeamAnalysis = analysis;
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
@@ -168,10 +189,10 @@ internal sealed class SkinSeamDialog
             toneReport.IndexOf(tone.TargetPath) is { } target && toneReport.IndexOf(tone.BasePath) is { } @base)
         {
             string changed = toneReport.Parts[target].Short, matched = toneReport.Parts[@base].Short;
-            if (tone.Colour) lines.Add($"Skin tone: match the {changed} skin's colour to the {matched} skin's");
-            if (tone.Influence) lines.Add($"Skin tone: give the {changed} skin the {matched} skin's skin tone influence");
-            if (tone.Shine) lines.Add($"Skin tone: match the {changed} skin's shine to the {matched} skin's");
-            if (tone.Settings) lines.Add($"Skin tone: give the {changed} skin the {matched} skin's material settings");
+            if (tone.Colour) lines.Add($"Skin tone: match the {changed} colour to the {matched}");
+            if (tone.Influence) lines.Add($"Skin tone: match the {changed} skin tone influence to the {matched}");
+            if (tone.Shine) lines.Add($"Skin tone: match the {changed} shine to the {matched}");
+            if (tone.Settings) lines.Add($"Skin tone: match the {changed} material settings to the {matched}");
         }
         return lines;
     }
@@ -269,35 +290,6 @@ internal sealed class SkinSeamDialog
         });
     }
 
-    private void RestoreSkinSeamBackup(PreviewBackupGroup group)
-    {
-        if (_neckSeam is not { } service || _neckSeamActor is not { } actor || !Busy.TryEnter())
-            return;
-        _neckSeamBusyText = "Restoring the backups";
-        _neckSeamError = string.Empty;
-        _skinSeamRestore = null;
-        _ = Task.Run(async () =>
-        {
-            var restored = false;
-            try
-            {
-                ReportNeckSeam(await service.RestoreAsync(group, actor.ObjectIndex).ConfigureAwait(false));
-                _neckSeamAnalysis = null;
-                _neckSeamFix = null;
-                _skinSeamBackups = [];
-                restored = true;
-            }
-            catch (Exception error)
-            {
-                _log.Warning(error, "Could not restore the skin seam backups.");
-                _neckSeamError = error.Message;
-            }
-            finally { Busy.Exit(); }
-            // Measured again from the draw loop, with the restored files.
-            _skinSeamRemeasure = restored;
-        });
-    }
-
     private void ReportNeckSeam(NeckSeamOutcome outcome)
         => _feed.SetStatus(outcome.Warnings.Count == 0 ? outcome.Message : outcome.Message + " " + string.Join(" ", outcome.Warnings),
             outcome.Warnings.Count == 0 ? FeedbackSeverity.Success : FeedbackSeverity.Warning);
@@ -341,8 +333,7 @@ internal sealed class SkinSeamDialog
         var analysis = _neckSeamAnalysis;
         var preview = actor is null ? null : _neckSeam?.PreviewFor(actor.Name);
         ImGui.TextColored(Theme.Text, actor?.Name ?? "Character");
-        Widgets.HintWrapped("Compares the skin where your character's models meet, the way the game's skin shader draws them: the face and body at the " +
-                            "neck, and the body parts at the wrists, waist and ankles. Only skin the game draws counts.");
+        Lu.HintWrapped("Compares the skin where your character's models meet: neck, wrists, waist and ankles.");
 
         var footer = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y;
         using (var body = ImRaii.Child("##neck-seam-body", new Vector2(0, -footer), false))
@@ -351,19 +342,17 @@ internal sealed class SkinSeamDialog
             {
                 if (busy)
                 {
-                    Widgets.Spinner();
+                    Lu.Spinner();
                     ImGui.SameLine();
                     ImGui.AlignTextToFramePadding();
                     ImGui.TextColored(Theme.Muted, _neckSeamBusyText);
                 }
                 if (_neckSeamError.Length > 0)
-                    Widgets.Banner("##neck-seam-error", FeedbackSeverity.Error, _neckSeamError);
+                    Lu.Banner("##neck-seam-error", LinkUi.Severity.Error, _neckSeamError);
                 if (preview is not null)
                     DrawNeckSeamPreview(preview, busy);
                 if (analysis is not null)
                     DrawSkinSeamTabs(analysis, fixing: preview is null && analysis.PreviewSources.Count == 0);
-                if (analysis is not null && preview is null && analysis.PreviewSources.Count == 0)
-                    DrawSkinSeamBackups(busy);
             }
         }
 
@@ -373,7 +362,7 @@ internal sealed class SkinSeamDialog
                 MeasureNeckSeam();
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("Measure with the files the character uses now (with a preview active, that is the preview).");
+            ImGui.SetTooltip("Re-measure using your character's current files, including any active preview mod.");
         if (analysis is not null && preview is null && analysis.PreviewSources.Count == 0)
         {
             ImGui.SameLine();
@@ -385,8 +374,8 @@ internal sealed class SkinSeamDialog
             }
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(selected.Count == 0
-                    ? "Tick a seam to fix, and a fix, in its tab first."
-                    : "Puts the fixed files in a new Penumbra mod enabled for this character. Your mods stay unchanged until you apply the fix.\n\n" +
+                    ? "Tick a seam and at least one fix in its tab first."
+                    : "Puts the fixed files in a new Penumbra mod for this character. Your mods stay unchanged until you apply the fix.\n\n" +
                       string.Join("\n", selected.Select(line => "• " + line)));
             var fixing = new[] { NeckTab }.Concat(BodySeamAnalyzer.Kinds.Select(BodySeamAnalyzer.Title)).Append(ToneTab).Where(SeamIncluded).ToList();
             ImGui.SameLine(0, Theme.Gap);
@@ -402,20 +391,20 @@ internal sealed class SkinSeamDialog
 
     private void DrawNeckSeamPreview(NeckSeamPreview preview, bool busy)
     {
-        Widgets.Banner("##neck-seam-preview", FeedbackSeverity.Info, NeckSeamViews.PreviewLine(preview));
+        Lu.Banner("##neck-seam-preview", LinkUi.Severity.Info, NeckSeamViews.PreviewLine(preview));
         foreach (var change in preview.Changes)
-            Widgets.MutedWrapped("• " + change);
+            Lu.HintWrapped("• " + change);
         if (_neckSeamFix is { } fix)
         {
             if (fix.Neck is { } neck)
                 foreach (var line in NeckSeamViews.Expected(neck))
-                    Widgets.MutedWrapped("• Neck: " + line);
+                    Lu.HintWrapped("• Neck: " + line);
             if (fix.Body is { } body)
                 foreach (var line in NeckSeamViews.Expected(body))
-                    Widgets.MutedWrapped("• " + line);
+                    Lu.HintWrapped("• " + line);
             if (fix.Tone is { } tone)
                 foreach (var line in tone.Expected)
-                    Widgets.MutedWrapped("• Skin tone: " + line);
+                    Lu.HintWrapped("• Skin tone: " + line);
         }
         ImGui.Spacing();
         using (ImRaii.Disabled(busy))
@@ -430,12 +419,12 @@ internal sealed class SkinSeamDialog
             }
             else
             {
-                Widgets.SectionHeader("Apply the fix", $"backups are kept for {_config.CacheRetentionDays} days");
+                Lu.SectionHeader("Apply the fix", $"backups are kept for {_config.CacheRetentionDays} days");
                 foreach (var line in NeckSeamViews.ApplyLines(preview))
-                    Widgets.MutedWrapped("• " + line);
+                    Lu.HintWrapped("• " + line);
                 if (NeckSeamViews.ModelWarning(preview) is { } models)
-                    Widgets.HintWrapped(models);
-                Widgets.HintWrapped("Every character, option and collection that uses these files changes too. The preview mod is removed afterwards.");
+                    Lu.HintWrapped(models);
+                Lu.HintWrapped("Every character, option and collection that uses these files changes too. The preview mod is removed afterwards.");
                 using (ImRaii.PushColor(ImGuiCol.Button, Theme.WithAlpha(Theme.Important, .45f)))
                 {
                     if (ImGui.Button("Apply"))
@@ -449,53 +438,6 @@ internal sealed class SkinSeamDialog
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
-    }
-
-    /// <summary>
-    /// The kept backups of the measured files, one row per apply (or other edit) that made them, each
-    /// with a restore. Restoring a row puts its files back as they were just before it.
-    /// </summary>
-    private void DrawSkinSeamBackups(bool busy)
-    {
-        var groups = _skinSeamBackups;
-        ImGui.Spacing();
-        if (!ImGui.CollapsingHeader($"Restore backups ({groups.Count})###skin-seam-backups"))
-            return;
-        Widgets.HintWrapped($"Backups of the files this check reads, made when a fix or another edit changed them, and kept for {_config.CacheRetentionDays} days. Restoring a row puts " +
-                            "its files back as they were just before that time. The files it replaces are backed up first, so a restore can be undone the same way.");
-        if (groups.Count == 0)
-        {
-            Widgets.MutedWrapped("No backups of these files.");
-            return;
-        }
-        for (var i = 0; i < groups.Count; i++)
-        {
-            var group = groups[i];
-            using var id = ImRaii.PushId(i);
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(Theme.Text, group.Created.ToLocalTime().ToString("d MMM, HH:mm:ss"));
-            ImGui.SameLine(0, Theme.Gap);
-            ImGui.TextColored(Theme.Muted, group.Files.Count == 1 ? "1 file" : $"{group.Files.Count} files");
-            ImGui.SameLine(0, Theme.Gap * 2);
-            using (ImRaii.Disabled(busy))
-            {
-                if (_skinSeamRestore == group)
-                {
-                    using (ImRaii.PushColor(ImGuiCol.Button, Theme.WithAlpha(Theme.Important, .45f)))
-                    {
-                        if (ImGui.Button("Restore these files"))
-                            RestoreSkinSeamBackup(group);
-                    }
-                    ImGui.SameLine();
-                    if (ImGui.Button("Cancel"))
-                        _skinSeamRestore = null;
-                }
-                else if (ImGui.Button("Restore"))
-                    _skinSeamRestore = group;
-            }
-            foreach (var file in group.Files)
-                Widgets.MutedWrapped("• " + file.Source.Label);
-        }
     }
 
     /// <summary> One tab per seam; a tab's label shows how many of its findings need a look, in the colour of the worst. </summary>
@@ -521,21 +463,20 @@ internal sealed class SkinSeamDialog
     {
         if (analysis.Tone is not { } report)
         {
-            Widgets.HintWrapped("The skin tones weren't measured: " + analysis.ToneError);
+            Lu.HintWrapped("The skin tones weren't measured: " + analysis.ToneError);
             return;
         }
-        Widgets.HintWrapped("Matches one skin material to another over the whole part, for parts that use the skin shader with textures of their own: " +
-                            "a face mod's ears, a tail, extra skin on gear. Pick the skin to change and the skin it should match.");
+        Lu.HintWrapped("Matches one skin part's tone to another, such as a face mod's ears to the face.");
         if (report.Parts.Count < 2)
         {
-            Widgets.HintWrapped("Your character draws fewer than two skin materials, so there is nothing to match.");
+            Lu.HintWrapped("Your character uses fewer than two skin materials, so there is nothing to match.");
             return;
         }
         ImGui.Spacing();
         var (target, @base) = SkinToneSelection(report);
         var changed = SkinToneCombo("Change", "##skin-tone-target", report, ref target,
-            "The skin that changes: its whole diffuse, normal map blue and mask, and its material settings.");
-        changed |= SkinToneCombo("To match", "##skin-tone-base", report, ref @base, "The skin to match. It stays as it is.");
+            "The skin material to adjust.");
+        changed |= SkinToneCombo("To match", "##skin-tone-base", report, ref @base, "The skin material to match. It stays unchanged.");
         if (changed)
         {
             _skinToneTargetPath = target >= 0 ? report.Parts[target].MaterialPath : string.Empty;
@@ -544,12 +485,12 @@ internal sealed class SkinSeamDialog
         }
         if (target < 0 || @base < 0)
         {
-            Widgets.MutedWrapped("Pick the skin to change and the skin to match.");
+            Lu.HintWrapped("Pick the skin to change and the skin to match.");
             return;
         }
         if (target == @base)
         {
-            Widgets.HintWrapped("Pick two different skin materials.");
+            Lu.HintWrapped("Pick two different skin materials.");
             return;
         }
 
@@ -559,7 +500,7 @@ internal sealed class SkinSeamDialog
         ImGui.TextColored(accent, icon);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Text, NeckSeamViews.ToneSummary(comparison));
-        Widgets.MutedWrapped(NeckSeamViews.ToneWhere(comparison));
+        Lu.HintWrapped(NeckSeamViews.ToneWhere(comparison));
         if (comparison.TargetSample.Colour is { } targetColour && comparison.BaseSample.Colour is { } baseColour)
         {
             ToneSwatch("##tone-target", targetColour, $"The {comparison.TargetName}'s diffuse: {SkinToneComparison.Rgb(targetColour)}");
@@ -575,27 +516,26 @@ internal sealed class SkinSeamDialog
         if (!fixing)
             return;
         ImGui.Spacing();
-        Widgets.SectionHeader("Fix");
+        Lu.SectionHeader("Fix");
         if (!comparison.AnyFix)
         {
-            Widgets.HintWrapped("Nothing here can be fixed automatically.");
+            Lu.HintWrapped("Nothing here can be fixed automatically.");
             return;
         }
         string t = comparison.TargetName, b = comparison.BaseName;
         using var include = IncludeSeam(ToneTab,
-            $"Puts the ticked matches into the preview mod. Off by default: they change the {t} material for every character and outfit that uses it. " +
-            "Its changed textures become new files that only it uses, so other materials that read the same textures stay as they are.");
+            $"Adds the ticked fixes to the preview mod. Off by default, as they change the {t} material for everything that uses it.");
         FixOption("Match the colour##tone-colour", ref _skinToneColour, comparison.ColourDiffers,
-            $"Scales every texel of the {t}'s diffuse by one factor per channel, so its colour where the parts meet becomes the {b}'s. Its own shading and detail stay.");
+            $"Tints the {t}'s diffuse to match the {b}'s colour. Shading and detail stay.");
         FixOption("Match the skin tone influence##tone-influence", ref _skinToneInfluence, comparison.InfluenceDiffers,
-            $"Gives the {t}'s normal map blue the {b}'s value, so your character's skin colour tints both alike, whatever skin colour you pick.");
+            $"Matches the {t}'s normal map blue channel to the {b}'s, so your skin colour tints both alike.");
         FixOption("Match the shine##tone-shine", ref _skinToneShine, comparison.ShineDiffers,
-            $"Moves the {t}'s mask (specular strength, roughness, subsurface scattering) to the {b}'s values.");
+            $"Copies the {b}'s specular, roughness and subsurface values to the {t}.");
         FixOption("Match the material settings##tone-settings", ref _skinToneSettings, comparison.Settings(_skinToneInfluence).Any,
-            $"Gives the {t}'s material the {b}'s colour multiplier, pore tile (where it shows) and other skin settings.");
+            $"Copies the {b}'s colour multiplier, pore tile (where shown) and other skin settings to the {t}.");
         using (ImRaii.PushIndent())
             foreach (var line in NeckSeamViews.TonePlan(comparison, _skinToneColour, _skinToneInfluence, _skinToneShine, _skinToneSettings))
-                Widgets.MutedWrapped("• " + line);
+                Lu.HintWrapped("• " + line);
     }
 
     /// <summary> A labelled picker of the measured skin materials, grouped under the mods they come from. Returns whether the pick changed. </summary>
@@ -612,11 +552,11 @@ internal sealed class SkinSeamDialog
             if (!combo.Success)
             {
                 // The wheel follows the list as shown: grouped by mod.
-                if (ComboWheel.Steps() is var steps and not 0 && report.Parts.Count > 0)
+                if (LinkUi.ComboWheel.Steps() is var steps and not 0 && report.Parts.Count > 0)
                 {
                     var order = report.Parts.Select((part, index) => (Part: part, Index: index)).GroupBy(p => p.Part.Mod, StringComparer.Ordinal)
                         .SelectMany(group => group.Select(p => p.Index)).ToList();
-                    var next = ComboWheel.Pick(order, selected, steps);
+                    var next = LinkUi.ComboWheel.Pick(order, selected, steps);
                     changed = next != selected;
                     selected = next;
                 }
@@ -667,40 +607,39 @@ internal sealed class SkinSeamDialog
     {
         if (analysis.Report is not { } report)
         {
-            Widgets.HintWrapped("The neck wasn't measured: " + analysis.NeckError);
+            Lu.HintWrapped("The neck wasn't measured: " + analysis.NeckError);
             return;
         }
         var (accent, _, icon) = Theme.Severity(NeckSeamViews.Feedback(report.Worst));
         ImGui.TextColored(accent, icon);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Text, NeckSeamViews.Summary(report));
-        Widgets.MutedWrapped($"Face: {report.FaceModelPath} · Body: {report.BodyModelPath} · {report.BodyMaterialPath}");
+        Lu.HintWrapped($"Face: {report.FaceModelPath} · Body: {report.BodyModelPath} · {report.BodyMaterialPath}");
         ImGui.Spacing();
         DrawSeamFindings("##neck-seam-findings", report.Findings, "Face", "Body");
 
         if (!fixing)
             return;
         ImGui.Spacing();
-        Widgets.SectionHeader("Fix");
+        Lu.SectionHeader("Fix");
         if (!report.AnyFix)
         {
-            Widgets.HintWrapped("Nothing here can be fixed automatically.");
+            Lu.HintWrapped("Nothing here can be fixed automatically.");
             return;
         }
-        using var include = IncludeSeam(NeckTab, "Puts the neck's ticked fixes into the preview mod. They change the face's files, and the body's skin material when the settings meet on its side.");
+        using var include = IncludeSeam(NeckTab, "Adds the ticked neck fixes to the preview mod.");
         FixOption("Add neck connection data to the face model", ref _neckSeamMorph, report.NeckMorphs.Count > 0,
             $"Adds {report.NeckMorphs.Count} connection vertices from the face's neck edge, so the game joins the body's edge to the face.");
-        FixOption("Bring the face's and body's skin settings together", ref _neckSeamMaterial, report.Material.Any,
-            "Changes the skin detail tile's size, strength and pattern, and other skin settings, so the face and body material meet. " +
-            "The face material applies to the whole face and the body material to the whole body.");
+        FixOption("Bring the face and body skin settings together", ref _neckSeamMaterial, report.Material.Any,
+            "Matches the skin detail and other skin settings of the face and body.");
         if (report.Material.Any)
         {
             using var indent = ImRaii.PushIndent();
             using var disabled = ImRaii.Disabled(!_neckSeamMaterial);
             MeetSlider("##neck-seam-meet", ref _neckSeamMeet, "face", "body",
-                "Where the settings meet. Left keeps the face as it is and changes the body to match it, right changes only the face, the middle moves both halfway.");
+                "Left changes only the body, right only the face, middle moves both halfway.");
             foreach (var line in NeckSeamViews.MaterialPlan(report.Material, _neckSeamMeet))
-                Widgets.MutedWrapped("• " + line);
+                Lu.HintWrapped("• " + line);
         }
         FixOption("Blend the face textures into the body at the neck", ref _neckSeamTextures, report.TexturesDiffer,
             "Shifts the face's colour, mask and normal map towards the body's values at the seam, fading out above it.");
@@ -717,7 +656,7 @@ internal sealed class SkinSeamDialog
     {
         if (seam is null)
         {
-            Widgets.HintWrapped(analysis.Body?.Notes.GetValueOrDefault(kind) ??
+            Lu.HintWrapped(analysis.Body?.Notes.GetValueOrDefault(kind) ??
                                 (analysis.BodyError.Length > 0 ? "The body seams weren't measured: " + analysis.BodyError : "Not measured."));
             return;
         }
@@ -726,36 +665,35 @@ internal sealed class SkinSeamDialog
         ImGui.TextColored(accent, icon);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Text, NeckSeamViews.BodySummary(seam));
-        Widgets.MutedWrapped($"{seam.A.Label}: {seam.A.ModelPath} · {seam.B.Label}: {seam.B.ModelPath}");
+        Lu.HintWrapped($"{seam.A.Label}: {seam.A.ModelPath} · {seam.B.Label}: {seam.B.ModelPath}");
         ImGui.Spacing();
         DrawSeamFindings($"##body-seam-findings-{kind}", seam.Findings, seam.A.Label, seam.B.Label);
 
         if (!fixing)
             return;
         ImGui.Spacing();
-        Widgets.SectionHeader("Fix");
+        Lu.SectionHeader("Fix");
         if (!seam.AnyFix || !_bodySeamChoices.TryGetValue(kind, out var choice))
         {
-            Widgets.HintWrapped("Nothing here can be fixed automatically.");
+            Lu.HintWrapped("Nothing here can be fixed automatically.");
             return;
         }
         using var include = IncludeSeam(seam.Title,
-            $"Puts the {BodySeamAnalyzer.Of(seam.Title.ToLowerInvariant())} ticked fixes into the preview mod. Off by default: they change the " +
-            $"{BodySeamAnalyzer.Of(first)} and the {BodySeamAnalyzer.Of(second)} models and the skin textures they share, for every outfit that uses them.");
+            $"Adds the {BodySeamAnalyzer.Of(seam.Title.ToLowerInvariant())} ticked fixes to the preview mod. Off by default, as they change the " +
+            $"{BodySeamAnalyzer.Of(first)} and the {BodySeamAnalyzer.Of(second)} models and their shared skin textures for every outfit that uses them.");
         FixOption($"Close the gap between the edges##weld-{kind}", ref choice.Weld, seam.CanWeld,
             seam.Chains.Any(c => c.Overlap)
-                ? "Moves the edges onto each other, and the skin just behind them a little, so no crease forms. Where one part's edge rests on the other's skin, only that edge moves, onto the skin under it."
-                : "Moves the two parts' edges onto each other, and the skin just behind them a little, so no crease forms.");
+                ? "Moves the edges together so no crease forms."
+                : "Moves the two parts' edges together so no crease forms.");
         FixOption($"Match the vertex normals along the edges##normals-{kind}", ref choice.Normals, seam.NormalsDiffer,
-            "Gives both edges the same vertex normals, so the lighting runs on smoothly across the seam.");
+            "Gives both edges the same vertex normals so lighting flows smoothly across the seam.");
         FixOption($"Bring the two skin materials together##material-{kind}", ref choice.Material, seam.MaterialDiffers,
-            $"Changes the skin detail tile's size, strength and pattern, and other skin settings, so the {first}'s and the {second}'s materials meet. " +
-            "Each material applies to every part that uses it.");
+            $"Matches the skin detail and other skin settings of the {first} and {second}.");
         if (seam.Material is { Any: true } match && choice.Material)
         {
             using var indent = ImRaii.PushIndent();
             foreach (var line in NeckSeamViews.MaterialPlan(match, choice.Meet, first, second))
-                Widgets.MutedWrapped("• " + line);
+                Lu.HintWrapped("• " + line);
         }
         FixOption($"Blend the skin textures across the seam##textures-{kind}", ref choice.Textures, seam.TexturesDiffer,
             "Shifts both parts' colour, mask and normal map towards each other at the seam, fading out away from it.");
@@ -769,9 +707,9 @@ internal sealed class SkinSeamDialog
         using (ImRaii.Disabled(!(choice.Weld && seam.CanWeld || choice.Normals && seam.NormalsDiffer || choice.Material && seam.MaterialDiffers ||
                                    choice.Textures && seam.TexturesDiffer)))
             MeetSlider($"##meet-{kind}", ref choice.Meet, first, second,
-                $"Where the two parts meet. Left keeps the {first} as it is and changes only the {second}, right changes only the {first}, the middle moves both halfway.");
+                $"Left changes only the {second}, right only the {first}, middle moves both halfway.");
         if (choice.Weld && seam.CanWeld || choice.Normals && seam.NormalsDiffer)
-            Widgets.HintWrapped("Changing a model changes it for every character and outfit that uses it.");
+            Lu.HintWrapped("Changing a model changes it for every character and outfit that uses it.");
     }
 
     /// <summary>
@@ -784,7 +722,7 @@ internal sealed class SkinSeamDialog
         if (ImGui.Checkbox($"Fix the {title.ToLowerInvariant()}##include-{title}", ref included))
             _skinSeamIncluded[title] = included;
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip(help);
+        Lu.HelpTip(help);
         return new SeamOptions(ImRaii.PushIndent(), ImRaii.Disabled(!included));
     }
 
@@ -847,7 +785,7 @@ internal sealed class SkinSeamDialog
                 }
             }
         }
-        Widgets.Hint("Hover a row for what it measures.");
+        Lu.Hint("Hover over a row to see what it measures.");
     }
 
     private static void FixOption(string label, ref bool value, bool available, string help)
@@ -859,6 +797,6 @@ internal sealed class SkinSeamDialog
                 value = shown;
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip(available ? help : "Not needed: this part already matches.");
+        Lu.HelpTip(available ? help : "Not needed: this part already matches.");
     }
 }

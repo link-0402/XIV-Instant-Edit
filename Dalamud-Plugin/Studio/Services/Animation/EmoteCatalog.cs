@@ -18,11 +18,11 @@ internal static class EmoteCatalog
         if (string.IsNullOrWhiteSpace(key))
             return new AnimationTimelineRef(id, key, "?", false, "This timeline has no animation file.");
         if (key.StartsWith(FacialPrefix, StringComparison.Ordinal))
-            return new AnimationTimelineRef(id, key, LabelFor(key), false, "Face animations live per face; not supported yet.");
+            return new AnimationTimelineRef(id, key, LabelFor(key), false, "Facial animations are per-face and not supported yet.");
         return loadType switch
         {
             0 or 2 => new AnimationTimelineRef(id, key, LabelFor(key), true, null),
-            1      => new AnimationTimelineRef(id, key, LabelFor(key), false, "Weapon-specific animation; not supported yet."),
+            1      => new AnimationTimelineRef(id, key, LabelFor(key), false, "Weapon-specific animations are not supported yet."),
             _      => new AnimationTimelineRef(id, key, LabelFor(key), false, "Not a body animation."),
         };
     }

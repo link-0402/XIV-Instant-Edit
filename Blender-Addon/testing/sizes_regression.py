@@ -333,7 +333,7 @@ def _run_stand_in(addon, plugin) -> None:
              sizes.option_name_issue([" Large"]) and sizes.option_name_issue(["..."]),
              "size names that can't be options are found")
     many = [f"Size {index}" for index in range(sizes.MAX_SIZES + 1)]
-    _require(sizes.option_name_issue(many[:-1]) == "" and sizes.option_name_issue(many) == "Pick at most 64 sizes.",
+    _require(sizes.option_name_issue(many[:-1]) == "" and sizes.option_name_issue(many) == "Pick up to 64 sizes.",
              "more sizes than Instant Edit takes are found before the export")
 
     def yab(name, **values):
@@ -358,6 +358,19 @@ def _run_stand_in(addon, plugin) -> None:
              "sizes alike but for unnamed settings take Magic Fit's other words")
     _require(sizes.option_names([FakeSize("Large"), FakeSize("Medium")]) == ["Large", "Medium"],
              "sizes of other bodies keep Magic Fit's names")
+    listed = sizes.ordered([yab("Large", chest_size=0.0), yab("Small Buff", chest_size=2.0, buff=1.0),
+                            yab("Omoi LaRue", chest_size=0.0, lavabod=1.0, rue=1.0), yab("Medium"),
+                            yab("Teardrop Lavabod", lavabod=1.0), yab("Medium Rue", rue=1.0),
+                            yab("Large Rue", chest_size=0.0, rue=1.0), yab("Large Buff", chest_size=0.0, buff=1.0)])
+    _require([size.name for size in listed] == ["Large Rue", "Medium Rue", "Large", "Medium", "Large Buff", "Small Buff",
+                                                "Teardrop Lavabod", "Omoi LaRue"] and
+             [sizes.section(size) for size in listed] == ["Rue", "Rue", "YAB", "YAB", "YAB", "YAB", "Lava", "LaRue"],
+             "YAB sizes are listed by body (Rue, YAB, Lava, LaRue), then without Buff first, then biggest chest first")
+    _require([size.name for size in sizes.ordered([yab("Yanilla", leg_size=2.0), yab("Base"), yab("Skull", leg_size=1.0)])]
+             == ["Base", "Skull", "Yanilla"], "leg sizes are listed biggest first")
+    _require([size.name for size in sizes.ordered([FakeSize("B"), FakeSize("A")])] == ["B", "A"] and
+             sizes.section(FakeSize("B")) is None and sizes.section(None) is None,
+             "sizes of other bodies keep Magic Fit's order and have no body")
 
     armature = _rig()
     mesh = bpy.data.meshes.new("SizesTop")
@@ -446,7 +459,7 @@ def _run_stand_in(addon, plugin) -> None:
                  "variantTargetId" not in payload and payload["defaultSize"] == "Large" and
                  [size["name"] for size in payload["sizes"]] == ["Large", "Medium"] and
                  payload["contextId"] == "sizes-context" and payload["capability"] == "sizes-capability" and
-                 payload["backupExisting"] is False and payload["estEntries"] == [],
+                 "backupExisting" not in payload and payload["estEntries"] == [],
                  "Quick Export sends every size for an option of the new group, the size the body shows on",
                  str({name: value for name, value in payload.items() if name != "sizes"}))
         _require(all(len(size["sha256"]) == 64 and size["size"] > 0 for size in payload["sizes"]) and
@@ -522,6 +535,25 @@ def _run_stand_in(addon, plugin) -> None:
             props.export_sizes = True
             api.picks = [("Large", True), ("Medium", False)]
 
+        # An empty Export Folder is not the folder Blender was started from.
+        started_in = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="xiv-ie-empty-export-folder-") as elsewhere:
+            os.chdir(elsewhere)
+            try:
+                settings.export_directory = ""
+                settings.export_name = "Top"
+                props.export_sizes = False
+                try:
+                    result = bpy.ops.xiv_ie.simple_export()
+                except RuntimeError:
+                    result = {"CANCELLED"}
+                _require(result == {"CANCELLED"} and not any(Path(elsewhere).iterdir()),
+                         "Simple Export with no Export Folder writes nothing into the working directory")
+            finally:
+                os.chdir(started_in)
+        props.export_sizes = True
+        api.picks = [("Large", True), ("Medium", False)]
+
     props.export_sizes = False
 
 
@@ -546,6 +578,7 @@ def run_substitutes(addon) -> None:
     sizes = importlib.import_module(f"{addon.__name__}.instant_edit.sizes")
     export = importlib.import_module(f"{addon.__name__}.mesh.export")
     model_module = importlib.import_module(f"{addon.__name__}.xivpy.model")
+    context_module = importlib.import_module(f"{addon.__name__}.instant_edit.context")
     bpy.context.scene.xiv_ie_settings.model_format = "MDL"
     armature = _rig("SubstituteSkeleton")
     top = _grid(armature, "0.0 Top", (0.0, 0.0, 0.0))
@@ -585,6 +618,10 @@ def run_substitutes(addon) -> None:
             seen["shown"].append(part.visible_get() and part.get("xiv_material") == SKIN_MATERIAL)
             seen.setdefault("named", []).append(part.name == "1.0 Skin" and part.get("atr_tv_a") is not None
                                                 and "atr_devkit" not in part)
+            # The panel redraws mid-export: the model's mesh still reads by its own name.
+            info = context_module.mesh_name_info(skin)
+            seen.setdefault("read", []).append(skin.name != "1.0 Skin" and
+                                               (info.mesh_group, info.mesh_part, info.label) == (1, 0, "Skin"))
             exports.write(folder / name)
 
         sizes.export_each(objects, write, session)
@@ -605,6 +642,8 @@ def run_substitutes(addon) -> None:
                  str(seen))
         _require(seen["named"] == [True, True],
                  "the devkit part is written under the copy's name with the copy's attributes", str(seen))
+        _require(seen["read"] == [True, True] and not context_module.stepped_aside_names,
+                 "the stepped-aside copy keeps its own name for the panel, only during the export", str(seen))
         _require(layer.exclude and "xiv_material" not in part and not part.hide_viewport and
                  part.name == "Torso" and skin.name == "1.0 Skin" and "atr_tv_a" not in part and
                  part.get("atr_devkit") is not None,

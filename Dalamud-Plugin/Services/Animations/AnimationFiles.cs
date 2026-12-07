@@ -112,7 +112,7 @@ internal sealed class AnimationFiles(IFramework framework, IObjectTable objects,
             throw new InvalidDataException("Only .pap files can be sent as animations.");
         TextureFiles.EnsureLocalPath(source.FilePath);
         await using var stream = new FileStream(source.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, true);
-        if (stream.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("The animation file exceeds 256 MiB.");
+        if (stream.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("The animation file is over 256 MiB.");
         var bytes = new byte[checked((int)stream.Length)];
         await stream.ReadExactlyAsync(bytes, token);
         return bytes;

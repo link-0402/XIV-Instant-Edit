@@ -6,6 +6,7 @@ from . import instant_edit
 from .instant_edit import ops as instant_ops
 from .instant_edit import props as instant_props
 from .keymaps import register_keymaps, unregister_keymaps
+from .materials import follow_slots_after_update, stop_following_slots
 from .operators import (
     XIVIE_OT_copy_text,
     XIVIE_OT_drag_mesh_order,
@@ -16,15 +17,16 @@ from .operators import (
     XIVIE_OT_remove_hidden_vertices,
     XIVIE_OT_apply_racial_scaling,
     XIVIE_OT_select_mesh_part,
+    XIVIE_OT_split_by_material,
     XIVIE_OT_untangle_mesh_groups,
     XIVIE_OT_convert_mesh_names,
     XIVIE_OT_combine_armatures,
     XIVIE_OT_simple_import,
     XIVIE_OT_simple_export,
+    XIVIE_OT_select_stash_folder,
     XIVIE_OT_restore_backup,
     XIVIE_OT_import_backup,
     XIVIE_OT_clear_backups,
-    XIVIE_OT_vertex_data,
     XIVIE_OT_show_pose_action,
     XIVIE_OT_delete_pose_action,
     XIVIE_OT_toggle_rest_pose,
@@ -40,6 +42,7 @@ from .ui import (
     XIVIE_MT_export_targets,
     XIVIE_MT_links,
     XIVIE_MT_pose_actions,
+    XIVIE_MT_stash_folders,
     XIVIE_PT_backups,
     XIVIE_PT_connection_popover,
     XIVIE_PT_context_details_popover,
@@ -53,10 +56,10 @@ from .ui import (
     XIVIE_PT_pose,
     XIVIE_PT_session,
     XIVIE_PT_tools,
-    XIVIE_PT_vertex_data_popover,
-    draw_material_slot_context_menu,
-    draw_material_specials_menu,
+    count_stale_vertices,
+    draw_material_context_menu,
     draw_mesh_part_context_menu,
+    forget_vertex_counts,
 )
 
 
@@ -77,26 +80,27 @@ CLASSES = [
     XIVIE_OT_remove_hidden_vertices,
     XIVIE_OT_apply_racial_scaling,
     XIVIE_OT_select_mesh_part,
+    XIVIE_OT_split_by_material,
     XIVIE_OT_untangle_mesh_groups,
     XIVIE_OT_convert_mesh_names,
     XIVIE_OT_combine_armatures,
     XIVIE_OT_simple_import,
     XIVIE_OT_simple_export,
+    XIVIE_OT_select_stash_folder,
     XIVIE_OT_restore_backup,
     XIVIE_OT_import_backup,
     XIVIE_OT_clear_backups,
-    XIVIE_OT_vertex_data,
     XIVIE_OT_show_pose_action,
     XIVIE_OT_delete_pose_action,
     XIVIE_OT_toggle_rest_pose,
     XIVIE_MT_export_targets,
     XIVIE_MT_links,
     XIVIE_MT_pose_actions,
+    XIVIE_MT_stash_folders,
     XIVIE_PT_last_status_popover,
     XIVIE_PT_connection_popover,
     XIVIE_PT_context_details_popover,
     XIVIE_PT_export_scope_popover,
-    XIVIE_PT_vertex_data_popover,
     # Top-level panels keep their bl_order; sub-panels follow their parent.
     XIVIE_PT_session,
     XIVIE_PT_mesh_groups,
@@ -139,8 +143,9 @@ def register() -> None:
         set_addon_properties()
         instant_edit.register()
         bpy.types.UI_MT_button_context_menu.append(draw_mesh_part_context_menu)
-        bpy.types.UI_MT_list_item_context_menu.append(draw_material_slot_context_menu)
-        bpy.types.MATERIAL_MT_context_menu.append(draw_material_specials_menu)
+        bpy.types.MATERIAL_MT_context_menu.append(draw_material_context_menu)
+        bpy.app.handlers.depsgraph_update_post.append(forget_vertex_counts)
+        bpy.app.handlers.depsgraph_update_post.append(follow_slots_after_update)
         register_keymaps()
     except Exception:
         unregister()
@@ -148,10 +153,16 @@ def register() -> None:
 
 
 def unregister() -> None:
+    if bpy.app.timers.is_registered(count_stale_vertices):
+        bpy.app.timers.unregister(count_stale_vertices)
+    if forget_vertex_counts in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(forget_vertex_counts)
+    if follow_slots_after_update in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(follow_slots_after_update)
+    stop_following_slots()
     unregister_keymaps()
     bpy.types.UI_MT_button_context_menu.remove(draw_mesh_part_context_menu)
-    bpy.types.UI_MT_list_item_context_menu.remove(draw_material_slot_context_menu)
-    bpy.types.MATERIAL_MT_context_menu.remove(draw_material_specials_menu)
+    bpy.types.MATERIAL_MT_context_menu.remove(draw_material_context_menu)
     instant_edit.unregister()
     try:
         remove_addon_properties()

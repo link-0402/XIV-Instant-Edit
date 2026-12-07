@@ -1,5 +1,10 @@
+using System.Collections.Immutable;
+using System.Numerics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using InstantEdit.Models;
+using InstantEdit.Services.Animations;
+using InstantEdit.Services.Animations.Timeline;
 using static InstantEdit.Services.PenumbraMods.ModJson;
 using static InstantEdit.Services.PenumbraMods.ModPaths;
 
@@ -69,6 +74,12 @@ internal static class ModMetadata
     internal static Guid? ReadModStableIdentifierForRegression(string modRoot)
         => ReadModStableIdentifier(modRoot);
 
+    /// <summary>The author of new mods when Settings names none.</summary>
+    internal const string DefaultAuthor = "XIV Instant Edit";
+
+    /// <summary>The author written into a new mod: <paramref name="author"/> from Settings, else <see cref="DefaultAuthor"/>.</summary>
+    internal static string AuthorOrDefault(string? author) => string.IsNullOrWhiteSpace(author) ? DefaultAuthor : author.Trim();
+
     internal static JsonObject CreateV4ModMetadata(
         string name,
         string author,
@@ -98,7 +109,8 @@ internal static class ModMetadata
     internal sealed record ModMappings(
         IReadOnlyDictionary<string, string?> GamePaths,
         IReadOnlyDictionary<string, string> OptionLabels,
-        IReadOnlyDictionary<string, IReadOnlyList<string>> OptionMemberships);
+        IReadOnlyDictionary<string, IReadOnlyList<string>> OptionMemberships,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> AllGamePaths);
 
     internal static ModMappings ReadModMappings(string modRoot)
     {
@@ -106,6 +118,8 @@ internal static class ModMetadata
         var gamePathsByModPath = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         var labelsByPath = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
         var membershipsByPath = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
+        // Every game path each file is mapped to: GamePaths keeps only one, null for several.
+        var allByModPath = new Dictionary<string, SortedSet<string>>(StringComparer.OrdinalIgnoreCase);
 
         void AddFileMappings(JsonNode? container, string label, IEnumerable<string> membershipValues)
         {
@@ -128,6 +142,9 @@ internal static class ModMetadata
                             gamePathsByModPath[key] = gamePath;
                         else if (existing is not null && !SameGamePath(existing, gamePath))
                             gamePathsByModPath[key] = null;
+                        if (!allByModPath.TryGetValue(key, out var all))
+                            allByModPath[key] = all = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                        all.Add(gamePath);
                     }
                 }
 
@@ -212,6 +229,10 @@ internal static class ModMetadata
             membershipsByPath.ToDictionary(
                 pair => pair.Key,
                 pair => (IReadOnlyList<string>)pair.Value.ToArray(),
+                StringComparer.OrdinalIgnoreCase),
+            allByModPath.ToDictionary(
+                pair => pair.Key,
+                pair => (IReadOnlyList<string>)pair.Value.ToArray(),
                 StringComparer.OrdinalIgnoreCase));
     }
 
@@ -277,18 +298,23 @@ internal static class ModMetadata
     /// the same override from several mutually exclusive options, so every
     /// DefaultData, group, option, and container mapping that matches is updated
     /// together. Returns true when some other game path still maps to the old
-    /// physical file, meaning the caller must not delete it.
+    /// physical file, meaning the caller must not delete it. With <paramref name="owner"/>,
+    /// only the containers that map its game path to one of its files are repointed (an option's
+    /// own, as <see cref="OptionMappedFiles"/> reads them): any other mapping of the old file keeps it.
     /// </summary>
-    internal static bool RenameAnimationFileMapping(string modRoot, string gamePath, string oldRelativePath, string newRelativePath)
+    internal static bool RenameAnimationFileMapping(string modRoot, string gamePath, string oldRelativePath, string newRelativePath,
+        (string GamePath, IReadOnlyCollection<string> Files)? owner = null)
     {
-        var meta = LoadV4ModMetadata(modRoot);
         var oldNormalized = oldRelativePath.Replace('\\', '/').Trim();
         var renamed = false;
         var stillReferenced = false;
+        var ownerFiles = owner?.Files.Select(NormalizedModFile).ToArray();
 
         void Visit(JsonObject? container)
         {
             if (container?["Files"] is not JsonObject files) return;
+            var own = owner is not { } named || files.Any(pair => SameGamePath(pair.Key, named.GamePath) &&
+                ownerFiles!.Contains(NormalizedModFile(JsonString(pair.Value)), StringComparer.OrdinalIgnoreCase));
             foreach (var pair in files.ToArray())
             {
                 var value = JsonString(pair.Value);
@@ -296,25 +322,30 @@ internal static class ModMetadata
                     !string.Equals(value.Replace('\\', '/').Trim(), oldNormalized, StringComparison.OrdinalIgnoreCase))
                     continue;
                 // Written with the separators the mod used, so undoing the rename gives back exactly what was there.
-                if (SameGamePath(pair.Key, gamePath)) { files[pair.Key] = SeparatorsLike(value, newRelativePath); renamed = true; }
+                if (own && SameGamePath(pair.Key, gamePath)) { files[pair.Key] = SeparatorsLike(value, newRelativePath); renamed = true; }
                 else stillReferenced = true;
             }
         }
 
-        Visit(meta["DefaultData"] as JsonObject);
-        if (meta["Groups"] is JsonArray groups)
-            foreach (var group in groups.OfType<JsonObject>())
-            {
-                Visit(group);
-                if (group["Options"] is JsonArray options)
-                    foreach (var option in options.OfType<JsonObject>()) Visit(option);
-                if (group["Containers"] is JsonArray containers)
-                    foreach (var container in containers.OfType<JsonObject>()) Visit(container);
-            }
+        // Read, changed and written under the gate every writer of a mod's meta.json takes, so a Studio save isn't lost.
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            Visit(meta["DefaultData"] as JsonObject);
+            if (meta["Groups"] is JsonArray groups)
+                foreach (var group in groups.OfType<JsonObject>())
+                {
+                    Visit(group);
+                    if (group["Options"] is JsonArray options)
+                        foreach (var option in options.OfType<JsonObject>()) Visit(option);
+                    if (group["Containers"] is JsonArray containers)
+                        foreach (var container in containers.OfType<JsonObject>()) Visit(container);
+                }
 
-        if (!renamed) throw new InvalidDataException($"{gamePath} is no longer mapped to {oldRelativePath} in this mod.");
-        TouchV4ModMetadata(meta);
-        WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+            if (!renamed) throw new InvalidDataException($"{gamePath} is no longer mapped to {oldRelativePath} in this mod.");
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
         return stillReferenced;
     }
 
@@ -328,6 +359,50 @@ internal static class ModMetadata
         try { return AnimationMappingContainers(LoadV4ModMetadata(modRoot)).Any(files => files.Any(pair => SameGamePath(pair.Key, gamePath))); }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
     }
+
+    /// <summary>
+    /// The mod's meta.json, read under the gate every writer of it takes, for several questions of one save
+    /// (<see cref="OwnerContainersMap"/>); null when it can't be read. Reads a file: off the framework thread.
+    /// </summary>
+    internal static JsonObject? ReadV4ModMetadata(string modRoot)
+    {
+        try
+        {
+            lock (Studio.Services.Project.ModFiles.Gate)
+                return LoadV4ModMetadata(modRoot);
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { return null; }
+    }
+
+    /// <summary>
+    /// Whether some and whether every container of <paramref name="meta"/> that maps <paramref name="ownerGamePath"/> (but the Sounds and
+    /// effects switch's, as <see cref="AddAnimationResourceMappings"/> fills them) maps <paramref name="gamePath"/> too, to any file; neither
+    /// when none maps the owner.
+    /// </summary>
+    internal static (bool Some, bool Every) OwnerContainersMap(JsonObject? meta, string ownerGamePath, string gamePath)
+    {
+        var owners = meta == null ? [] : OwnerContainers(meta, AnimationMappingContainers(meta).ToArray(), ownerGamePath, null);
+        var mapping = owners.Count(files => files.Any(pair => SameGamePath(pair.Key, gamePath)));
+        return (mapping > 0, owners.Length > 0 && mapping == owners.Length);
+    }
+
+    /// <summary>
+    /// The Files objects of <paramref name="containers"/> that map <paramref name="ownerGamePath"/> (to <paramref name="ownerFile"/>, when
+    /// given), but the Sounds and effects switch's: its Off option maps the owner to its silent twin, and only the switch fills it.
+    /// </summary>
+    private static JsonObject[] OwnerContainers(JsonObject meta, JsonObject[] containers, string ownerGamePath, string? ownerFile)
+    {
+        var switchFiles = new HashSet<JsonObject>(SilentTwinMeta.SwitchOptions(meta).Select(option => option["Files"]).OfType<JsonObject>(),
+            ReferenceEqualityComparer.Instance);
+        return containers.Where(files => !switchFiles.Contains(files) && files.Any(pair => SameGamePath(pair.Key, ownerGamePath) &&
+            (ownerFile == null || string.Equals(NormalizedModFile(JsonString(pair.Value)), NormalizedModFile(ownerFile),
+                StringComparison.OrdinalIgnoreCase))))
+            .ToArray();
+    }
+
+    /// <summary>Whether a DefaultData, group, option or container of the mod maps a game path other than <paramref name="gamePaths"/>.</summary>
+    internal static bool MapsOtherGamePaths(string modRoot, IReadOnlyCollection<string> gamePaths) =>
+        AnimationMappingContainers(LoadV4ModMetadata(modRoot)).Any(files => files.Any(pair => !gamePaths.Any(path => SameGamePath(pair.Key, path))));
 
     /// <summary>
     /// The mod-relative files the DefaultData, groups, options and containers of the mod map
@@ -345,11 +420,47 @@ internal static class ModMetadata
     }
 
     /// <summary>
-    /// The mod-relative file the mod maps <paramref name="gamePath"/> to beside <paramref name="ownerFile"/>:
-    /// from a container that maps <paramref name="ownerGamePath"/> to that file, else the first mapping
-    /// (default files come first); null when the mod doesn't map it or can't be read.
+    /// The mod-relative files the options that map <paramref name="ownerGamePath"/> to <paramref name="ownerFile"/> (that file's own
+    /// DefaultData, options and containers) map <paramref name="gamePath"/> to, each once: what the mod's other options map doesn't count.
     /// </summary>
-    internal static string? MappedFileBeside(string modRoot, string ownerGamePath, string ownerFile, string gamePath)
+    internal static IReadOnlyList<string> OptionMappedFiles(string modRoot, string ownerGamePath, string ownerFile, string gamePath)
+    {
+        var owner = NormalizedModFile(ownerFile);
+        var result = new List<string>();
+        foreach (var files in AnimationMappingContainers(LoadV4ModMetadata(modRoot)))
+            if (files.Any(pair => SameGamePath(pair.Key, ownerGamePath) && string.Equals(NormalizedModFile(JsonString(pair.Value)), owner, StringComparison.OrdinalIgnoreCase)))
+                foreach (var pair in files)
+                    if (SameGamePath(pair.Key, gamePath) && NormalizedModFile(JsonString(pair.Value)) is { Length: > 0 } file &&
+                        !result.Contains(file, StringComparer.OrdinalIgnoreCase))
+                        result.Add(file);
+        return result;
+    }
+
+    /// <summary>
+    /// Every game path the DefaultData, groups, options and containers of the mod map that <paramref name="wanted"/> takes, each
+    /// with its mod-relative file, in the order they come, read under the gate every writer of meta.json takes. With
+    /// <paramref name="beside"/>, only those of the containers that map that game path too.
+    /// </summary>
+    internal static IReadOnlyList<(string GamePath, string RelativePath)> MappedFilesWhere(string modRoot, Func<string, bool> wanted, string? beside = null)
+    {
+        JsonObject meta;
+        lock (Studio.Services.Project.ModFiles.Gate)
+            meta = LoadV4ModMetadata(modRoot);
+        var result = new List<(string, string)>();
+        foreach (var files in AnimationMappingContainers(meta).Where(files => beside == null || files.Any(pair => SameGamePath(pair.Key, beside))))
+            foreach (var pair in files)
+                if (wanted(pair.Key) && NormalizedModFile(JsonString(pair.Value)) is { Length: > 0 } file)
+                    result.Add((pair.Key, file));
+        return result;
+    }
+
+    /// <summary>
+    /// The mod-relative file the mod maps <paramref name="gamePath"/> to beside <paramref name="ownerFile"/>:
+    /// from a container that maps <paramref name="ownerGamePath"/> to that file, else <paramref name="loadedFile"/>
+    /// (the full path the character loads) when it lies in <paramref name="modRoot"/>, as that is the option turned on,
+    /// else the first mapping (default files come first); null when the mod doesn't map it or can't be read.
+    /// </summary>
+    internal static string? MappedFileBeside(string modRoot, string ownerGamePath, string ownerFile, string gamePath, string? loadedFile = null)
     {
         try
         {
@@ -361,6 +472,9 @@ internal static class ModMetadata
                 if (files.Any(pair => SameGamePath(pair.Key, ownerGamePath) && string.Equals(NormalizedModFile(JsonString(pair.Value)), owner, StringComparison.OrdinalIgnoreCase))
                     && In(files) is { } beside)
                     return beside;
+            if (loadedFile != null && Path.IsPathRooted(loadedFile) && PathRules.IsPathWithin(loadedFile, modRoot)
+                && !PathRules.SamePhysicalPath(loadedFile, modRoot))
+                return NormalizedModFile(Path.GetRelativePath(Path.GetFullPath(modRoot), Path.GetFullPath(loadedFile)));
             return containers.Select(In).FirstOrDefault(file => file != null);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException)
@@ -369,33 +483,77 @@ internal static class ModMetadata
         }
     }
 
+    /// <summary>
+    /// The mod-relative file the mod's default data maps <paramref name="gamePath"/> to, as meta.json writes it; null when the default
+    /// data doesn't map it. Read under the gate every writer of meta.json takes.
+    /// </summary>
+    internal static string? DefaultFileMapping(string modRoot, string gamePath)
+    {
+        JsonObject meta;
+        lock (Studio.Services.Project.ModFiles.Gate)
+            meta = LoadV4ModMetadata(modRoot);
+        return DefaultFileMapping(meta, gamePath);
+    }
+
+    /// <summary><see cref="DefaultFileMapping(string, string)"/> in meta.json read already.</summary>
+    internal static string? DefaultFileMapping(JsonObject meta, string gamePath) =>
+        meta["DefaultData"] is JsonObject defaults && defaults["Files"] is JsonObject files
+            ? files.Where(pair => SameGamePath(pair.Key, gamePath)).Select(pair => JsonString(pair.Value)).FirstOrDefault(file => !string.IsNullOrWhiteSpace(file))
+            : null;
+
     private static string? NormalizedModFile(string? value) => value?.Replace('\\', '/').Trim().TrimStart('/');
+
+    /// <summary>A game path as <see cref="SameGamePath"/> compares it, for a dictionary that ignores case.</summary>
+    private static string GamePathKey(string gamePath) => gamePath.Replace('\\', '/');
 
     /// <summary>
     /// Map <paramref name="gamePath"/> to <paramref name="relativePath"/> in every DefaultData,
     /// group, option and container that maps <paramref name="ownerGamePath"/>, so a file an
     /// animation edit added (an imported sound) plays wherever that animation does, or a copy
-    /// wherever its original is. Refuses when the mod already maps <paramref name="gamePath"/> anywhere.
+    /// wherever its original is. Refuses when the mod already maps <paramref name="gamePath"/> anywhere
+    /// to another file; a mapping to this same file is kept as it is (a save made again).
     /// With <paramref name="ownerFile"/>, only where the owner is that mod-relative file: a copy made
     /// from one of the files a mod's options map its original to. Then only those must not map
     /// <paramref name="gamePath"/> yet, since the other files' own copies take it in the others.
     /// </summary>
     internal static void AddAnimationResourceMapping(string modRoot, string ownerGamePath, string gamePath, string relativePath,
-        string? ownerFile = null)
+        string? ownerFile = null) => AddAnimationResourceMappings(modRoot, ownerGamePath, [(gamePath, relativePath)], ownerFile);
+
+    /// <summary>
+    /// <see cref="AddAnimationResourceMapping"/> for several game paths at once, in one write of meta.json: a file
+    /// and the game paths that share it (a prop material's 256 version folders). Nothing is written when one is refused.
+    /// With <paramref name="fillOnly"/> (a library file copied into the mod, which it holds beside its owner) nothing is refused:
+    /// only the owner's containers that don't map a game path yet get it, whatever the mod maps there elsewhere.
+    /// </summary>
+    internal static void AddAnimationResourceMappings(string modRoot, string ownerGamePath,
+        IReadOnlyList<(string GamePath, string RelativePath)> mappings, string? ownerFile = null, bool fillOnly = false)
     {
-        var meta = LoadV4ModMetadata(modRoot);
-        var containers = AnimationMappingContainers(meta).ToArray();
-        var owners = containers.Where(files => files.Any(pair => SameGamePath(pair.Key, ownerGamePath) &&
-            (ownerFile == null || string.Equals(NormalizedModFile(JsonString(pair.Value)), NormalizedModFile(ownerFile),
-                StringComparison.OrdinalIgnoreCase))))
-            .ToArray();
-        if ((ownerFile == null ? containers : owners).Any(files => files.Any(pair => SameGamePath(pair.Key, gamePath))))
-            throw new InvalidDataException($"The mod already maps {gamePath}.");
-        if (owners.Length == 0) throw new InvalidDataException($"The mod no longer maps {ownerGamePath}{(ownerFile == null ? "" : $" to {ownerFile}")}.");
-        foreach (var files in owners)
-            files[gamePath] = relativePath;
-        TouchV4ModMetadata(meta);
-        WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            var containers = AnimationMappingContainers(meta).ToArray();
+            var owners = OwnerContainers(meta, containers, ownerGamePath, ownerFile);
+            // By game path as SameGamePath compares them, so a mod with thousands of files is read once per container.
+            var wanted = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (gamePath, relativePath) in mappings)
+                if (!wanted.TryAdd(GamePathKey(gamePath), NormalizedModFile(relativePath)))
+                    throw new InvalidDataException($"{gamePath} is mapped twice.");
+            foreach (var files in fillOnly ? Array.Empty<JsonObject>() : ownerFile == null ? containers : owners)
+                foreach (var pair in files)
+                    if (wanted.TryGetValue(GamePathKey(pair.Key), out var file) &&
+                        !string.Equals(NormalizedModFile(JsonString(pair.Value)), file, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"The mod already maps {pair.Key}.");
+            if (owners.Length == 0) throw new InvalidDataException($"The mod no longer maps {ownerGamePath}{(ownerFile == null ? "" : $" to {ownerFile}")}.");
+            foreach (var files in owners)
+            {
+                var mapped = files.Select(pair => GamePathKey(pair.Key)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var (gamePath, relativePath) in mappings)
+                    if (!mapped.Contains(GamePathKey(gamePath)))
+                        files[gamePath] = relativePath;
+            }
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
     }
 
     /// <summary>
@@ -404,21 +562,350 @@ internal static class ModMetadata
     /// before it mapped anything.
     /// </summary>
     internal static void RemoveAnimationResourceMapping(string modRoot, string gamePath, string relativePath)
+        => RemoveAnimationResourceMappings(modRoot, [(gamePath, relativePath)]);
+
+    /// <summary><see cref="RemoveAnimationResourceMapping"/> for several game paths at once, in one write of meta.json.</summary>
+    internal static void RemoveAnimationResourceMappings(string modRoot, IReadOnlyList<(string GamePath, string RelativePath)> mappings)
     {
-        var meta = LoadV4ModMetadata(modRoot);
-        var normalized = relativePath.Replace('\\', '/').Trim();
-        var removed = false;
-        foreach (var files in AnimationMappingContainers(meta))
-            foreach (var pair in files.ToArray())
-                if (SameGamePath(pair.Key, gamePath) && JsonString(pair.Value) is { } value &&
-                    string.Equals(value.Replace('\\', '/').Trim(), normalized, StringComparison.OrdinalIgnoreCase))
+        var dropped = new HashSet<(string, string)>(mappings.Select(m => (GamePathKey(m.GamePath).ToUpperInvariant(),
+            m.RelativePath.Replace('\\', '/').Trim().ToUpperInvariant())));
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            var removed = false;
+            foreach (var files in AnimationMappingContainers(meta))
+                foreach (var pair in files.ToArray())
+                    if (JsonString(pair.Value) is { } value &&
+                        dropped.Contains((GamePathKey(pair.Key).ToUpperInvariant(), value.Replace('\\', '/').Trim().ToUpperInvariant())))
+                    {
+                        files.Remove(pair.Key);
+                        removed = true;
+                    }
+            if (!removed) return;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
+    }
+
+    /// <summary>
+    /// Maps <paramref name="gamePath"/> to <paramref name="relativePath"/> in the mod's default data, in one write of
+    /// meta.json: a library's file for a face folder it had none for. Refuses when the mod maps that game path anywhere.
+    /// </summary>
+    internal static void AddDefaultFileMapping(string modRoot, string gamePath, string relativePath)
+    {
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            if (AnimationMappingContainers(meta).Any(files => files.Any(pair => SameGamePath(pair.Key, gamePath))))
+                throw new InvalidDataException($"The mod already maps {gamePath}.");
+            if (meta["DefaultData"] is not JsonObject defaults) meta["DefaultData"] = defaults = new JsonObject();
+            if (defaults["Files"] is not JsonObject files) defaults["Files"] = files = new JsonObject();
+            files[gamePath] = relativePath;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
+    }
+
+    /// <summary>
+    /// A library's files in one write of meta.json: each game path to its new file (<c>To</c>), in place of the file it maps now
+    /// (<c>From</c>) wherever it is mapped so, as <see cref="RenameAnimationFileMapping"/> does, or in the default data when it had none
+    /// (<c>From</c> null), as <see cref="AddDefaultFileMapping"/> does. Refuses, writing nothing, when a path no longer maps its old file
+    /// or maps one already. Returns the old files no game path maps any more.
+    /// </summary>
+    internal static IReadOnlyList<string> MapLibraryFiles(string modRoot, IReadOnlyList<(string GamePath, string? From, string To)> mappings)
+    {
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            foreach (var (gamePath, from, to) in mappings)
+            {
+                if (from == null)
                 {
-                    files.Remove(pair.Key);
-                    removed = true;
+                    if (AnimationMappingContainers(meta).Any(files => files.Any(pair => SameGamePath(pair.Key, gamePath))))
+                        throw new InvalidDataException($"The mod already maps {gamePath}.");
+                    if (meta["DefaultData"] is not JsonObject defaults) meta["DefaultData"] = defaults = new JsonObject();
+                    if (defaults["Files"] is not JsonObject added) defaults["Files"] = added = new JsonObject();
+                    added[gamePath] = to;
+                    continue;
                 }
-        if (!removed) return;
-        TouchV4ModMetadata(meta);
-        WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+                var renamed = false;
+                foreach (var files in AnimationMappingContainers(meta))
+                    foreach (var pair in files.ToArray())
+                        if (SameGamePath(pair.Key, gamePath) && JsonString(pair.Value) is { } value && SameRelative(value, from))
+                        {
+                            files[pair.Key] = SeparatorsLike(value, to);
+                            renamed = true;
+                        }
+                if (!renamed) throw new InvalidDataException($"{gamePath} is no longer mapped to {from} in this mod.");
+            }
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+            var mapped = AnimationMappingContainers(meta).SelectMany(files => files.Select(pair => JsonString(pair.Value)))
+                .OfType<string>().ToArray();
+            return [.. mappings.Select(m => m.From).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)
+                .Where(from => !mapped.Any(value => SameRelative(value, from)))];
+        }
+    }
+
+    /// <summary>
+    /// Undoes <see cref="MapLibraryFiles"/> in one write of meta.json: each game path back to its old file, or its mapping to the new
+    /// file dropped. A path put back already is left as it is.
+    /// </summary>
+    internal static void UnmapLibraryFiles(string modRoot, IReadOnlyList<(string GamePath, string? From, string To)> mappings)
+    {
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            var changed = false;
+            foreach (var files in AnimationMappingContainers(meta))
+                foreach (var pair in files.ToArray())
+                    if (JsonString(pair.Value) is { } value &&
+                        mappings.FirstOrDefault(m => SameGamePath(pair.Key, m.GamePath) && SameRelative(value, m.To)) is { GamePath: not null } undone)
+                    {
+                        if (undone.From is { } from) files[pair.Key] = SeparatorsLike(value, from);
+                        else files.Remove(pair.Key);
+                        changed = true;
+                    }
+            if (!changed) return;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
+    }
+
+    private static bool SameRelative(string left, string right) =>
+        string.Equals(left.Replace('\\', '/').Trim(), right.Replace('\\', '/').Trim(), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Adds <paramref name="manipulations"/> (Penumbra JSON) to every DefaultData, group, option and container that
+    /// maps <paramref name="ownerGamePath"/>, as <see cref="AddAnimationResourceMapping"/> maps files: one there with
+    /// the same identifier (its type and every field but the entry) is replaced in its place. One there with the
+    /// identifier of one of <paramref name="removed"/> is taken out. <paramref name="record"/> gets the changes before
+    /// meta.json is written, so a journal holds them if writing fails.
+    /// </summary>
+    internal static IReadOnlyList<AnimationManipulationChange> AddAnimationManipulations(string modRoot, string ownerGamePath,
+        IReadOnlyList<string> manipulations, Action<IReadOnlyList<AnimationManipulationChange>>? record = null,
+        IReadOnlyList<string>? removed = null, IReadOnlyList<ImcManipulation>? imc = null)
+    {
+        if (imc is { Count: > 0 })
+        {
+            manipulations = [.. manipulations, .. imc.Where(m => !m.Remove).Select(m => m.Json())];
+            removed = [.. removed ?? [], .. imc.Where(m => m.Remove).Select(m => m.Json())];
+        }
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            // The Sounds and effects switch's Off option maps the owner to its silent twin: only the switch fills it.
+            var switchOptions = SilentTwinMeta.SwitchOptions(meta);
+            var owners = ManipulationContainers(meta)
+                .Where(c => !switchOptions.Contains(c.Container) && c.Container["Files"] is JsonObject files &&
+                            files.Any(pair => SameGamePath(pair.Key, ownerGamePath))).ToArray();
+            if (owners.Length == 0) throw new InvalidDataException($"The mod no longer maps {ownerGamePath}.");
+            var changes = new List<AnimationManipulationChange>();
+            foreach (var (locator, container) in owners)
+            {
+                if (container["Manipulations"] is not JsonArray list)
+                    container["Manipulations"] = list = new JsonArray();
+                foreach (var text in manipulations)
+                {
+                    var added = JsonNode.Parse(text) as JsonObject ?? throw new InvalidDataException("A manipulation is not a JSON object.");
+                    var at = IndexOfManipulation(list, added);
+                    changes.Add(new AnimationManipulationChange(locator, added.ToJsonString(), at < 0 ? null : list[at]!.ToJsonString()));
+                    if (at < 0) list.Add(added);
+                    else list[at] = added;
+                }
+                foreach (var text in removed ?? [])
+                {
+                    var at = IndexOfManipulation(list, JsonNode.Parse(text) as JsonObject ?? throw new InvalidDataException("A manipulation is not a JSON object."));
+                    if (at < 0)
+                        continue;
+                    changes.Add(new AnimationManipulationChange(locator, null, list[at]!.ToJsonString()));
+                    list.RemoveAt(at);
+                }
+            }
+            record?.Invoke(changes);
+            if (changes.Count == 0)
+                return changes;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+            return changes;
+        }
+    }
+
+    /// <summary>
+    /// Before undoing <paramref name="changes"/>: each option must still hold what the edit wrote, or what it replaced
+    /// (none when it replaced none), which is what undone looks like. Anything else is newer work.
+    /// </summary>
+    /// <remarks>
+    /// <paramref name="undoneFirst"/> are the changes of other edits undone before this one (a Save every actor batch's newer saves), in the
+    /// order their undos take them: a manipulation one of them wrote is expected back as that undo leaves it.
+    /// </remarks>
+    internal static void CheckAnimationManipulations(string modRoot, IReadOnlyList<AnimationManipulationChange> changes,
+        IReadOnlyList<AnimationManipulationChange>? undoneFirst = null)
+    {
+        lock (Studio.Services.Project.ModFiles.Gate)
+            CheckAnimationManipulations(LoadV4ModMetadata(modRoot), changes, undoneFirst ?? []);
+    }
+
+    private static void CheckAnimationManipulations(JsonObject meta, IReadOnlyList<AnimationManipulationChange> changes,
+        IReadOnlyList<AnimationManipulationChange> undoneFirst)
+    {
+        foreach (var change in changes)
+        {
+            var now = CurrentManipulation(meta, change);
+            // An undo puts back what it replaced where the option still holds what it wrote (RemoveAnimationManipulations).
+            foreach (var before in undoneFirst.Where(before => SameManipulation(before, change)))
+                if (now == Canonical(before.Written))
+                    now = Canonical(before.Replaced);
+            if (now != Canonical(change.Written) && now != Canonical(change.Replaced))
+                throw new IOException("A meta manipulation written by this edit has changed, so Undo left it unchanged.");
+        }
+    }
+
+    /// <summary>
+    /// Undo <see cref="AddAnimationManipulations"/>, last change first: where an option still holds what was
+    /// written, the one it replaced goes back in its place, or it is removed; one the edit took out comes back where
+    /// the option holds none there. Nothing to undo is fine.
+    /// </summary>
+    internal static void RemoveAnimationManipulations(string modRoot, IReadOnlyList<AnimationManipulationChange> changes)
+    {
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            var containers = ManipulationContainers(meta).ToDictionary(c => c.Locator, c => c.Container, StringComparer.Ordinal);
+            var changed = false;
+            foreach (var change in changes.Reverse())
+            {
+                if (!containers.TryGetValue(change.Container, out var container))
+                    continue;
+                if (change.Written == null)
+                {
+                    if (change.Replaced is not { } taken)
+                        continue;
+                    if (container["Manipulations"] is not JsonArray into)
+                        container["Manipulations"] = into = new JsonArray();
+                    var back = JsonNode.Parse(taken) as JsonObject ?? throw new InvalidDataException("A manipulation is not a JSON object.");
+                    if (IndexOfManipulation(into, back) >= 0)
+                        continue;
+                    into.Add(back);
+                    changed = true;
+                    continue;
+                }
+                if (container["Manipulations"] is not JsonArray list)
+                    continue;
+                var written = JsonNode.Parse(change.Written) as JsonObject ?? throw new InvalidDataException("A manipulation is not a JSON object.");
+                var at = IndexOfManipulation(list, written);
+                if (at < 0 || Canonical(list[at]) != Canonical(written))
+                    continue;
+                if (change.Replaced == null) list.RemoveAt(at);
+                else list[at] = JsonNode.Parse(change.Replaced);
+                changed = true;
+            }
+            if (!changed) return;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
+    }
+
+    /// <summary>What the option <paramref name="change"/> names holds at its manipulation's identifier now, <see cref="Canonical(JsonNode?)"/>; null for none.</summary>
+    private static string? CurrentManipulation(JsonObject meta, AnimationManipulationChange change)
+    {
+        var container = ManipulationContainers(meta).FirstOrDefault(c => c.Locator == change.Container).Container;
+        if (container?["Manipulations"] is not JsonArray list)
+            return null;
+        var at = IndexOfManipulation(list, JsonNode.Parse(change.Written ?? change.Replaced ?? "null") as JsonObject
+            ?? throw new InvalidDataException("A manipulation is not a JSON object."));
+        return at < 0 ? null : Canonical(list[at]);
+    }
+
+    /// <summary>
+    /// The attach overrides (Penumbra <c>Atch</c> manipulations) of the mod at <paramref name="modRoot"/> for the races in
+    /// <paramref name="genderRaces"/>, in the options that map <paramref name="ownerGamePath"/>: the first per race,
+    /// point and state.
+    /// </summary>
+    internal static ImmutableArray<AtchManipulation> AttachOverrides(string modRoot, string ownerGamePath, IReadOnlyList<ushort> genderRaces)
+    {
+        static float Number(JsonNode? node) => node is JsonValue value && value.TryGetValue<double>(out var number) ? (float)number : 0;
+        var names = genderRaces.ToDictionary(race => AnimationMetadata.GenderRaceNames(race), race => race);
+        var result = ImmutableArray.CreateBuilder<AtchManipulation>();
+        JsonObject meta;
+        lock (Studio.Services.Project.ModFiles.Gate)
+            meta = LoadV4ModMetadata(modRoot);
+        var owners = ManipulationContainers(meta)
+            .Where(c => c.Container["Files"] is JsonObject files && files.Any(pair => SameGamePath(pair.Key, ownerGamePath)));
+        foreach (var item in owners.SelectMany(c => (c.Container["Manipulations"] as JsonArray ?? new JsonArray()).OfType<JsonObject>()))
+        {
+            if (JsonString(item["Type"]) != "Atch" || item["Manipulation"] is not JsonObject fields || fields["Entry"] is not JsonObject entry ||
+                JsonString(fields["Type"]) is not { Length: 3 } code || JsonString(entry["Bone"]) is not { } bone ||
+                !names.TryGetValue((JsonString(fields["Gender"]) ?? "", JsonString(fields["Race"]) ?? ""), out var race))
+                continue;
+            var state = (int)Number(fields["Index"]);
+            if (result.Any(m => m.GenderRace == race && m.Code == code && m.State == state))
+                continue;
+            result.Add(new AtchManipulation(race, code, state, new AtchEntry(bone, Number(entry["Scale"]),
+                new Vector3(Number(entry["OffsetX"]), Number(entry["OffsetY"]), Number(entry["OffsetZ"])),
+                new Vector3(Number(entry["RotationX"]), Number(entry["RotationY"]), Number(entry["RotationZ"])))));
+        }
+        return result.ToImmutable();
+    }
+
+    private static string? Canonical(string? json) => json == null ? null : Canonical(JsonNode.Parse(json));
+
+    /// <summary>
+    /// JSON by meaning, for telling whether a manipulation is still the one written: keys in order and numbers by value,
+    /// since Penumbra saving the mod again writes 1.0 where this writes 1.
+    /// </summary>
+    internal static string Canonical(JsonNode? node) => node switch
+    {
+        null => "null",
+        JsonObject item => "{" + string.Join(",", item.OrderBy(p => p.Key, StringComparer.Ordinal)
+            .Select(p => JsonSerializer.Serialize(p.Key) + ":" + Canonical(p.Value))) + "}",
+        JsonArray list => "[" + string.Join(",", list.Select(Canonical)) + "]",
+        JsonValue value when value.GetValueKind() == JsonValueKind.Number =>
+            value.GetValue<double>().ToString("R", System.Globalization.CultureInfo.InvariantCulture),
+        _ => node.ToJsonString(),
+    };
+
+    /// <summary>A manipulation's identifier: its type and every field but the entry; "" for none.</summary>
+    private static string Identity(JsonNode? node) => node is JsonObject { } item && item["Manipulation"] is JsonObject fields
+        ? JsonString(item["Type"]) + "|" + string.Join("|", fields.Where(f => f.Key != "Entry").OrderBy(f => f.Key, StringComparer.Ordinal)
+            .Select(f => f.Key + "=" + Canonical(f.Value)))
+        : "";
+
+    /// <summary>Whether two edits' changes are to one manipulation: the same option, the same identifier.</summary>
+    private static bool SameManipulation(AnimationManipulationChange left, AnimationManipulationChange right) =>
+        left.Container == right.Container &&
+        Identity(JsonNode.Parse(left.Written ?? left.Replaced ?? "null")) == Identity(JsonNode.Parse(right.Written ?? right.Replaced ?? "null"));
+
+    /// <summary>Where <paramref name="list"/> holds a manipulation with <paramref name="manipulation"/>'s identifier: its type and every field but the entry.</summary>
+    internal static int IndexOfManipulation(JsonArray list, JsonObject manipulation)
+    {
+        var identity = Identity(manipulation);
+        for (var i = 0; i < list.Count; i++)
+            if (Identity(list[i]) == identity)
+                return i;
+        return -1;
+    }
+
+    /// <summary>
+    /// The DefaultData, groups, options and containers of a mod that carry files, each with a name a journal can
+    /// find it by again: "DefaultData", or the group and its option or container by their Id, else by position.
+    /// </summary>
+    private static IEnumerable<(string Locator, JsonObject Container)> ManipulationContainers(JsonObject meta)
+    {
+        static string Name(JsonObject item, int index) => JsonString(item["Id"]) is { Length: > 0 } id ? id : "#" + index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (meta["DefaultData"] is JsonObject defaults) yield return ("DefaultData", defaults);
+        if (meta["Groups"] is not JsonArray groups) yield break;
+        for (var g = 0; g < groups.Count; g++)
+        {
+            if (groups[g] is not JsonObject group) continue;
+            var name = "Groups/" + Name(group, g);
+            if (group["Files"] is JsonObject) yield return (name, group);
+            foreach (var key in new[] { "Options", "Containers" })
+                if (group[key] is JsonArray entries)
+                    for (var o = 0; o < entries.Count; o++)
+                        if (entries[o] is JsonObject entry)
+                            yield return ($"{name}/{key}/{Name(entry, o)}", entry);
+        }
     }
 
     /// <summary>The Files objects of a mod's DefaultData, groups, options and containers.</summary>
@@ -441,7 +928,7 @@ internal static class ModMetadata
         var tempPath = path + ".tmp." + Guid.NewGuid().ToString("N");
         try
         {
-            File.WriteAllText(tempPath, value.ToJsonString(JsonOpts));
+            DurableFile.WriteAllText(tempPath, value.ToJsonString(JsonOpts));
             File.Move(tempPath, path, true);
         }
         finally

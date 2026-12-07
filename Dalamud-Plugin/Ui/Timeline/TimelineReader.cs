@@ -8,7 +8,7 @@ namespace InstantEdit.Ui.Timeline;
 /// once it is read: a fresh read, a read again after a save or undo that keeps the view, Edit again,
 /// or a read after an undo that may bring back the layers of the edit it went back to.
 /// </summary>
-internal sealed class TimelineReader(TimelineSession session) : IDisposable
+internal sealed class TimelineReader : IDisposable
 {
     private Task<AnimationTimelineSource>? task;
     private CancellationTokenSource? cancel;
@@ -31,11 +31,11 @@ internal sealed class TimelineReader(TimelineSession session) : IDisposable
     public bool ErrorAgain { get; private set; }
 
     /// <summary>
-    /// Reads <paramref name="capture"/>'s clip, or its startup, once <paramref name="ending"/> (the preview's
+    /// Reads <paramref name="capture"/>'s clip, or its startup, once <paramref name="modGone"/> (the preview's
     /// temporary mod going) is done, or the read would get the previewed file. A read still running stops.
     /// </summary>
     public void Start(AnimationEditService service, AnimationCapture capture, bool startup, bool keepView, AnimationEditJournal? editAgain,
-        bool undone, Task ending)
+        bool undone, Func<Task> modGone)
     {
         cancel?.Cancel();
         cancel?.Dispose();
@@ -46,14 +46,34 @@ internal sealed class TimelineReader(TimelineSession session) : IDisposable
         afterUndo = undone;
         keepsView = keepView;
         Error = null;
-        var preview = session.Preview;
         task = Task.Run(async () =>
         {
-            await ending;
-            await preview.StopAsync();
+            await modGone();
             return editAgain != null ? await service.LoadTimelineAgainAsync(editAgain, capture, token)
                 : undone ? await service.LoadTimelineAfterUndoAsync(capture, startup, token)
                 : await service.LoadTimelineAsync(capture, startup, token);
+        }, token);
+    }
+
+    /// <summary>
+    /// Reads face <paramref name="motion"/> in <paramref name="gamePath"/> to edit on its own (Edit face), for
+    /// <paramref name="owner"/>'s character and collection, once <paramref name="modGone"/> is done. A read still running stops.
+    /// </summary>
+    public void StartFace(AnimationEditService service, AnimationCapture owner, string gamePath, string motion, Func<Task> modGone)
+    {
+        cancel?.Cancel();
+        cancel?.Dispose();
+        cancel = new CancellationTokenSource();
+        var token = cancel.Token;
+        Reading = (owner, false);
+        again = null;
+        afterUndo = false;
+        keepsView = false;
+        Error = null;
+        task = Task.Run(async () =>
+        {
+            await modGone();
+            return await service.LoadFaceAsync(owner, gamePath, motion, token);
         }, token);
     }
 

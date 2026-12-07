@@ -159,7 +159,7 @@ internal static class PainterChannelMap
                     continue;
                 if (nextUser >= UserChannels)
                 {
-                    problem = "Painter has no free channel left for this texture.";
+                    problem = "Painter has no free channels left for this texture.";
                     break;
                 }
                 var user = $"User{nextUser++}";

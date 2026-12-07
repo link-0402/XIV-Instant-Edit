@@ -40,6 +40,12 @@ internal sealed class ItemBuildRequest
     public required HashSet<RaceGender>     NativeRaces        { get; init; }
 
     /// <summary>
+    /// Native races whose own vanilla model the user switched off (gear): their Eqdp entry loses the
+    /// slot's model and material bits, so they fall back to another race's model, like a race without one.
+    /// </summary>
+    public IReadOnlyList<RaceGender>        VanillaModelsOff   { get; init; } = Array.Empty<RaceGender>();
+
+    /// <summary>
     /// The races a copy of each material is written for: for gear one per gender, named after that
     /// gender's base race, plus any race the game gives a material of its own; for hair every
     /// configured race; for anything else a single entry. Resolved on the render thread because the
@@ -59,6 +65,14 @@ internal sealed class ItemBuildRequest
     /// missing here falls back to itself.
     /// </summary>
     public IReadOnlyDictionary<string, RaceGender> MaterialRaceByModel { get; init; } = new Dictionary<string, RaceGender>();
+
+    /// <summary>
+    /// What each copy of another item's material made dyeable is made dyeable from, by its index in <see cref="Materials"/>:
+    /// the original's source, so the copy's colour table matches the original's index. Resolved on the render thread.
+    /// </summary>
+    public IReadOnlyDictionary<int, DyeableBuildSource> SharedDyeables { get; init; } = new Dictionary<int, DyeableBuildSource>();
+
+    /// <summary>Every IMC variant of the item pointed at v0001: written when the item has materials, and read for its part toggle group either way.</summary>
     public List<ModImcOverride>?            ImcOverrides       { get; init; }
 
     /// <summary>Equipment parameters the user changed from the game's own (gear only).</summary>
@@ -68,11 +82,20 @@ internal sealed class ItemBuildRequest
     public List<ModEstOverride>?            EstOverrides       { get; init; }
 
     /// <summary>
+    /// The attribute names of the item's model files (gear), for its part toggle group. Live saving
+    /// reads them from here; a build reads its own copies on the worker.
+    /// </summary>
+    public IReadOnlyCollection<string>      PartAttributes     { get; init; } = Array.Empty<string>();
+
+    /// <summary>
     /// The vanilla model each race whose entry is set to "dummy" builds its placeholder from,
     /// keyed by race code. Read on the render thread, since the worker never touches game data.
     /// </summary>
     public IReadOnlyDictionary<string, VanillaModelInfo> DummyBases { get; init; }
         = new Dictionary<string, VanillaModelInfo>();
+
+    /// <summary>The game path of each of <see cref="DummyBases"/>, by race code.</summary>
+    public IReadOnlyDictionary<string, string> DummyBasePaths { get; init; } = new Dictionary<string, string>();
 
     /// <summary>
     /// Vanilla materials to clone for materials whose shader has no bundled preset, keyed by
@@ -84,6 +107,15 @@ internal sealed class ItemBuildRequest
     /// <summary>An animation item's files, each at its game path (planned on the render thread with the PAP load table); null for other items.</summary>
     public IReadOnlyList<Animation.AnimationFilePlan>? AnimationFiles { get; init; }
 }
+
+/// <summary>
+/// Writes a custom hair skeleton for the model at <paramref name="modelRelativePath"/> of a mod just written: the
+/// skeleton and physics files, their keys and the hair EST entries. Called on the build's worker, which it may
+/// block while the framework thread does the Havok work. Returns the skeleton ID, or null when it wasn't
+/// written, and the notes and warnings to show.
+/// </summary>
+internal delegate (int? SkeletonId, IReadOnlyList<string> Notes) HairSkeletonBuild(
+    InstantEdit.Services.Skeletons.HairSkeletonRequest rig, string modFolder, string modDirectory, string modelRelativePath);
 
 /// <summary>
 /// Everything the build worker needs to write one combined mod from every item in the
@@ -122,6 +154,12 @@ internal sealed class BuildRequest
 
     /// <summary>The mod's groups of options. Every model, material and texture of <see cref="Items"/> says which option it goes into (resolved).</summary>
     public List<PackGroup> Groups { get; init; } = new();
+
+    /// <summary>
+    /// Builds a hair model's custom skeleton into the written mod (see <see cref="ModBuilder"/>); null leaves every
+    /// hair on the skeleton its item sets.
+    /// </summary>
+    public HairSkeletonBuild? HairSkeletons { get; init; }
 
     public static string TemplateKey(string materialName, RaceGender? race) => $"{materialName}|{race?.RaceCode}";
 }
@@ -187,7 +225,7 @@ internal sealed class BuildReport
             sb.Append("Build cancelled. ");
 
         sb.Append($"{Ok} written, {Skipped} skipped, {Failed} failed");
-        if (VariantGroups > 0) sb.Append($" · {VariantGroups} group(s) of options");
+        if (VariantGroups > 0) sb.Append($" · {VariantGroups} option group(s)");
         if (EqdpOverrides > 0) sb.Append($" · {EqdpOverrides} race override(s)");
         if (ImcOverrides  > 0) sb.Append($" · {ImcOverrides} dye-variant override(s)");
         if (EqpOverrides  > 0) sb.Append($" · {EqpOverrides} equipment parameter(s)");
@@ -207,7 +245,7 @@ internal sealed class BuildReport
         if (AddModResult != null)
             sb.AppendLine(RegisteredWithPenumbra
                 ? "Registered with Penumbra."
-                : $"Penumbra did not pick it up automatically ({AddModResult}) — run a mod rediscovery.");
+                : $"Penumbra did not register the mod ({AddModResult}). Rediscover mods in Penumbra.");
         sb.AppendLine();
 
         foreach (var itemGroup in Entries.GroupBy(e => (e.SubjectKey, e.ItemName)))

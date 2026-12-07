@@ -249,6 +249,6 @@ public sealed class AsyncPreviewCache<T> : IDisposable where T : class
             _disposals.Enqueue(value);
         }
         entry.State = PreviewState.Failed;
-        entry.Error = "The preview was evicted.";
+        entry.Error = "The preview was cleared from the cache.";
     }
 }

@@ -31,6 +31,8 @@ internal sealed record CompressedTexture
     /// <summary> It held one color and was shrunk to <see cref="SingleColor.Size"/> square before it was compressed. </summary>
     public bool Shrunk { get; init; }
     public DateTimeOffset Compressed { get; init; }
+    /// <summary> The run that compressed it, which its save history entry is keyed by; <see cref="Guid.Empty"/> for one recorded before runs had ids. </summary>
+    public Guid Run { get; init; }
 
     [JsonIgnore]
     public string Label => $"{ModName}: {RelativePath}";
@@ -46,7 +48,7 @@ internal sealed record KeptTexture
     public int CheckVersion { get; init; }
 }
 
-/// <summary> One file of a hair refit, and where its original is kept. </summary>
+/// <summary> One file of a hair or gear refit, and where its original is kept. </summary>
 internal sealed record RefitFile
 {
     /// <summary> The mod file, as a full path. </summary>
@@ -61,7 +63,7 @@ internal sealed record RefitFile
     public long NewLength { get; init; }
 }
 
-/// <summary> Hair whose models and textures were refit together, to be put back together. </summary>
+/// <summary> Hair or gear whose models, materials and textures were refit together, to be put back together. </summary>
 internal sealed record RefitGroup
 {
     public required string ModDirectory { get; init; }
@@ -109,7 +111,17 @@ internal sealed partial class TextureBackupStore
     private IReadOnlyList<RefitGroup> _refits = [];
     private IReadOnlySet<string> _restored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-    public TextureBackupStore(string configDirectory) => _journalPath = Path.Combine(configDirectory, JournalName);
+    // The cache folder that keeps the originals didn't open: the list is read, never changed.
+    private readonly bool _readOnly;
+
+    /// <summary> The cache folder didn't open: the list is read, and nothing that would change it, restores included, may start. </summary>
+    public bool ReadOnly => _readOnly;
+
+    public TextureBackupStore(string configDirectory, bool readOnly = false)
+    {
+        _journalPath = Path.Combine(configDirectory, JournalName);
+        _readOnly = readOnly;
+    }
 
     /// <summary> Why the saved list couldn't be read, or empty. The unreadable file is set aside, not overwritten. </summary>
     public string LoadError { get; private set; } = string.Empty;
@@ -117,6 +129,8 @@ internal sealed partial class TextureBackupStore
     public IReadOnlyList<CompressedTexture> Compressed => Volatile.Read(ref _compressed);
     public IReadOnlyList<KeptTexture> Kept => Volatile.Read(ref _kept);
     public IReadOnlyList<RefitGroup> Refits => Volatile.Read(ref _refits);
+    /// <summary> The files whose originals were restored, as full paths. </summary>
+    public IReadOnlyCollection<string> Restored => Volatile.Read(ref _restored);
 
     public void Load()
     {
@@ -141,8 +155,8 @@ internal sealed partial class TextureBackupStore
                     var aside = $"{_journalPath}.unreadable-{DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture)}";
                     try { File.Move(_journalPath, aside); }
                     catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException) { aside = _journalPath; }
-                    LoadError = $"The list of compressed textures couldn't be read ({e.Message}); it was kept as {Path.GetFileName(aside)}. " +
-                                "Their backups are still in the cache folder's texture-backups folder.";
+                    LoadError = $"The compressed texture list couldn't be read ({e.Message}); it was kept as {Path.GetFileName(aside)}. Backups " +
+                                "remain in the texture-backups folder of the cache.";
                     _journal = new TextureBackupJournal();
                 }
             }
@@ -154,13 +168,13 @@ internal sealed partial class TextureBackupStore
     /// Copies an original into the cache folder's backup folder under its hash and returns the copy's
     /// path. A copy that is already there with the same content is reused.
     /// </summary>
-    /// <param name="extension">".tex", or ".mdl" for a refit model.</param>
+    /// <param name="extension">".tex", or ".mdl" or ".mtrl" for a refit model or material.</param>
     public static string StoreBackup(string cacheRoot, byte[] original, string sha256, string extension = ".tex")
     {
         if (!Sha256Regex().IsMatch(sha256))
             throw new ArgumentException("The backup's hash is invalid.", nameof(sha256));
-        if (extension is not (".tex" or ".mdl"))
-            throw new ArgumentException("Only textures and models are backed up.", nameof(extension));
+        if (extension is not (".tex" or ".mdl" or ".mtrl"))
+            throw new ArgumentException("Only textures, models and materials are backed up.", nameof(extension));
         var folder = Path.Combine(cacheRoot, FolderName);
         TextureFiles.EnsureLocalPath(folder);
         Directory.CreateDirectory(folder);
@@ -177,7 +191,7 @@ internal sealed partial class TextureBackupStore
         {
             File.WriteAllBytes(temporary, original);
             if (Hash(File.ReadAllBytes(temporary)) != sha256.ToUpperInvariant())
-                throw new IOException("The backup copy didn't read back as written.");
+                throw new IOException("The backup copy didn't match after writing.");
             File.Move(temporary, path, true);
         }
         finally
@@ -199,9 +213,10 @@ internal sealed partial class TextureBackupStore
     {
         lock (_lock)
         {
+            Writable();
             var replaced = _journal.Compressed.Where(existing => SameFile(existing.File, entry.File)).ToList();
             if (replaced.Any(existing => string.Equals(existing.CompressedSha256, entry.OriginalSha256, StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException($"{entry.RelativePath} still holds what automatic optimization wrote; its original is kept as it was.");
+                throw new InvalidOperationException($"{entry.RelativePath} still holds what automatic optimisation wrote; its original is kept as it was.");
             _journal.Compressed.RemoveAll(existing => SameFile(existing.File, entry.File));
             _journal.Kept.RemoveAll(kept => SameFile(kept.File, entry.File));
             _journal.Compressed.Add(entry);
@@ -222,6 +237,7 @@ internal sealed partial class TextureBackupStore
     {
         lock (_lock)
         {
+            Writable();
             bool Replaced(RefitFile old) => group.Files.Any(file => SameFile(old.File, file.File) &&
                                                                     !string.Equals(old.NewSha256, file.OriginalSha256, StringComparison.OrdinalIgnoreCase));
             var dropped = new List<RefitFile>();
@@ -251,6 +267,7 @@ internal sealed partial class TextureBackupStore
             return;
         lock (_lock)
         {
+            Writable();
             _journal.Refits.RemoveAll(existing => groups.Any(group => ReferenceEquals(group, existing)));
             Save();
             DeleteUnreferenced(groups.SelectMany(group => group.Files).Select(file => file.Backup));
@@ -263,6 +280,7 @@ internal sealed partial class TextureBackupStore
     {
         lock (_lock)
         {
+            Writable();
             var index = _journal.Refits.FindIndex(existing => ReferenceEquals(existing, group));
             if (index < 0)
                 return;
@@ -281,6 +299,7 @@ internal sealed partial class TextureBackupStore
     {
         lock (_lock)
         {
+            Writable();
             _journal.Kept.RemoveAll(kept => SameFile(kept.File, entry.File));
             _journal.Kept.Add(entry);
             Save();
@@ -302,6 +321,7 @@ internal sealed partial class TextureBackupStore
             return;
         lock (_lock)
         {
+            Writable();
             _journal.Compressed.RemoveAll(existing => entries.Any(entry => ReferenceEquals(entry, existing) || entry == existing));
             Save();
             DeleteUnreferenced(entries.Select(entry => entry.Backup));
@@ -330,6 +350,7 @@ internal sealed partial class TextureBackupStore
             var added = files.Select(Full).Where(known.Add).ToList();
             if (added.Count == 0)
                 return;
+            Writable();
             _journal.Restored.AddRange(added);
             Save();
             Publish();
@@ -342,6 +363,9 @@ internal sealed partial class TextureBackupStore
         lock (_lock)
         {
             var cleared = files.Select(Full).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (!_journal.Restored.Any(cleared.Contains))
+                return 0;
+            Writable();
             var removed = _journal.Restored.RemoveAll(cleared.Contains);
             if (removed == 0)
                 return 0;
@@ -386,6 +410,8 @@ internal sealed partial class TextureBackupStore
     /// </summary>
     public (int Forgotten, int Strays) Expire(string? cacheRoot, DateTimeOffset cutoff)
     {
+        if (_readOnly)
+            return (0, 0);
         lock (_lock)
         {
             var entries = _journal.Compressed.Where(entry => entry.Compressed < cutoff).ToList();
@@ -446,7 +472,7 @@ internal sealed partial class TextureBackupStore
                 continue;
             try
             {
-                // Only a file this store named: <sha256>.tex or .mdl inside a texture-backups folder.
+                // Only a file this store named: <sha256>.tex, .mdl or .mtrl inside a texture-backups folder.
                 if (Sha256FileRegex().IsMatch(Path.GetFileName(backup)) &&
                     string.Equals(Path.GetFileName(Path.GetDirectoryName(backup)), FolderName, StringComparison.OrdinalIgnoreCase) &&
                     File.Exists(backup) && (File.GetAttributes(backup) & FileAttributes.ReparsePoint) == 0)
@@ -457,6 +483,13 @@ internal sealed partial class TextureBackupStore
                 // A copy that can't be deleted now only takes space; it is no longer listed.
             }
         }
+    }
+
+    /// <summary> Refuses a change before anything is changed, while the list is read-only. </summary>
+    private void Writable()
+    {
+        if (_readOnly)
+            throw new IOException(CacheFolderRules.UnavailableMessage);
     }
 
     private void Save()
@@ -488,10 +521,10 @@ internal sealed partial class TextureBackupStore
     [GeneratedRegex("^[0-9A-Fa-f]{64}$", RegexOptions.CultureInvariant)]
     private static partial Regex Sha256Regex();
 
-    [GeneratedRegex("^[0-9A-F]{64}\\.(tex|mdl)$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[0-9A-F]{64}\\.(tex|mdl|mtrl)$", RegexOptions.CultureInvariant)]
     private static partial Regex Sha256FileRegex();
 
     /// <summary> What <see cref="StoreBackup"/> writes before moving a copy into place. </summary>
-    [GeneratedRegex("^[0-9A-F]{64}\\.(tex|mdl)\\.[0-9a-f]{32}\\.tmp$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[0-9A-F]{64}\\.(tex|mdl|mtrl)\\.[0-9a-f]{32}\\.tmp$", RegexOptions.CultureInvariant)]
     private static partial Regex TemporaryFileRegex();
 }

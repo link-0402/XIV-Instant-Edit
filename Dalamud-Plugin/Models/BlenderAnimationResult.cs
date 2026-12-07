@@ -11,7 +11,7 @@ public sealed record BlenderAnimationResult(bool Applied, string Action = "", st
     public string Describe()
     {
         if (!Applied)
-            return "Blender received the animation and keys it as soon as it is idle.";
+            return "Blender received the animation and will key it once idle.";
         var text = $"Keyed \"{Action}\" on \"{Armature}\" in Blender: {MatchedBones} bones, frames {FrameStart}–{FrameEnd} at " +
                    $"{FrameRate.ToString("0.##", CultureInfo.InvariantCulture)} fps.";
         if (MissingBoneCount > 0)
@@ -22,8 +22,8 @@ public sealed record BlenderAnimationResult(bool Applied, string Action = "", st
                     (shown.Length == 0 ? "." : $" ({shown}{(MissingBoneCount > 4 ? ", and more" : "")}).");
         }
         if (AlignedBoneCount > 0)
-            text += $" {AlignedBoneCount} bone{(AlignedBoneCount == 1 ? " now inherits" : "s now inherit")} scale Aligned, " +
-                    "so they scale the game's way.";
+            text += $" {AlignedBoneCount} bone{(AlignedBoneCount == 1 ? " now inherits" : "s now inherit")} Aligned scale, " +
+                    "to match in-game scaling.";
         return text;
     }
 }

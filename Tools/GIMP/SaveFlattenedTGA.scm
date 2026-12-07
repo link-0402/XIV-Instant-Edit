@@ -104,14 +104,14 @@
       ((string=? lower "original")
        "\"Original\" is reserved for the edited texture. Pick another name.")
       ((or (string=? lower "texture") (string=? lower "snapshot"))
-       (string-append "Instant Edit uses " lower ".tga itself. Pick another name."))
+       (string-append "Instant Edit reserves " lower ".tga. Pick another name."))
       (else #f))))
 
 (define (script-fu-save-flattened-tga image drawables)
   (let ((filename (instant-edit-image-file image)))
     (cond
       ((= (string-length filename) 0)
-       (gimp-message "Save Flattened TGA: this image has never been saved or exported to a file."))
+       (gimp-message "Save Flattened TGA: this image has not been saved or exported to a file."))
       ((not (instant-edit-tga-file? filename))
        (gimp-message (string-append "Save Flattened TGA: \"" filename "\" is not a .tga file.")))
       (else
@@ -123,7 +123,7 @@
          (problem (instant-edit-variant-name-problem variant)))
     (cond
       ((= (string-length filename) 0)
-       (gimp-message "Save Flattened TGA As Variant: this image has never been saved or exported to a file."))
+       (gimp-message "Save Flattened TGA As Variant: this image has not been saved or exported to a file."))
       (problem
        (gimp-message (string-append "Save Flattened TGA As Variant: " problem)))
       (else
@@ -139,7 +139,7 @@
       (script-fu-register-filter
         "script-fu-save-flattened-tga"
         "Save Flattened TGA (In Place)"
-        "Export a flattened 32-bit TGA over the file this image was opened from, without altering the open image's layers."
+        "Export a flattened 32-bit TGA over the file this image was opened from, without changing its layers."
         "Instant Edit Tools"
         "Instant Edit Tools"
         "2026"
@@ -148,7 +148,7 @@
       (script-fu-register-filter
         "script-fu-save-flattened-tga-variant"
         "Save Flattened TGA As Variant..."
-        "Export a flattened 32-bit TGA named after the variant next to the file this image was opened from, without altering the open image's layers."
+        "Export a flattened 32-bit TGA under a variant name next to the file this image was opened from, without changing its layers."
         "Instant Edit Tools"
         "Instant Edit Tools"
         "2026"
@@ -159,7 +159,7 @@
       (script-fu-register
         "script-fu-save-flattened-tga"
         "Save Flattened TGA (In Place)"
-        "Export a flattened 32-bit TGA over the file this image was opened from, without altering the open image's layers."
+        "Export a flattened 32-bit TGA over the file this image was opened from, without changing its layers."
         "Instant Edit Tools"
         "Instant Edit Tools"
         "2026"
@@ -169,7 +169,7 @@
       (script-fu-register
         "script-fu-save-flattened-tga-variant"
         "Save Flattened TGA As Variant..."
-        "Export a flattened 32-bit TGA named after the variant next to the file this image was opened from, without altering the open image's layers."
+        "Export a flattened 32-bit TGA under a variant name next to the file this image was opened from, without changing its layers."
         "Instant Edit Tools"
         "Instant Edit Tools"
         "2026"

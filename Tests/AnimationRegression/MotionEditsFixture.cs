@@ -14,15 +14,197 @@ internal static class MotionEditsFixture
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
         Adding(check);
+        Clipping(check);
         Dragging(check);
         Keys(check);
         Stack(check);
         Angles(check);
         Rows(check);
+        Ordering(check);
         Gestures(check);
         BoneRows(check);
+        KeyPicks(check);
+        KeyTiming(check);
         Views(check);
         Symmetry(check);
+        Reticking(check);
+    }
+
+    /// <summary>A layer that starts moving an unticked bone ticks it again; the map counts what layers move.</summary>
+    private static void Reticking(Action<bool, string> check)
+    {
+        const string TailA = "n_sippo_a", TailB = "n_sippo_b";
+        static BoneTransform At(float y) => new(new Vector3(0, y, 0), Quaternion.Identity, Vector3.One);
+        var rig = new SkeletonDescription("tail-rig", "tail-rig-fingerprint",
+            [new("n_root", -1, 0, At(0)), new(TailA, 0, 0, At(1)), new(TailB, 1, 0, At(.2f)), new(Hand, 0, 0, At(1))], [], [], []);
+        short[] tracks = [0, 1, 2, 3];
+        var unticked = MotionEdits.SetExcluded(Empty(), [TailA, TailB], true);
+        var added = MotionEdits.Add(unticked, MotionLayerKind.Offset, 0, 100, out var key, out _);
+        var keyed = MotionEdits.SetKey(added, key, 10, TailA, Turn(10));
+
+        var back = MotionEdits.Retick(added, keyed, rig, tracks);
+        check(back.ExcludedBones.SequenceEqual([TailB]) && back.Motion == keyed.Motion,
+            "keying an unticked bone ticks it again; the other unticked bone stays out");
+        check(ReferenceEquals(MotionEdits.Retick(unticked, added, rig, tracks), added), "a layer without keys on it ticks nothing");
+        var leftOut = MotionEdits.SetExcluded(back, [TailA], true);
+        check(ReferenceEquals(MotionEdits.Retick(back, leftOut, rig, tracks), leftOut), "unticking a bone a layer keys stays unticked");
+        var more = MotionEdits.SetKey(leftOut, key, 20, Hand, Turn(5));
+        check(MotionEdits.Retick(leftOut, more, rig, tracks).ExcludedBones.SequenceEqual([TailA, TailB]),
+            "later keys on other bones leave that untick alone");
+        var off = keyed with { Motion = keyed.Motion.SetItem(0, keyed.Motion[0] with { Enabled = false }) };
+        check(MotionEdits.Retick(added, off, rig, tracks).ExcludedBones.Length == 2, "a layer that is off ticks nothing");
+        check(MotionEdits.Retick(off, keyed, rig, tracks).ExcludedBones.SequenceEqual([TailB]), "turning the layer on ticks its bones again");
+
+        var idle = new MotionIdle("Donor", 2, 2, ImmutableDictionary<string, ImmutableArray<float>>.Empty.Add(TailB, [0, 0, 0, 1, 0, 0, 0, 1]), [],
+            Spine: 0, Arms: 0, Balance: 0, Tail: 1);
+        var idling = unticked with
+        {
+            Motion = [new("m1", MotionLayerKind.Idle, "Idle motion 1", 0, 100, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Smooth, Idle: idle)],
+            NextMotionKey = 2,
+        };
+        check(MotionEdits.Retick(unticked, idling, rig, tracks).ExcludedBones.SequenceEqual([TailA]), "an idle layer moving the tail ticks the bones it moves");
+        var following = unticked with
+        {
+            Motion = [new("m1", MotionLayerKind.Swing, "Swing 1", 0, 100, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Smooth, [TailA],
+                Swing: new MotionSwing())],
+            NextMotionKey = 2,
+        };
+        check(MotionEdits.Retick(unticked, following, rig, tracks).ExcludedBones.SequenceEqual([TailB]), "a swing on an unticked bone ticks it");
+
+        check(MotionEdits.Moving([Hand], rig, [0, 3], idling with { ExcludedBones = [] }) is var moving && moving.SetEquals([Hand, TailB]),
+            "the map counts a bone a layer moves without a track as moving");
+        check(!MotionEdits.Moving([Hand, TailA], rig, tracks, unticked with { ExcludedBones = [TailA] }).Contains(TailA),
+            "an unticked bone counts as still");
+
+        var editor = new TimelineEditor(added);
+        editor.History.Normalize = (before, after) => MotionEdits.Retick(before, after, rig, tracks);
+        check(editor.Change(keyed) && editor.Document.ExcludedBones.SequenceEqual([TailB]), "an edit in the editor ticks the keyed bone in the same step");
+        check(editor.History.Undo() && editor.Document.ExcludedBones.Length == 2 && !editor.History.CanUndo, "one undo takes the key and the tick back");
+        editor.History.Preview(keyed);
+        check(editor.Document.ExcludedBones.SequenceEqual([TailB]), "a drag ticks the bone while it runs");
+        editor.History.End();
+        check(editor.History.Undo() && editor.Document.ExcludedBones.Length == 2, "and its undo puts the untick back");
+    }
+
+    private static void KeyTiming(Action<bool, string> check)
+    {
+        const string Arm = "j_ude_a_l";
+        // m1 over the whole clip: keys at 30 (hand and arm, stepped), 41 (arm) and 50 (hand).
+        var doc = Layered(Empty());
+        doc = doc with { Motion = doc.Motion.SetItem(0, doc.Motion[0] with { Start = 0, End = 100, FadeIn = 0, FadeOut = 0 }) };
+        doc = MotionEdits.SetKey(doc, "m1", 30, Arm, Turn(5));
+        doc = MotionEdits.SetKey(doc, "m1", 41, Arm, Turn(15));
+        doc = MotionEdits.SetEase(doc, "m1", 30, MotionInterpolation.Step);
+        static int[] Frames(TimelineDocument doc) => [.. doc.Motion[0].Keys.Select(key => key.Frame)];
+        static MotionKey KeyAt(TimelineDocument doc, int frame) => doc.Motion[0].Keys.Single(key => key.Frame == frame);
+        static string[] BonesAt(TimelineDocument doc, int frame) => [.. KeyAt(doc, frame).Bones.Keys.Order(StringComparer.Ordinal)];
+        KeyPick[] all = [new(30), new(41), new(50)];
+
+        var half = MotionEdits.ScaleKeysAbout(doc, "m1", all, 30, 50, out var landed, out var error);
+        check(error == null && Frames(half).SequenceEqual([30, 36, 40]) && landed.SequenceEqual([new KeyPick(30), new KeyPick(36), new KeyPick(40)]),
+            "scale 50% about a playhead on the first key brings the rest closer, rounded to whole frames");
+        check(Frames(MotionEdits.ScaleKeysAbout(doc, "m1", all, 45, 50, out _, out error)).SequenceEqual([37, 43, 48]) && error == null,
+            "about a playhead inside the pick, the keys close in on it from both sides");
+        var twice = MotionEdits.ScaleKeysAbout(doc, "m1", all, 10, 200, out _, out error);
+        check(error == null && Frames(twice).SequenceEqual([50, 72, 90]) && KeyAt(twice, 50) is { Ease: MotionInterpolation.Step, Bones.Count: 2 },
+            "200% about a playhead before the pick pushes the keys away from it, each with its bones and ease");
+        check(Frames(MotionEdits.ScaleKeysAbout(doc, "m1", [new(41, Arm)], 30, 50, out landed, out _)).SequenceEqual([30, 36, 50]) &&
+              landed.SequenceEqual([new KeyPick(36, Arm)]),
+            "a picked bone's value scales on its own");
+        check(ReferenceEquals(MotionEdits.ScaleKeysAbout(half, "m1", [new(30), new(36), new(40)], 30, 10, out _, out error), half) && error != null,
+            "a scale that would put two keys on one frame is refused");
+        check(ReferenceEquals(MotionEdits.ScaleKeysAbout(doc, "m1", [new(41)], 30, 182, out _, out error), doc) && error != null,
+            "a scale that would put a key on one that isn't picked is refused");
+        check(ReferenceEquals(MotionEdits.ScaleKeysAbout(doc, "m1", all, 0, 300, out _, out error), doc) && error != null,
+            "a scale that would take a key past the clip's end is refused");
+        var shorter = doc with { Motion = doc.Motion.SetItem(0, doc.Motion[0] with { End = 60 }) };
+        check(ReferenceEquals(MotionEdits.ScaleKeysAbout(shorter, "m1", all, 10, 200, out _, out error), shorter) && error != null,
+            "a key inside the layer is never scaled out of it");
+        check(ReferenceEquals(MotionEdits.ScaleKeysAbout(doc, "m1", all, 30, 100, out _, out error), doc) && error == null, "100% changes nothing");
+
+        var copied = MotionEdits.DuplicateKeys(doc, "m1", [new(30), new(41)], 60, out landed, out error);
+        check(error == null && Frames(copied).SequenceEqual([30, 41, 50, 60, 71]) && landed.SequenceEqual([new KeyPick(60), new KeyPick(71)]) &&
+              KeyAt(copied, 60) is { Ease: MotionInterpolation.Step } && BonesAt(copied, 60).SequenceEqual(BonesAt(doc, 30)),
+            "duplicated keys land from the playhead on with their spacing, bones and ease, and the copies are picked");
+        check(ReferenceEquals(MotionEdits.DuplicateKeys(doc, "m1", [new(30), new(41)], 39, out _, out error), doc) && error != null,
+            "a duplicate that would land on a key is refused");
+        var boneCopy = MotionEdits.DuplicateKeys(doc, "m1", [new(30, Hand)], 41, out landed, out error);
+        check(error == null && BonesAt(boneCopy, 41).SequenceEqual([Hand, Arm]) && BonesAt(boneCopy, 30).SequenceEqual([Hand, Arm]) &&
+              landed.SequenceEqual([new KeyPick(41, Hand)]),
+            "a duplicated bone's value joins a key without that bone");
+
+        var reversed = MotionEdits.ReverseKeys(doc, "m1", all, out landed, out error);
+        check(error == null && Frames(reversed).SequenceEqual([30, 39, 50]) && KeyAt(reversed, 50) is { Ease: MotionInterpolation.Step } &&
+              KeyAt(reversed, 50).Bones[Arm] == KeyAt(doc, 30).Bones[Arm] && BonesAt(reversed, 30).SequenceEqual([Hand]) && KeyAt(reversed, 30).Ease == null &&
+              landed.SequenceEqual([new KeyPick(50), new KeyPick(39), new KeyPick(30)]),
+            "reverse flips the picked keys between the first and the last; values and eases follow their keys");
+        var swapped = MotionEdits.ReverseKeys(doc, "m1", [new(30, Hand), new(50, Hand)], out _, out error);
+        check(error == null && Frames(swapped).SequenceEqual([30, 41, 50]) && KeyAt(swapped, 30).Bones[Hand] == KeyAt(doc, 50).Bones[Hand] &&
+              KeyAt(swapped, 50).Bones[Hand] == KeyAt(doc, 30).Bones[Hand] && KeyAt(swapped, 30).Bones[Arm] == KeyAt(doc, 30).Bones[Arm] &&
+              KeyAt(swapped, 30).Ease == MotionInterpolation.Step,
+            "reversing two bone values swaps them and leaves the rest of their keys");
+        check(ReferenceEquals(MotionEdits.ReverseKeys(doc, "m1", [new(30)], out _, out _), doc), "reversing one key changes nothing");
+
+        // Rows: 6 the layer.
+        var editor = new TimelineEditor(doc);
+        editor.SetWidth(440);
+        void Click(float frame, bool ctrl = false)
+        {
+            editor.Press(editor.HitTest(Geometry, At(frame, 6)), ctrl);
+            editor.Release();
+        }
+        void PickAll()
+        {
+            Click(30);
+            Click(41, true);
+            Click(50, true);
+        }
+        editor.SelectLayer("m1", 30);
+        editor.Playhead = 70;
+        check(editor.Key(TimelineKey.Duplicate) && Frames(editor.Document).SequenceEqual([30, 41, 50, 70]) && editor.SelectedKeys.SetEquals([new KeyPick(70)]) &&
+              editor.Document.Motion.Length == 2 && editor.History.UndoCount == 1,
+            "Ctrl+D with a key picked copies it to the playhead and picks the copy, not the layer");
+        editor.Undo();
+        check(Frames(editor.Document).SequenceEqual([30, 41, 50]), "undo takes the copies away");
+
+        PickAll();
+        check(editor.SelectedKeys.Count == 3 && editor.ReverseTiming() && Frames(editor.Document).SequenceEqual([30, 39, 50]) &&
+              editor.SelectedKeys.SetEquals([new KeyPick(30), new KeyPick(39), new KeyPick(50)]) && editor.History.UndoCount == 1,
+            "Reverse timing keeps the keys picked, as one undo step");
+        editor.Undo();
+        check(Frames(editor.Document).SequenceEqual([30, 41, 50]) && KeyAt(editor.Document, 30).Ease == MotionInterpolation.Step, "undo puts them back");
+
+        PickAll();
+        editor.Playhead = 30;
+        var before = editor.History.UndoCount;
+        check(editor.Key(TimelineKey.ScaleTiming) && editor.Gesture == TimelineGesture.ScaleKeys, "S starts scaling the picked keys");
+        editor.Drag(40);
+        editor.Drag(50);
+        check(Frames(editor.Document).SequenceEqual([30, 52, 70]) && editor.LastNotice == "Scale 200%",
+            "the mouse twice as far from the playhead as where it began scales them 200%, and the status line says so");
+        editor.Drag(35);
+        editor.Release();
+        check(Frames(editor.Document).SequenceEqual([30, 36, 40]) && editor.SelectedKeys.SetEquals([new KeyPick(30), new KeyPick(36), new KeyPick(40)]) &&
+              editor.History.UndoCount == before + 1 && editor.Gesture == TimelineGesture.None,
+            "a click applies the scale as one undo step, the keys still picked");
+        editor.Undo();
+        PickAll();
+        before = editor.History.UndoCount;
+        editor.Playhead = 30;
+        editor.Key(TimelineKey.ScaleTiming);
+        editor.Drag(40);
+        editor.Drag(60);
+        editor.Key(TimelineKey.Escape);
+        check(Frames(editor.Document).SequenceEqual([30, 41, 50]) && editor.SelectedKeys.SetEquals(all) && editor.History.UndoCount == before &&
+              editor.Gesture == TimelineGesture.None,
+            "Escape puts the keys and the picks back");
+
+        check(editor.ScaleTiming(50) && Frames(editor.Document).SequenceEqual([30, 36, 40]) && editor.History.UndoCount == before + 1,
+            "Scale timing from the menu scales about the playhead as one undo step");
+        check(!editor.ScaleTiming(10) && editor.LastError != null && Frames(editor.Document).SequenceEqual([30, 36, 40]),
+            "a refused scale says why and changes nothing");
+        editor.Undo();
+        check(Frames(editor.Document).SequenceEqual([30, 41, 50]), "undo puts the scaled keys back");
     }
 
     private static void Symmetry(Action<bool, string> check)
@@ -63,12 +245,12 @@ internal static class MotionEditsFixture
             Resolution: new SkeletonResolution(SkeletonResolutionState.Matched, [candidate], candidate, TrackBones: [1, 2],
                 Standards: [new StandardSkeleton(SkeletonStandard.Vanilla, game, "game")]));
         var copying = MotionEdits.AddSymmetry(Empty(30), ["j_custom_l"], MotionSide.Left, out _, out _);
-        check(TimelineWindowViews.LayerBonesWarning(copying, clip) is { } warning && warning.Contains("j_custom_r", StringComparison.Ordinal),
+        check(TimelineWindowViews.LayerBonesWarning(copying, clip, clip.Resolution?.Selected?.Skeleton) is { } warning && warning.Contains("j_custom_r", StringComparison.Ordinal),
             "a symmetry layer giving a non-standard bone a track warns like a keyed one");
         // Both custom bones tracked, so leaving the right one out is itself allowed.
         var bothTracked = clip with { Resolution = clip.Resolution! with { TrackBones = [1, 2, 3] } };
-        check(TimelineWindowViews.BonesProblem(Empty(30) with { ExcludedBones = ["j_custom_r"] }, bothTracked, null) == null &&
-              TimelineWindowViews.BonesProblem(copying with { ExcludedBones = ["j_custom_r"] }, bothTracked, null) is { } problem &&
+        check(TimelineWindowViews.BonesProblem(Empty(30) with { ExcludedBones = ["j_custom_r"] }, bothTracked, bothTracked.Resolution?.Selected?.Skeleton, null) == null &&
+              TimelineWindowViews.BonesProblem(copying with { ExcludedBones = ["j_custom_r"] }, bothTracked, bothTracked.Resolution?.Selected?.Skeleton, null) is { } problem &&
               problem.StartsWith("Bone layers move", StringComparison.Ordinal) && problem.Contains("j_custom_r", StringComparison.Ordinal),
             "a symmetry layer copying onto a bone left out of the save refuses to save, as a keyed layer does");
         check(!MotionEdits.Same(copying.Motion[0], copying.Motion[0] with { From = MotionSide.Right }),
@@ -84,11 +266,11 @@ internal static class MotionEditsFixture
               TimelineWindowViews.LayerLabel(doc.Motion[0] with { Enabled = false }) == "Offset 1 · off" &&
               TimelineWindowViews.LayerLabel(doc.Motion[0] with { Amount = .5f }) == "Offset 1 · 50%",
             "a layer's bar names it, with its amount when that isn't full strength and off when it is turned off");
-        check(TimelineWindowViews.KeyEaseText(doc.Motion[0], doc.Motion[0].Keys[0]) == "To the next key: Smooth (the layer's)" &&
+        check(TimelineWindowViews.KeyEaseText(doc.Motion[0], doc.Motion[0].Keys[0]) == "To the next key: Smooth (from layer)" &&
               TimelineWindowViews.KeyEaseText(doc.Motion[0], doc.Motion[0].Keys[0] with { Ease = MotionInterpolation.EaseIn }) == "To the next key: Slow start" &&
               TimelineWindowViews.BoneKeysText(doc.Motion[0], Hand) == "2 keys in this layer" && !TimelineWindowViews.LayerEases.Contains(MotionInterpolation.Custom),
             "a key's tooltip says how it goes to the next key; a layer offers every way but a key's own curve");
-        check(TimelineWindowViews.LayerContent(doc.Motion[0]) == "2 keys · 1 bone" && TimelineWindowViews.LayerContent(doc.Motion[1]) == "Every bone" &&
+        check(TimelineWindowViews.LayerContent(doc.Motion[0]) == "2 keys · 1 bone" && TimelineWindowViews.LayerContent(doc.Motion[1]) == "All bones" &&
               TimelineWindowViews.LayerContent(doc.Motion[1] with { Bones = [Hand] }) == "1 bone",
             "a layer's tooltip counts its keys and bones");
 
@@ -107,13 +289,27 @@ internal static class MotionEditsFixture
                 kind == MotionLayerKind.Amplitude ? [bone] : [],
                 kind == MotionLayerKind.Amplitude ? [] : [new MotionKey(0, ImmutableDictionary<string, BoneTransform>.Empty.Add(bone, Turn(10)))])],
         };
-        check(TimelineWindowViews.LayerBonesWarning(Keyed("j_custom"), clip) is { } warning && warning.Contains("j_custom", StringComparison.Ordinal),
+        check(TimelineWindowViews.LayerBonesWarning(Keyed("j_custom"), clip, clip.Resolution?.Selected?.Skeleton) is { } warning && warning.Contains("j_custom", StringComparison.Ordinal),
             "layers moving a bone outside IVCS + YAS that the clip doesn't animate warn that sync plugins can refuse the file");
-        check(TimelineWindowViews.LayerBonesWarning(Keyed("iv_ko_c_l"), clip) == null && TimelineWindowViews.LayerBonesWarning(Keyed("j_kubi"), clip) == null &&
-              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom", MotionLayerKind.Amplitude), clip) == null &&
-              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom") with { Motion = [Keyed("j_custom").Motion[0] with { Enabled = false }] }, clip) == null &&
-              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom"), clip with { Resolution = clip.Resolution! with { Standards = [] } }) == null,
+        check(TimelineWindowViews.LayerBonesWarning(Keyed("iv_ko_c_l"), clip, clip.Resolution?.Selected?.Skeleton) == null && TimelineWindowViews.LayerBonesWarning(Keyed("j_kubi"), clip, clip.Resolution?.Selected?.Skeleton) == null &&
+              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom", MotionLayerKind.Amplitude), clip, clip.Resolution?.Selected?.Skeleton) == null &&
+              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom") with { Motion = [Keyed("j_custom").Motion[0] with { Enabled = false }] }, clip, clip.Resolution?.Selected?.Skeleton) == null &&
+              TimelineWindowViews.LayerBonesWarning(Keyed("j_custom"), clip with { Resolution = clip.Resolution! with { Standards = [] } }, clip.Resolution?.Selected?.Skeleton) == null,
             "standard bones, amplitudes, layers turned off and clips without the game's skeleton don't warn");
+
+        // A match moves the loop's bones the clip leaves at rest: an untracked custom bone gets a track.
+        TimelineDocument Matching(BoneTransform custom, ImmutableArray<string> limit = default)
+        {
+            var pose = ImmutableDictionary<string, BoneTransform>.Empty.Add("j_kubi", Rest()).Add(Hand, Turn(5)).Add("j_custom", custom);
+            return Empty() with
+            {
+                Motion = [new("m1", MotionLayerKind.Fix, "Match loop", 92, 100, 0, 0, 1, PoseComponents.Rotation | PoseComponents.Position,
+                    MotionInterpolation.Smooth, limit, Fix: new MotionFix(MotionFixKind.MatchLoop, pose, pose))],
+            };
+        }
+        check(TimelineWindowViews.LayerBonesWarning(Matching(Turn(10)), clip, clip.Resolution?.Selected?.Skeleton) is { } matchWarning && matchWarning.Contains("j_custom", StringComparison.Ordinal) &&
+              TimelineWindowViews.LayerBonesWarning(Matching(Rest()), clip, clip.Resolution?.Selected?.Skeleton) == null && TimelineWindowViews.LayerBonesWarning(Matching(Turn(10), [Hand]), clip, clip.Resolution?.Selected?.Skeleton) == null,
+            "a match warns for a non-standard bone the loop holds off rest, not one at rest or outside its limit");
     }
 
     private static TimelineDocument Empty(int length = 100) => new(length, length, null, [], 1);
@@ -143,21 +339,125 @@ internal static class MotionEditsFixture
               whole.NextMotionKey == 2,
             "a layer over the whole clip has no fades, so a loop stays seamless");
         var section = MotionEdits.Add(whole, MotionLayerKind.Offset, 40, 70, out var second, out _);
-        check(MotionEdits.Find(section, second) is { Name: "Offset 2", FadeIn: 7, FadeOut: 7 } && section.Motion.Length == 2 && section.Motion[^1].Key == second,
-            "a section eases over a quarter of itself, is numbered per kind and applies after the others");
-        var longer = MotionEdits.Add(Empty(1000), MotionLayerKind.Offset, 100, 400, out var third, out _);
-        check(MotionEdits.Find(longer, third) is { FadeIn: MotionEdits.SectionFade, FadeOut: MotionEdits.SectionFade },
-            "a long section's fades stop at a third of a second");
+        check(MotionEdits.Find(section, second) is { Name: "Offset 2", FadeIn: 0, FadeOut: 0 } && section.Motion.Length == 2 && section.Motion[^1].Key == second,
+            "a section has no fades either, is numbered per kind and applies after the others");
         var amplitude = MotionEdits.Add(Empty(), MotionLayerKind.Amplitude, 0, 100, out var amp, out _);
         var pose = MotionEdits.Add(Empty(), MotionLayerKind.Pose, 0, 100, out var posed, out _);
         check(MotionEdits.Find(amplitude, amp) is { Amount: 1.5f, Components: PoseComponents.Rotation | PoseComponents.Position } &&
               MotionEdits.Find(pose, posed) is { Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position },
             "an amplitude starts at 150% and a pose at full strength; both turn and move, scale only on request");
+        var swing = MotionEdits.Add(Empty(), MotionLayerKind.Swing, 0, 100, out var swingKey, out _);
+        var smooth = MotionEdits.Add(Empty(), MotionLayerKind.Smooth, 0, 100, out var smoothKey, out _);
+        check(MotionEdits.Find(swing, swingKey) is { Name: "Swing 1", Amount: 1, Components: PoseComponents.Rotation, Window: 0 } s &&
+              s.Swing == new MotionSwing() &&
+              MotionEdits.Find(smooth, smoothKey) is { Name: "Smooth motion 1", Amount: 1, Window: MotionSmoothing.DefaultWindow, Swing: null },
+            "a swing starts with the default swing and a smooth motion with a 10-frame window, both at full strength");
+        check(TimelineWindowViews.LayerKinds.SequenceEqual([MotionLayerKind.Pose, MotionLayerKind.Offset, MotionLayerKind.LookAt, MotionLayerKind.Pin, MotionLayerKind.Balance,
+                  MotionLayerKind.Amplitude, MotionLayerKind.Smooth, MotionLayerKind.Swing, MotionLayerKind.Noise,
+                  MotionLayerKind.Repeat, MotionLayerKind.Idle, MotionLayerKind.CopyMotion, MotionLayerKind.Symmetry, MotionLayerKind.Link, MotionLayerKind.Penetration]) &&
+              TimelineWindowViews.LayerKindHint(MotionLayerKind.CopyMotion) == "Play the chosen bones using another animation's motion." &&
+              TimelineWindowViews.LayerKindHint(MotionLayerKind.Swing) == "Swing bones back and forth over the layer." &&
+              TimelineWindowViews.LayerKindHint(MotionLayerKind.Smooth) == "Even out sudden movements." &&
+              TimelineUi.LayerIcon(MotionLayerKind.Swing) != TimelineUi.LayerIcon(MotionLayerKind.Idle) &&
+              TimelineUi.LayerIcon(MotionLayerKind.Smooth) != TimelineUi.LayerIcon(MotionLayerKind.Swing) &&
+              TimelineWindowViews.LayerColour(MotionLayerKind.Swing) != TimelineWindowViews.LayerColour(MotionLayerKind.Smooth),
+            "the Add menu offers Swing and Smooth motion after Idle motion, each with its own hint, icon and colour");
+        var swung = MotionEdits.Find(swing, swingKey)!;
+        check(TimelineWindowViews.LayerContent(swung) == "No bones" && TimelineWindowViews.LayerContent(swung with { Bones = ["j_kosi", "j_sebo_a"] }) == "2 bones" &&
+              TimelineWindowViews.LayerContent(MotionEdits.Find(smooth, smoothKey)!) == "All bones" &&
+              !TimelineLayout.Unfolds(swung) && !TimelineLayout.Unfolds(MotionEdits.Find(smooth, smoothKey)!),
+            "a swing without bones says so, a smooth motion without bones smooths every bone, and neither unfolds into bone rows");
+        var rest = new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One);
+        check(ReferenceEquals(MotionEdits.SetKey(swing, swingKey, 10, "j_kosi", rest), swing) &&
+              ReferenceEquals(MotionEdits.SetKey(smooth, smoothKey, 10, "j_kosi", rest), smooth),
+            "swing and smooth motion layers take no keys");
+        var noise = MotionEdits.Add(Empty(), MotionLayerKind.Noise, 0, 100, out var noiseKey, out _);
+        var noisy = MotionEdits.Find(noise, noiseKey)!;
+        check(noisy is { Name: "Noise 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Swing: null } &&
+              noisy.Noise == new MotionNoise() && MotionEdits.MaxAmount(MotionLayerKind.Noise) == MotionEvaluator.MaxAmount,
+            "a noise starts with the default noise at full strength, up to 400%");
+        check(TimelineWindowViews.LayerKindHint(MotionLayerKind.Noise) == "Add random wobble to bones." &&
+              TimelineUi.LayerIcon(MotionLayerKind.Noise) != TimelineUi.LayerIcon(MotionLayerKind.Smooth) &&
+              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
+              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Noise).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Noise)),
+            "the Add menu offers Noise after Smooth motion, with its own hint, icon and colour");
+        check(TimelineWindowViews.LayerContent(noisy) == "No bones" && TimelineWindowViews.LayerContent(noisy with { Bones = ["j_kosi"] }) == "1 bone" &&
+              !TimelineLayout.Unfolds(noisy) && ReferenceEquals(MotionEdits.SetKey(noise, noiseKey, 10, "j_kosi", rest), noise),
+            "a noise without bones says so, has no bone rows and takes no keys");
+        var repeat = MotionEdits.Add(Empty(), MotionLayerKind.Repeat, 40, 100, out var repeatKey, out _);
+        var repeated = MotionEdits.Find(repeat, repeatKey)!;
+        check(repeated is { Name: "Repeat 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Noise: null } &&
+              repeated.Repeat == new MotionRepeat(10, 40) && MotionEdits.MaxAmount(MotionLayerKind.Repeat) == 1 &&
+              MotionEdits.Find(MotionEdits.Add(Empty(), MotionLayerKind.Repeat, 10, 100, out var early, out _), early)!.Repeat == new MotionRepeat(0, 30),
+            "a repeat starts on the 30 frames before it, from frame 0 at the earliest, at full strength");
+        check(!MotionEdits.Same(repeated, repeated with { Repeat = repeated.Repeat! with { Blend = 2 } }) &&
+              ReferenceEquals(MotionEdits.SetKey(repeat, repeatKey, 50, "j_kosi", rest), repeat),
+            "layers differ by a repeat's blend, and a repeat takes no keys");
+        check(MotionEdits.KindName(MotionLayerKind.Repeat) == "Repeat" &&
+              TimelineWindowViews.LayerKindHint(MotionLayerKind.Repeat) == "Repeat a section of the motion." &&
+              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
+              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Repeat).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Repeat)),
+            "the Add menu offers Repeat after Noise, with its own hint, icon and colour");
+        check(TimelineWindowViews.LayerContent(repeated) == "All bones" && TimelineWindowViews.LayerContent(repeated with { Bones = ["j_kosi"] }) == "1 bone" &&
+              !TimelineLayout.Unfolds(repeated) && LayerPanel.Summary(repeated) == "Repeats every bone" &&
+              LayerPanel.Summary(repeated with { Bones = ["j_kosi", "j_sebo_a"] }) == "Repeats 2 bones" && TimelineFace.Allows(MotionLayerKind.Repeat, null),
+            "a repeat without bones repeats every bone, has no bone rows, and a face takes one");
+        var balance = MotionEdits.Add(Empty(), MotionLayerKind.Balance, 0, 100, out var balanceKey, out _);
+        var balanced = MotionEdits.Find(balance, balanceKey)!;
+        check(balanced is { Name: "Balance 1", Amount: 1, Components: PoseComponents.Rotation | PoseComponents.Position, Window: 0, Repeat: null } &&
+              balanced.Balance == new MotionBalance() && balanced.Bones.IsEmpty && MotionEdits.MaxAmount(MotionLayerKind.Balance) == 1,
+            "a balance starts with the default balance, turning and moving, at full strength");
+        check(!MotionEdits.Same(balanced, balanced with { Balance = balanced.Balance! with { MaxShift = .2f } }) &&
+              ReferenceEquals(MotionEdits.SetKey(balance, balanceKey, 50, "j_kosi", rest), balance) &&
+              ReferenceEquals(MotionEdits.SetBones(balance, balanceKey, ["j_kosi"]), balance),
+            "layers differ by a balance's max shift, and a balance takes no keys or bones");
+        check(MotionEdits.KindName(MotionLayerKind.Balance) == "Balance" &&
+              TimelineWindowViews.LayerKindHint(MotionLayerKind.Balance) == "Keep the body's weight over the feet." &&
+              Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length && TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 &&
+              Enum.GetValues<MotionLayerKind>().Where(kind => kind != MotionLayerKind.Balance).All(kind => TimelineWindowViews.LayerColour(kind) != TimelineWindowViews.LayerColour(MotionLayerKind.Balance)),
+            "the Add menu offers Balance before Pin, with its own hint, icon and colour");
+        var faced = MotionEdits.Add(TimelineFace.Open(Empty(), 0, 1, 100), MotionLayerKind.Balance, 0, 2, out _, out var faceError);
+        check(faced.Motion.IsEmpty && faceError == "A face can't use balance layers." && !TimelineFace.Allows(MotionLayerKind.Balance, null) &&
+              !TimelineLayout.Unfolds(balanced) && TimelineWindowViews.LayerContent(balanced) == "Hips and feet",
+            "a face takes no balance, which has no bone rows and works on the hips and feet");
+        var followDoc = MotionEdits.Add(Empty(), MotionLayerKind.Swing, 0, 100, out var followKey, out _);
+        var followLayer = MotionEdits.Find(followDoc, followKey)!;
+        check(followLayer.Swing == new MotionSwing() && followLayer.Components == PoseComponents.Rotation && MotionEdits.MaxAmount(MotionLayerKind.Swing) == MotionEvaluator.MaxAmount,
+            "a new swing starts at the default Follow without holds, only turns, and may still go past 100%");
+        check(MotionEdits.Find(MotionEdits.SetBones(followDoc, followKey, ["n_root", "n_hara", "n_sippo_a"]), followKey)!.Bones.SequenceEqual(["n_root", "n_hara", "n_sippo_a"]),
+            "a swing may take the root and the body");
+        check(Enum.GetValues<MotionLayerKind>().Select(TimelineUi.LayerIcon).Distinct().Count() == Enum.GetValues<MotionLayerKind>().Length &&
+              TimelineUi.LayerIcons.Length == (int)Enum.GetValues<MotionLayerKind>().Max() + 1 && !Enum.IsDefined((MotionLayerKind)15),
+            "every layer kind has its own icon, and the sway kind is gone");
         var full = Empty() with { Motion = [.. Enumerable.Range(0, MotionEvaluator.MaxLayers).Select(i => layer with { Key = "m" + i })] };
         var refused = MotionEdits.Add(full, MotionLayerKind.Offset, 0, 10, out _, out var tooMany);
         check(ReferenceEquals(refused, full) && tooMany != null, "a layer past the most an animation may have is refused with a reason");
         check(MotionEdits.Find(MotionEdits.Add(Empty(), MotionLayerKind.Offset, 50, 50, out var thin, out _), thin) is { Start: 50, End: 51 },
             "a layer is always at least a frame long");
+    }
+
+    /// <summary>A Fix clipping layer: how it is added, and that its checks, gap and body each make an edit.</summary>
+    private static void Clipping(Action<bool, string> check)
+    {
+        var doc = Layered(Empty());
+        var added = MotionEdits.AddFix(doc, new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f), out var key, out var error);
+        var layer = added.Motion[^1];
+        check(error == null && added.Motion.Length == 3 && layer.Key == key && layer is
+              {
+                  Kind: MotionLayerKind.Fix, Name: "Fix clipping", Amount: 1, Start: 0, End: 100,
+                  Fix: { Kind: MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f, Body: null },
+              },
+            "Fix clipping goes last, over the whole clip at full strength");
+        var fix = layer.Fix!;
+        var body = new ClipBody(ClipBody.CurrentVersion, [], null, Vector3.One, []);
+        check(!ReferenceEquals(MotionEdits.Replace(added, layer with { Fix = fix with { Gap = .01f } }), added), "a new gap is an edit");
+        check(!ReferenceEquals(MotionEdits.Replace(added, layer with { Fix = fix with { Clip = ClipChecks.Hands } }), added), "new clipping checks are an edit");
+        check(!ReferenceEquals(MotionEdits.Replace(added, layer with { Fix = fix with { Body = body } }), added), "a measured body is an edit");
+        var measured = MotionEdits.Replace(added, layer with { Fix = fix with { Body = body } });
+        var kept = measured.Motion[^1];
+        check(ReferenceEquals(MotionEdits.Replace(measured, kept with { Fix = kept.Fix! with { } }), measured) &&
+              !ReferenceEquals(MotionEdits.Replace(measured, kept with { Fix = kept.Fix! with { Body = body with { } } }), measured),
+            "the same body is no edit, a body measured again is one though alike");
     }
 
     private static void Dragging(Action<bool, string> check)
@@ -217,6 +517,15 @@ internal static class MotionEditsFixture
         check(copy == "m3" && copied.Motion.Select(l => l.Key).SequenceEqual(["m1", "m3", "m2"]) &&
               MotionEdits.Find(copied, copy) is { Name: "Offset 1 copy", Start: 20, End: 60 } dup && dup.Keys.Length == 2 && copied.NextMotionKey == 4,
             "a copy goes right after its layer, keys and all, with a new key");
+        var whole = doc.Motion[0] with { Start = 0, End = 100, FadeIn = 30, FadeOut = 30 };
+        var pasted = MotionEdits.Paste(Empty(50), [whole, doc.Motion[0] with { Start = 40, End = 90 }], 100, out var pastedKeys, out var pasteError);
+        check(pasteError == null && pastedKeys.SequenceEqual(["m1", "m2"]) &&
+              MotionEdits.Find(pasted, "m1") is { Start: 0, End: 50, FadeIn: 30, FadeOut: 20 } p && p.Keys.Length == 2 &&
+              MotionEdits.Find(pasted, "m2") is { Start: 40, End: 50 },
+            "pasted layers get new keys; a whole-clip layer covers the new clip, others are cut to it");
+        MotionEdits.Paste(doc with { Motion = [.. Enumerable.Range(0, MotionEvaluator.MaxLayers).Select(i => doc.Motion[0] with { Key = $"m{i + 1}" })] },
+            [whole], 100, out _, out var full);
+        check(full != null, "pasting past the layer limit is refused");
         check(MotionEdits.Find(MotionEdits.SetEnabled(doc, "m1", false), "m1") is { Enabled: false } &&
               MotionEdits.Find(MotionEdits.SetBones(doc, "m2", [Hand, Hand, ""]), "m2")!.Bones.SequenceEqual([Hand]),
             "layers turn off, and a bone limit keeps each named bone once");
@@ -255,10 +564,13 @@ internal static class MotionEditsFixture
     }
 
     // A 100-frame document with a sound marker; fitted to 440 track pixels: 4 pixels per frame, frame 0 at x 100.
-    // Rows: Motion 0, Expression 1, LipSync 2, Sound 3, Effect 4, Prop 5, then the layers in 6 and 7.
+    // Rows: Motion 0, Expression 1, LipSync 2, Sound 3, Effect 4, Prop 5, then the layers in 6 and 7, 30 pixels tall each.
     private static readonly TimelineGeometry Geometry = new(Legend: 100, Ruler: 24, Row: 20, Edge: 5, Marker: 9);
 
     private static Vector2 At(float frame, int row, float dy = 10) => new(100 + frame * 4, 24 + row * 20 + dy);
+
+    // The same on the editor's rows as laid out: a layer's own row is TimelineLayout.TallRow rows tall.
+    private static Vector2 At(TimelineEditor editor, float frame, int row, float dy = 10) => new(100 + frame * 4, editor.Layout.RowTop(row, 20, 24) + dy);
 
     private static TimelineEditor Editor()
     {
@@ -271,9 +583,11 @@ internal static class MotionEditsFixture
     private static void Rows(Action<bool, string> check)
     {
         var editor = Editor();
+        editor.SetUnfolded("m1", false);
         var layout = editor.Layout;
-        check(layout.MotionFirstRow == 6 && layout.MotionRows == 2 && layout.LayerIndexAt(6) == 0 && layout.LayerIndexAt(7) == 1 && layout.RowCount == 8,
-            "each bone layer gets a row below the event lanes, in the order they apply");
+        check(layout.MotionFirstRow == 6 && layout.MotionRows == 3 && layout.LayerIndexAt(6) == 0 && layout.LayerIndexAt(7) == 1 && layout.RowCount == 9 &&
+              layout.MotionRowAt(8) is { Layer: -1, Bone: null },
+            "each bone layer gets a row below the event lanes, in the order they apply, and the row to add one from comes last");
         check(TimelineLayout.Build(Empty() with { Expression = true }).MotionRows == 0, "an expression's own timeline has no bone layer rows");
         TimelineHit Hit(Vector2 point) => editor.HitTest(Geometry, point);
         check(Hit(At(40, 6)) is { Part: TimelinePart.LayerBody, Layer: "m1" } &&
@@ -285,12 +599,44 @@ internal static class MotionEditsFixture
         check(Hit(At(28, 6, dy: 3)) is { Part: TimelinePart.LayerFadeIn, Layer: "m1" } && Hit(At(52, 6, dy: 3)) is { Part: TimelinePart.LayerFadeOut, Layer: "m1" } &&
               Hit(At(40, 6, dy: 3)) is { Part: TimelinePart.LayerBody },
             "the fade handles sit on the bar's top edge where the fades end");
-        check(Hit(At(80, 6)) is { Part: TimelinePart.MotionLane } && Hit(new Vector2(50, 24 + 7 * 20 + 10)) is { Part: TimelinePart.Legend, Layer: "m2" } &&
-              Hit(At(10, 8)) is { Part: TimelinePart.None },
-            "empty space in a layer row is the bone lane, its legend names the layer, below the rows is nothing");
+        check(Hit(At(80, 6)) is { Part: TimelinePart.MotionLane } && Hit(At(editor, -12.5f, 7)) is { Part: TimelinePart.Legend, Layer: "m2" } &&
+              Hit(At(editor, 10, 8)) is { Part: TimelinePart.MotionLane, Layer: null } && Hit(At(editor, 10, 9)) is { Part: TimelinePart.MotionLane, Row: 8 },
+            "empty space in a layer row is the bone lane, its legend names the layer, the row under the layers and the space below it add one");
         var none = new TimelineEditor(Empty());
         none.SetWidth(440);
         check(none.HitTest(Geometry, At(10, 6)) is { Part: TimelinePart.MotionLane, Layer: null }, "with no layers one empty bone row takes the first");
+    }
+
+    private static void Ordering(Action<bool, string> check)
+    {
+        var editor = Editor();
+        Vector2 Name(int row) => new(50, editor.Layout.RowTop(row, 20, 24) + 10);
+        string[] Order() => [.. editor.Document.Motion.Select(layer => layer.Key)];
+        // Rows: m1 in 6 with its hand's row in 7, m2 in 8.
+        editor.Press(editor.HitTest(Geometry, Name(8)));
+        check(editor is { Gesture: TimelineGesture.LayerOrder, SelectedLayer: "m2" }, "pressing a layer's name selects it and starts moving it");
+        editor.Drag(0, row: 7);
+        check(Order().SequenceEqual(["m2", "m1"]), "dragged over a bone row of the layer above, it takes that layer's place");
+        editor.Drag(0, row: 8);
+        check(Order().SequenceEqual(["m1", "m2"]), "the places stay as they were at the press, so dragging back puts it back");
+        editor.Drag(0, row: 2);
+        editor.Drag(0, row: -1);
+        check(Order().SequenceEqual(["m2", "m1"]), "above the layers it goes first, and off the rows it stays put");
+        editor.Release();
+        check(editor.History.UndoCount == 1 && editor.Gesture == TimelineGesture.None, "the drag is one undo step");
+
+        // Now m2 in 6, m1 in 7 with its hand's row in 8.
+        editor.Press(editor.HitTest(Geometry, Name(6)));
+        editor.Drag(0, row: 30);
+        check(Order().SequenceEqual(["m1", "m2"]), "below the layers it goes last");
+        editor.Cancel();
+        check(Order().SequenceEqual(["m2", "m1"]) && editor.History.UndoCount == 1, "Escape puts it back");
+        editor.Press(editor.HitTest(Geometry, Name(6)));
+        editor.Release();
+        check(editor.History.UndoCount == 1, "a click without a drag changes nothing");
+        editor.Press(editor.HitTest(Geometry, Name(8)));
+        check(editor is { Gesture: TimelineGesture.Select, SelectedLayer: "m1" }, "a bone row's name only selects");
+        editor.Release();
     }
 
     private static void BoneRows(Action<bool, string> check)
@@ -331,7 +677,10 @@ internal static class MotionEditsFixture
         editor.SetWidth(440);
         var geometry = Geometry with { Unfold = 16 };
         var legendY = (int row) => 24 + row * 20 + 10f;
-        check(!editor.IsUnfolded("m1") && editor.Layout.RowCount == 8, "layers start folded");
+        check(editor.IsUnfolded("m1") && editor.Layout.RowCount == 11, "layers start with their bone rows shown");
+        editor.Press(editor.HitTest(geometry, new Vector2(92, legendY(6))));
+        editor.Release();
+        check(!editor.IsUnfolded("m1") && editor.Layout.RowCount == 9, "the arrow folds them away");
         check(editor.HitTest(geometry, new Vector2(92, legendY(6))) is { Part: TimelinePart.LayerUnfold, Layer: "m1" } &&
               editor.HitTest(geometry, new Vector2(92, legendY(7))) is { Part: TimelinePart.Legend, Layer: "m2" } &&
               editor.HitTest(Geometry, new Vector2(92, legendY(6))) is { Part: TimelinePart.Legend },
@@ -339,7 +688,7 @@ internal static class MotionEditsFixture
         editor.Press(editor.HitTest(geometry, new Vector2(92, legendY(6))));
         editor.Release();
         var layout = editor.Layout;
-        check(editor.IsUnfolded("m1") && layout.RowCount == 10 && layout.BoneAt(7) == (0, Hand) && layout.BoneAt(8) == (0, Arm) &&
+        check(editor.IsUnfolded("m1") && layout.RowCount == 11 && layout.BoneAt(7) == (0, Hand) && layout.BoneAt(8) == (0, Arm) &&
               layout.LayerIndexAt(9) == 1 && layout.LayerRow(1) == 9 && layout.BoneRows(0) == 2 && layout.BoneRows(1) == 0 && layout.LayerIndexAt(7) == -1,
             "unfolding adds a row per bone under the layer and moves the next layer down");
         check(editor.History.UndoCount == 0, "folding is no edit");
@@ -373,7 +722,152 @@ internal static class MotionEditsFixture
         check(Frames(editor.Document).SequenceEqual([30, 40, 50]) && BonesAt(editor.Document, 30).SequenceEqual([Hand, Arm]), "undo puts the bone's key back");
         editor.SelectLayer("m1");
         editor.Key(TimelineKey.Delete);
-        check(!editor.IsUnfolded("m1") && editor.Layout.LayerIndexAt(6) == 0 && editor.Layout.RowCount == 7, "a deleted layer's bone rows go with it");
+        check(!editor.IsUnfolded("m1") && editor.Layout.LayerIndexAt(6) == 0 && editor.Layout.RowCount == 8, "a deleted layer's bone rows go with it");
+    }
+
+    private static void KeyPicks(Action<bool, string> check)
+    {
+        const string Arm = "j_ude_a_l";
+        // m1: keys at 30 (hand and arm), 40 (arm) and 50 (hand).
+        var doc = Layered(Empty());
+        doc = MotionEdits.SetKey(doc, "m1", 30, Arm, Turn(5));
+        doc = MotionEdits.SetKey(doc, "m1", 40, Arm, Turn(15));
+        static int[] Frames(TimelineDocument doc) => [.. doc.Motion[0].Keys.Select(key => key.Frame)];
+        static string[] BonesAt(TimelineDocument doc, int frame) => [.. doc.Motion[0].Keys.Single(key => key.Frame == frame).Bones.Keys.Order(StringComparer.Ordinal)];
+        KeyPick[] wholeFirstTwo = [new(30), new(40)];
+
+        var moved = MotionEdits.MoveKeys(doc, "m1", wholeFirstTwo, 5, out var landed, out var applied);
+        check(Frames(moved).SequenceEqual([35, 45, 50]) && landed.SequenceEqual([new KeyPick(35), new KeyPick(45)]) && applied == 5,
+            "picked keys move together");
+        MotionEdits.MoveKeys(doc, "m1", wholeFirstTwo, 20, out landed, out applied);
+        check(applied == 9 && landed.SequenceEqual([new KeyPick(39), new KeyPick(49)]), "picked keys stop together at a key that isn't picked");
+        var mixed = MotionEdits.MoveKeys(doc, "m1", [new(30), new(50, Hand)], -5, out landed, out _);
+        check(Frames(mixed).SequenceEqual([25, 40, 45]) && BonesAt(mixed, 25).SequenceEqual([Hand, Arm]) && BonesAt(mixed, 45).SequenceEqual([Hand]),
+            "a whole key and a bone's value move together");
+        var both = MotionEdits.MoveKeys(doc, "m1", [new(30, Hand), new(30, Arm)], 3, out _, out _);
+        check(Frames(both).SequenceEqual([33, 40, 50]) && BonesAt(both, 33).SequenceEqual([Hand, Arm]), "two bones picked in one key land in one key");
+        var joined = MotionEdits.MoveKeys(doc, "m1", [new(50, Hand)], -10, out _, out _);
+        check(Frames(joined).SequenceEqual([30, 40]) && BonesAt(joined, 40).SequenceEqual([Hand, Arm]), "a picked bone's value joins a key it lands on");
+        check(MotionEdits.Picks(doc.Motion[0], [new(30), new(30, Hand), new(45), new(40, Hand)]).SequenceEqual([new KeyPick(30)]),
+            "a whole key's pick takes in its bones', and picks of missing keys or bones go");
+
+        KeyPick[] all = [new(30), new(40), new(50)];
+        var spread = MotionEdits.ScaleKeys(doc, "m1", all, 40, out landed, out var error);
+        check(error == null && Frames(spread).SequenceEqual([30, 50, 70]) && landed.SequenceEqual([new KeyPick(30), new KeyPick(50), new KeyPick(70)]),
+            "spreading picked keys over more frames plays them slower from the first");
+        check(Frames(MotionEdits.ScaleKeys(doc, "m1", all, 10, out _, out error)).SequenceEqual([30, 35, 40]) && error == null,
+            "over fewer frames they play faster");
+        check(ReferenceEquals(MotionEdits.ScaleKeys(doc, "m1", all, 1, out _, out error), doc) && error != null,
+            "a spread that would put two keys on one frame is refused");
+        check(ReferenceEquals(MotionEdits.ScaleKeys(doc, "m1", [new(30), new(50)], 5, out _, out error), doc) && error != null &&
+              Frames(MotionEdits.ScaleKeys(doc, "m1", [new(30), new(50)], 30, out _, out _)).SequenceEqual([30, 40, 60]),
+            "a spread that would pass a key that isn't picked is refused; one that stays clear of it works");
+
+        var deleted = MotionEdits.DeleteKeys(doc, "m1", [new(30, Hand), new(40)]);
+        check(Frames(deleted).SequenceEqual([30, 50]) && BonesAt(deleted, 30).SequenceEqual([Arm]), "deleting picks takes out whole keys and single bones' values");
+
+        var eased = MotionEdits.SetEase(doc, "m1", 30, MotionInterpolation.Step);
+        var copy = MotionEdits.CopyKeys(eased, "m1", [new(30), new(50, Hand)]);
+        check(copy is { Kind: MotionLayerKind.Offset, Keys: [{ Frame: 0, Ease: MotionInterpolation.Step }, { Frame: 20, Ease: null }] }, "copied keys count from the first");
+        var pasted = MotionEdits.PasteKeys(eased, "m1", 70, copy!, out var picks);
+        check(Frames(pasted).SequenceEqual([30, 40, 50, 70, 90]) && BonesAt(pasted, 70).SequenceEqual([Hand, Arm]) && pasted.Motion[0].Keys[3].Ease == MotionInterpolation.Step &&
+              picks.SequenceEqual([new KeyPick(70), new KeyPick(90)]),
+            "pasted keys land from the frame on, a whole key with its ease");
+        check(ReferenceEquals(MotionEdits.PasteKeys(eased, "m2", 70, copy!, out _), eased), "keys paste only into a layer of the kind they came from");
+
+        // Rows: 6 the layer, 7 the hand, 8 the arm.
+        var editor = new TimelineEditor(doc);
+        editor.SetWidth(440);
+        void Click(float frame, int row, bool ctrl = false, bool shift = false)
+        {
+            editor.Press(editor.HitTest(Geometry, At(frame, row)), ctrl, shift);
+            editor.Release();
+        }
+        Click(30, 6);
+        Click(50, 6, ctrl: true);
+        check(editor.SelectedKeys.SetEquals([new KeyPick(30), new KeyPick(50)]) && editor.SelectedKey == 50, "Ctrl+click adds a key to the picks");
+        editor.Press(editor.HitTest(Geometry, At(30, 6)));
+        check(editor.Gesture == TimelineGesture.LayerKeys, "pressing a picked key starts moving all of them");
+        editor.Drag(33, alt: true);
+        editor.Release();
+        check(Frames(editor.Document).SequenceEqual([33, 40, 53]) && editor.SelectedKeys.SetEquals([new KeyPick(33), new KeyPick(53)]) &&
+              editor.SelectedKey == 33 && editor.History.UndoCount == 1,
+            "dragging picked keys moves them together as one undo step");
+        editor.Press(editor.HitTest(Geometry, At(53, 7)));
+        check(editor.Gesture == TimelineGesture.LayerKeys, "pressing a bone's value in a picked key drags the whole group");
+        editor.Drag(40, alt: true);
+        editor.Cancel();
+        check(Frames(editor.Document).SequenceEqual([33, 40, 53]) && editor.SelectedKeys.SetEquals([new KeyPick(33), new KeyPick(53)]) && editor.History.UndoCount == 1,
+            "Escape during a group drag puts the keys and the picks back");
+        Click(53, 6);
+        check(editor.SelectedKeys.SetEquals([new KeyPick(53)]), "a plain click on a picked key without a drag picks it alone");
+        Click(33, 6);
+        Click(53, 6, shift: true);
+        check(editor.SelectedKeys.SetEquals([new KeyPick(33), new KeyPick(40), new KeyPick(53)]), "Shift+click picks the row's keys in between");
+        editor.Key(TimelineKey.Right, alt: true);
+        check(Frames(editor.Document).SequenceEqual([34, 41, 54]) && editor.SelectedKeys.SetEquals([new KeyPick(34), new KeyPick(41), new KeyPick(54)]),
+            "Alt+arrows nudge every picked key");
+        check(editor.SpreadKeys(40) && Frames(editor.Document).SequenceEqual([34, 48, 74]) && editor.SelectedKeys.Contains(new KeyPick(74)),
+            "Spread over spreads the picks and keeps them picked");
+        var before = editor.History.UndoCount;
+        editor.BeginFieldEdit();
+        editor.SpreadKeys(10);
+        editor.SpreadKeys(60);
+        editor.EndFieldEdit();
+        check(Frames(editor.Document).SequenceEqual([34, 55, 94]) && editor.History.UndoCount == before + 1,
+            "a field edit spreads the keys it began with, as one undo step");
+        check(!editor.SpreadKeys(1) && editor.LastError != null && Frames(editor.Document).SequenceEqual([34, 55, 94]), "a colliding spread says why and changes nothing");
+        editor.Key(TimelineKey.Delete);
+        check(editor.Document.Motion[0].Keys.IsEmpty && editor.SelectedKeys.Count == 0, "Delete takes out every picked key");
+        editor.Undo();
+        editor.Undo();
+        check(Frames(editor.Document).SequenceEqual([34, 48, 74]) && editor.SelectedKeys.All(pick => MotionEdits.KeyIndex(editor.Document.Motion[0], pick.Frame) >= 0),
+            "undo brings the keys back and drops picks of keys it took away");
+        Click(34, 6);
+        Click(48, 6, ctrl: true);
+        Click(74, 6, ctrl: true);
+        editor.BeginFieldEdit();
+        editor.SpreadKeys(1);
+        editor.EndFieldEdit();
+        Click(48, 6, ctrl: true);
+        editor.BeginFieldEdit();
+        editor.SpreadKeys(20);
+        editor.EndFieldEdit();
+        check(Frames(editor.Document).SequenceEqual([34, 48, 54]) && editor.SelectedKeys.SetEquals([new KeyPick(34), new KeyPick(54)]) &&
+              editor.PickedKeys.Frames.Count == 2,
+            "after a refused spread, the next field edit spreads the picks as they are now");
+
+        var boxed = new TimelineEditor(doc);
+        boxed.SetWidth(440);
+        boxed.Press(boxed.HitTest(Geometry, At(25, 7)));
+        check(boxed.Gesture == TimelineGesture.KeyBox && boxed.SelectedLayer == "m1", "pressing a bone row's empty space starts a key box");
+        boxed.Drag(45, row: 8);
+        check(boxed.KeyBox is { FirstRow: 7, LastRow: 8 } && boxed.SelectedKeys.SetEquals([new KeyPick(30, Hand), new KeyPick(30, Arm), new KeyPick(40, Arm)]),
+            "the box picks the bones' values inside it");
+        check(boxed.PickedKeys.Picks.Length == 3 && boxed.PickedKeys.Frames.SetEquals([30, 40]), "picked bone values count by frame");
+        boxed.Drag(55, row: 6);
+        boxed.Release();
+        check(boxed.SelectedKeys.SetEquals([new KeyPick(30), new KeyPick(40), new KeyPick(50)]) && boxed.History.UndoCount == 0 && boxed.KeyBox == null,
+            "over the layer's row it picks whole keys, and picking is no edit");
+        check(boxed.Key(TimelineKey.Copy), "Ctrl+C copies the picked keys");
+        boxed.Playhead = 70;
+        check(boxed.Key(TimelineKey.Paste) && Frames(boxed.Document).SequenceEqual([30, 40, 50, 70, 80, 90]) &&
+              boxed.SelectedKeys.SetEquals([new KeyPick(70), new KeyPick(80), new KeyPick(90)]),
+            "Ctrl+V pastes them at the playhead and picks the copies");
+        boxed.Press(boxed.HitTest(Geometry, At(50, 9)), ctrl: true);
+        boxed.Drag(60, row: 9);
+        check(boxed is { Gesture: TimelineGesture.KeyBox, SelectedLayer: "m2" }, "a Ctrl box on another layer's bar selects that layer");
+        boxed.Cancel();
+        check(boxed is { SelectedLayer: "m1", SelectedKey: 70 } && boxed.SelectedKeys.SetEquals([new KeyPick(70), new KeyPick(80), new KeyPick(90)]),
+            "Escape during that box goes back to the layer and picks before it");
+
+        var copying = Editor();
+        copying.SelectAll();
+        copying.Key(TimelineKey.Copy);
+        copying.SelectLayer("m1", 30);
+        copying.Key(TimelineKey.Copy);
+        copying.ClearSelection();
+        check(!copying.Key(TimelineKey.Paste) && copying.Document.Events.Length == 1, "after copying keys, Ctrl+V doesn't paste an event copied before");
     }
 
     private static void Gestures(Action<bool, string> check)

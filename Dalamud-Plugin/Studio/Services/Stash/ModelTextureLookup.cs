@@ -1,0 +1,552 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Text.RegularExpressions;
+using System.Threading;
+using InstantEdit.Services.Previews;
+using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Sims;
+
+namespace InstantEdit.Studio.Services.Stash;
+
+/// <summary>
+/// What a model's material finds in the stash: one texture per purpose, and every diffuse it could take as full
+/// paths, the one in <paramref name="Textures"/> first (its colour variants follow, see <see cref="ModelTextureLookup.Find"/>).
+/// </summary>
+internal sealed record FoundTextures(IReadOnlyDictionary<TexturePurpose, string> Textures, IReadOnlyList<string> Diffuses)
+{
+    public static readonly FoundTextures None = new(new Dictionary<TexturePurpose, string>(), Array.Empty<string>());
+
+    /// <summary>Textures with no variants: the diffuse among them, if any, is the only one.</summary>
+    public static FoundTextures Of(IReadOnlyDictionary<TexturePurpose, string> textures)
+        => new(textures, textures.TryGetValue(TexturePurpose.Diffuse, out var diffuse) ? new[] { diffuse } : Array.Empty<string>());
+}
+
+/// <summary>
+/// The stash's textures for the materials a model names: a model Blender saved into the stash (or any
+/// model of a stash folder) dropped on a Build item finds each material's textures in the package it
+/// came from, by the material's name or else by where the model's UVs lie. Reads the stash's files and the
+/// model, and nothing of the game or the session.
+/// </summary>
+internal sealed class ModelTextureLookup
+{
+    /// <summary>The number Blender gives a second material of the same name ("Body.001").</summary>
+    private static readonly Regex BlenderSuffix = new(@"\.\d{3}$", RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// What a Sims extraction's model and its material are named with after the CAS part: its LOD ("_lod0", "_lodx")
+    /// and the number of a repeated name ("_lod0_2"), see <see cref="SimsPackageInspector"/>'s mesh export.
+    /// </summary>
+    private static readonly Regex SimsLod = new(@"_lod(\d+|x)(_\d+)?$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    /// <summary>
+    /// How much of a material's UV layout a texture set's islands must hold to be its set, and how far ahead of
+    /// any set of another name. Measured on a Substance Painter outfit (2026-10-30): a material's own set held all
+    /// of it, every other set at most 0.88.
+    /// </summary>
+    private const double UvMatch = 0.9, UvMargin = 0.1;
+
+    /// <summary>Words of an opacity map's name: its islands are where the part is see-through, not where it is painted.</summary>
+    private static readonly HashSet<string> OpacityWords = new(StringComparer.Ordinal) { "opacity", "alpha", "transparency" };
+
+    /// <summary>The source model's entry: its Unity material remap, when it has one.</summary>
+    private readonly StashEntry? _source;
+    /// <summary>The model file the materials are for, whose UV layouts a material's name can't tell are read from.</summary>
+    private readonly string? _model;
+    /// <summary>The folders of the model and its source model, where a stash material of its name is looked for first.</summary>
+    private readonly string[] _homes;
+    private readonly CancellationToken _cancel;
+    private (TextureItemList Items, TextureItemNames Names)? _items;
+    private Dictionary<string, TextureItems.Layout>? _uvs;
+    private readonly Dictionary<TextureItem, TextureItems.Layout?> _islands = new();
+
+    private ModelTextureLookup(string? folder, StashManifest? manifest, StashEntry? source, string? model, CancellationToken cancel)
+    {
+        Folder   = folder;
+        Manifest = manifest;
+        _source  = source;
+        _model   = model;
+        _cancel  = cancel;
+        _homes   = new[] { model, folder != null && source != null ? Full(Path.Combine(folder, source.Path.Replace('/', Path.DirectorySeparatorChar))) : null }
+            .Select(f => f == null ? null : Path.GetDirectoryName(f)).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    /// <summary>The stash folder the textures come from; null when the model is in none, so no material finds any.</summary>
+    public string? Folder { get; }
+
+    /// <summary>That folder's files: its stash.json (or a scan of it) with Blender's models added.</summary>
+    public StashManifest? Manifest { get; }
+
+    /// <summary>
+    /// The lookup for <paramref name="modelPath"/>. The textures come from, first that applies: the stash
+    /// folder holding the first source of a model Blender saved (the package it came from), the stash
+    /// folder holding the model, or none; with the folders the user merged with that folder or the model's.
+    /// </summary>
+    /// <param name="stashRoots">The folders extractions sit in: the importer's output folder and the cache's package-imports.</param>
+    /// <param name="openedFolders">The folders of loose files the user opened in the stash.</param>
+    /// <param name="mergedFolders">The stash folders the user merged, by group (see <see cref="StashFolders.Merged"/>).</param>
+    public static ModelTextureLookup Open(string modelPath, IEnumerable<string> stashRoots, IEnumerable<string> openedFolders,
+        CancellationToken cancel = default, IReadOnlyList<IReadOnlyList<string>>? mergedFolders = null)
+    {
+        var roots  = stashRoots.ToList();
+        var opened = openedFolders.ToList();
+        if (Full(modelPath) is not { } model || FolderHolding(model, roots, opened) is not { } modelFolder)
+            return new ModelTextureLookup(null, null, null, null, cancel);
+
+        string folder = modelFolder, source = model;
+        if (ExportOf(modelFolder, model) is { Sources.Count: > 0 } export && Full(export.Sources[0]) is { } first
+            && FolderHolding(first, roots, opened) is { } sourceFolder)
+        {
+            folder = sourceFolder;
+            source = first;
+        }
+
+        var manifest = ReadManifest(folder);
+        if (manifest != null && mergedFolders != null)
+            foreach (var partner in StashFolders.PartnersOf(mergedFolders, folder).Concat(StashFolders.PartnersOf(mergedFolders, modelFolder))
+                         .Where(p => !string.Equals(p, folder, StringComparison.OrdinalIgnoreCase)).Distinct(StringComparer.OrdinalIgnoreCase))
+                if (ReadManifest(partner) is { } other)
+                    manifest.Absorb(other, partner);
+        var relative = Relative(folder, source);
+        var entry = manifest?.Entries.FirstOrDefault(e => string.Equals(e.Path, relative, StringComparison.OrdinalIgnoreCase));
+        return new ModelTextureLookup(folder, manifest, entry, model, cancel);
+    }
+
+    /// <summary>
+    /// The stash folder <paramref name="file"/> is in: the extraction right inside one of
+    /// <paramref name="stashRoots"/> that holds it, else the deepest opened folder holding it; null for none.
+    /// </summary>
+    public static string? FolderHolding(string file, IReadOnlyList<string> stashRoots, IReadOnlyList<string> openedFolders)
+    {
+        if (Full(file) is not { } full)
+            return null;
+        foreach (var root in stashRoots)
+        {
+            if (Full(root) is not { } top || Inside(top, full) is not { } relative)
+                continue;
+            int cut = relative.IndexOf(Path.DirectorySeparatorChar);
+            if (cut <= 0)
+                continue;
+            var folder = Path.Combine(top, relative[..cut]);
+            if (StashFolders.IsExtraction(folder))
+                return folder;
+        }
+        return openedFolders.Select(Full).OfType<string>()
+                            .Where(o => Inside(o, full) != null)
+                            .OrderByDescending(o => o.Length)
+                            .FirstOrDefault();
+    }
+
+    /// <summary>A model's material as the stash names it: its file name without .mtrl ("/Body.mtrl" → "Body").</summary>
+    public static string NameOf(string referenced)
+    {
+        var name = referenced.Trim().Replace('\\', '/').Split('/')[^1];
+        return name.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase) ? name[..^".mtrl".Length] : name;
+    }
+
+    /// <summary>
+    /// The textures for one of the model's materials, by purpose, as full paths. First that has it: the
+    /// Unity material the source model's remap gives the name, the stash material of the same name
+    /// (ignoring case and Blender's ".001"), a Sims extraction's part material (see <see cref="SimsPartNamed"/>),
+    /// one named the same and more ("Thigh" → "Thigh Highs"), the
+    /// texture set the name's telling words point at (see <see cref="TextureItemNames"/>), the texture set
+    /// whose UV islands the model's meshes of the material lie on (see <see cref="ByUvs"/>). A stash material
+    /// counts only while a texture of it fills a slot (a matcap alone fills none), and what it leaves out
+    /// comes from the texture set its textures are in. Empty when none does.
+    /// </summary>
+    public IReadOnlyDictionary<TexturePurpose, string> TexturesFor(string referenced) => Find(referenced).Textures;
+
+    /// <summary>
+    /// <see cref="TexturesFor"/>, with every diffuse file the material could take: the one picked, then the other
+    /// diffuses of the texture set it is in (of those that joined it by layout, only ones named like the pick: others may
+    /// be another part's look-alike), those named like the pick in sets of the same name in other folders, and for a
+    /// material found by a longer name, those of the other stash materials named so ("UV1 1" beside "UV1 Black Gold").
+    /// Files on disk only, each file name once per folder: each becomes an option.
+    /// </summary>
+    public FoundTextures Find(string referenced)
+    {
+        if (Folder == null || Manifest == null)
+            return FoundTextures.None;
+        var name = NameOf(referenced);
+        var names = BlenderSuffix.IsMatch(name) ? new[] { name, BlenderSuffix.Replace(name, string.Empty) } : new[] { name };
+
+        if (_source?.MaterialNames is { } remap)
+            foreach (var candidate in names)
+                foreach (var (model, unity) in remap)
+                    if (string.Equals(model, candidate, StringComparison.OrdinalIgnoreCase) && MaterialNamed(unity) is { } remapped)
+                        return WithItsSet(remapped);
+        foreach (var candidate in names)
+            if (MaterialNamed(candidate) is { } named)
+                return WithItsSet(named);
+        foreach (var candidate in names)
+            if (SimsPartNamed(candidate) is { } part)
+                return WithItsSet(part);
+        foreach (var candidate in names)
+            if (MaterialNamedLonger(candidate) is { } longer)
+                return WithItsSet(longer, Manifest.Materials.Where(m => NamedLonger(m, candidate)));
+        var byWords = ByWords(name);
+        return byWords.Textures.Count > 0 ? byWords : ByUvs(name);
+    }
+
+    /// <summary>
+    /// The textures as full paths, with the diffuse files: the one among them, then those of <paramref name="variants"/>
+    /// and of <paramref name="item"/>'s own. None when the one among them isn't a file on disk (a folder of swatches is
+    /// variants already).
+    /// </summary>
+    private FoundTextures Found(IReadOnlyDictionary<TexturePurpose, string> textures, TextureItem? item, IEnumerable<string>? variants = null)
+    {
+        var full = Absolute(textures);
+        var diffuses = new List<string>();
+        static string Stem(string file) => Path.GetFileNameWithoutExtension(file);
+        void Add(string path)
+        {
+            if (Full(Path.Combine(Folder!, path.Replace('/', Path.DirectorySeparatorChar))) is { } file && File.Exists(file)
+                && !diffuses.Exists(d => string.Equals(Stem(d), Stem(file), StringComparison.OrdinalIgnoreCase)
+                                         && string.Equals(Path.GetDirectoryName(d), Path.GetDirectoryName(file), StringComparison.OrdinalIgnoreCase)))
+                diffuses.Add(file);
+        }
+        if (full.TryGetValue(TexturePurpose.Diffuse, out var picked))
+            Add(picked);
+        if (diffuses.Count == 0)
+            return new FoundTextures(full, diffuses);
+        foreach (var path in variants ?? Enumerable.Empty<string>())
+            Add(path);
+        if (item != null)
+        {
+            foreach (var texture in item.Textures.Where(t => t.Purpose == TexturePurpose.Diffuse && !item.ByLayout.Contains(t)))
+                Add(texture.Path);
+            // A diffuse named like the pick, in a set of the same name in another folder or one that joined by layout,
+            // is the same map in another colour (Substance's Red/ folder).
+            var (list, _) = Items();
+            foreach (var set in list.Items.Where(i => i == item || string.Equals(i.Name, item.Name, StringComparison.OrdinalIgnoreCase)))
+                foreach (var texture in set.Textures.Where(t => t.Purpose == TexturePurpose.Diffuse
+                                                                && string.Equals(Stem(t.Path), Stem(diffuses[0]), StringComparison.OrdinalIgnoreCase)))
+                    Add(texture.Path);
+        }
+        return new FoundTextures(full, diffuses);
+    }
+
+    /// <summary>
+    /// The alpha map of a hair's material where the stash keeps its alpha maps in a folder of their own, as a Sims
+    /// extraction does (textures/alpha/): of the stash's textures named as opacity maps, not diffuses, the one
+    /// whose painted part lies where the model's meshes of the material do (see <see cref="BestAlpha"/>). Null
+    /// for none, or a model whose UVs can't be read.
+    /// </summary>
+    public string? HairAlphaFor(string referenced)
+    {
+        if (Folder == null || Manifest == null || Uvs().GetValueOrDefault(NameOf(referenced)) is not { } mesh)
+            return null;
+        var maps = Manifest.Entries
+            .Where(e => e.Kind == StashKind.Texture && e.Purpose != TexturePurpose.Diffuse && !TexturePurposes.IsPreview(e.Path)
+                        && TexturePurposes.Words(Path.GetFileNameWithoutExtension(e.Path)).Any(OpacityWords.Contains))
+            .Take(MaxAlphaMaps)
+            .Select(e => Full(Path.Combine(Folder, e.Path.Replace('/', Path.DirectorySeparatorChar))))
+            .OfType<string>()
+            .Where(File.Exists)
+            .Select(file => (file, TextureItems.IslandsOf(file, _cancel)))
+            .ToList();
+        return BestAlpha(mesh, maps);
+    }
+
+    /// <summary>The most opacity maps <see cref="HairAlphaFor"/> reads.</summary>
+    private const int MaxAlphaMaps = 40;
+
+    /// <summary>
+    /// How much a hair's UV layout and an alpha map's painted part must overlap (intersection over union) for the map
+    /// to be the hair's, and how far ahead of the next map. Measured on a Sims hair (2026-11-12): its own alpha 0.69,
+    /// the other part's 0.22. (One-way cover won't do: UVs all over the sheet lie on any map.)
+    /// </summary>
+    private const double AlphaMatch = 0.6, AlphaMargin = 0.1;
+
+    /// <summary>Of <paramref name="maps"/>, the one whose painted part overlaps <paramref name="mesh"/> clearly the most; null for none.</summary>
+    internal static string? BestAlpha(TextureItems.Layout mesh, IEnumerable<(string Path, TextureItems.Layout? Islands)> maps)
+    {
+        var ranked = maps.Where(m => m.Islands != null)
+                         .Select(m => (m.Path, Overlap: m.Islands!.Overlap(mesh)))
+                         .OrderByDescending(r => r.Overlap)
+                         .ToList();
+        if (ranked.Count == 0 || ranked[0].Overlap < AlphaMatch)
+            return null;
+        return ranked.Count == 1 || ranked[0].Overlap - ranked[1].Overlap >= AlphaMargin ? ranked[0].Path : null;
+    }
+
+    /// <summary>
+    /// The textures of the item whose UV islands hold the model's meshes of the material, for a material whose
+    /// name tells nothing (Blender's "4.0 Ribbon" on a dress painted as "ASD"): one holding at least
+    /// <see cref="UvMatch"/> of the cells the meshes' UVs cover, by <see cref="UvMargin"/> more than any item
+    /// of another name. An item's islands come from its maps with a flat background (see
+    /// <see cref="TextureItems.IslandsOf"/>); an item with none of those can't be found this way.
+    /// </summary>
+    private FoundTextures ByUvs(string name)
+    {
+        if (Uvs().GetValueOrDefault(name) is not { } mesh)
+            return FoundTextures.None;
+        var (list, _) = Items();
+        var ranked = list.Items.Select(i => (Item: i, Share: IslandsOf(i)?.Covers(mesh) ?? 0))
+                               .Where(r => r.Share > 0)
+                               .OrderByDescending(r => r.Share)
+                               .ToList();
+        if (ranked.Count == 0)
+            return FoundTextures.None;
+        var second = ranked.Skip(1).FirstOrDefault(r => !string.Equals(r.Item.Name, ranked[0].Item.Name, StringComparison.OrdinalIgnoreCase)).Share;
+        if (ranked[0].Share < UvMatch || ranked[0].Share - second < UvMargin)
+            return FoundTextures.None;
+
+        var item = ranked[0].Item;
+        var textures = new Dictionary<TexturePurpose, string>();
+        foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
+                                             .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
+            textures.TryAdd(texture.Purpose, texture.Path);
+        return Found(textures, item);
+    }
+
+    /// <summary>
+    /// Where an item's UV islands are: the cells any of its maps with a flat background paints. Its colour,
+    /// normal and opacity maps are left out, and so are textures that joined it by their layout. Read once.
+    /// A finished mod's colour maps aren't dilated, but one painted over most of the image holds nearly any
+    /// mesh: with them, a Penumbra mod's stockings went to its choker (2026-10-30).
+    /// </summary>
+    private TextureItems.Layout? IslandsOf(TextureItem item)
+    {
+        if (_islands.TryGetValue(item, out var known))
+            return known;
+        bool[]? cells = null;
+        foreach (var texture in item.Textures)
+        {
+            if (item.ByLayout.Contains(texture) || texture.Purpose is TexturePurpose.Diffuse or TexturePurpose.Normal or TexturePurpose.Matcap
+                || TexturePurposes.Words(Path.GetFileNameWithoutExtension(texture.Path)).Any(OpacityWords.Contains))
+                continue;
+            if (TextureItems.IslandsOf(Path.Combine(Folder!, texture.Path.Replace('/', Path.DirectorySeparatorChar)), _cancel) is not { } islands)
+                continue;
+            cells ??= new bool[islands.Cells.Length];
+            for (int i = 0; i < cells.Length; i++)
+                cells[i] |= islands.Cells[i];
+        }
+        return _islands[item] = cells == null ? null : new TextureItems.Layout(cells);
+    }
+
+    /// <summary>
+    /// The UV layout of each of the model's materials, by its name as <see cref="NameOf"/> gives it: where its
+    /// LOD 0 meshes' first UV map lies. Read once; empty for a model that can't be read.
+    /// </summary>
+    private Dictionary<string, TextureItems.Layout> Uvs()
+    {
+        if (_uvs != null)
+            return _uvs;
+        _uvs = new Dictionary<string, TextureItems.Layout>(StringComparer.OrdinalIgnoreCase);
+        if (_model == null)
+            return _uvs;
+        ModelMesh model;
+        try
+        {
+            model = ModelMeshReader.Read(File.ReadAllBytes(_model));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException
+                                      or ArgumentException or OverflowException or IndexOutOfRangeException)
+        {
+            return _uvs;   // a model that can't be read just tells nothing by its UVs
+        }
+        foreach (var group in model.Meshes.GroupBy(m => NameOf(model.Materials[m.MaterialIndex]), StringComparer.OrdinalIgnoreCase))
+            _uvs[group.Key] = TextureItems.Layout.FromUvTriangles(group.SelectMany(Triangles));
+        return _uvs;
+    }
+
+    private static IEnumerable<(Vector2 A, Vector2 B, Vector2 C)> Triangles(ModelMeshPart mesh)
+    {
+        foreach (var submesh in mesh.Submeshes)
+            for (int i = 0; i + 2 < submesh.Indices.Length; i += 3)
+                yield return (mesh.Uvs[submesh.Indices[i]], mesh.Uvs[submesh.Indices[i + 1]], mesh.Uvs[submesh.Indices[i + 2]]);
+    }
+
+    /// <summary>
+    /// A stash material's textures, with the purposes it leaves out taken from the item that holds most of
+    /// them: a Unity material lists only the maps its shader reads ("Thigh Highs" a diffuse and a normal,
+    /// beside the set's metallic mask). <paramref name="variants"/>' diffuses are its colour variants.
+    /// </summary>
+    private FoundTextures WithItsSet(StashMaterial material, IEnumerable<StashMaterial>? variants = null)
+    {
+        var textures = new Dictionary<TexturePurpose, string>(material.Textures);
+        var paths = material.Textures.Values.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var (list, _) = Items();
+        var item = list.Items.Select(i => (Item: i, Holds: i.Textures.Count(t => paths.Contains(t.Path))))
+                             .Where(i => i.Holds > 0)
+                             .OrderByDescending(i => i.Holds)
+                             .Select(i => i.Item)
+                             .FirstOrDefault();
+        if (item != null)
+            foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
+                                                 .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
+                textures.TryAdd(texture.Purpose, texture.Path);
+        return Found(textures, item, variants?.Where(m => m != material).Select(m => m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)).OfType<string>());
+    }
+
+    /// <summary>
+    /// The first stash material of the name, the same case first, whose textures fill a slot: of those, one whose
+    /// diffuse is in the model's folder or below it first (Second Life rips side by side all name theirs Material0-material).
+    /// </summary>
+    private StashMaterial? MaterialNamed(string name)
+    {
+        var named = Manifest!.Materials.Where(m => m.Name == name)
+                             .Concat(Manifest.Materials.Where(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)))
+                             .Where(FillsASlot)
+                             .ToList();
+        return named.FirstOrDefault(InAHome) ?? named.FirstOrDefault();
+    }
+
+    /// <summary>
+    /// The material of a Sims extraction's CAS part, for a model of it: the model names its material after the part's
+    /// file-safe name and LOD ("Fluffy_Style_lod0"), the stash after the part itself ("Fluffy Style").
+    /// </summary>
+    private StashMaterial? SimsPartNamed(string name)
+    {
+        if (Manifest!.SourceKind != "sims" || SimsLod.Match(name) is not { Success: true } lod)
+            return null;
+        var part = name[..lod.Index];
+        return Manifest.Materials.Where(m => string.Equals(SimsPackageInspector.MakeSafeName(m.Name), part, StringComparison.OrdinalIgnoreCase))
+                                 .FirstOrDefault(FillsASlot);
+    }
+
+    /// <summary>Whether the material's diffuse is in the model's or its source model's folder, or below it.</summary>
+    private bool InAHome(StashMaterial material)
+        => material.Textures.TryGetValue(TexturePurpose.Diffuse, out var diffuse)
+        && Full(Path.Combine(Folder!, diffuse.Replace('/', Path.DirectorySeparatorChar))) is { } file
+        && _homes.Any(home => Inside(home, file) != null);
+
+    /// <summary>
+    /// A stash material named <paramref name="name"/> and more words, as a Unity creator names a model's
+    /// material's colour variants ("UV1" → "UV1 1", "UV1 Black Gold"): of several, one with a diffuse, then the
+    /// one that fills the most slots, then the first.
+    /// </summary>
+    private StashMaterial? MaterialNamedLonger(string name)
+    {
+        StashMaterial? best = null;
+        (bool Diffuse, int Slots) most = (false, 0);
+        foreach (var material in Manifest!.Materials)
+        {
+            if (!NamedLonger(material, name))
+                continue;
+            var slots = Slots(material);
+            var rank = (slots.Exists(s => s.Type == TextureType.Diffuse), slots.Count);
+            if (rank.CompareTo(most) > 0)
+                (best, most) = (material, rank);
+        }
+        return best;
+    }
+
+    /// <summary>Whether the material is named <paramref name="name"/> and more words ("UV1 1", not "UV10").</summary>
+    private static bool NamedLonger(StashMaterial material, string name)
+        => material.Name.Length > name.Length && !char.IsLetterOrDigit(material.Name[name.Length])
+        && material.Name.StartsWith(name, StringComparison.OrdinalIgnoreCase);
+
+    private bool FillsASlot(StashMaterial material) => Slots(material).Count > 0;
+
+    /// <summary>The slots a stash material's textures fill, of those on disk.</summary>
+    private List<(TextureType Type, string Path, bool Folder)> Slots(StashMaterial material)
+        => StashApply.Plan(Absolute(material.Textures), Array.Empty<TextureType>())
+                     .Where(p => p.Folder ? Directory.Exists(p.Path) : File.Exists(p.Path))
+                     .ToList();
+
+    /// <summary>
+    /// The textures of the item the name's telling words point at: of several, one with a diffuse, then
+    /// the one with a texture named in the fewest words. Of each purpose, a texture whose name holds the
+    /// telling words comes first (the "Cow" of a set with a plain and a cow diffuse), of those the one
+    /// named in the fewest words.
+    /// </summary>
+    private FoundTextures ByWords(string name)
+    {
+        var (list, names) = Items();
+        var (telling, numbered) = names.TellingWords(name);
+        bool Holds(StashEntry texture) => telling.All(TextureItemNames.WordsOf(texture.Path, numbered).Contains);
+        int Words(StashEntry texture) => TextureItemNames.WordsOf(texture.Path, numbered).Count;
+
+        TextureItem? best = null;
+        (bool NoDiffuse, int Words) fewest = (true, int.MaxValue);
+        foreach (var item in list.Items.Where(i => names.Names(name, i)))
+        {
+            var rank = (!item.Textures.Exists(t => t.Purpose == TexturePurpose.Diffuse), item.Textures.Where(Holds).Min(Words));
+            if (best == null || rank.CompareTo(fewest) < 0)
+                (best, fewest) = (item, rank);
+        }
+        if (best == null)
+            return FoundTextures.None;
+
+        var textures = new Dictionary<TexturePurpose, string>();
+        foreach (var texture in best.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
+                                             .OrderBy(t => Holds(t) ? 0 : 1).ThenBy(t => Holds(t) ? Words(t) : 0))
+            textures.TryAdd(texture.Purpose, texture.Path);
+        return Found(textures, best);
+    }
+
+    /// <summary>The folder's textures by item, sorted once on first use: reading their images takes a moment.</summary>
+    private (TextureItemList Items, TextureItemNames Names) Items()
+    {
+        if (_items is { } done)
+            return done;
+        TextureItemList list;
+        try
+        {
+            list = TextureItems.Build(Manifest!, Folder!, layout: true, _cancel);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            list = new TextureItemList();   // a folder that can't be sorted just names nothing by words
+        }
+        _items = (list, new TextureItemNames(list.Items));
+        return _items.Value;
+    }
+
+    private IReadOnlyDictionary<TexturePurpose, string> Absolute(IReadOnlyDictionary<TexturePurpose, string> textures)
+    {
+        var full = new Dictionary<TexturePurpose, string>();
+        foreach (var (purpose, path) in textures)
+            if (Full(Path.Combine(Folder!, path.Replace('/', Path.DirectorySeparatorChar))) is { } absolute)
+                full[purpose] = absolute;
+        return full;
+    }
+
+    /// <summary>The Blender sidecar's entry for <paramref name="model"/>, saved into <paramref name="folder"/>.</summary>
+    private static BlenderExport? ExportOf(string folder, string model)
+    {
+        var relative = Relative(folder, model);
+        return BlenderExports.Read(folder).FirstOrDefault(e => string.Equals(e.File, relative, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>The folder's stash.json, or a scan of it, with Blender's models added; null when it can't be read.</summary>
+    private static StashManifest? ReadManifest(string folder)
+    {
+        try
+        {
+            var manifest = StashManifest.Read(folder) ?? StashManifest.Scan(folder);
+            BlenderExports.Merge(manifest, folder);
+            return manifest;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static string Relative(string folder, string file) => Path.GetRelativePath(folder, file).Replace('\\', '/');
+
+    /// <summary><paramref name="full"/>'s path inside <paramref name="folder"/>, or null when it isn't in it.</summary>
+    private static string? Inside(string folder, string full)
+    {
+        var root = folder + Path.DirectorySeparatorChar;
+        return full.StartsWith(root, StringComparison.OrdinalIgnoreCase) && full.Length > root.Length ? full[root.Length..] : null;
+    }
+
+    /// <summary>A typed path made full, without a trailing separator; null for one that can't be read.</summary>
+    private static string? Full(string path)
+    {
+        try
+        {
+            return Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+}

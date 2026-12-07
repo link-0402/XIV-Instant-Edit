@@ -102,7 +102,7 @@ class AnimationApplyError(Exception):
 
 
 def _reject(code: str, cause: str,
-            remedy: str = "Update both XIV Instant Edit components and send the animation again.") -> None:
+            remedy: str = "Update the plugin and Blender add-on, then send the animation again.") -> None:
     raise BridgeRequestError("request_validation", code, cause, remedy)
 
 
@@ -127,12 +127,16 @@ def _source(value) -> dict:
 
 
 def _transforms(values, count: int, what: str) -> np.ndarray:
-    array = np.asarray(values, dtype=np.float64).reshape(count, STRIDE)
+    try:
+        array = np.asarray(values, dtype=np.float64).reshape(count, STRIDE)
+    except (OverflowError, ValueError, TypeError):
+        # A JSON integer of hundreds of digits does not fit a float64; numpy raises OverflowError.
+        _reject("invalid_animation_values", f"Values in the animation's {what} are not numbers.")
     if not np.isfinite(array).all():
-        _reject("invalid_animation_values", f"The animation's {what} contain values that are not finite.")
+        _reject("invalid_animation_values", f"Some values in the animation's {what} are not valid numbers.")
     norms = np.linalg.norm(array[:, 3:7], axis=1)
     if (np.abs(norms - 1.0) > 0.01).any():
-        _reject("invalid_animation_rotation", f"The animation's {what} contain rotations that are not unit quaternions.")
+        _reject("invalid_animation_rotation", f"Rotations in the animation's {what} are invalid.")
     return array
 
 
@@ -140,27 +144,27 @@ def parse_bones(bones) -> GameSkeleton:
     """Validate a take header's bone list: names, parents listed before their children, reference
     poses. Raises BridgeRequestError for bad input."""
     if not isinstance(bones, list) or not 1 <= len(bones) <= MAX_BONES:
-        _reject("invalid_animation_bones", f"The animation must name between 1 and {MAX_BONES} bones.")
+        _reject("invalid_animation_bones", f"The animation must include between 1 and {MAX_BONES} bones.")
     names, parents, reference = [], [], []
     for index, bone in enumerate(bones):
         if not isinstance(bone, dict):
-            _reject("invalid_animation_bones", "An animation bone entry is not an object.")
+            _reject("invalid_animation_bones", "An animation bone entry is invalid.")
         bone_name = bone.get("name")
         parent = bone.get("parent")
         values = bone.get("reference")
         if not isinstance(bone_name, str) or not bone_name or len(bone_name) > 128:
-            _reject("invalid_animation_bones", "An animation bone has no valid name.")
+            _reject("invalid_animation_bones", "An animation bone has an invalid name.")
         if isinstance(parent, bool) or not isinstance(parent, int) or not -1 <= parent < index:
             _reject("invalid_animation_hierarchy",
-                    f'Bone "{bone_name[:64]}" does not follow its parent in the animation skeleton.')
+                    f'Bone "{bone_name[:64]}" has an invalid parent in the animation skeleton.')
         if (not isinstance(values, list) or len(values) != STRIDE
                 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values)):
-            _reject("invalid_animation_bones", f'Bone "{bone_name[:64]}" has no valid reference pose.')
+            _reject("invalid_animation_bones", f'Bone "{bone_name[:64]}" has an invalid reference pose.')
         names.append(bone_name)
         parents.append(parent)
         reference.append(values)
     if len(set(names)) != len(names):
-        _reject("invalid_animation_bones", "The animation skeleton names a bone more than once.")
+        _reject("invalid_animation_bones", "The animation skeleton contains duplicate bone names.")
     return GameSkeleton(tuple(names), np.asarray(parents, dtype=np.int64),
                         _transforms(reference, len(names), "reference pose"))
 
@@ -169,36 +173,36 @@ def parse_take(body) -> Take:
     """Validate a take received from the plugin. Raises BridgeRequestError for bad input."""
     view = memoryview(body)
     if len(view) < 12 or bytes(view[:4]) != MAGIC:
-        _reject("invalid_animation_container", "The request body is not an XIV Instant Edit animation.")
+        _reject("invalid_animation_container", "The received data is not an XIV Instant Edit animation.")
     version, header_length = struct.unpack_from("<II", view, 4)
     if version != FORMAT_VERSION:
         _reject("unsupported_animation_version",
                 "The animation uses a format version this add-on does not support.",
                 "Install matching versions of the Dalamud plugin and Blender add-on.")
     if header_length > MAX_HEADER_SIZE or 12 + header_length > len(view):
-        _reject("invalid_animation_header", "The animation header is truncated or too large.")
+        _reject("invalid_animation_header", "The animation header is incomplete or too large.")
     try:
         header = json.loads(bytes(view[12:12 + header_length]).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        _reject("invalid_animation_header", "The animation header is not valid UTF-8 JSON.")
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        _reject("invalid_animation_header", "The animation header could not be read.")
     if not isinstance(header, dict) or header.get("schema") != SCHEMA or header.get("version") != FORMAT_VERSION:
         _reject("unsupported_animation_schema",
-                "The animation header uses an unsupported schema.",
+                "The animation header uses an unsupported format.",
                 "Install matching versions of the Dalamud plugin and Blender add-on.")
 
     kind = header.get("kind")
     if kind not in KINDS:
-        _reject("invalid_animation_kind", "The animation kind is not supported.")
+        _reject("invalid_animation_kind", "The animation type is not supported.")
     name = _text(header, "name", max_length=256, required=True)
     target = _text(header, "targetObject", max_length=128)
     target_character = header.get("targetCharacter") or ""
     if not isinstance(target_character, str) or (target_character and not _SEND_ID.fullmatch(target_character)):
-        _reject("invalid_target_character", "The animation's character send is invalid.")
+        _reject("invalid_target_character", "The animation has an invalid character reference.")
     plugin_version = _text(header, "pluginVersion", max_length=32)
     key_scale = header.get("keyScale", False)
     loop = header.get("loop", False)
     if not isinstance(key_scale, bool) or not isinstance(loop, bool):
-        _reject("invalid_animation_options", "The animation options are not booleans.")
+        _reject("invalid_animation_options", "The animation options are invalid.")
 
     skeleton = parse_bones(header.get("bones"))
 
@@ -206,11 +210,14 @@ def parse_take(body) -> Take:
     if (not isinstance(times, list) or not times
             or not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in times)):
         _reject("invalid_animation_times", "The animation has no valid frame times.")
-    times = np.asarray(times, dtype=np.float64)
+    try:
+        times = np.asarray(times, dtype=np.float64)
+    except OverflowError:
+        _reject("invalid_animation_times", "The animation's frame times are out of range.")
     if (not np.isfinite(times).all() or (np.diff(times) <= 0).any()
             or times[-1] - times[0] > MAX_DURATION_SECONDS):
         _reject("invalid_animation_times",
-                "The animation's frame times must increase and span at most an hour.")
+                "The animation's frame times must be in order and span at most one hour.")
 
     offset = 12 + header_length
     offset += (-offset) % 4
@@ -401,12 +408,13 @@ def resample(times: np.ndarray, samples: np.ndarray, fps: float):
     interpolation along the shorter arc."""
     if not math.isfinite(fps) or fps <= 0:
         raise AnimationApplyError(
-            "invalid_scene_frame_rate", "The scene frame rate is not a positive number.",
+            "invalid_scene_frame_rate", "The scene frame rate must be greater than zero.",
             "Set a valid frame rate under Output Properties > Format and send the animation again.")
-    count = int(math.floor((times[-1] - times[0]) * fps + 1e-6)) + 1
+    # The plugin's times are single floats: 71 samples at 30 fps end at 2.3333333 s, 69.9999976 frames, still 71 frames.
+    count = int(math.floor((times[-1] - times[0]) * fps + 1e-3)) + 1
     if count > MAX_OUTPUT_FRAMES:
         raise AnimationApplyError(
-            "animation_too_long", f"The animation would need {count} frames at the scene frame rate.",
+            "animation_too_long", f"The animation is too long for the scene frame rate ({count} frames).",
             "Lower the scene frame rate or send a shorter animation.")
     if len(times) == 1:
         return np.zeros(1), samples[:1].copy()
@@ -588,7 +596,7 @@ def resolve_target(context, name: str, character: str = ""):
         armature = body_armature(scene, character)
         if armature is None:
             raise AnimationApplyError(
-                "animation_character_missing", "The armature of the character send is not in the scene.",
+                "animation_character_missing", "The sent character's armature is not in the scene.",
                 "Send your character to Blender again.")
         return armature
     if name:
@@ -606,7 +614,7 @@ def resolve_target(context, name: str, character: str = ""):
     armatures = [obj for obj in scene.objects if obj.type == "ARMATURE"]
     if len(armatures) == 1:
         return armatures[0]
-    missing = f'No object named "{name}" exists and' if name else "No armature was named and"
+    missing = f'No object named "{name}" was found, and' if name else "No armature was specified, and"
     raise AnimationApplyError(
         "animation_target_missing",
         f"{missing} the scene has {'no' if not armatures else 'several'} armatures to choose from.",
@@ -711,6 +719,12 @@ def apply_take(take: Take, context=None) -> dict:
         raise AnimationApplyError(
             "animation_target_not_editable", f'Armature "{armature.name}" is linked and cannot be animated here.',
             "Make the armature local (Object > Library Override > Make) and send the animation again.")
+    if armature.animation_data is not None and armature.animation_data.use_tweak_mode:
+        # In NLA tweak mode AnimData.action is read-only: assigning the new action below would raise
+        # after the action had been created and given a fake user, leaving it behind in the file.
+        raise AnimationApplyError(
+            "animation_target_tweak_mode", f'Armature "{armature.name}" is in NLA tweak mode and cannot accept a new action.',
+            "Leave NLA tweak mode (Tab in the NLA editor) and send the animation again.")
     if armature.mode == "EDIT":
         armature.update_from_editmode()
 
@@ -824,5 +838,5 @@ def summary(result: dict) -> str:
     if result["missingBoneCount"]:
         text += f'; {result["missingBoneCount"]} game bones are not in the armature'
     if result.get("alignedBoneCount"):
-        text += f'; {result["alignedBoneCount"]} bones now inherit scale Aligned, as in the game'
+        text += f'; {result["alignedBoneCount"]} bones set to Inherit Scale: Aligned to match in-game scaling'
     return text

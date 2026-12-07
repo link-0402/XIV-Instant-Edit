@@ -30,13 +30,13 @@ internal static class ModResourceScenarios
     {
         var metal = DummyTextureLibrary.Resolve(TextureType.Mask, DummyTextureLibrary.MetalKey);
         var flat = DummyTextureLibrary.Resolve(TextureType.Normal, null);
-        Require(metal is { R: 185, G: 5, B: 185, A: 255 } && flat is { R: 128, G: 128, B: 255, A: 255 } &&
+        Require(metal is { R: 255, G: 128, B: 255, A: 255 } && flat is { R: 128, G: 128, B: 255, A: 255 } &&
                 DummyTextureLibrary.Resolve(TextureType.Diffuse, DummyTextureLibrary.MetalKey) is { R: 255, G: 255, B: 255 },
             "placeholders: metal and flat normal have their colors, and a role without metal falls back to white");
 
         Require(TextureConverter.CreateDummy(metal, TextureCompression.None, out var tex, out var error) &&
                 BitConverter.ToUInt16(tex, 8) == 16 && BitConverter.ToUInt16(tex, 10) == 16 && tex.Length == 80 + 16 * 16 * 4 &&
-                tex[80] == 185 && tex[81] == 5 && tex[82] == 185 && tex[83] == 255 && tex[^4] == 185 && tex[^1] == 255,
+                tex[80] == 255 && tex[81] == 128 && tex[82] == 255 && tex[83] == 255 && tex[^4] == 255 && tex[^1] == 255,
             $"placeholders: an uncompressed one is a 16 x 16 BGRA square of its color ({error})");
         Require(TextureConverter.CreateDummy(metal, TextureCompression.Bc7, out tex, out error) &&
                 BitConverter.ToUInt16(tex, 8) == 16 && BitConverter.ToUInt16(tex, 10) == 16,
@@ -202,14 +202,14 @@ internal static class ModResourceScenarios
         var wide = Path.Combine(root, "wide.png");
         using (var image = new Image<Rgba32>(TextureConverter.MaxSide + 1, 1))
             image.SaveAsPng(wide);
-        Require(!TextureConverter.Convert(wide, TextureCompression.None, out _, out var error) && error.Contains("16384", StringComparison.Ordinal),
+        Require(!TextureConverter.Convert(wide, TextureCompression.None, out _, out var error) && error.Contains("8192", StringComparison.Ordinal),
             $"an image wider than the game takes is refused with a clear message ({error})");
 
         var dds = Dx10Dds(4, 4, dxgi: 98);
         BitConverter.TryWriteBytes(dds.AsSpan(12, 4), 70000);   // height past what the .tex header holds
         var big = Path.Combine(root, "big.dds");
         File.WriteAllBytes(big, dds);
-        Require(!TextureConverter.Convert(big, TextureCompression.None, out _, out error) && error.Contains("16384", StringComparison.Ordinal),
+        Require(!TextureConverter.Convert(big, TextureCompression.None, out _, out error) && error.Contains("8192", StringComparison.Ordinal),
             $"a .dds too large for the game is refused before its data is read ({error})");
 
         var fine = Path.Combine(root, "fine.png");
@@ -217,6 +217,18 @@ internal static class ModResourceScenarios
             image.SaveAsPng(fine);
         Require(TextureConverter.Convert(fine, TextureCompression.None, out var tex, out error) && tex.Length == 80 + 8 * 8 * 4,
             $"an image of a normal size still converts ({error})");
+
+        var odd = Path.Combine(root, "odd.png");
+        using (var image = new Image<Rgba32>(1002, 512))
+            image.SaveAsPng(odd);
+        var blocks = Path.Combine(root, "blocks.png");
+        using (var image = new Image<Rgba32>(1000, 564))
+            image.SaveAsPng(blocks);
+        Require(TextureSources.SizeProblem(ImageFileCache.ReadHeader(odd)).Contains("1002 × 512", StringComparison.Ordinal) &&
+                TextureSources.SizeProblem(ImageFileCache.ReadHeader(fine)) == "" &&
+                TextureSources.SizeProblem(ImageFileCache.ReadHeader(blocks)) == "" &&
+                TextureSources.SizeProblem(ImageFileCache.ReadHeader(wide)).Length > 0,
+            "builds and updates take sides that are a multiple of 4 and refuse others");
     }
 
     private static void PruneGetsUnderTheLimit(string root)

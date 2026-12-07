@@ -3,10 +3,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using InstantEdit.Services.Materials;
+using InstantEdit.Services.Materials.Presets;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Services;
 
@@ -149,11 +153,15 @@ internal sealed class ModBuilder
 
             var defaults = Carrier(PackPlace.Default);
             var groups = GroupsOut(report);
+            groups.AddRange(PartToggleGroupsOut(groups, report));
+            report.CurrentSubjectKey = 0;
+            report.CurrentItemName   = string.Empty;
             // Named as the user typed it; only the folder needs a name Windows can store.
             ModMetaWriter.Write(modPath, string.IsNullOrWhiteSpace(_req.DisplayName) ? _req.ModName : _req.DisplayName, defaults, groups, _req.Meta);
             int written = groups.Count(g => g.Options.Count > 0);
             report.Add(BuildOutcome.Ok, BuildCategory.Meta, "meta.json", "meta.json",
                 $"{defaults.Files.Count} default file(s), {written} group(s) with {groups.Sum(g => g.Options.Count)} option(s)");
+            AddHairSkeletons(modPath, report, ct);
 
             report.VariantGroups = written;
             report.EqdpOverrides = _carriers.Values.Sum(c => c.Eqdp.Count);
@@ -277,7 +285,7 @@ internal sealed class ModBuilder
         {
             if (group.Options.All(o => !_carriers.TryGetValue(PackPlace.Of(group.Id, o.Id), out var c) || c.IsEmpty))
             {
-                report.Add(BuildOutcome.Skipped, BuildCategory.Meta, group.Name, null, "nothing goes into any of its options — left out of the mod");
+                report.Add(BuildOutcome.Skipped, BuildCategory.Meta, group.Name, null, "all options are empty — left out of the mod");
                 continue;
             }
             var output = new ModGroupOut { Id = group.Id, Name = group.Name, Description = group.Description, Multi = group.Multi };
@@ -297,11 +305,82 @@ internal sealed class ModBuilder
         return result;
     }
 
+    /// <summary>The attributes of every gear model the build writes, by slot and set: the items that wrote them, and their names.</summary>
+    private readonly Dictionary<(EquipSlot Slot, ushort SetId), (List<ItemBuildRequest> Items, HashSet<string> Attributes)> _partAttributes = new();
+
+    /// <summary>Notes the attributes of a gear item's model files, for its part toggle group. A file that can't be read adds none.</summary>
+    private void NotePartAttributes(ItemBuildRequest item, IEnumerable<string?> sources)
+    {
+        if (item.Subject is not GearSubject gear)
+            return;
+        var key = (gear.Item.Slot, gear.Item.ModelId);
+        if (!_partAttributes.TryGetValue(key, out var noted))
+            _partAttributes[key] = noted = (new List<ItemBuildRequest>(), new HashSet<string>(StringComparer.Ordinal));
+        if (!noted.Items.Contains(item))
+            noted.Items.Add(item);
+        foreach (var source in sources)
+        {
+            if (string.IsNullOrWhiteSpace(source) || !File.Exists(source))
+                continue;
+            try
+            {
+                noted.Attributes.UnionWith(ModelLayoutReader.ReadFile(source).Attributes);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
+            {
+                StudioServices.Log.Debug(ex, "[Studio] Could not read the attributes of {0}", source);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One IMC group per gear model whose parts carry the slot's variant tags, set above every other
+    /// group so its mask wins (see <see cref="PartToggleGroups"/>). Two items of one model share it.
+    /// </summary>
+    private List<ModGroupOut> PartToggleGroupsOut(IReadOnlyList<ModGroupOut> groups, BuildReport report)
+    {
+        var result = new List<ModGroupOut>();
+        var names = new HashSet<string>(groups.Select(g => g.Name), StringComparer.OrdinalIgnoreCase);
+        int priority = groups.Select(g => g.Priority).DefaultIfEmpty(0).Max() + 1;
+        foreach (var ((slot, setId), (items, attributes)) in _partAttributes)
+        {
+            var first = items[0];
+            report.CurrentSubjectKey = first.Subject.Key;
+            report.CurrentItemName   = first.Subject.DisplayName;
+            var target = new Target(TargetKind.Item, first.Subject.Key);
+            // Variants written for this model point at v0001, which the group's entry has to say too.
+            bool forcesMaterial = items.Any(i => i.Materials.Count > 0 && i.ImcOverrides != null);
+            // Only an item whose materials force v0001 matters: the group would show them with its option off.
+            bool inOption = items.Any(i => i.Materials.Count > 0 && i.ImcOverrides != null && Known(i.Option).Length != 0);
+            var name = $"{first.Subject.DisplayName} Parts";
+            for (int n = 2; names.Contains(name); n++)
+                name = $"{first.Subject.DisplayName} Parts ({n})";
+            var plan = PartToggleGroups.Plan(name, slot, setId, attributes,
+                items.Select(i => i.ImcOverrides).FirstOrDefault(v => v != null), forcesMaterial, priority, inOption);
+
+            foreach (var tag in plan.OtherSlotTags)
+                report.Add(BuildOutcome.Skipped, BuildCategory.Meta, $"Part toggle {tag}", null,
+                    $"a {SlotInfo.DisplayLabelMap[slot].ToLowerInvariant()} model only toggles {SlotInfo.VariantAttributePrefix(slot)} tags, so it won't hide. Rename it to {PartToggleGroups.Renamed(slot, tag)}", target);
+            if (plan.Problem != null)
+                report.Add(BuildOutcome.Skipped, BuildCategory.Meta, "Part toggles", null, $"no toggle group: {plan.Problem}", target);
+            if (plan.Group is not { } group)
+                continue;
+
+            names.Add(name);
+            result.Add(group);
+            report.Add(BuildOutcome.Ok, BuildCategory.Meta, name, null,
+                $"IMC toggle group · parts {string.Join(", ", group.Options.Select(o => o.Name))}", target);
+        }
+        return result;
+    }
+
     /// <summary>The group a slot of variants fills, and the option each of its files goes into.</summary>
-    private (PackGroup? Group, Func<string, string?> PlaceOf) VariantPlaces(Guid? groupId)
+    private (PackGroup? Group, Func<string, string?> PlaceOf) VariantPlaces(Guid? groupId, IReadOnlyList<string> files)
     {
         var group = groupId is { } id ? _req.Groups.FirstOrDefault(g => g.Id == id) : null;
-        return (group, file => group != null && PortSession.OptionFor(group, file) is { } option ? PackPlace.Of(group.Id, option.Id) : null);
+        var keys = PortSession.VariantKeys(files);
+        return (group, file => group != null && keys.TryGetValue(file, out var key) && PortSession.OptionFor(group, key) is { } option
+            ? PackPlace.Of(group.Id, option.Id) : null);
     }
 
     /// <summary>
@@ -360,7 +439,11 @@ internal sealed class ModBuilder
                 Step($"{model.RaceGender.DisplayName} model");
                 var rel = RelFor(place, gamePath);
                 modelOk = ProcessModel(item, model, gamePath, rel, modPath, report, modelTarget);
-                if (modelOk) Place(place, gamePath, rel);
+                if (modelOk)
+                {
+                    Place(place, gamePath, rel);
+                    NoteHairModel(item, model, model.SourcePath, rel, gamePath, modelTarget);
+                }
             }
 
             if (!modelOk)
@@ -368,15 +451,27 @@ internal sealed class ModBuilder
 
             if (subject is GearSubject gear && !nativeRaces.Contains(model.RaceGender))
                 Claim(place, model.RaceGender, EqdpInfo.Model(gear.Item.Slot));
+            if (subject is GearSubject && !model.UseDummy)
+                NotePartAttributes(item, model.UseVariants ? model.VariantPaths : new[] { model.SourcePath });
         }
 
         // ── Pass 1: textures, once per Material ──────────────────────────
         // Independent of how many mesh slots end up pointing at that Material.
         var replacementsByMaterial = new Dictionary<MaterialSetup, Dictionary<TextureType, string>>();
+        var dyeables = new Dictionary<MaterialSetup, DyeableMade>();
         for (int m = 0; m < item.Materials.Count; m++)
         {
             var mat = item.Materials[m];
             var replacements = new Dictionary<TextureType, string>();
+
+            // Made dyeable: the diffuse is analysed once, and makes the index, the mask's shading and the colour table.
+            var dyeableDiffuse = DyeableSetup.DiffuseOf(mat);
+            DyeableMade? dyeable = null;
+            if (DyeableSetup.SourceFor(item, m) is { } dyeableSource)
+            {
+                var result = DyeableBuild.Analyze(dyeableSource, out var dyeableError);
+                dyeables[mat] = dyeable = new DyeableMade(dyeableSource, result, dyeableError);
+            }
 
             for (int t = 0; t < mat.Textures.Count; t++)
             {
@@ -385,8 +480,13 @@ internal sealed class ModBuilder
                 var textureName = MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix);
                 var gamePath = subject.TextureGamePath(textureName);
                 var source = new Target(TargetKind.Texture, subject.Key, m, t);
-                bool ok;
 
+                if (DyeableSetup.DropsSharedDiffuse(dyeable?.Source, tex))
+                {
+                    Step(textureName);
+                    report.Add(BuildOutcome.Ok, BuildCategory.Texture, textureName, tex.SharedGamePath, "not written (made dyeable)", source);
+                    continue;
+                }
                 if (tex.IsShared)
                 {
                     // Another material writes this texture; this one only points at it.
@@ -398,24 +498,47 @@ internal sealed class ModBuilder
                 }
 
                 var rel = RelFor(tex.Option, gamePath);
-                if (tex.UseWhiteDummy)
+                if (ReferenceEquals(tex, dyeableDiffuse))
                 {
                     Step(textureName);
-                    ok = ProcessDummyTexture(tex, textureName, gamePath, rel, modPath, report, source);
-                    if (ok) Place(tex.Option, gamePath, rel);
+                    report.Add(BuildOutcome.Ok, BuildCategory.Texture, textureName, gamePath, "not written (made dyeable)", source);
+                    continue;
+                }
+
+                // A normal of a material made dyeable takes the diffuse's alpha in its blue, unless the diffuse is fully opaque.
+                string? opacity = null, opacityError = string.Empty;
+                if (dyeableDiffuse != null && DyeableSetup.TakesOpacity(mat, tex))
+                    opacity = DyeableBuild.OpacityNormal(tex, dyeableDiffuse.SourcePath, _req.CacheDirectory, OpacityScale(mat), out opacityError);
+
+                string? used;
+                // Made from the dyeable diffuse, even on a slot of variants.
+                bool madeDyeable = DyeableSetup.MakesIndex(dyeable?.Source, tex) || DyeableSetup.ShadesMask(dyeable?.Source, tex);
+                if (madeDyeable)
+                {
+                    Step(textureName);
+                    used = ProcessDyeableTexture(mat, tex, dyeable!, textureName, gamePath, rel, modPath, report, source);
+                }
+                else if (opacity != null || opacityError.Length > 0)
+                {
+                    Step(textureName);
+                    used = ProcessOpacityNormal(mat, tex, opacity, opacityError, dyeableDiffuse!.SourcePath, textureName, gamePath, rel, modPath, report, source);
+                }
+                else if (tex.UseWhiteDummy)
+                {
+                    Step(textureName);
+                    used = ProcessDummyTexture(tex, textureName, gamePath, rel, modPath, report, source);
                 }
                 else if (tex.UseVariants)
                 {
-                    ok = ProcessVariantFolder(mat, tex, textureName, gamePath, modPath, report, source, ct);
+                    used = ProcessVariantFolder(mat, tex, textureName, gamePath, modPath, report, source, ct) ? gamePath : null;
                 }
                 else
                 {
                     Step(textureName);
-                    ok = ProcessSingleTexture(mat, tex, textureName, gamePath, rel, modPath, report, source);
-                    if (ok) Place(tex.Option, gamePath, rel);
+                    used = ProcessSingleTexture(mat, tex, textureName, gamePath, rel, modPath, report, source);
                 }
 
-                if (ok) replacements[tex.Type] = gamePath;
+                if (used != null) replacements[tex.Type] = used;
             }
 
             replacementsByMaterial[mat] = replacements;
@@ -441,6 +564,11 @@ internal sealed class ModBuilder
                 var matGamePath = subject.MaterialGamePath(raceName, race);
                 Step($"{raceName}.mtrl");
 
+                // This item's models use the file whoever writes it — a shared material on a second
+                // item of the same set is written once — so the race's claim is made either way.
+                if (subject is GearSubject materialGear && race is { } materialRace)
+                    Claim(mat.Option, materialRace, EqdpInfo.Material(materialGear.Item.Slot));
+
                 // Two copies resolving to the same file (a name that pins its own race) are
                 // written once — shared across every item in the pack, not just this one.
                 if (!writtenMaterials.Add($"{Known(mat.Option)}|{matGamePath}"))
@@ -450,60 +578,103 @@ internal sealed class ModBuilder
                     continue;
                 }
 
-                if (subject is GearSubject materialGear && race is { } materialRace)
-                    Claim(mat.Option, materialRace, EqdpInfo.Material(materialGear.Item.Slot));
-
                 item.VanillaTemplates.TryGetValue(BuildRequest.TemplateKey(effectiveName, race), out var template);
                 var label = race != null && materialRaces.Count > 1 ? $"{raceName}.mtrl ({race.Value.DisplayName})" : $"{raceName}.mtrl";
                 var rel = RelFor(mat.Option, matGamePath);
-                if (ProcessMaterial(mat, subject.DisplayName, matGamePath, rel, label, template, replacementsByMaterial[mat], modPath, report, new Target(TargetKind.Material, subject.Key, s)))
+                if (ProcessMaterial(mat, subject.DisplayName, matGamePath, rel, label, template, replacementsByMaterial[mat], dyeables.GetValueOrDefault(mat),
+                        modPath, report, new Target(TargetKind.Material, subject.Key, s)))
                     Place(mat.Option, matGamePath, rel);
             }
         }
 
         // ── Eqdp ─────────────────────────────────────────────────────────
+        // A race whose vanilla model is switched off needs an entry even when it claims nothing.
+        foreach (var race in item.VanillaModelsOff)
+            Claim(PackPlace.Default, race, 0);
         AddEqdpOverrides(item, eqdpClaims, report);
     }
 
+    /// <summary>The hair models this build wrote, each with the file it was made from, for their custom skeletons once meta.json maps them.</summary>
+    private readonly List<(ItemBuildRequest Item, RaceGender Race, string Source, string Rel, string GamePath, Target Target)> _hairModels = new();
+
+    private void NoteHairModel(ItemBuildRequest item, RaceModelEntry model, string source, string rel, string gamePath, Target target)
+    {
+        if (item.Subject.Kind == SubjectKind.Hair && _req.HairSkeletons != null)
+            _hairModels.Add((item, model.RaceGender, source, rel, gamePath, target));
+    }
+
     /// <summary>
-    /// Turns this item's claims into Eqdp manipulations: for each race, what the game already grants
-    /// for the slot plus what the build wrote. A race the game already covers needs no manipulation,
-    /// which is why the entry is compared against the game's own before being added — and why
-    /// anything the game grants for the slot is carried over rather than replaced.
-    ///
-    /// The default files' entry holds what they claim; an option's entry replaces it while the option
-    /// is picked, so it holds the default files' claims as well as its own, and is only written where
-    /// it adds something.
+    /// Gives each hair model saved from Blender with a hair rig (see <see cref="Stash.BlenderExports"/>) its custom
+    /// skeleton once meta.json maps the models: the skeleton and physics files, their keys, and the hair EST entry
+    /// in place of the item's. A rig made on another race is used for this race too, as an export for several
+    /// races does. A skeleton that isn't written leaves the race on the item's skeleton, and says why.
     /// </summary>
+    private void AddHairSkeletons(string modPath, BuildReport report, CancellationToken ct)
+    {
+        if (_req.HairSkeletons is not { } build)
+            return;
+        var rigged = _hairModels.Select(m => (Model: m, Export: Stash.BlenderExports.ExportOf(m.Source)))
+                                .Where(m => m.Export is { HairSkeleton: not null } or { BadHairSkeleton: true })
+                                .ToList();
+        _total += rigged.Count;
+        foreach (var (model, export) in rigged)
+        {
+            ct.ThrowIfCancellationRequested();
+            report.CurrentSubjectKey = model.Item.Subject.Key;
+            report.CurrentItemName   = model.Item.Subject.DisplayName;
+            var label = $"{model.Race.DisplayName} hair skeleton";
+            Step(label);
+            if (export!.HairSkeleton is not { } rig)
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.Meta, label, model.GamePath,
+                    "couldn't read the stashed hair rig; save the hair to the stash again", model.Target);
+                continue;
+            }
+
+            var race = $"c{model.Race.RaceCode}";
+            var forRace = rig.Race == race ? rig : new InstantEdit.Services.Skeletons.HairSkeletonRequest { Race = race, Bones = rig.Bones, Chains = rig.Chains };
+            int? id;
+            IReadOnlyList<string> notes;
+            try
+            {
+                (id, notes) = build(forRace, modPath, _req.ModName, model.Rel);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                (id, notes) = (null, new[] { ex.Message });
+            }
+            var detail = id is { } built ? $"h{built:D4} from the Blender rig" : "not written";
+            if (rig.Race != race)
+                detail += $" (made on {rig.Race})";
+            if (notes.Count > 0)
+                detail += $" · {string.Join(" ", notes)}";
+            report.Add(id != null ? BuildOutcome.Ok : BuildOutcome.Failed, BuildCategory.Meta, label, model.GamePath, detail, model.Target);
+        }
+        report.CurrentSubjectKey = 0;
+        report.CurrentItemName   = string.Empty;
+    }
+
+    /// <summary>Turns this item's claims into Eqdp manipulations (see <see cref="Live.ItemEqdp"/>), each into its place.</summary>
     private void AddEqdpOverrides(ItemBuildRequest item, Dictionary<string, Dictionary<RaceGender, ushort>> claims, BuildReport report)
     {
-        if (item.Subject is not GearSubject gear || claims.Count == 0)
+        if (item.Subject is not GearSubject gear)
             return;
 
         var slot = gear.Item.Slot;
-        var always = claims.GetValueOrDefault(PackPlace.Default) ?? new Dictionary<RaceGender, ushort>();
-        foreach (var (place, placeClaims) in claims.OrderBy(c => c.Key.Length == 0 ? 0 : 1))
+        foreach (var (place, eqdp) in Live.ItemEqdp.Overrides(item, claims))
         {
-            foreach (var (race, claimed) in placeClaims.OrderBy(c => c.Key.RaceCode, StringComparer.Ordinal))
-            {
-                ushort vanilla  = (ushort)(item.VanillaEqdp.GetValueOrDefault(race.RaceCode) & EqdpInfo.Mask(slot));
-                ushort baseline = place.Length == 0 ? vanilla : (ushort)(vanilla | always.GetValueOrDefault(race));
-                ushort entry    = (ushort)(baseline | claimed);
-                if (entry == baseline)
-                    continue;   // the game (or the default files) already say this race has them
-
-                Carrier(place).Eqdp.Add(new ModEqdpOverride
-                {
-                    RaceGender = race,
-                    Slot       = slot,
-                    SetId      = gear.Item.ModelId,
-                    Entry      = entry,
-                });
-                var where = place.Length == 0 ? string.Empty : $" · {_req.Groups.SelectMany(g => g.Options.Select(o => (g, o))).Where(x => PackPlace.Of(x.g.Id, x.o.Id) == place).Select(x => $"{x.g.Name} › {x.o.Name}").FirstOrDefault()}";
-                report.Add(BuildOutcome.Ok, BuildCategory.Meta, $"Eqdp · {race.DisplayName}{where}", null,
-                    $"{EqdpInfo.Describe(slot, (ushort)(entry & ~vanilla))} of its own for this item",
-                    new Target(TargetKind.Item, gear.Key));
-            }
+            Carrier(place).Eqdp.Add(eqdp);
+            var race = eqdp.RaceGender;
+            bool off = item.VanillaModelsOff.Contains(race);
+            var where = place.Length == 0 ? string.Empty : $" · {_req.Groups.SelectMany(g => g.Options.Select(o => (g, o))).Where(x => PackPlace.Of(x.g.Id, x.o.Id) == place).Select(x => $"{x.g.Name} › {x.o.Name}").FirstOrDefault()}";
+            ushort added = (ushort)(eqdp.Entry & ~Live.ItemEqdp.Vanilla(item, race));
+            var detail = off && place.Length == 0
+                ? added != 0
+                    ? $"vanilla model switched off · {EqdpInfo.Describe(slot, added)} of its own for this item"
+                    : "vanilla model switched off, so it uses another race's"
+                : $"{EqdpInfo.Describe(slot, added)} of its own for this item";
+            report.Add(BuildOutcome.Ok, BuildCategory.Meta, $"EQDP · {race.DisplayName}{where}", null, detail,
+                new Target(TargetKind.Item, gear.Key));
         }
     }
 
@@ -537,21 +708,9 @@ internal sealed class ModBuilder
             foreach (var model in item.Models)
                 steps += model.UseVariants && !model.UseDummy ? Math.Max(1, model.VariantPaths.Count) : 1;
             foreach (var tex in item.Materials.SelectMany(m => m.Textures))
-                steps += tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared ? Math.Max(1, CountImages(tex.SourcePath)) : 1;
+                steps += tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared ? Math.Max(1, TextureSources.VariantImages(tex).Count) : 1;
         }
         return steps;
-    }
-
-    private static int CountImages(string folder)
-    {
-        try
-        {
-            return Directory.Exists(folder) ? TextureSources.EnumerateImages(folder).Count() : 0;
-        }
-        catch (Exception)
-        {
-            return 0;
-        }
     }
 
     private static string LocalPath(string modPath, string gamePath)
@@ -584,7 +743,7 @@ internal sealed class ModBuilder
 
         var (failed, detail) = WriteModel(model.SourcePath, LocalPath(modPath, rel), item, model, model.MaterialLinks);
         if (model.IsVanillaDummy)
-            detail = detail == null ? "empty dummy — still needs modeling" : $"empty dummy — still needs modeling; {detail}";
+            detail = detail == null ? "empty dummy — still needs modelling" : $"empty dummy — still needs modelling; {detail}";
 
         report.Add(failed ? BuildOutcome.Failed : BuildOutcome.Ok, BuildCategory.Model, label, gamePath, detail, source);
         return true;
@@ -603,53 +762,26 @@ internal sealed class ModBuilder
         ItemBuildRequest item, RaceModelEntry model, IReadOnlyList<int>? links)
     {
         var written = ModelMaterialLinks.WrittenNames(item.Subject, item.Materials, MaterialRaceOf(item, model));
-        bool assigns = written.Count > 0 && (links == null || links.Any(l => l != ModelMaterialLinks.Keep));
 
         byte[] data;
-        IReadOnlyList<string> referenced;
         try
         {
             data = File.ReadAllBytes(sourcePath);
-            referenced = ModelMaterialRewriter.ReadMaterials(data);
         }
         catch (Exception ex)
         {
             File.Copy(sourcePath, targetPath, true);
-            return assigns
-                ? (true, $"copied as it is — its materials could not be read ({ex.Message})")
+            return ModelFiles.Assigns(links, written)
+                ? (true, $"copied unchanged — could not read its materials ({ex.Message})")
                 : (false, null);
         }
 
-        var plan = ModelMaterialLinks.Plan(referenced, links, written);
-        int changes = ModelMaterialLinks.CountChanges(referenced, plan);
-        if (changes == 0)
-        {
+        var made = ModelFiles.Make(data, links, written, ModelFiles.HairNames(item.Materials, written.Count));
+        if (ReferenceEquals(made.Bytes, data))
             File.Copy(sourcePath, targetPath, true);
-            return (false, assigns && referenced.Count > 0 ? "materials left as the file has them" : null);
-        }
-
-        try
-        {
-            var rewritten = ModelMaterialRewriter.Rewrite(data, plan);
-
-            // Check the result the way the game reads it, not the way it was written: a material
-            // name the string table cannot resolve looks fine in the bytes and loads as nothing.
-            var resolved = ModelMaterialRewriter.ReadMaterialsStrict(rewritten);
-            if (resolved.Any(string.IsNullOrEmpty))
-            {
-                File.Copy(sourcePath, targetPath, true);
-                return (true, "copied as it is — the rewritten model would not resolve all of its material names");
-            }
-
-            File.WriteAllBytes(targetPath, rewritten);
-        }
-        catch (Exception ex)
-        {
-            File.Copy(sourcePath, targetPath, true);
-            return (true, $"copied as it is — its materials could not be switched ({ex.Message})");
-        }
-
-        return (false, $"{changes} of {referenced.Count} mesh material(s) pointed at this mod's own");
+        else
+            File.WriteAllBytes(targetPath, made.Bytes);
+        return (made.Failed, made.Detail);
     }
 
     /// <summary>
@@ -661,11 +793,11 @@ internal sealed class ModBuilder
         BuildReport report, Target source, CancellationToken ct)
     {
         var label = $"{model.RaceGender.DisplayName} model";
-        var (group, placeOf) = VariantPlaces(model.VariantGroup);
+        var (group, placeOf) = VariantPlaces(model.VariantGroup, model.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList());
         if (group == null)
         {
             Step(label);
-            report.Add(BuildOutcome.Failed, BuildCategory.Variant, label, gamePath, "its group of options is gone — pick one for it", source);
+            report.Add(BuildOutcome.Failed, BuildCategory.Variant, label, gamePath, "option group no longer exists; pick another", source);
             return false;
         }
 
@@ -710,6 +842,8 @@ internal sealed class ModBuilder
             var (failed, detail) = WriteModel(filePath, variantPath, item, model, model.VariantLinks(variantIndex));
 
             Place(place, gamePath, variantRelPath);
+            if (!failed)
+                NoteHairModel(item, model, filePath, variantRelPath, gamePath, source);
             added++;
             report.Add(failed ? BuildOutcome.Failed : BuildOutcome.Ok, BuildCategory.Variant, $"{label} / {fileName}", gamePath,
                 detail == null ? $"→ {variantRelPath} · {group.Name}" : $"→ {variantRelPath} · {group.Name} · {detail}", source);
@@ -733,7 +867,7 @@ internal sealed class ModBuilder
     /// for hair, one copy per race).
     /// </summary>
     private bool ProcessMaterial(MaterialSetup mat, string itemDisplayName, string gamePath, string rel, string label,
-        (string GamePath, MtrlInfo Material)? vanillaTemplate, Dictionary<TextureType, string> replacements,
+        (string GamePath, MtrlInfo Material)? vanillaTemplate, Dictionary<TextureType, string> replacements, DyeableMade? dyeable,
         string modPath, BuildReport report, Target source)
     {
         if (replacements.Count == 0)
@@ -742,12 +876,16 @@ internal sealed class ModBuilder
                 report.Add(BuildOutcome.Skipped, BuildCategory.Material, label, gamePath, "no textures converted", source);
             return false;
         }
+        if (dyeable is { Result: null })
+        {
+            report.Add(BuildOutcome.Failed, BuildCategory.Material, label, gamePath, dyeable.Error, source);
+            return false;
+        }
 
         MtrlInfo template;
         string sourceDescription;
 
-        var configuredTypes = mat.Textures.Select(t => t.Type).ToHashSet();
-        var presetPath = MaterialPresetLibrary.FindPresetPath(mat.ShaderType, configuredTypes);
+        var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
         if (presetPath != null)
         {
             var fullPresetPath = Path.Combine(_req.PluginDirectory, presetPath);
@@ -774,18 +912,64 @@ internal sealed class ModBuilder
             sourceDescription = $"cloned from {found.Value.GamePath}";
         }
 
+        if (PresetChecks.ApplyTranslucent(ref template, mat.Translucent))
+            sourceDescription += ", translucent";
+        if (PresetChecks.ApplyBackfaces(ref template, mat.ShowBackfaces))
+            sourceDescription += ", backfaces shown";
+
         if (!MaterialPatcher.TryBuildPatchedMaterial(template, replacements, presetPath != null, out var mtrlData, out var plan, out var error))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Material, label, gamePath, error, source);
             return false;
         }
+        if (dyeable?.Result is { } result)
+            mtrlData = DyeableBuild.Material(mtrlData, result, dyeable.Source.KeepShading);
 
         File.WriteAllBytes(LocalPath(modPath, rel), mtrlData);
 
         var changes = plan.Describe();
         var note = changes.Length > 0 ? $"{sourceDescription}; {changes}" : sourceDescription;
+        if (dyeable?.Result is { } made)
+            note = $"{note}; {DyeableBuild.Describe(made, dyeable.Source.DiffusePath)}";
         report.Add(BuildOutcome.Ok, BuildCategory.Material, label, gamePath, note, source);
         return true;
+    }
+
+    /// <summary>What a material made dyeable is made from, and its diffuse's analysis (null with why when it failed).</summary>
+    private sealed record DyeableMade(DyeableBuildSource Source, DyeableResult? Result, string Error);
+
+    /// <summary>
+    /// The index or shaded mask of a material made dyeable, from its diffuse's analysis, written as made: neither goes
+    /// through Auto. Returns the game path the material points at, or null when it failed.
+    /// </summary>
+    private string? ProcessDyeableTexture(MaterialSetup mat, TextureSlot tex, DyeableMade dyeable, string textureName, string gamePath, string rel,
+        string modPath, BuildReport report, Target source)
+    {
+        var error = dyeable.Error;
+        var texData = dyeable.Result is not { } result ? null
+            : tex.Type == TextureType.Index ? DyeableBuild.IndexTex(result)
+            : DyeableBuild.MaskOf(tex, result, _req.CacheDirectory, mat.ShaderType, out error);
+        if (texData == null)
+        {
+            report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
+            return null;
+        }
+        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, DyeableBuild.Note(tex, dyeable.Source.DiffusePath), report, source);
+    }
+
+    /// <summary>
+    /// A normal of a material made dyeable, converted from <paramref name="opacity"/> (see <see cref="DyeableBuild.OpacityNormal"/>),
+    /// or failed with <paramref name="error"/> when that could not be made. Returns the game path the material points at.
+    /// </summary>
+    private string? ProcessOpacityNormal(MaterialSetup mat, TextureSlot tex, string? opacity, string error, string diffusePath, string textureName,
+        string gamePath, string rel, string modPath, BuildReport report, Target source)
+    {
+        if (opacity == null || !ConvertTexture(opacity, tex.Compression, UsesFor(mat, tex), textureName, out var texData, out error, out var detail))
+        {
+            report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
+            return null;
+        }
+        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, $"{DyeableBuild.Note(tex, diffusePath)}: {detail}", report, source);
     }
 
     /// <summary>
@@ -800,14 +984,14 @@ internal sealed class ModBuilder
         if (item.Materials.Count == 0)
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Model, label, gamePath,
-                "a generated model needs at least one material - each becomes an empty mesh part", source);
+                "a generated model needs at least one material — each becomes an empty mesh part", source);
             return false;
         }
 
         if (!item.DummyBases.TryGetValue(model.RaceGender.RaceCode, out var vanilla))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Model, label, gamePath,
-                "the game has no model here to take the skeleton from", source);
+                "no vanilla model found to copy the skeleton from", source);
             return false;
         }
 
@@ -837,45 +1021,93 @@ internal sealed class ModBuilder
     private static RaceGender MaterialRaceOf(ItemBuildRequest item, RaceModelEntry model)
         => item.MaterialRaceByModel.TryGetValue(model.RaceGender.RaceCode, out var race) ? race : model.RaceGender;
 
-    /// <summary>Converts a single source image and writes it at its game path. Returns true on success.</summary>
-    private bool ProcessSingleTexture(MaterialSetup mat, TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
+    /// <summary>
+    /// Converts a single source image and writes it at its game path (see <see cref="WriteTexture"/>). Returns
+    /// the game path the material points at, null when it failed.
+    /// </summary>
+    private string? ProcessSingleTexture(MaterialSetup mat, TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
         BuildReport report, Target source)
     {
-        if (string.IsNullOrWhiteSpace(tex.SourcePath))
+        bool madeMask = tex.UseMadeMask && tex.Type == TextureType.Mask;   // its maps are checked as it is made
+        if (!madeMask && string.IsNullOrWhiteSpace(tex.SourcePath))
         {
             report.Add(BuildOutcome.Skipped, BuildCategory.Texture, textureName, gamePath, "no local file set", source);
-            return false;
+            return null;
         }
 
-        if (!File.Exists(tex.SourcePath))
+        if (!madeMask && !File.Exists(tex.SourcePath))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, $"file not found ({tex.SourcePath})", source);
-            return false;
+            return null;
         }
 
-        if (!ConvertTexture(tex.SourcePath, tex.Compression, UsesFor(mat, tex), textureName, out var texData, out var error, out var detail))
+        if (AlphaNormal.SourceOf(tex, _req.CacheDirectory, out var alphaError, out var note, mat.ShaderType, OpacityScale(mat)) is not { } sourcePath)
+        {
+            report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, alphaError, source);
+            return null;
+        }
+
+        if (!ConvertTexture(sourcePath, tex.Compression, UsesFor(mat, tex), textureName, out var texData, out var error, out var detail))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
-            return false;
+            return null;
+        }
+        if (tex.UseAlphaOverlay)
+            detail = GameNormal.ReadsBlueAsOpacity(mat.ShaderType) && tex.Type == TextureType.Normal
+                ? $"{Path.GetFileName(tex.SourcePath)} with opacity from {Path.GetFileName(tex.AlphaSourcePath)} in its blue channel{(note.Length > 0 ? $" ({note})" : string.Empty)}: {detail}"
+                : $"{Path.GetFileName(tex.SourcePath)} with alpha from {Path.GetFileName(tex.AlphaSourcePath)}: {detail}";
+        else if (tex.UseDiffuseNormal)
+            detail = $"normal made from {Path.GetFileName(tex.SourcePath)}{HairAlphaNote(tex, mat.ShaderType)}: {detail}";
+        else if (note.Length > 0)
+            detail = $"{note}: {detail}";
+
+        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, detail, report, source);
+    }
+
+    /// <summary>" with the alpha of …" for a hair normal made from a diffuse with an alpha map, else nothing.</summary>
+    internal static string HairAlphaNote(TextureSlot tex, ShaderType shader)
+        => shader == ShaderType.Hair && !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? $" with the alpha of {Path.GetFileName(tex.AlphaSourcePath)}" : string.Empty;
+
+    /// <summary>
+    /// The textures written so far, by their bytes: the file of the first, its place, game path and name. A
+    /// texture the same as one of them is not written again: its own game path is pointed at that file.
+    /// </summary>
+    private readonly Dictionary<string, (string Place, string GamePath, string Rel, string Name)> _writtenTextures = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Writes a texture at its game path and puts it in its place, or, when the pack already has the same bytes
+    /// written where this one would be loaded too (the default files, or the same option), points this game path
+    /// at that file instead. The material keeps its own game path either way, so one slot's file can be replaced
+    /// later without changing the other. Returns the game path the material points at.
+    /// </summary>
+    private string WriteTexture(byte[] texData, string? option, string textureName, string gamePath, string rel, string modPath,
+        string detail, BuildReport report, Target source)
+    {
+        var place = Known(option);
+        var key = Convert.ToHexString(SHA256.HashData(texData));
+        if (_writtenTextures.TryGetValue(key, out var earlier) && (earlier.Place.Length == 0 || earlier.Place == place)
+            && !PathNormalizer.SameGamePath(earlier.GamePath, gamePath))
+        {
+            Place(place, gamePath, earlier.Rel);
+            report.Add(BuildOutcome.Ok, BuildCategory.Texture, textureName, gamePath, $"same as {earlier.Name} — shares its file", source);
+            return gamePath;
         }
 
         File.WriteAllBytes(LocalPath(modPath, rel), texData);
+        Place(place, gamePath, rel);
         report.Add(BuildOutcome.Ok, BuildCategory.Texture, textureName, gamePath, detail, source);
-        return true;
+        // The default files' copy serves every later one; an option's only that option's.
+        if (!_writtenTextures.TryGetValue(key, out earlier) || earlier.Place.Length > 0 && place.Length == 0)
+            _writtenTextures[key] = (place, gamePath, rel, textureName);
+        return gamePath;
     }
 
-    /// <summary>
-    /// How a material reads a slot's texture, for Auto's check: from its bundled preset when it has
-    /// one. One cloned from the game's material is only found per mesh slot later, so it is checked
-    /// as its shader reads textures, with any opacity channel taken as a cut-out.
-    /// </summary>
-    private IReadOnlyList<TextureUse> UsesFor(MaterialSetup mat, TextureSlot tex)
+    /// <summary>The template a material is made from, when it is a bundled preset; read once per material.</summary>
+    private MtrlInfo? PresetTemplate(MaterialSetup mat)
     {
-        if (tex.Compression != TextureCompression.Auto)
-            return Array.Empty<TextureUse>();
         if (!_presetTemplates.TryGetValue(mat, out var template))
         {
-            var presetPath = MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet());
+            var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
             var full = presetPath != null ? Path.Combine(_req.PluginDirectory, presetPath) : null;
             try
             {
@@ -887,13 +1119,39 @@ internal sealed class ModBuilder
             }
             _presetTemplates[mat] = template;
         }
-        return AutoCompression.UsesFor(tex.Type, mat.ShaderType, template);
+        return template;
+    }
+
+    /// <summary>
+    /// What an opacity in the normal's blue is multiplied by: a Translucent material divides it by its
+    /// alpha cutoff, so it is written times the cutoff to show as it is; anything else takes it as it is.
+    /// </summary>
+    private float OpacityScale(MaterialSetup mat)
+        => PresetChecks.OpacityScale(mat.Translucent, mat.Translucent ? PresetTemplate(mat) : null);
+
+    /// <summary>
+    /// How a material reads a slot's texture, for Auto's check: from its bundled preset when it has
+    /// one. One cloned from the game's material is only found per mesh slot later, so it is checked
+    /// as its shader reads textures, with any opacity channel taken as a cut-out.
+    /// </summary>
+    private IReadOnlyList<TextureUse> UsesFor(MaterialSetup mat, TextureSlot tex)
+    {
+        if (tex.Compression != TextureCompression.Auto)
+            return Array.Empty<TextureUse>();
+        return AutoCompression.UsesFor(tex.Type, mat.ShaderType, PresetTemplate(mat), mat.Translucent);
     }
 
     /// <summary>Converts one image as <see cref="ConvertTexture(string, TextureCompression, string, out byte[], out string, out bool)"/> does, or picks its format first for Auto; <paramref name="detail"/> is its report line.</summary>
     private bool ConvertTexture(string sourcePath, TextureCompression compression, IReadOnlyList<TextureUse> uses, string label,
         out byte[] texData, out string error, out string detail)
     {
+        if (TextureSources.SizeProblem(ImageFileCache.ReadHeader(sourcePath)) is { Length: > 0 } size)
+        {
+            texData = Array.Empty<byte>();
+            error   = size;
+            detail  = string.Empty;
+            return false;
+        }
         if (compression == TextureCompression.Auto && !TextureSources.IsTex(sourcePath))
             return AutoTexture(sourcePath, uses, label, out texData, out error, out detail);
 
@@ -920,7 +1178,7 @@ internal sealed class ModBuilder
 
         if (_req.CheckTexture is not { } convert)
         {
-            detail = Uncompressed("Penumbra isn't there to check compressing it", out texData, out error);
+            detail = Uncompressed("Penumbra isn't available to check compression", out texData, out error);
             return detail.Length > 0;
         }
 
@@ -964,7 +1222,7 @@ internal sealed class ModBuilder
         catch (Exception ex)
         {
             StudioServices.Log.Information("[Studio] Penumbra did not encode {0} for Auto ({1}); writing it uncompressed", sourcePath, ex.Message);
-            detail = Uncompressed($"Penumbra couldn't encode it, {ex.Message}", out texData, out error);
+            detail = Uncompressed($"Penumbra couldn't encode it: {ex.Message}", out texData, out error);
             return detail.Length > 0;
         }
         finally
@@ -994,7 +1252,7 @@ internal sealed class ModBuilder
             texData = Array.Empty<byte>();
             if (!Resources.TexHeader.TryRead(sourcePath, out _))
             {
-                error = "not a texture the game can read (its header is not a .tex header)";
+                error = "not a valid .tex file";
                 return false;
             }
             texData = File.ReadAllBytes(sourcePath);
@@ -1075,7 +1333,7 @@ internal sealed class ModBuilder
     private static string Describe(string sourceName, TextureCompression compression, bool cached)
     {
         if (TextureSources.IsTex(sourceName))
-            return $"{sourceName}, copied as it is";
+            return $"{sourceName}, copied unchanged";
 
         var format = compression switch
         {
@@ -1091,7 +1349,7 @@ internal sealed class ModBuilder
     /// Fills a texture slot's placeholder: a generated square of one colour — see
     /// <see cref="DummyTextureLibrary"/>. Returns true on success.
     /// </summary>
-    private bool ProcessDummyTexture(TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
+    private string? ProcessDummyTexture(TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
         BuildReport report, Target source)
     {
         var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
@@ -1105,13 +1363,11 @@ internal sealed class ModBuilder
         if (texData == null)
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, error, source);
-            return false;
+            return null;
         }
 
-        File.WriteAllBytes(LocalPath(modPath, rel), texData);
-        report.Add(BuildOutcome.Ok, BuildCategory.Texture, textureName, gamePath,
-            $"{option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}x{DummyTextureLibrary.Size} dummy", source);
-        return true;
+        return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath,
+            $"{option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}x{DummyTextureLibrary.Size} dummy", report, source);
     }
 
     /// <summary>
@@ -1121,26 +1377,19 @@ internal sealed class ModBuilder
     private bool ProcessVariantFolder(MaterialSetup mat, TextureSlot tex, string textureName, string gamePath,
         string modPath, BuildReport report, Target source, CancellationToken ct)
     {
-        var (group, placeOf) = VariantPlaces(tex.VariantGroup);
+        var images = TextureSources.VariantImages(tex);
+        var (group, placeOf) = VariantPlaces(tex.VariantGroup, images);
         if (group == null)
         {
             Step(textureName);
-            report.Add(BuildOutcome.Failed, BuildCategory.Variant, textureName, gamePath, "its group of options is gone — pick one for it", source);
+            report.Add(BuildOutcome.Failed, BuildCategory.Variant, textureName, gamePath, "option group no longer exists; pick another", source);
             return false;
         }
-        var folder = tex.SourcePath;
-        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder))
-        {
-            Step(textureName);
-            report.Add(BuildOutcome.Failed, BuildCategory.Variant, textureName, gamePath, $"variant folder not found ({folder})", source);
-            return false;
-        }
-
-        var images = TextureSources.EnumerateImages(folder).ToList();
         if (images.Count == 0)
         {
             Step(textureName);
-            report.Add(BuildOutcome.Failed, BuildCategory.Variant, textureName, gamePath, "no image files found in variant folder", source);
+            report.Add(BuildOutcome.Failed, BuildCategory.Variant, textureName, gamePath,
+                tex.VariantPaths.Count == 0 && !Directory.Exists(tex.SourcePath) ? "no variant files set" : "no variant image files found", source);
             return false;
         }
 

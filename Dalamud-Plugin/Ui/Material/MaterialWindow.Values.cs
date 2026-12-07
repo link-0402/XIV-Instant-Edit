@@ -23,7 +23,7 @@ internal sealed partial class MaterialWindow
         var rows = ValueRows(doc, facts);
         if (rows.Count == 0)
         {
-            Widgets.EmptyState(FontAwesomeIcon.SlidersH, "No values", "This shader reads no material values.");
+            Lu.EmptyState(FontAwesomeIcon.SlidersH, "No values", "This shader doesn't read any material values.");
             return;
         }
         foreach (var group in ShaderLabels.Groups)
@@ -33,12 +33,14 @@ internal sealed partial class MaterialWindow
                 continue;
             if (!ImGui.CollapsingHeader($"{group}##values-{group}", ImGuiTreeNodeFlags.DefaultOpen))
                 continue;
+            if (group == ShaderLabels.Alpha && Services.Materials.Presets.PresetChecks.NoPixelAlpha(doc.ShaderPackage))
+                NoPixelAlphaWarning();
             DrawValueTable(current, group, shown, ignored: false);
         }
         var ignored = rows.Where(row => !row.Read && row.InMaterial).ToList();
         if (ignored.Count > 0 && ImGui.CollapsingHeader($"{IgnoredGroup} ({ignored.Count})##values-ignored"))
         {
-            Widgets.HintWrapped("The material sets these, but this shader never reads them. Removing them changes nothing you can see.");
+            Lu.HintWrapped("This shader never reads these, so removing them changes nothing.");
             DrawValueTable(current, "ignored", ignored, ignored: true);
         }
     }
@@ -55,6 +57,13 @@ internal sealed partial class MaterialWindow
                     rows.Add(new ValueRow(ShaderLabels.Constant(id), param.Default, false, true, param.ByteOffset));
         rows.Sort((a, b) => a.Order.CompareTo(b.Order));
         return rows;
+    }
+
+    /// <summary>The matcap shader's note, under Translucent and above the Alpha values.</summary>
+    private static void NoPixelAlphaWarning()
+    {
+        using var colour = ImRaii.PushColor(ImGuiCol.Text, Theme.Warning);
+        ImGui.TextWrapped(Services.Materials.Presets.PresetChecks.NoPixelAlphaNote);
     }
 
     private static int Order(uint id) => ShaderPackages.Param(id)?.ByteOffset ?? int.MaxValue;
@@ -74,7 +83,7 @@ internal sealed partial class MaterialWindow
             ImGui.TableNextColumn();
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(row.InMaterial ? Theme.Label : Theme.Muted, ValueName(row.Label));
-            Tip(row.InMaterial ? row.Label.Help : row.Label.Help + "\nNot in the material yet: the shader uses this default. Changing it adds it.");
+            Tip(row.InMaterial ? row.Label.Help : row.Label.Help + "\nNot yet in the material; the shader uses this default until you change it.");
             ImGui.TableNextColumn();
             if (ignored)
             {
@@ -86,16 +95,16 @@ internal sealed partial class MaterialWindow
             ImGui.TableNextColumn();
             if (ignored)
             {
-                if (Widgets.GhostIconButton("##remove", FontAwesomeIcon.Trash, "Remove it from the material"))
+                if (Lu.GhostIconButton("##remove", FontAwesomeIcon.Trash, "Remove from material"))
                     _ = current.Apply(doc => doc.WithoutConstant(row.Label.Id), "Remove value");
                 continue;
             }
             var defaults = ShaderPackages.Param(row.Label.Id)?.Default;
             var atDefault = defaults == null || defaults.AsSpan().SequenceEqual(row.Values);
             var ctrl = ImGui.GetIO().KeyCtrl;
-            if (Widgets.IconButton("##reset", FontAwesomeIcon.UndoAlt, null, !atDefault && ctrl) && defaults != null)
+            if (Lu.IconButton("##reset", FontAwesomeIcon.UndoAlt, null, !atDefault && ctrl) && defaults != null)
                 _ = current.Apply(doc => doc.WithConstant(row.Label.Id, defaults.ToArray()), $"Reset {row.Label.Label}");
-            Tip(atDefault ? "At the default." : "Hold Ctrl and click to reset to the default.");
+            Tip(atDefault ? "Already at the default." : "Hold Ctrl and click to reset to the default.");
         }
     }
 

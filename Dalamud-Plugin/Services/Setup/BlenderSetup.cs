@@ -16,6 +16,9 @@ internal sealed record BlenderInstall(string Executable, string Version, string 
 
     /// <summary> Whether the add-on runs in this Blender: its manifest's version range includes it. </summary>
     public bool Supported => Parsed is not null && !TooOld && !TooNew;
+
+    /// <summary> Whether this Blender's major.minor is at least <paramref name="minimum"/>; false when it can't be read. </summary>
+    public bool AtLeast(System.Version minimum) => Parsed is { } version && version >= minimum;
 }
 
 /// <summary> An installed copy of the add-on: the extension repository folder it sits in, and its version. </summary>
@@ -36,7 +39,11 @@ internal static class BlenderSetup
 {
     public const string AddonPackage = "xiv_instant_edit";
     public const string RepositoryUrl = "https://raw.githubusercontent.com/link-0402/XIV-Instant-Edit/main/Blender-Addon/blender_repo/index.json";
-    private const string ScriptResource = "InstantEdit.Setup.install_blender_addon.py";
+    public const string MagicFitPackage = "magic_fit";
+    public const string MagicFitRepositoryUrl = "https://raw.githubusercontent.com/link-0402/MagicFit/main/blender_repo/index.json";
+    /// <summary> Magic Fit's own manifest sets this; Blender refuses an older one. </summary>
+    public static readonly Version MagicFitMinimumVersion = new(5, 2);
+    private const string ScriptResource ="InstantEdit.Setup.install_blender_addon.py";
     private const string ManifestResource = "InstantEdit.Setup.blender_manifest.toml";
     private static readonly Lazy<(Version Minimum, Version? Limit)> Range = new(ReadRange);
 
@@ -68,9 +75,15 @@ internal static class BlenderSetup
     /// <summary> Why the add-on can't be installed into this Blender, or empty when it can. </summary>
     public static string UnsupportedReason(BlenderInstall install)
         => install.TooOld ? $"Too old: the add-on needs Blender {MinimumVersion} or newer."
-            : install.TooNew ? $"Too new: this add-on version supports Blender below {VersionLimit}. A later add-on version will add it."
+            : install.TooNew ? $"Too new: this add-on doesn't support Blender {VersionLimit} or newer yet."
             : install.Supported ? ""
-            : "Its version couldn't be read, so the add-on can't be checked against it.";
+            : "Couldn't read the version.";
+
+    /// <summary> Why Magic Fit can't be installed into this Blender, or empty when it can. It has no upper limit. </summary>
+    public static string MagicFitUnsupportedReason(BlenderInstall install)
+        => install.AtLeast(MagicFitMinimumVersion) ? ""
+            : System.Version.TryParse(install.Version, out _) ? $"Magic Fit needs Blender {MagicFitMinimumVersion} or newer."
+            : "Couldn't read the version.";
 
     /// <summary>
     /// Every Blender found, newest first, plus the ones the user added by hand (their blender.exe
@@ -95,9 +108,10 @@ internal static class BlenderSetup
         candidates.Add(InstalledSoftware.FileTypeExecutable("blendfile"));
 
         var found = InstalledSoftware.Existing(candidates)
-            .Where(path => Path.GetFileName(path).Equals("blender.exe", StringComparison.OrdinalIgnoreCase))
+            .Where(IsBlenderProgram)
             .Select(path => FromExecutable(path, false).Install)
             .OfType<BlenderInstall>()
+            .DistinctBy(install => install.Executable, StringComparer.OrdinalIgnoreCase)
             .ToList();
         foreach (var path in addedByHand)
             if (FromExecutable(path, true).Install is { } install &&
@@ -108,6 +122,16 @@ internal static class BlenderSetup
             .ThenBy(install => install.Executable, StringComparer.OrdinalIgnoreCase)
             .ToList();
     }
+
+    /// <summary>
+    /// A candidate worth checking: blender.exe, or the blender-launcher.exe beside it. The file association
+    /// of .blend files names the launcher, which <see cref="FromExecutable"/> maps to the blender.exe next
+    /// to it; filtering on blender.exe alone threw that candidate away before the mapping could happen.
+    /// </summary>
+    internal static bool IsBlenderProgram(string path)
+        => Path.GetFileName(path) is { } name &&
+           (name.Equals("blender.exe", StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("blender-launcher.exe", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// The Blender a program belongs to: blender.exe itself, or the blender-launcher.exe beside
@@ -129,10 +153,10 @@ internal static class BlenderSetup
         if (!Path.GetFileName(executable).Equals("blender.exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(executable))
             return (null, "Choose blender.exe in Blender's install folder.");
         if (executable.Contains(@"\WindowsApps\", StringComparison.OrdinalIgnoreCase))
-            return (null, "Microsoft Store installs of Blender can't be set up from here. Add the repository in Blender instead.");
+            return (null, "Microsoft Store Blender can't be set up here. Add the repository in Blender instead.");
         var version = InstalledSoftware.MajorMinor(InstalledSoftware.FileProductVersion(executable));
         if (version.Length == 0)
-            return (null, "That blender.exe carries no version, so the add-on can't be checked against it.");
+            return (null, "Couldn't read the version of that blender.exe.");
         return (new BlenderInstall(executable, version, UserDirectoryFor(executable, version), addedByHand), "");
     }
 
@@ -145,11 +169,11 @@ internal static class BlenderSetup
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Blender Foundation", "Blender", version);
     }
 
-    /// <summary> The add-on copies in an install's extension repositories. </summary>
-    public static IReadOnlyList<BlenderAddonCopy> InstalledCopies(BlenderInstall install)
-        => InstalledCopies(Path.Combine(install.UserDirectory, "extensions"));
+    /// <summary> The copies of an add-on (Instant Edit's unless <paramref name="package"/> says otherwise) in an install's extension repositories. </summary>
+    public static IReadOnlyList<BlenderAddonCopy> InstalledCopies(BlenderInstall install, string package = AddonPackage)
+        => InstalledCopies(Path.Combine(install.UserDirectory, "extensions"), package);
 
-    internal static IReadOnlyList<BlenderAddonCopy> InstalledCopies(string extensionsDirectory)
+    internal static IReadOnlyList<BlenderAddonCopy> InstalledCopies(string extensionsDirectory, string package = AddonPackage)
     {
         var copies = new List<BlenderAddonCopy>();
         foreach (var repository in Subdirectories(extensionsDirectory, "*"))
@@ -157,7 +181,7 @@ internal static class BlenderSetup
             var name = Path.GetFileName(repository);
             if (name.StartsWith('.'))
                 continue;
-            var manifest = Path.Combine(repository, AddonPackage, "blender_manifest.toml");
+            var manifest = Path.Combine(repository, package, "blender_manifest.toml");
             try
             {
                 if (File.Exists(manifest))
@@ -191,13 +215,14 @@ internal static class BlenderSetup
     /// Adds the GitHub repository with its update check to the install's preferences, turns on
     /// online access, and installs and enables the add-on from it. <paramref name="replace"/>
     /// removes copies installed from elsewhere first; without it they are reported instead.
+    /// <paramref name="package"/> is <see cref="AddonPackage"/> or <see cref="MagicFitPackage"/>.
     /// </summary>
-    public static async Task<BlenderSetupResult> InstallAsync(BlenderInstall install, bool replace, CancellationToken cancellationToken = default)
+    public static async Task<BlenderSetupResult> InstallAsync(BlenderInstall install, bool replace, string package = AddonPackage, CancellationToken cancellationToken = default)
     {
-        if (UnsupportedReason(install) is { Length: > 0 } unsupported)
+        if ((package == MagicFitPackage ? MagicFitUnsupportedReason(install) : UnsupportedReason(install)) is { Length: > 0 } unsupported)
             return Failed(unsupported);
         if (IsRunning(install))
-            return Failed($"Close Blender {install.Version} first. It saves its preferences when it quits, which would undo the setup.");
+            return Failed($"Close Blender {install.Version} first, or it will undo the setup when it closes.");
 
         var work = Path.Combine(Path.GetTempPath(), "XIV Instant Edit setup " + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(work);
@@ -222,6 +247,11 @@ internal static class BlenderSetup
                 start.ArgumentList.Add(argument);
             if (replace)
                 start.ArgumentList.Add("--replace");
+            if (package != AddonPackage)
+            {
+                start.ArgumentList.Add("--package");
+                start.ArgumentList.Add(package);
+            }
 
             var output = new StringBuilder();
             using var process = new Process { StartInfo = start };

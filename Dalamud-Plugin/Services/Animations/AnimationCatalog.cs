@@ -67,28 +67,23 @@ internal sealed class AnimationCatalog
         });
         var sheet = data.GetExcelSheet<ActionTimeline>();
         var groups = new Dictionary<ushort, HashSet<ushort>>();
-        var starts = new Dictionary<ushort, HashSet<ushort>>();
         var names = new Dictionary<ushort, string>();
+        // A loop's startup is its emote's intro row (its second timeline), not the emote mode's StartEmote: that names the
+        // generic chair, ground or bed start for every numbered pose (s_pose01_loop gets event_base_chair_start, not
+        // s_pose01_start). Counted in game 2026-11-29. The base sits need the intro row: /sit plays emote/sit after
+        // event_base/event_base_chair_start, which no sibling *_start file finds (read in game 2026-11-30).
+        var startups = EmoteStartups(data.GetExcelSheet<Emote>().Select(emote => emote.ActionTimeline.Select(t => t.IsValid ? t.RowId : 0).ToArray()),
+            id => sheet.TryGetRow(id, out var row) && row.Pause);
         foreach (var emote in data.GetExcelSheet<Emote>())
         {
             var family = emote.ActionTimeline.Where(t => t.RowId is > 0 and <= ushort.MaxValue && t.IsValid)
                 .Select(t => (ushort)t.RowId).ToHashSet();
-            var startup = new HashSet<ushort>();
-            if (emote.EmoteMode.RowId > 0 && emote.EmoteMode.IsValid)
-            {
-                var mode = emote.EmoteMode.Value;
-                if (mode.StartEmote.RowId > 0 && mode.StartEmote.IsValid)
-                    startup.UnionWith(mode.StartEmote.Value.ActionTimeline.Where(t => t.RowId is > 0 and <= ushort.MaxValue && t.IsValid && !t.Value.IsLoop).Select(t => (ushort)t.RowId));
-                family.UnionWith(startup);
-                if (mode.EndEmote.RowId > 0 && mode.EndEmote.IsValid)
-                    family.UnionWith(mode.EndEmote.Value.ActionTimeline.Where(t => t.RowId is > 0 and <= ushort.MaxValue && t.IsValid).Select(t => (ushort)t.RowId));
-            }
+            if (emote.EmoteMode.RowId > 0 && emote.EmoteMode.IsValid && emote.EmoteMode.Value.EndEmote is { RowId: > 0, IsValid: true } end)
+                family.UnionWith(end.Value.ActionTimeline.Where(t => t.RowId is > 0 and <= ushort.MaxValue && t.IsValid).Select(t => (ushort)t.RowId));
             foreach (var id in family)
             {
                 if (!groups.TryGetValue(id, out var group)) groups[id] = group = [];
                 group.UnionWith(family);
-                if (!starts.TryGetValue(id, out var entry)) starts[id] = entry = [];
-                if (sheet.TryGetRow(id, out var timeline) && timeline.IsLoop) entry.UnionWith(startup);
                 names.TryAdd(id, emote.Name.ExtractText());
             }
         }
@@ -99,16 +94,17 @@ internal sealed class AnimationCatalog
         foreach (var id in ExplicitIdleIds) { groups.TryAdd(id, [id]); names.TryAdd(id, "Idle"); }
         // Walking, running, sprinting, jumping and turning each report their own row.
         foreach (var (id, name) in MovementNames) { groups.TryAdd(id, [id]); names.TryAdd(id, name); }
+        // Lumina's Pause column is the loop bit; its IsLoop is set on nearly every row (read in game 2026-11-29).
         foreach (var (id, family) in groups)
             if (sheet.TryGetRow(id, out var row) && !row.Key.IsEmpty)
-                timelines[id] = new Timeline(id, row.Key.ExtractText(), names[id], row.LoadType, row.IsLoop,
-                    family.Order().ToImmutableArray(), starts.TryGetValue(id, out var candidates) ? candidates.Order().ToImmutableArray() : []);
+                timelines[id] = new Timeline(id, row.Key.ExtractText(), names[id], row.LoadType, row.Pause,
+                    family.Order().ToImmutableArray(), startups.GetValueOrDefault(id, []));
         var others = new Dictionary<ushort, Timeline>();
         foreach (var row in sheet)
             if (row.RowId is > 0 and <= ushort.MaxValue && !timelines.ContainsKey((ushort)row.RowId) && !row.Key.IsEmpty)
             {
                 var key = row.Key.ExtractText();
-                others[(ushort)row.RowId] = new Timeline((ushort)row.RowId, key, AnimationLibrary.KeyName(key), row.LoadType, row.IsLoop,
+                others[(ushort)row.RowId] = new Timeline((ushort)row.RowId, key, AnimationLibrary.TimelineName(key), row.LoadType, row.Pause,
                     [(ushort)row.RowId], []);
             }
         this.others = others;
@@ -116,10 +112,51 @@ internal sealed class AnimationCatalog
     public Timeline? Find(ushort id) => timelines.GetValueOrDefault(id);
 
     /// <summary>
+    /// Each looping emote timeline's startup: the one-shot intro row its emotes list second (Emote.ActionTimeline[1]).
+    /// A loop whose emotes name different intros gets none, so its sibling *_start file is used instead.
+    /// </summary>
+    internal static Dictionary<ushort, ImmutableArray<ushort>> EmoteStartups(IEnumerable<uint[]> emoteTimelines, Func<uint, bool> loops)
+    {
+        var found = new Dictionary<ushort, HashSet<ushort>>();
+        foreach (var ids in emoteTimelines)
+            if (ids is [var loop and > 0 and <= ushort.MaxValue, var start and > 0 and <= ushort.MaxValue, ..] && loop != start &&
+                loops(loop) && !loops(start))
+            {
+                if (!found.TryGetValue((ushort)loop, out var set)) found[(ushort)loop] = set = [];
+                set.Add((ushort)start);
+            }
+        return found.Where(pair => pair.Value.Count == 1).ToDictionary(pair => pair.Key, pair => pair.Value.ToImmutableArray());
+    }
+
+    /// <summary>
     /// <see cref="Find"/>, or any other timeline the game has, on its own: the loader's Other rows, which the
     /// listener hears only when the loader plays them, not whenever a character does.
     /// </summary>
     public Timeline? FindAny(ushort id) => timelines.GetValueOrDefault(id) ?? others.GetValueOrDefault(id);
+
+    // Built on first use; two threads building it at once build the same index.
+    private Dictionary<string, Timeline>? startKeys;
+
+    /// <summary>
+    /// The timeline that plays <paramref name="startupPap"/>, a sibling startup (<see cref="SiblingStartupPath"/>) no emote
+    /// names, by the key its path ends with (emote/pose05_start for .../emote/pose05_start.pap). Null when no
+    /// one-shot timeline, or one whose key ends in "_start", has that key.
+    /// </summary>
+    public Timeline? FindStartup(string startupPap)
+    {
+        const string pap = ".pap";
+        var keys = startKeys ??= timelines.Values.Concat(others.Values)
+            .Where(timeline => !timeline.Loop || timeline.Key.EndsWith("_start", StringComparison.Ordinal))
+            .GroupBy(timeline => timeline.Key, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.MinBy(timeline => timeline.Id)!, StringComparer.Ordinal);
+        if (!startupPap.EndsWith(pap, StringComparison.Ordinal))
+            return null;
+        var parts = startupPap[..^pap.Length].Split('/');
+        for (var take = 1; take <= Math.Min(3, parts.Length); take++)
+            if (keys.TryGetValue(string.Join('/', parts[^take..]), out var found))
+                return found;
+        return null;
+    }
     private static ImmutableArray<string> PapKeys(Timeline timeline) => timeline.Key switch
     {
         "normal/idle" => ["resident/idle"],
@@ -188,13 +225,16 @@ internal sealed class AnimationCatalog
 
     private static string Loaded(string path, PapLoadTable? table) => table?.Resolve(path) ?? path;
 
-    /// <summary>The race of the one base skeleton among loaded paths, the race that requests body PAPs.</summary>
-    private static string? BaseRace(IEnumerable<string> paths)
+    /// <summary>The one base skeleton path among loaded paths, the character's own; null for none or several.</summary>
+    internal static string? BaseSkeleton(IEnumerable<string> paths)
     {
-        var races = paths.Select(p => p.Split('/')).Where(p => p.Length == 7 && p[0] == "chara" && p[1] == "human" &&
-            p[3] == "skeleton" && p[4] == "base" && p[6].EndsWith(".sklb", StringComparison.Ordinal)).Select(p => p[2]).Distinct().ToArray();
-        return races.Length == 1 ? races[0] : null;
+        var bases = paths.Where(path => path.Split('/') is { Length: 7 } p && p[0] == "chara" && p[1] == "human" &&
+            p[3] == "skeleton" && p[4] == "base" && p[6].EndsWith(".sklb", StringComparison.Ordinal)).Distinct(StringComparer.Ordinal).ToArray();
+        return bases.Length == 1 ? bases[0] : null;
     }
+
+    /// <summary>The race of the one base skeleton among loaded paths, the race that requests body PAPs.</summary>
+    private static string? BaseRace(IEnumerable<string> paths) => BaseSkeleton(paths)?.Split('/')[2];
 
     public static string? PapPath(Timeline timeline, string selectedPap, IEnumerable<string> known, PapLoadTable? table = null)
     {

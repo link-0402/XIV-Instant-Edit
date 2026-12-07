@@ -35,7 +35,7 @@ internal sealed partial class ModCheck
         }
         catch (Exception ex)
         {
-            _notes.Add($"Your Penumbra collection could not be checked: {ex.Message}");
+            _notes.Add($"Could not check your Penumbra collection: {ex.Message}");
             return;
         }
 
@@ -61,11 +61,11 @@ internal sealed partial class ModCheck
         if (_input.Collection?.Context is not { } live)
             return;
         if (live.ModEnabled == false)
-            AddFinding("X003", "X003", CheckCategory.Dependencies, Severity.Warning, "The mod is off in your collection",
-                $"This mod is not on in {live.Name}, so nothing in it is used for your character.");
+            AddFinding("X003", "X003", CheckCategory.Dependencies, Severity.Warning, "Mod is disabled in your collection",
+                $"This mod is disabled in {live.Name}, so your character is not using it.");
         foreach (var group in _overridden.GroupBy(o => o.Provider))
-            AddFinding($"X004:{group.Key}", "X004", CheckCategory.Dependencies, Severity.Warning, "Another mod replaces some of its files",
-                $"{group.Key} replaces {group.Count()} of this mod's files in {live.Name} (for example {string.Join(", ", group.Take(3).Select(o => o.Mapping.Key))}). Change the priorities in Penumbra if this mod should win.",
+            AddFinding($"X004:{group.Key}", "X004", CheckCategory.Dependencies, Severity.Warning, "Another mod replaces some of this mod's files",
+                $"{group.Key} replaces {group.Count()} of this mod's files in {live.Name} (for example {string.Join(", ", group.Take(3).Select(o => o.Mapping.Key))}). Raise this mod's priority in Penumbra to make it win.",
                 group.First().Mapping.Key);
     }
 }

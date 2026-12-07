@@ -30,13 +30,12 @@ internal sealed class ModFileService
     /// inside the mod's folder and must still hash as <paramref name="expectedSha256"/>; the file is
     /// replaced in one move, so a crash leaves either version. File work stays off the game thread.
     /// </summary>
-    /// <param name="recheck">What happens after a conflict, such as "It is looked at again the next time it loads".</param>
+    /// <param name="recheck">What happens after a conflict, such as "It is checked again next time it loads".</param>
     internal async Task ReplaceModFileAsync(PreviewSource source, string expectedSha256, byte[] bytes, string recheck)
     {
         if (!source.IsModFile || !IsSafeModName(source.ModDirectory) || !IsSafeRelativeResourcePath(source.RelativePath))
             throw new IOException($"{source.Label} is not a writable mod file.");
-        var scan = await _framework.RunOnFrameworkThread(() => _sources.ResolveModScanOnFramework(source.ModDirectory, source.ModStableId)).ConfigureAwait(false);
-        await LeaveFrameworkThread();
+        var scan = await _sources.ResolveModScanAsync(source.ModDirectory, source.ModStableId).ConfigureAwait(false);
         if (scan is null)
             throw new TextureConflictException($"The mod {source.ModName} is no longer registered in Penumbra.");
         var file = Path.GetFullPath(source.ActualPath);
@@ -74,8 +73,7 @@ internal sealed class ModFileService
     {
         if (!IsSafeModName(modDirectory))
             return null;
-        var scan = await _framework.RunOnFrameworkThread(() => _sources.ResolveModScanOnFramework(modDirectory, stableId)).ConfigureAwait(false);
-        await LeaveFrameworkThread();
+        var scan = await _sources.ResolveModScanAsync(modDirectory, stableId).ConfigureAwait(false);
         return scan?.CandidateRoots.FirstOrDefault(root => File.Exists(Path.Combine(root, "meta.json")) &&
                                                           (File.GetAttributes(root) & FileAttributes.ReparsePoint) == 0);
     }

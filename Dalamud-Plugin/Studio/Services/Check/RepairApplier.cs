@@ -21,18 +21,20 @@ internal sealed record ApplyResult(bool Ok, string Message, int Applied, int Del
 /// </summary>
 internal static class RepairApplier
 {
-    public const string BusyReason = "Wait a moment, until every change is written into the mod.";
-    public const string ChangedReason = "The mod changed since it was checked. Check it again.";
+    public const string BusyReason = "Wait until your changes finish saving to the mod.";
+    public const string ChangedReason = "The mod has changed since the last check. Check it again.";
 
     /// <summary>
     /// Why the repairs can't be applied now, or null when they can. Drawn every frame, so it doesn't
     /// read meta.json: <paramref name="stale"/> is the session's watch (<see cref="CheckSession.IsStale"/>),
-    /// and <see cref="ApplyAsync"/> compares the fingerprint itself.
+    /// and <see cref="ApplyAsync"/> compares the fingerprint itself. <paramref name="replacing"/>: a local
+    /// file is being copied into the mod (<see cref="ModEditor.IsReplacing"/>), which a deleted file would come back under.
     /// </summary>
-    public static string? WhyNot(ModProject? project, ModCheckReport report, bool syncBusy, bool penumbraAvailable, bool stale)
+    public static string? WhyNot(ModProject? project, ModCheckReport report, bool syncBusy, bool penumbraAvailable, bool stale, bool replacing)
     {
         if (project is null) return "The mod is closed.";
         if (syncBusy) return BusyReason;
+        if (replacing) return ModEditor.ReplacingReason;
         if (!penumbraAvailable) return "Penumbra is not available.";
         if (stale || Moved(project, report) || report.Fingerprint is null) return ChangedReason;
         return null;
@@ -73,9 +75,9 @@ internal static class RepairApplier
         var metaPath = Path.Combine(project.FolderPath, PenumbraModMeta.FileName);
         var folder = project.FolderPath;
         var name = project.FolderName;
-        // The files this plugin wrote, read where the open mod lives; they are never deleted as unused.
+        // The files this plugin wrote and those its entries go back to, read where the open mod lives; they are never deleted as unused.
         IReadOnlySet<string> ledger = new HashSet<string>(StringComparer.Ordinal);
-        await OnOwner(() => ledger = project.Sidecar.Ledger.Files.Select(f => PathNormalizer.RelKey(f.RelPath)).ToHashSet(StringComparer.Ordinal)).ConfigureAwait(false);
+        await OnOwner(() => ledger = CleanUp.FileLocations.LedgerKeys(project)).ConfigureAwait(false);
 
         using var operation = backups.Begin(folder, ModBackupStore.IdOf(folder),
             $"Applied {repairs.Count} fix{(repairs.Count == 1 ? string.Empty : "es")}", cacheRoot);
@@ -90,7 +92,7 @@ internal static class RepairApplier
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
         {
-            return new ApplyResult(false, $"Nothing was changed: the backup couldn't be made ({ex.Message}).", 0, 0, 0);
+            return new ApplyResult(false, $"Nothing was changed: couldn't create backup ({ex.Message}).", 0, 0, 0);
         }
 
         var counts = new EditCounts();
@@ -131,7 +133,7 @@ internal static class RepairApplier
                     keep = false;   // the mod is as it was
                     await OnOwner(() => project.RefreshFromDisk(force: true)).ConfigureAwait(false);
                     penumbra.Reload(name);
-                    return new ApplyResult(false, "Penumbra didn't take the repaired mod, so its meta.json was put back.", 0, 0, 0);
+                    return new ApplyResult(false, "Penumbra rejected the repair, so meta.json was restored.", 0, 0, 0);
                 }
             }
 
@@ -168,7 +170,7 @@ internal static class RepairApplier
                     deleted++;
                     continue;
                 }
-                CleanUp.PendingCleanup.Add(settings, folder, relPath, "A file a repair left unused was locked.");
+                CleanUp.PendingCleanup.Add(settings, folder, relPath, "An unused file left by a repair was locked.");
                 operation.Pending(relPath);
                 pending++;
             }
@@ -184,7 +186,7 @@ internal static class RepairApplier
             var message = $"Applied {repairs.Count} fix{(repairs.Count == 1 ? string.Empty : "es")}";
             if (parts.Count > 0) message += $" ({string.Join(", ", parts)})";
             if (deleted > 0) message += $"; deleted {deleted} unused file{(deleted == 1 ? string.Empty : "s")}";
-            if (pending > 0) message += $"; {pending} locked file{(pending == 1 ? " is" : "s are")} removed later";
+            if (pending > 0) message += $"; {pending} locked file{(pending == 1 ? " is" : "s are")} queued for later removal";
             return new ApplyResult(true, message + ".", repairs.Count, deleted, pending);
         }
     }

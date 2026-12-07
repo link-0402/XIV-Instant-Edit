@@ -47,12 +47,16 @@ public sealed record BridgeFailure
             var stage = Stage.Replace('_', ' ');
             if (Component == "blender_addon" && Operation == "import" &&
                 Stage is "import_processing" or "queueing")
-                return $"Blender finished receiving the model, but the import failed during {stage}: " +
-                       $"{Cause} {Remedy} Diagnostic ID: {ShortDiagnosticId}.";
+                return $"Blender received the model, but import failed during {stage}: {Cause} " +
+                       $"{Remedy} Diagnostic ID: {ShortDiagnosticId}.";
             return $"{component} {operation} failed during {stage}: {Cause} {Remedy} " +
                    $"Diagnostic ID: {ShortDiagnosticId}.";
         }
     }
+
+    /// <summary>The cause and remedy alone, for a line under a toolbar that already says what failed.</summary>
+    [JsonIgnore]
+    public string ShortMessage => $"{Cause} {Remedy}".Trim();
 
     public static BridgeFailure Create(
         string component,
@@ -111,7 +115,7 @@ public sealed record BridgeFailure
                         "response_handling",
                         code ?? ResultCode.LegacyHttpError.Wire(),
                         cause,
-                        "Update and restart the XIV Instant Edit Blender add-on, then retry.",
+                        "Update and restart the XIV Instant Edit Blender add-on, then try again.",
                         (int)status,
                         diagnosticId);
             }
@@ -126,8 +130,8 @@ public sealed record BridgeFailure
             operation,
             "response_handling",
             ResultCode.LegacyHttpError.Wire(),
-            "Blender rejected the request without providing diagnostic details.",
-            "Update and restart the XIV Instant Edit Blender add-on, then retry.",
+            "Blender rejected the request without details.",
+            "Update and restart the XIV Instant Edit Blender add-on, then try again.",
             (int)status);
     }
 

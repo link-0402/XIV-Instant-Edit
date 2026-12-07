@@ -9,6 +9,26 @@ internal static partial class MaterialEditorScenarios
     {
         CheckTablePacking();
         CheckTableSlotFollowing();
+        CheckSolidTable();
+    }
+
+    /// <summary>The On Screen hover: every row lit in the pulse colour at base brightness 1, nothing else set.</summary>
+    private static void CheckSolidTable()
+    {
+        var colour = new Vector3(1f, 0.5f, 0.25f);
+        var solid = ColorTablePacking.Solid(colour, 0.25f);
+        int[] coloured = [0, 1, 2, 4, 5, 6, 8, 9, 10];
+        var mismatch = Enumerable.Range(0, 1024).FirstOrDefault(i => !Expected(i), -1);
+        bool Expected(int i)
+        {
+            var half = i % 32;
+            if (coloured.Contains(half))
+                return solid[i] == (Half)((half % 4) switch { 0 => colour.X, 1 => colour.Y, _ => colour.Z });
+            return solid[i] == (half == 11 ? (Half)1f : (Half)0f);
+        }
+        Require(solid.Length == 1024 && mismatch < 0, "a solid table at t = 0.25 lights all 32 rows' base, shine and glow at base brightness 1"
+                                                      + (mismatch < 0 ? "" : $" (half {mismatch}: {solid[mismatch]})"));
+        Require((float)ColorTablePacking.Solid(colour, 0.75f)[0] < (float)solid[0], "the solid table dims with the pulse");
     }
 
     /// <summary>What a bound table slot does when the slot changes under it (review 2026-10-17: a gear change kept the old rows).</summary>

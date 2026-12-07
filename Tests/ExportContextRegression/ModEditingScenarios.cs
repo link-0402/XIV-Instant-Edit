@@ -1,14 +1,16 @@
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
+using InstantEdit.Studio.Services.Resources;
 using Newtonsoft.Json.Linq;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// The Mod Browser's Edit mode: deleting a removed option's files keeps what the ledger still needs,
 /// removed options' ledger entries go, a meta.json that can't be written changes nothing, typed game
-/// paths, local source paths kept out of the mod folder, Combining defaults, option ids with '/', and
-/// removing only the file the user confirmed.
+/// paths, no local file kept by the mod editor (files copied in are let go of, older sidecars adopted
+/// on open), Combining defaults, option ids with '/', and removing only the file the user confirmed.
 /// </summary>
 internal static class ModEditingScenarios
 {
@@ -28,11 +30,68 @@ internal static class ModEditingScenarios
         RemovingAnOptionDropsItsLedgerEntries();                // resui-2
         AMetaJsonThatCantBeWrittenChangesNothing();             // models-2, resui-4
         AnEditThatThrowsChangesNothing();
+        AnOlderCopyIsNeverSavedOverANewerMetaJson();
         TypedGamePathsRejectDotFoldersAndBadCharacters();       // resui-6
-        LocalSourcePathsStayOutOfTheModFolder(testRoot);        // models-5
+        TheModEditorKeepsNoLocalFiles(testRoot);                // models-5
         CombiningGroupsDefaultToTheFirstContainer(root);        // glue-5
         GroupIdsWithSlashesRoundTrip();                         // resources-8
         RemoveTakesOnlyTheConfirmedFile(root);                  // resui-5
+        ACopyKeepsTmpFilesTheModUses();
+        IntoFollowsTheOptionThatMovedUp();
+    }
+
+    private static void IntoFollowsTheOptionThatMovedUp()
+    {
+        const string Meta = """
+            { "FileVersion": 3, "Name": "Shift",
+              "Groups": [
+                { "Name": "A", "Type": "Single", "Options": [ { "Name": "A1" } ] },
+                { "Name": "B", "Type": "Single", "Options": [ { "Name": "B1" }, { "Name": "B2" } ] },
+                { "Name": "C", "Type": "Single", "Options": [ { "Name": "C1" } ] }
+              ] }
+            """;
+        var b2 = new OptionRef("#1", "#1");
+        using (var mod = new TestModFolder().Meta(Meta))
+        {
+            var project = ModProject.Load(mod.Path);
+            var moved = new Dictionary<OptionRef, OptionRef>();
+            project.EditStructure(meta => meta.RemoveGroup("#0", out moved));
+            var into = ModSession.AfterRemoval(b2, [new OptionRef("#0", "#0")], moved);
+            Require(into == new OptionRef("#0", "#1") && project.Meta.OptionLabel(into).Contains("B2"),
+                "after removing an earlier group, Into still names its option at the new position");
+        }
+        using (var mod = new TestModFolder().Meta(Meta))
+        {
+            var project = ModProject.Load(mod.Path);
+            var b1 = new OptionRef("#1", "#0");
+            var moved = new Dictionary<OptionRef, OptionRef>();
+            project.EditStructure(meta => meta.RemoveOption(b1, out moved));
+            Require(ModSession.AfterRemoval(b2, [b1], moved) == b1 && ModSession.AfterRemoval(b1, [b1], moved).IsDefault
+                    && ModSession.AfterRemoval(new OptionRef("#2", "#0"), [b1], moved) == new OptionRef("#2", "#0"),
+                "after removing an option, Into follows the one that moved up, goes to the default files when its own went, else stays");
+        }
+    }
+
+    private static void ACopyKeepsTmpFilesTheModUses()
+    {
+        using var mod = new TestModFolder()
+            .File("files/real.tmp", [1])
+            .File("files/junk.tmp", [2])
+            .File("files/half.tex.instant-edit-tmp", [3])
+            .Meta($$"""{ "FileVersion": 3, "Name": "Temps", "DefaultData": { "Files": { "{{Tex}}": "files\\real.tmp" } } }""");
+        var target = mod.Path + " (copy)";
+        try
+        {
+            ModEditor.CopyMod(mod.Path, target);
+            Require(File.Exists(Path.Combine(target, "files", "real.tmp")) && !File.Exists(Path.Combine(target, "files", "junk.tmp"))
+                    && !File.Exists(Path.Combine(target, "files", "half.tex.instant-edit-tmp")),
+                "a copy keeps a .tmp file the mod's meta.json points at and leaves out half-written ones");
+        }
+        finally
+        {
+            if (Directory.Exists(target))
+                Directory.Delete(target, recursive: true);
+        }
     }
 
     /// <summary>Red was repointed here at its own copy (its original is textures\shared_d.tex); Blue still uses that original.</summary>
@@ -168,6 +227,58 @@ internal static class ModEditingScenarios
             "once it can be written, the same edit goes through");
     }
 
+    private static void AnOlderCopyIsNeverSavedOverANewerMetaJson()
+    {
+        var red = new OptionRef("#0", "#0");
+        static bool Refused(Action write)
+        {
+            try { write(); return false; }
+            catch (IOException) { return true; }
+        }
+
+        // Changed outside into something that can't be read: the open copy is older than the file.
+        using (var mod = SharedOriginalMod())
+        {
+            var project = ModProject.Load(mod.Path);
+            var metaPath = Path.Combine(mod.Path, PenumbraModMeta.FileName);
+            File.WriteAllText(metaPath, mod.ReadMeta().TrimEnd().TrimEnd('}'));
+            var newer = mod.ReadMeta();
+            Require(Refused(() => project.EditStructure(meta => meta.RenameOption(red, "Crimson"))) && mod.ReadMeta() == newer
+                    && project.Meta.OptionName(red) == "Red",
+                "a structural edit is refused while the changed meta.json can't be read, and the file stays");
+            project.EditMeta(meta => meta.SetTopLevel("Description", "typed here"), "Description");
+            Require(Refused(project.Flush) && mod.ReadMeta() == newer && project.MetaDirty,
+                "a field edit isn't written over it either, and stays pending");
+
+            File.WriteAllText(metaPath, newer + "}");
+            project.Flush();
+            Require((string?)PenumbraModMeta.Load(mod.Path).GetTopLevel("Description") == "typed here" && !project.MetaDirty,
+                "once the file can be read again, the pending edit goes onto it");
+        }
+
+        // Deleted with its folder while open: nothing brings a stub of the mod back.
+        using (var mod = SharedOriginalMod())
+        {
+            var project = ModProject.Load(mod.Path);
+            Directory.Delete(mod.Path, recursive: true);
+            project.EditMeta(meta => meta.SetTopLevel("Description", "typed here"), "Description");
+            Require(Refused(() => project.EditStructure(meta => meta.RenameOption(red, "Crimson"))) && Refused(project.Flush)
+                    && !File.Exists(Path.Combine(mod.Path, PenumbraModMeta.FileName)) && project.Meta.OptionName(red) == "Red",
+                "a mod whose meta.json is gone isn't written again from the open copy");
+            project.MarkSidecarDirty();
+            Require(Refused(project.Flush) && !Directory.Exists(mod.Path) && project.SidecarDirty,
+                "nor do its set-ups make the folder again");
+        }
+
+        // A folder opened before it has a meta.json still gets its first write.
+        using (var mod = new TestModFolder())
+        {
+            var project = ModProject.Load(mod.Path);
+            project.EditStructure(meta => meta.SetTopLevel("Name", "Made Here"));
+            Require((string?)PenumbraModMeta.Load(mod.Path).GetTopLevel("Name") == "Made Here", "a mod without a meta.json yet still gets its first write");
+        }
+    }
+
     private static void AnEditThatThrowsChangesNothing()
     {
         using var mod = SharedOriginalMod();
@@ -204,87 +315,206 @@ internal static class ModEditingScenarios
 
     private const string Mtrl = "chara/equipment/e0001/material/v0001/mt_c0201e0001_top_a.mtrl";
 
-    private static void LocalSourcePathsStayOutOfTheModFolder(string testRoot)
+    private const string OwnNormal = "chara/equipment/e0001/texture/v01_c0201e0001_top_n.tex";
+
+    /// <summary>Made up: the id an older version gave a sidecar for its file of local paths.</summary>
+    private static readonly Guid OldId = Guid.Parse("3f6a0c2e-91b4-4d57-8e1a-5c7d2b9e4f10");
+
+    private static void TheModEditorKeepsNoLocalFiles(string testRoot)
     {
-        var root = Path.Combine(testRoot, "LocalSources", Guid.NewGuid().ToString("N"));
-        var previous = LocalSources.Root;
-        LocalSources.Root = root;
+        var root = Path.Combine(testRoot, "OldLocalSources", Guid.NewGuid().ToString("N"));
+        var previous = OldLocalSources.Root;
+        OldLocalSources.Root = root;
         try
         {
-            RoundTrip(root);
-            OldSidecarMigrates(root);
+            APickWaitingForItsWriteIsSavedByName();
+            WhatAWriteCopiedInIsLetGoOf();
+            AnOldSidecarWithPathsIsAdoptedOnOpen();
+            AnOldSidecarWithKeptPathsIsAdoptedOnOpen(root);
         }
         finally
         {
-            LocalSources.Root = previous;
+            OldLocalSources.Root = previous;
         }
     }
 
-    private static TestModFolder PlainMod() => new TestModFolder().Meta("""{ "FileVersion": 3, "Name": "Plain" }""");
-
-    private static void AddReplacements(StudioProject sidecar)
-    {
-        sidecar.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = RedSource });
-        var material = new MaterialSetup();
-        material.Textures.Add(new TextureSlot { Type = TextureType.Normal, Postfix = "n", SourcePath = NormSource });
-        sidecar.Replacements.Add(new ResourceReplacement { GamePath = Mtrl, Authored = material });
-    }
+    /// <summary>Tex is a file the mod has (files\own_d.tex), with the mod's own normal beside it.</summary>
+    private static TestModFolder PlainMod() => new TestModFolder()
+        .File("files/own_d.tex", [1])
+        .File("files/own_n.tex", [2])
+        .Meta($$"""{ "FileVersion": 3, "Name": "Plain", "DefaultData": { "Files": { "{{Tex}}": "files\\own_d.tex", "{{OwnNormal}}": "files\\own_n.tex" } } }""");
 
     private static string SidecarText(TestModFolder mod) => File.ReadAllText(StudioProjectStore.PathIn(mod.Path));
 
-    private static bool Restored(ModProject project)
-        => project.Sidecar.Replacements[0].SourcePath == RedSource
-        && project.Sidecar.Replacements[1].Authored!.Textures[0].SourcePath == NormSource;
+    /// <summary>Writes a sidecar the way an older version did: whatever paths it holds, as they are.</summary>
+    private static void WriteOldSidecar(TestModFolder mod, StudioProject old)
+        => File.WriteAllText(StudioProjectStore.PathIn(mod.Path), Newtonsoft.Json.JsonConvert.SerializeObject(old, new Newtonsoft.Json.JsonSerializerSettings { NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore }));
 
-    private static void RoundTrip(string root)
+    /// <summary>Whether any file a replacement of the sidecar is made from is outside the mod.</summary>
+    private static bool LinksOutside(ModProject project)
+        => project.Sidecar.Replacements.Any(r => SourceLinks.LinksOutside(r, project.FolderPath));
+
+    private static void APickWaitingForItsWriteIsSavedByName()
     {
         using var mod = PlainMod();
         var project = ModProject.Load(mod.Path);
-        AddReplacements(project.Sidecar);
+        var own = Path.Combine(mod.Path, "files", "own_n.tex");
+        project.Sidecar.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = RedSource });
+        project.Sidecar.Replacements.Add(new ResourceReplacement { GamePath = OwnNormal, SourcePath = own, Compression = TextureCompression.Bc5 });
         project.MarkSidecarDirty();
         project.Flush();
 
         var text = SidecarText(mod);
-        Require(!text.Contains("SomeoneElse") && !text.Contains(@"C:\\") && text.Contains("red_d.png") && text.Contains("norm.png"),
-            "the sidecar in the mod folder keeps file names only, no local paths (models-5)");
-        Require(Restored(project), "the open mod still has the full paths");
-        Require(project.Sidecar.LocalId is { } id && File.Exists(LocalSources.FileFor(root, id))
-             && File.ReadAllText(LocalSources.FileFor(root, id)).Contains("SomeoneElse"),
-            "the full paths are kept in Instant Edit's config folder");
+        Require(!text.Contains("SomeoneElse") && !text.Contains(Path.GetFileName(mod.Path)) && text.Contains("red_d.png") && text.Contains(@"files\\own_n.tex"),
+            "the sidecar holds no path of this PC: a pick waiting for its write by name, the mod's own file relative to the mod (models-5)");
+        Require(project.Sidecar.Replacements[0].SourcePath == RedSource && project.Sidecar.Replacements[1].SourcePath == own,
+            "the open mod still has the full paths, for the write");
+        Require(SourceLinks.LinksOutside(project.Sidecar.Replacements[0], mod.Path) && !SourceLinks.LinksOutside(project.Sidecar.Replacements[1], mod.Path),
+            "a file of the user's own is outside the mod, the mod's own file is not");
+        Require(!SourceLinks.IsInMod(Path.Combine(mod.Path + " (copy)", "files", "own_n.tex"), mod.Path),
+            "a file in a folder beside the mod whose name starts the same is outside it");
 
-        var reopened = ModProject.Load(mod.Path);
-        Require(Restored(reopened) && !reopened.SidecarDirty, "opening the mod again puts the full paths back");
+        // A material made here whose only file of the user's own is a map its mask is made from.
+        var material = new MaterialSetup();
+        material.Textures.Add(new TextureSlot { Type = TextureType.Mask, Postfix = "m", UseMadeMask = true, MetallicSourcePath = NormSource.Replace("norm", "metal") });
+        var masked = new ResourceReplacement { GamePath = Mtrl, Authored = material, IsNew = true };
+        project.Sidecar.Replacements.Add(masked);
+        project.MarkSidecarDirty();
+        project.Flush();
+        Require(SourceLinks.LinksOutside(masked, mod.Path) && !SidecarText(mod).Contains("SomeoneElse") && SidecarText(mod).Contains("metal.png"),
+            "a mask made from a map of the user's own links outside the mod, and the sidecar names the map without its folder");
 
-        File.Delete(LocalSources.FileFor(root, project.Sidecar.LocalId!.Value));
-        var received = ModProject.Load(mod.Path);
-        Require(received.SidecarError == null
-             && received.Sidecar.Replacements[0].SourcePath == "red_d.png"
-             && received.Sidecar.Replacements[1].Authored!.Textures[0].SourcePath == "norm.png",
-            "without the local file (a mod from someone else) the replacements still load, by file name only");
+        // A write that finished after its window closed: what the sidecar on disk still has as written is
+        // let go of; a pick taken back before the window closed keeps its line, to be taken back out.
+        var written = project.Sidecar.Replacements.Select(r => r.Clone()).ToList();
+        project.Sidecar.Replacements.RemoveAt(0);
+        project.Sidecar.Ledger.Files.Add(new LedgerFile { GamePath = Tex, RelPath = @"instant_edit\red_d.tex", Sha256 = "AB" });
+        project.Sidecar.Ledger.Files.Add(new LedgerFile { GamePath = Mtrl, RelPath = @"instant_edit\mt.mtrl", Sha256 = "AB" });
+        project.MarkLedgerDirty();
+        project.Flush();
+        SourceLinks.AdoptOnDisk(mod.Path, written);
+        var onDisk = StudioProjectStore.Load(mod.Path);
+        Require(onDisk != null && onDisk.Ledger.Files.Select(f => f.GamePath).SequenceEqual([Tex])
+                && onDisk.Replacements.All(r => !SourceLinks.LinksOutside(r, mod.Path)) && onDisk.Replacements.Count == 1,
+            $"after a closed window's write, the material still set up is let go of with its line; the pick taken back keeps its line ({string.Join(", ", onDisk?.Ledger.Files.Select(f => f.GamePath) ?? [])} | {string.Join(", ", onDisk?.Replacements.Select(r => r.GamePath + ":" + SourceLinks.LinksOutside(r, mod.Path)) ?? [])})");
+
+        // A bare file name in the sidecar is never taken for a file of the mod, even when the mod has one of that name.
+        mod.File("metal.png", [4]);
+        var bare = new StudioProject();
+        bare.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = "metal.png" });
+        WriteOldSidecar(mod, bare);
+        Require(SourceLinks.LinksOutside(StudioProjectStore.Load(mod.Path)!.Replacements[0], mod.Path),
+            "a bare file name stays a file outside the mod, though the mod folder has one of that name");
     }
 
-    private static void OldSidecarMigrates(string root)
+    private static void WhatAWriteCopiedInIsLetGoOf()
     {
         using var mod = PlainMod();
+        var sidecar = new StudioProject();
+        var material = new MaterialSetup();
+        material.Textures.Add(new TextureSlot { Type = TextureType.Normal, Postfix = "n", SourcePath = NormSource });
+        material.Textures.Add(new TextureSlot { Type = TextureType.Mask, SharedGamePath = OwnNormal });
+        var picked = new ResourceReplacement { GamePath = Tex, SourcePath = RedSource };
+        var made   = new ResourceReplacement { GamePath = Mtrl, Authored = material, IsNew = true };
+        var own    = new ResourceReplacement { GamePath = OwnNormal, SourcePath = Path.Combine(mod.Path, "files", "own_n.tex"), Compression = TextureCompression.Bc5 };
+        var gone   = new ResourceReplacement { GamePath = "chara/equipment/e0001/model/c0201e0001_top.mdl", Removes = true };
+        sidecar.Replacements.AddRange([picked, made, own, gone]);
+        var normal = ResourceNaming.SlotTexturePath(Mtrl, material.Textures[0]);
+        foreach (var path in new[] { Tex, Mtrl, normal, OwnNormal })
+            sidecar.Ledger.Files.Add(new LedgerFile { GamePath = path, RelPath = $@"instant_edit\{Path.GetFileName(path)}", Sha256 = "AB" });
+        sidecar.Ledger.Files.Add(new LedgerFile { GamePath = gone.GamePath, Removed = true, OriginalRelPath = @"files\top.mdl" });
+        var written = sidecar.Replacements.Select(r => r.Clone()).ToList();
+
+        // The pick was made again while the write ran: that one is written (and let go of) next time.
+        sidecar.Replacements[0] = new ResourceReplacement { GamePath = Tex, SourcePath = RedSource.Replace("red_d", "blue_d") };
+        var keys = SourceLinks.AdoptWritten(sidecar, mod.Path, written);
+        Require(sidecar.Replacements.Count == 3 && sidecar.Replacements[0].SourcePath.Contains("blue_d") && !sidecar.Replacements.Contains(made),
+            "a written material made from a file of the user's own is let go of; a pick changed during the write stays, for the next one");
+        Require(keys.ToHashSet().SetEquals([WriteConflict.KeyFor(OptionRef.Default, Mtrl), WriteConflict.KeyFor(OptionRef.Default, normal)])
+                && sidecar.Ledger.Files.Select(f => f.GamePath).ToHashSet().SetEquals([Tex, OwnNormal, gone.GamePath]),
+            "with the lines of its material and its texture, so no update takes them back out; the changed pick keeps its line");
+        Require(sidecar.Replacements.Contains(own) && sidecar.Replacements.Contains(gone),
+            "a set-up made from the mod's own file, and a removal, stay as they are");
+
+        var again = SourceLinks.AdoptWritten(sidecar, mod.Path, [sidecar.Replacements[0].Clone()]);
+        Require(again.Count == 1 && sidecar.Replacements.All(r => !SourceLinks.LinksOutside(r, mod.Path)) && sidecar.Ledger.Files.All(f => f.GamePath != Tex),
+            "once the new pick is written, no replacement links outside the mod");
+
+        var cleared = new StudioProject();
+        cleared.Ledger.Files.Add(new LedgerFile { GamePath = Tex, RelPath = @"instant_edit\red_d.tex", Sha256 = "AB" });
+        SourceLinks.AdoptWritten(cleared, mod.Path, [picked.Clone()]);
+        Require(cleared.Ledger.Files.Count == 1, "a pick taken back during its write keeps its line, so the next update takes it back out");
+    }
+
+    private static void AnOldSidecarWithPathsIsAdoptedOnOpen()
+    {
+        using var mod = PlainMod().File("instant_edit/tex_d.tex", [3]);
+        mod.Meta($$"""{ "FileVersion": 3, "Name": "Plain", "DefaultData": { "Files": { "{{Tex}}": "instant_edit\\tex_d.tex" } } }""");
         var old = new StudioProject();
-        AddReplacements(old);
-        var previous = LocalSources.Root;
-        LocalSources.Root = null;   // written the way older versions wrote it: paths in the sidecar
-        try
-        {
-            StudioProjectStore.Save(mod.Path, old);
-        }
-        finally
-        {
-            LocalSources.Root = previous;
-        }
+        old.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = RedSource });
+        var material = new MaterialSetup();
+        material.Textures.Add(new TextureSlot { Type = TextureType.Normal, Postfix = "n", SourcePath = NormSource });
+        old.Replacements.Add(new ResourceReplacement { GamePath = Mtrl, Authored = material, IsNew = true });
+        old.Ledger.Files.Add(new LedgerFile { GamePath = Tex, RelPath = @"instant_edit\tex_d.tex", OriginalRelPath = @"files\own_d.tex", Sha256 = "AB" });
+        WriteOldSidecar(mod, old);
         Require(SidecarText(mod).Contains("SomeoneElse"), "an older sidecar holds local paths");
+        var meta = mod.ReadMeta();
 
         var project = ModProject.Load(mod.Path);
-        Require(Restored(project) && project.SidecarDirty, "it is read as it is, and marked to be written again");
-        project.Flush();
-        Require(!SidecarText(mod).Contains("SomeoneElse"), "the next save takes the local paths out of the mod folder");
-        Require(Restored(ModProject.Load(mod.Path)), "and they come back from the config folder");
+        Require(project.Sidecar.Replacements.Count == 0 && project.Sidecar.Ledger.Files.Count == 0 && !LinksOutside(project),
+            "opened, its written file of the user's own is let go of with its line, and the material never written goes");
+        Require(project.NotCopied.SequenceEqual(["norm.png"]), $"the file never copied in is named, to be picked again ({string.Join(", ", project.NotCopied)})");
+        Require(mod.ReadMeta() == meta && mod.Exists("instant_edit/tex_d.tex") && mod.Exists("files/own_d.tex"),
+            "the mod keeps what was written: meta.json and the files as they were");
+        Require(project.Sidecar.AdoptedCopies.SingleOrDefault() is { RelPath: @"instant_edit\tex_d.tex" } && !SidecarText(mod).Contains("SomeoneElse"),
+            "the sidecar only keeps the copy in the mod, so the next file put there is written over it");
+
+        // Once nothing points at the copy any more, the sidecar holds nothing and goes: a plain Penumbra mod again.
+        mod.Meta("""{ "FileVersion": 3, "Name": "Plain" }""");
+        var plain = ModProject.Load(mod.Path);
+        Require(plain.Sidecar.IsEmpty && !File.Exists(StudioProjectStore.PathIn(mod.Path)) && !plain.SidecarOnDisk,
+            "a copy no option points at is forgotten, and the empty sidecar removed");
+
+        // A file written whose entry meta.json never got (the merge failed): kept, so the next update points it.
+        using var unpointed = PlainMod().File("instant_edit/tex_d.tex", [3]);
+        var held = new StudioProject();
+        held.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = RedSource });
+        held.Ledger.Files.Add(new LedgerFile { GamePath = Tex, RelPath = @"instant_edit\tex_d.tex", Sha256 = "AB", EntryNotPointed = true });
+        WriteOldSidecar(unpointed, held);
+        var waiting = ModProject.Load(unpointed.Path);
+        Require(waiting.Sidecar.Replacements.Count == 1 && waiting.Sidecar.Ledger.Files.Single().EntryNotPointed && waiting.NotCopied.Count == 0,
+            "a file copied in that meta.json was never pointed at keeps its set-up and line, for the next update to point it");
+    }
+
+    private static void AnOldSidecarWithKeptPathsIsAdoptedOnOpen(string root)
+    {
+        using var mod = PlainMod();
+        var own = Path.Combine(mod.Path, "files", "own_n.tex");
+        var old = new StudioProject { LocalId = OldId };
+        old.Replacements.Add(new ResourceReplacement { GamePath = Tex, SourcePath = "red_d.png" });
+        old.Replacements.Add(new ResourceReplacement { GamePath = OwnNormal, SourcePath = "own_n.tex", Compression = TextureCompression.Bc5 });
+        old.Ledger.Files.Add(new LedgerFile { GamePath = Tex, RelPath = @"instant_edit\tex_d.tex", OriginalRelPath = @"files\own_d.tex", Sha256 = "AB" });
+        WriteOldSidecar(mod, old);
+        Directory.CreateDirectory(root);
+        var kept = OldLocalSources.FileFor(root, OldId);
+        File.WriteAllText(kept, new JObject
+        {
+            ["Folder"]  = "Plain",
+            ["Sources"] = new JObject { [$"|{Tex}"] = RedSource, [$"|{OwnNormal}"] = own },
+        }.ToString());
+
+        var project = ModProject.Load(mod.Path);
+        Require(project.Sidecar.Replacements.Count == 1 && project.Sidecar.Replacements[0].GamePath == OwnNormal
+                && project.Sidecar.Replacements[0].SourcePath == own && project.Sidecar.Ledger.Files.Count == 0,
+            "opened, the written file of the user's own is let go of; the mod's own file the older sidecar kept by name only is told apart and stays");
+        Require(project.Sidecar.LocalId == null && !File.Exists(kept), "the file of local paths in the config folder is deleted");
+
+        var text = SidecarText(mod);
+        Require(!text.Contains("LocalId") && !text.Contains("red_d") && !text.Contains(Path.GetFileName(mod.Path)) && text.Contains(@"files\\own_n.tex"),
+            "the sidecar is written again at once, with the mod's own file relative to the mod");
+        var reopened = ModProject.Load(mod.Path);
+        Require(reopened.Sidecar.Replacements.Single().SourcePath == own && !LinksOutside(reopened),
+            "opening the mod again reads it back as the mod's own file");
     }
 
     private static void CombiningGroupsDefaultToTheFirstContainer(string root)

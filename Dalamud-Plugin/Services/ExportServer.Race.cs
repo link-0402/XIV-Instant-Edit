@@ -49,6 +49,7 @@ public sealed partial class ExportServer
         [JsonPropertyName("sha256")]
         public string? Sha256 { get; set; }
 
+        /// <summary>Read and ignored: a race export always leaves a restore point.</summary>
         [JsonPropertyName("backupExisting")]
         public bool BackupExisting { get; set; }
 
@@ -110,11 +111,11 @@ public sealed partial class ExportServer
             else if (target.DestinationState == InstantEditImportContext.NewModRequiredDestination)
                 receipt = await CreateRaceModelModAsync(target, staged!.FilePath, race, export).ConfigureAwait(false);
             else if (export.NewModName is not null)
-                receipt = new ExportReceipt(false, ResultCode.UnexpectedNewModName, "this import already has a Penumbra destination");
+                receipt = new ExportReceipt(false, ResultCode.UnexpectedNewModName, "This import already has a Penumbra destination.");
             else if (string.IsNullOrWhiteSpace(target.TargetFilePath) ||
                      string.IsNullOrWhiteSpace(target.SourceModDirectory))
                 receipt = new ExportReceipt(false, ResultCode.MissingSourceTarget,
-                    "the import has no original Penumbra mod destination");
+                    "This import has no original Penumbra mod to export to.");
             else
             {
                 var result = await _raceExports.ApplyRaceExportAsync(
@@ -125,7 +126,6 @@ public sealed partial class ExportServer
                     target.GamePath,
                     race,
                     staged!.FilePath,
-                    export.BackupExisting,
                     target.SourceModStableId,
                     export.CreateAttributeGroups,
                     export.AttributeTags,
@@ -140,7 +140,7 @@ public sealed partial class ExportServer
         catch (Exception e)
         {
             _log.Error(e, "Race export processing failed.");
-            receipt = new ExportReceipt(false, ResultCode.InternalError, "export processing failed");
+            receipt = new ExportReceipt(false, ResultCode.InternalError, "Export failed.");
         }
         finally
         {
@@ -157,9 +157,7 @@ public sealed partial class ExportServer
         InstantEditImportContext target, string filePath, ushort race, RaceExportRequest export)
     {
         if (string.IsNullOrWhiteSpace(export.NewModName))
-            return new ExportReceipt(false, ResultCode.MissingNewModName, "enter a name for the new Penumbra mod");
-        if (export.BackupExisting)
-            return new ExportReceipt(false, ResultCode.InvalidPendingExport, "a first vanilla export cannot target backups");
+            return new ExportReceipt(false, ResultCode.MissingNewModName, "Enter a name for the new Penumbra mod.");
         return await CreateGameModelModAsync(
                 target, filePath, export.NewModName, export.CreateAttributeGroups, export.AttributeTags,
                 export.AttributeMasks, export.EstEntries, race)
@@ -175,11 +173,11 @@ public sealed partial class ExportServer
     {
         if (context.RacialScaling is { } scaling && scaling.CharacterRace != race)
             return new ExportReceipt(false, ResultCode.RacialScalingMismatch,
-                $"This model was sent to Blender racially scaled (c{scaling.ModelRace:D4} to {GameRaces.Label(scaling.CharacterRace)}), " +
-                $"so it can't go into a c{race:D4} model.");
+                $"This model was sent to Blender racially scaled (c{scaling.ModelRace:D4} to {GameRaces.Label(scaling.CharacterRace)}), so " +
+                $"it can't be saved as a c{race:D4} model.");
         if (GamePathRace(context) == race)
             return new ExportReceipt(false, ResultCode.RaceModelUnavailable,
-                $"The imported model already is a c{race:D4} model. Export it in place.");
+                $"The imported model is already a c{race:D4} model. Export it in place.");
         if (RaceExportService.RaceModelGamePath(context.GamePath, race) is null)
             return new ExportReceipt(false, ResultCode.RaceModelUnavailable,
                 "Only gear and accessory models can be saved for another race.");
@@ -204,6 +202,8 @@ public sealed partial class ExportServer
             return ResultCode.InvalidSize;
         if (request.Sha256.Length != 64 || request.Sha256.Any(c => !Uri.IsHexDigit(c)))
             return ResultCode.InvalidSha256;
+        if (request.NewModName is not null)
+            request.NewModName = PathRules.PlainDashes(request.NewModName);
         if (request.NewModName is not null && !ModPaths.IsSafeNewModName(request.NewModName))
             return ResultCode.InvalidModName;
         return ValidateAttributeGroupEnvelope(

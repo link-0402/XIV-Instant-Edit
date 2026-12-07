@@ -41,19 +41,28 @@ def _import_armature_set(self, value: int) -> None:
 
 
 class XIVIEExportSettings(PropertyGroup):
-    backup_models_on_export: BoolProperty(
-        name="Back Up Before Overwriting",
-        description="Keep timestamped backups before replacing existing MDL or FBX files",
-        default=False,
-    )  # type: ignore
-
     simple_io_tab: EnumProperty(
         name="Simple Export / Import",
         items=[
-            ("IMPORT", "Import", "Import an MDL, FBX or glTF file"),
+            ("IMPORT", "Import", "Import an MDL, FBX, glTF or COLLADA file"),
             ("EXPORT", "Export", "Export mesh objects to a model file"),
         ],
         default="EXPORT",
+    )  # type: ignore
+    export_destination: EnumProperty(
+        name="Save to",
+        items=[
+            ("FOLDER", "Folder", "Save into the export folder"),
+            ("STASH", "Stash", "Save an MDL into the plugin's stash, beside the package the model came from"),
+        ],
+        default="FOLDER",
+    )  # type: ignore
+    # A folder name in the stash; empty picks it from the model (instant_edit.stash.target_folder).
+    export_stash_folder: StringProperty(
+        name="Stash Folder",
+        description="Stash folder for Save to Stash. Leave empty to pick it from the model",
+        default="",
+        maxlen=255,
     )  # type: ignore
     export_directory: StringProperty(name="Export Folder", subtype="DIR_PATH", default="")  # type: ignore
     export_name: StringProperty(name="File Name", default="model", maxlen=255)  # type: ignore
@@ -80,8 +89,8 @@ class XIVIEExportSettings(PropertyGroup):
     simple_import_set_export_directory: BoolProperty(
         name="Use Import Folder for Simple Export",
         description=(
-            "After a successful import, use the imported file's folder as the Simple Export folder. "
-            "Model imports from the plugin use the mod's model folder"
+            "Use the imported file's folder as the Simple Export folder after importing. Plugin "
+            "imports use the mod's model folder"
         ),
         default=True,
     )  # type: ignore
@@ -98,19 +107,27 @@ class XIVIEExportSettings(PropertyGroup):
     )  # type: ignore
     keep_shapekeys: BoolProperty(
         name="Keep Shape Keys",
-        description="Export the meshes' shape keys as FFXIV shapes",
+        description="Export mesh shape keys as FFXIV shapes",
         default=False,
     )  # type: ignore
     reset_scaling_on_export: BoolProperty(
         name="Reset Armature Scaling",
-        description="Temporarily reset armature scaling, positioning and rotation to default values for export",
+        description="Temporarily reset armature scale, position and rotation to defaults for export",
+        default=False,
+    )  # type: ignore
+    auto_triangulate: BoolProperty(
+        name="Auto Triangulate",
+        description=(
+            "Add a Triangulate modifier on export to meshes that aren't triangulated "
+            "and don't already have one"
+        ),
         default=False,
     )  # type: ignore
     calculate_heels_offset: BoolProperty(
         name="Calculate Heels Offset",
         description=(
-            "Automatically calculates the optimal height offset for this model "
-            "(usually shoes) and writes it as an attribute to the model"
+            "Calculate the height offset for this model (usually shoes) and "
+            "save it as a model attribute"
         ),
         default=False,
     )  # type: ignore
@@ -123,8 +140,8 @@ class XIVIEExportSettings(PropertyGroup):
         type=Object,
         name="Armature",
         description=(
-            "Armature the Pose section shows. Leave empty to use the active object's armature, "
-            "or else the armature of the selected Context"
+            "Armature shown in the Pose section. Leave empty to use the active object's "
+            "armature, or the selected Context's"
         ),
         poll=lambda _self, obj: obj.type == "ARMATURE",
     )  # type: ignore

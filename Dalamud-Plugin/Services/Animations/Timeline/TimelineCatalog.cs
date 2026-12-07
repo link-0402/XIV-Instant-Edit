@@ -169,7 +169,7 @@ internal sealed class TimelineCatalog : IDisposable
         build?.Cancel();
         var token = CancellationTokenSource.CreateLinkedTokenSource(life.Token);
         build = token;
-        Publish(TimelineCatalogData.Empty, TimelineCatalogState.Loading, "Finding what can be placed");
+        Publish(TimelineCatalogData.Empty, TimelineCatalogState.Loading, "Loading available items");
         var clips = ClipSeconds;
         _ = Task.Run(() =>
         {
@@ -192,7 +192,7 @@ internal sealed class TimelineCatalog : IDisposable
             catch (Exception e)
             {
                 log.Warning(e, "Could not build the timeline catalog.");
-                error = "Could not build the lists: " + e.Message;
+                error = "Could not load available items: " + e.Message;
             }
             lock (sync)
             {

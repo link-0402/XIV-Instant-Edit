@@ -59,7 +59,7 @@ internal sealed class StatusStrip
         ImGui.SameLine();
         if (busy)
         {
-            Widgets.Spinner();
+            Lu.Spinner();
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, "Working");
@@ -69,7 +69,7 @@ internal sealed class StatusStrip
             if (canCancel)
                 ImGui.SameLine();
         }
-        if (Widgets.IconButton("##history", FontAwesomeIcon.History, "Recent messages"))
+        if (Lu.IconButton("##history", FontAwesomeIcon.History, "Recent messages"))
             ImGui.OpenPopup(HistoryPopupName);
         DrawStatusHistory();
     }

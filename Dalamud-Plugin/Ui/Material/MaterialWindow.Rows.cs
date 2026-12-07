@@ -20,8 +20,9 @@ internal sealed partial class MaterialWindow
     private const string PastePopup = "##row-paste";
 
     private int selectedPair;
-    // Shared, so a row copied in one Material window pastes in another. Legacy: copied on characterlegacy.shpk, whose rows mean other things.
-    private static (DtColorRow Row, bool Legacy)? rowClipboard;
+    // Shared, so a row copied in one Material window pastes in another. Dye: null when the table had no dye rows.
+    // Legacy: copied on characterlegacy.shpk, whose rows mean other things.
+    private static (DtColorRow Row, DtDyeRow? Dye, bool Legacy)? rowClipboard;
 
     private enum PasteKind
     {
@@ -54,7 +55,7 @@ internal sealed partial class MaterialWindow
                 DrawLegacyRows(current, doc, table);
                 break;
             default:
-                Widgets.EmptyState(FontAwesomeIcon.Table, "Unknown table", "This colour table has a layout the editor doesn't know. It is kept as it is.");
+                Lu.EmptyState(FontAwesomeIcon.Table, "Unknown table", "This colour table uses an unrecognised layout and is kept unchanged.");
                 break;
         }
     }
@@ -129,7 +130,7 @@ internal sealed partial class MaterialWindow
         if (usage is not { RowShare.Length: ColorTable.DtRowCount } read || !read.PairUsed(pair))
             return UsageText(pair);
         if (!RowUsed(row))
-            return $"{UsageText(pair)} The index never picks this row.";
+            return $"{UsageText(pair)} This row isn't used.";
         var part = read.PairShare(pair) > 0 ? read.RowShare[row] / read.PairShare(pair) * 100 : 0;
         return $"{UsageText(pair)} This row gets {part:0}% of it.";
     }
@@ -222,7 +223,7 @@ internal sealed partial class MaterialWindow
                 _ = current.Apply(d => EditRow(d, row, r => r with { SphereMapIndex = sphere }), $"{name} reflection map");
         }
         RowPercent(current, row, "Reflection strength", "How much of the reflection map shows.", values.SphereMapMask, v => values with { SphereMapMask = v }, name);
-        if (doc.ShaderPackage.Equals("characterscroll.shpk", StringComparison.OrdinalIgnoreCase) && RowLabel("Scroll layer", "Which scrolling layer the row shows: 0 none, 1 or 2."))
+        if (doc.ShaderPackage.Equals("characterscroll.shpk", StringComparison.OrdinalIgnoreCase) && RowLabel("Scroll layer", "Scrolling layer this row uses: 0 for none, 1, or 2."))
         {
             var layer = (int)MathF.Round(values.ScrollLayer);
             var changed = ImGui.SliderInt("##scroll", ref layer, 0, 2);
@@ -303,7 +304,7 @@ internal sealed partial class MaterialWindow
             v => Compose(values, v, scaleV, rotation, shear), name);
         RowTransform(current, row, "Detail scale down", "How often the pattern repeats down.", scaleV, -1024f, 1024f,
             v => Compose(values, scaleU, v, rotation, shear), name);
-        RowTransform(current, row, "Detail rotation", "Turns the pattern, in degrees.", rotation, -180f, 180f,
+        RowTransform(current, row, "Detail rotation", "Rotates the pattern, in degrees.", rotation, -180f, 180f,
             v => Compose(values, scaleU, scaleV, v, shear), name);
         RowTransform(current, row, "Detail shear", "Slants the pattern, in degrees.", shear, -80f, 80f,
             v => Compose(values, scaleU, scaleV, rotation, v), name);
@@ -322,19 +323,21 @@ internal sealed partial class MaterialWindow
     /// <summary>Copy, paste and discard for one row; true while one of them is hovered or the paste menu is open.</summary>
     private bool DrawRowActions(MaterialSession current, ColorTable table, int row, DtColorRow values, string name, bool legacyShader)
     {
-        var buttons = ImGui.GetFrameHeight() * 3 + ImGui.GetStyle().ItemSpacing.X * 2;
+        // Each button is drawn at the square size kept for it, so the three end at the row's edge.
+        var square = new Vector2(ImGui.GetFrameHeight());
+        var buttons = square.X * 3 + ImGui.GetStyle().ItemSpacing.X * 2;
         ImGui.SameLine();
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetCursorPosX() + ImGui.GetContentRegionAvail().X - buttons));
-        if (Widgets.GhostIconButton("##copy", FontAwesomeIcon.Copy, "Copy this row"))
+        if (Lu.GhostIconButton("##copy", FontAwesomeIcon.Copy, "Copy this row", size: square))
         {
-            rowClipboard = (values, legacyShader);
+            rowClipboard = (values, table.Dye?[row], legacyShader);
             Say(FeedbackSeverity.Info, $"Copied {name}.");
         }
         var hovered = ImGui.IsItemHovered();
         ImGui.SameLine();
         using (ImRaii.Disabled(rowClipboard == null))
         {
-            if (Widgets.GhostIconButton("##paste", FontAwesomeIcon.Paste, "Paste onto this row"))
+            if (Lu.GhostIconButton("##paste", FontAwesomeIcon.Paste, "Paste onto this row", size: square))
                 ImGui.OpenPopup(PastePopup);
         }
         hovered |= ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled);
@@ -345,7 +348,7 @@ internal sealed partial class MaterialWindow
         var edited = saved != null && (saved.Rows[row] != values || (savedDye is { } dye && table.Dye?[row] is { } now && now != dye));
         using (ImRaii.Disabled(!edited))
         {
-            if (Widgets.GhostIconButton("##reset-row", FontAwesomeIcon.UndoAlt, "Discard the changes to this row (hold Ctrl)") && ImGui.GetIO().KeyCtrl && saved != null)
+            if (Lu.GhostIconButton("##reset-row", FontAwesomeIcon.UndoAlt, "Discard changes to this row (hold Ctrl)", size: square) && ImGui.GetIO().KeyCtrl && saved != null)
             {
                 var savedRow = saved.Rows[row];
                 _ = current.Apply(d => DiscardRow(d, row, savedRow, savedDye), $"Discard changes to {name}");
@@ -356,10 +359,24 @@ internal sealed partial class MaterialWindow
         if (!popup.Success || rowClipboard is not { } clip)
             return hovered;
         var copied = LegacyConversion.RowForShader(clip.Row, clip.Legacy, legacyShader);
+        // A row from a table without dye rows pastes as undyed.
+        var copiedDye = LegacyConversion.DyeForShader(clip.Dye ?? default, clip.Legacy, legacyShader, stains?.LegacyTemplates);
         foreach (var (kind, label) in new[] { (PasteKind.All, "Everything"), (PasteKind.Colours, "Colours only"), (PasteKind.Surface, "Surface only") })
             if (ImGui.MenuItem(label))
-                _ = current.Apply(d => EditRow(d, row, r => Paste(r, copied, kind, legacyShader)), $"Paste onto {name}");
+                _ = current.Apply(d => PasteRow(d, row, copied, copiedDye, kind, legacyShader), $"Paste onto {name}");
         return true;
+    }
+
+    /// <summary>The document with a copied row pasted onto one row; Everything also takes its dye, when the table has dye rows.</summary>
+    private static MaterialDocument PasteRow(MaterialDocument doc, int row, DtColorRow copied, DtDyeRow copiedDye, PasteKind kind, bool legacyShader)
+    {
+        if (doc.Table is not { Kind: ColorTableKind.Dawntrail } source)
+            return doc;
+        var table = source.Clone();
+        table.Rows[row] = Paste(table.Rows[row], copied, kind, legacyShader);
+        if (kind == PasteKind.All && table.Dye != null)
+            table.Dye[row] = copiedDye;
+        return doc.WithTable(table);
     }
 
     private static DtColorRow Paste(DtColorRow target, DtColorRow copied, PasteKind kind, bool legacyShader) => (kind, legacyShader) switch
@@ -445,7 +462,7 @@ internal sealed partial class MaterialWindow
         var changed = false;
         using var combo = ImRaii.Combo(id, value < info.Count ? $"{value}" : $"{value} (not in the game)", ImGuiComboFlags.HeightLarge);
         if (!combo.Success)
-            return ComboWheel.Scroll(ref value, info.Count);
+            return LinkUi.ComboWheel.Scroll(ref value, info.Count);
         using var align = ImRaii.PushStyle(ImGuiStyleVar.SelectableTextAlign, new Vector2(0, .5f));
         var size = Theme.Scaled(48);
         var step = size + ImGui.GetStyle().ItemSpacing.Y;
@@ -535,7 +552,7 @@ internal sealed partial class MaterialWindow
 
     private static void RawValue(MaterialSession current, int row, int half, float stored, Func<float, DtColorRow> with, string name)
     {
-        RowLabel(ShaderLabels.RowField(half), "What this value does is not known. It is kept as it is.");
+        RowLabel(ShaderLabels.RowField(half), "Purpose unknown; kept as is.");
         var value = stored;
         var changed = ImGui.DragFloat($"##raw-{half}", ref value, 0.01f, 0, 0, "%.3f");
         var updated = changed ? with(value) : default;
@@ -549,7 +566,7 @@ internal sealed partial class MaterialWindow
         var onCharacter = doc.ShaderPackage.Equals("character.shpk", StringComparison.OrdinalIgnoreCase);
         if (onCharacter)
         {
-            Widgets.Banner("##legacy-ignored", FeedbackSeverity.Warning, "The game ignores this old 16-row table on character.shpk. Convert it to Dawntrail rows.");
+            Lu.Banner("##legacy-ignored", LinkUi.Severity.Warning, "The game ignores this old 16-row table on character.shpk. Convert it to Dawntrail rows.");
             using (ImRaii.Disabled(Busy))
             {
                 if (ImGui.Button("Convert to Dawntrail##legacy-convert"))
@@ -560,7 +577,7 @@ internal sealed partial class MaterialWindow
             DrawLegacyShaderNote(current, doc);
         else
         {
-            Widgets.HintWrapped("An old 16-row table. Convert to Dawntrail in the menu to use the newer rows.");
+            Lu.HintWrapped("An old 16-row table. Convert to Dawntrail in the menu to use the newer rows.");
         }
         using var grid = ImRaii.Table("##legacy-rows", 11, ImGuiTableFlags.SizingStretchProp | ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.ScrollY);
         if (!grid.Success)
@@ -633,13 +650,13 @@ internal sealed partial class MaterialWindow
     /// <summary>characterlegacy.shpk: a note that its rows use the old fields, and the conversion.</summary>
     private void DrawLegacyShaderNote(MaterialSession current, MaterialDocument doc)
     {
-        Widgets.HintWrapped("Legacy shader: these rows use the old fields.");
+        Lu.HintWrapped("Legacy shader: these rows use the old fields.");
         using (ImRaii.Disabled(Busy))
         {
             if (ImGui.Button("Convert to Dawntrail##legacy-shader-convert"))
                 ConvertToDawntrail(current, doc);
         }
-        Tip("Moves it to character.shpk and keeps the look.");
+        Tip("Switches to character.shpk while keeping the current look.");
     }
 
     /// <summary>
@@ -654,7 +671,7 @@ internal sealed partial class MaterialWindow
         var legacyShader = LegacyConversion.IsLegacyShader(doc.ShaderPackage);
         if (doc.Table is { Kind: ColorTableKind.Opaque })
         {
-            Say(FeedbackSeverity.Warning, "This colour table has a layout the editor doesn't know, so it can't be converted.");
+            Say(FeedbackSeverity.Warning, "This colour table uses an unrecognised layout and can't be converted.");
             return;
         }
         var oldTable = doc.Table is { Kind: ColorTableKind.Legacy };
@@ -672,9 +689,9 @@ internal sealed partial class MaterialWindow
         var failed = false;
         Run(async () =>
         {
-            normalFile = OwnTextureFile(source, normal) ?? normalFile;
-            indexFile = OwnTextureFile(source, existing) ?? indexFile;
-            maskFile = OwnTextureFile(source, mask) ?? maskFile;
+            normalFile = OwnTextureFile(source, normal, normalFile) ?? normalFile;
+            indexFile = OwnTextureFile(source, existing, indexFile) ?? indexFile;
+            maskFile = OwnTextureFile(source, mask, maskFile) ?? maskFile;
             bool Taken(string path) => TextureTaken(current, source, path);
             if (legacyShader)
             {
@@ -691,7 +708,7 @@ internal sealed partial class MaterialWindow
                 catch (Exception e) when (e is InvalidDataException or NotSupportedException or ArgumentException)
                 {
                     failed = true;
-                    return "The mask's format can't be read, so nothing was converted.";
+                    return "The mask format isn't supported, so nothing was converted.";
                 }
                 maskPath = MaterialSession.FreeTexturePath(maskPath, Taken);
             }
@@ -708,7 +725,7 @@ internal sealed partial class MaterialWindow
             }
             catch (Exception e) when (e is InvalidDataException or NotSupportedException or ArgumentException)
             {
-                return "The normal map's format can't be read, so no index texture was made. The whole model shows pair 1 until you add one.";
+                return "The normal map format isn't supported, so no index texture was made. The whole model shows pair 1 until you add one.";
             }
             return null;
         }, warning =>
@@ -728,7 +745,7 @@ internal sealed partial class MaterialWindow
                 notes = changed;
                 return converted;
             }, "Convert to Dawntrail");
-            var text = legacyShader ? $"Moved to character.shpk, with a new mask ({maskPath})."
+            var text = legacyShader ? $"Switched to character.shpk with a new mask ({maskPath})."
                 : builtIndex != null ? $"Converted to Dawntrail rows, with an index texture made from the normal map ({indexPath})." : "Converted to Dawntrail rows.";
             if (legacyShader && builtIndex != null)
                 text += $" The index texture was made from the normal map ({indexPath}).";
@@ -764,12 +781,13 @@ internal sealed partial class MaterialWindow
 
     /// <summary>
     /// A mod material's own file for a texture it reads, as the character's collection may load another one
-    /// (or the mod is off); null for a game material or when the mod has no such file.
+    /// (or the mod is off); null for a game material or when the mod has no such file. <paramref name="loadedFile"/> is
+    /// the file the collection loads: when it is this mod's, it picks among options that map the texture.
     /// </summary>
-    private static string? OwnTextureFile(MaterialSource source, string? gamePath)
+    private static string? OwnTextureFile(MaterialSource source, string? gamePath, string? loadedFile)
         => gamePath == null || source.IsGameData || source.ModRootPath.Length == 0
             ? null
-            : ModMetadata.MappedFileBeside(source.ModRootPath, source.GamePath, source.RelativePath, gamePath) is { } relative
+            : ModMetadata.MappedFileBeside(source.ModRootPath, source.GamePath, source.RelativePath, gamePath, loadedFile) is { } relative
               && Path.Combine(source.ModRootPath, relative.Replace('/', Path.DirectorySeparatorChar)) is var full && File.Exists(full)
                 ? full
                 : null;

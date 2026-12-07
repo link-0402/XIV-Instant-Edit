@@ -324,7 +324,7 @@ internal static class CharacterSendScenarios
             HiddenParts = 3,
             LeftOut = [new("c0801b0003_top.mdl", CharacterDrawState.LowPolyReason), new("c0201e0000_top.mdl", CharacterDrawState.SmallclothesReason)],
         });
-        Require(!live.Warned && live.Text.Contains("3 parts your character doesn't show now came over hidden", StringComparison.Ordinal) &&
+        Require(!live.Warned && live.Text.Contains("3 parts your character doesn't show were sent hidden", StringComparison.Ordinal) &&
                 live.Text.Contains("Left out 2 models", StringComparison.Ordinal) &&
                 live.Text.Contains($"c0801b0003_top.mdl ({CharacterDrawState.LowPolyReason})", StringComparison.Ordinal),
             "the summary counts the hidden parts and names what it left out, without a warning");

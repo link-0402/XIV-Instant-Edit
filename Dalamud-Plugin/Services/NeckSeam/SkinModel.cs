@@ -55,7 +55,7 @@ internal readonly record struct SkinVertexChange(int Mesh, int Vertex, Vector3? 
 /// enabled attributes and shape keys, and the neck morph table. Layout follows the add-on's xivpy
 /// reader (file.py, headers.py, lod.py, mesh.py, shapes.py).
 /// </summary>
-internal sealed class SkinModel
+internal sealed partial class SkinModel
 {
     public const uint V6 = 0x01000006;
     public const uint NeckMorphFlag = 0x00006699;
@@ -77,6 +77,7 @@ internal sealed class SkinModel
     private readonly int _neckMorphTable;
     private readonly int _lodCount;
     private readonly int _meshTable;
+    private readonly int _shapeTable;
     private readonly List<Element>[] _declarations;
 
     public IReadOnlyList<SkinMesh> Meshes { get; }
@@ -90,7 +91,7 @@ internal sealed class SkinModel
     /// <summary> Shape key names, in the order the enabled-shape mask's bits follow. </summary>
     public IReadOnlyList<string> Shapes { get; }
 
-    private SkinModel(byte[] bytes, int meshHeader, int lodTable, int neckMorphTable, int lodCount, int meshTable, List<Element>[] declarations,
+    private SkinModel(byte[] bytes, int meshHeader, int lodTable, int neckMorphTable, int lodCount, int meshTable, int shapeTable, List<Element>[] declarations,
         IReadOnlyList<SkinMesh> meshes, IReadOnlyList<string> materials, IReadOnlyList<string> bones, IReadOnlyList<ushort[]> boneTables,
         IReadOnlyList<NeckMorph> neckMorphs, IReadOnlyList<string> attributes, IReadOnlyList<string> shapes)
     {
@@ -100,6 +101,7 @@ internal sealed class SkinModel
         _neckMorphTable = neckMorphTable;
         _lodCount = lodCount;
         _meshTable = meshTable;
+        _shapeTable = shapeTable;
         _declarations = declarations;
         Meshes = meshes;
         Materials = materials;
@@ -133,7 +135,7 @@ internal sealed class SkinModel
         var indexBufferSize = U32(bytes, 52);
         int lodCount = bytes[64];
         if (lodCount is < 1 or > 3)
-            throw new InvalidDataException("The model has no valid LOD count.");
+            throw new InvalidDataException("The model has an invalid LOD count.");
         var dataOffset = checked(FileHeaderSize + (long)stackSize + runtimeSize);
         Require(dataOffset <= bytes.Length && indexOffset + (long)indexBufferSize <= bytes.Length, "geometry");
 
@@ -205,7 +207,7 @@ internal sealed class SkinModel
         cursor += 1 + bytes[cursor];
         cursor += (4 + boneCount) * 32;
         if (cursor > dataOffset)
-            throw new InvalidDataException("The model's tables run into its geometry.");
+            throw new InvalidDataException("The model's tables overlap its geometry.");
 
         var materials = ReadNames(bytes, materialTable, materialCount, stringBlock, stringSize);
         var bones = ReadNames(bytes, boneNameTable, boneCount, stringBlock, stringSize);
@@ -228,7 +230,7 @@ internal sealed class SkinModel
             {
                 tables[t][i] = U16(bytes, start + i * 2);
                 if (tables[t][i] >= boneCount)
-                    throw new InvalidDataException("A bone table names a bone outside the bone list.");
+                    throw new InvalidDataException("A bone table references a bone outside the bone list.");
             }
         }
 
@@ -253,12 +255,12 @@ internal sealed class SkinModel
                 for (var sm = first; sm < first + count; sm++)
                 {
                     if (sm >= shapeMeshCount)
-                        throw new InvalidDataException("A shape key names a shape mesh outside the table.");
+                        throw new InvalidDataException("A shape key references a mesh outside the shape table.");
                     var at = shapeMeshTable + sm * 12;
                     var meshStart = U32(bytes, at);
                     long valueCount = U32(bytes, at + 4), valueOffset = U32(bytes, at + 8);
                     if (valueOffset + valueCount > shapeValueCount)
-                        throw new InvalidDataException("A shape mesh names values outside the table.");
+                        throw new InvalidDataException("A shape mesh references values outside the shape table.");
                     for (var v = valueOffset; v < valueOffset + valueCount; v++)
                         shapeEdits.Add((meshStart, U16(bytes, (int)(shapeValueTable + v * 4)), U16(bytes, (int)(shapeValueTable + v * 4 + 2))));
                 }
@@ -299,7 +301,7 @@ internal sealed class SkinModel
                 submeshes, attributes, connectorBits, shapeEdits.Where(e => e.MeshStart == startIndex).Select(e => (e.At, e.Vertex))));
         }
 
-        return new SkinModel(bytes, meshHeader, lodTable, neckMorphTable, lodCount, meshTable, declarations, meshes, materials, bones, tables, morphs,
+        return new SkinModel(bytes, meshHeader, lodTable, neckMorphTable, lodCount, meshTable, shapeTable, declarations, meshes, materials, bones, tables, morphs,
             attributeNames, shapeNames);
     }
 
@@ -376,14 +378,14 @@ internal sealed class SkinModel
             }
         }
         if (!hasPosition)
-            throw new NotSupportedException("A mesh has no position stream.");
+            throw new NotSupportedException("A mesh has no position data.");
 
         var indexList = new int[indexCount];
         for (var i = 0; i < indexList.Length; i++)
         {
             int vertex = U16(bytes, (int)(indexOffset + (startIndex + i) * 2));
             if (vertex >= count)
-                throw new InvalidDataException("An index points outside its mesh.");
+                throw new InvalidDataException("A vertex index points outside its mesh.");
             indexList[i] = vertex;
         }
         // A shape key swaps index entries for its replacement vertices, which follow the mesh's own.
@@ -406,7 +408,7 @@ internal sealed class SkinModel
                 if ((submesh.Attributes & ~enabled) != 0)
                     continue;
                 if (submesh.Start < 0 || submesh.Start + submesh.Count > indexList.Length)
-                    throw new InvalidDataException("A submesh reads past its mesh's indexList.");
+                    throw new InvalidDataException("A submesh reads past its mesh's index list.");
                 var target = drawn;
                 if ((submesh.Attributes & connectorMask) != 0)
                 {
@@ -461,9 +463,10 @@ internal sealed class SkinModel
             result[at + 29] = morph.BoneB;
         }
 
-        // Runtime size, then the LODs' absolute vertex and index buffer offsets in the file header.
+        // Runtime size, then the absolute vertex and index buffer offsets of all three LODs in the file header:
+        // a model with fewer LODs can still hold non-zero ones for the rest (the end of LOD 0's index data).
         BinaryPrimitives.WriteUInt32LittleEndian(result.AsSpan(8), checked(U32(result, 8) + (uint)inserted));
-        for (var lod = 0; lod < _lodCount; lod++)
+        for (var lod = 0; lod < 3; lod++)
         {
             Shift(result, 16 + lod * 4, inserted);
             Shift(result, 28 + lod * 4, inserted);
@@ -476,6 +479,14 @@ internal sealed class SkinModel
             var at = _lodTable + lod * LodSize;
             result[at + 40] = (byte)(lod == 0 ? 0 : morphs.Count);
             result[at + 41] = (byte)(lod == 0 ? morphs.Count : 0);
+            Shift(result, at + 32, inserted);
+            Shift(result, at + 52, inserted);
+            Shift(result, at + 56, inserted);
+        }
+        // The LOD table always holds three: an unused one's non-zero offsets move with the data, as the header's do.
+        for (var lod = _lodCount; lod < 3; lod++)
+        {
+            var at = _lodTable + lod * LodSize;
             Shift(result, at + 32, inserted);
             Shift(result, at + 52, inserted);
             Shift(result, at + 56, inserted);
@@ -559,7 +570,7 @@ internal sealed class SkinModel
             _ => throw new NotSupportedException($"Unsupported vertex element type {element.Type}."),
         };
         if (element.Stream > 2)
-            throw new InvalidDataException("A vertex element names an invalid stream.");
+            throw new InvalidDataException("A vertex element references an invalid stream.");
         var streamOffset = U32(bytes, mesh + 20 + element.Stream * 4);
         int stride = bytes[mesh + 32 + element.Stream];
         if (stride < size || element.Offset + size > stride)

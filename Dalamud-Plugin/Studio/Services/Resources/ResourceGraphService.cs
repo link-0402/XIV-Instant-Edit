@@ -72,8 +72,7 @@ internal sealed class ResourceGraphService : IDisposable
             _built  = int.MinValue;
         }
 
-        int signature = HashCode.Combine(project.FolderPath, session.Revision, project.Revision, project.Meta.Revision,
-            project.Sidecar.Replacements.Count, project.Sidecar.AddedItems.Count, _refreshes, _host.GameData.IsItemCacheReady);
+        int signature = Signature(session, project);
         if (signature != _wanted)
         {
             _wanted = signature;
@@ -101,6 +100,18 @@ internal sealed class ResourceGraphService : IDisposable
             Start(session);
     }
 
+    /// <summary>
+    /// Whether <see cref="Current"/> was built from the open mod as it is now: no build under way, and
+    /// none due for a change since (meta.json, the set-ups here, a refresh).
+    /// </summary>
+    public bool IsCurrent(ModSession session)
+        => _task == null && session.Project is { } project && Current.Revision == Signature(session, project);
+
+    /// <summary>What a graph is built from, as one number: a graph whose <see cref="ResourceGraph.Revision"/> differs is out of date.</summary>
+    private int Signature(ModSession session, ModProject project)
+        => HashCode.Combine(project.FolderPath, session.Revision, project.Revision, project.Meta.Revision,
+            project.Sidecar.Replacements.Count, project.Sidecar.AddedItems.Count, _refreshes, _host.GameData.IsItemCacheReady);
+
     private void Start(ModSession session)
     {
         var project = session.Project!;
@@ -108,23 +119,11 @@ internal sealed class ResourceGraphService : IDisposable
         var gameData = _host.GameData;
         var ledger = project.Sidecar.Ledger;
         var snapshot = _snapshot = new ReplacementSnapshot(project.Sidecar.Replacements);
-        var input = new GraphInput
-        {
-            Folder        = project.FolderPath,
-            Files         = meta.AllFiles().ToList(),
-            Swaps         = meta.AllSwaps().ToList(),
-            Manipulations = meta.ManipulationCounts().ToList(),
-            Replacements  = snapshot.Copies,
-            Pinned        = project.Sidecar.AddedItems
-                .SelectMany(item => item.Models.Select(path => (OptionRef.Parse(item.Option), path)))
-                .ToList(),
-            Carriers      = meta.FileCarriers().Select(o => (o, meta.OptionLabel(o))).ToList(),
-            ItemNames     = gameData.IsItemCacheReady ? gameData : null,
-            Revision      = _wanted,
-            Written       = ledger.Files
+        var input = GraphInput.ForMod(project.FolderPath, meta, project.Sidecar.AddedItems, snapshot.Copies,
+            gameData.IsItemCacheReady ? gameData : null, _wanted,
+            ledger.Files
                 .GroupBy(f => PathNormalizer.RelKey(f.RelPath))
-                .ToDictionary(g => g.Key, g => g.First().Clone(), StringComparer.Ordinal),
-        };
+                .ToDictionary(g => g.Key, g => g.First().Clone(), StringComparer.Ordinal));
 
         _cts?.Cancel();
         _cts = new CancellationTokenSource();

@@ -173,6 +173,77 @@ internal sealed class ModelSender
             cancellationToken));
     }
 
+    /// <summary> The model files on disk Blender's Simple Import takes. </summary>
+    public static bool IsImportableFile(string path)
+        => Path.GetExtension(path).ToLowerInvariant() is ".mdl" or ".fbx" or ".gltf" or ".glb" or ".dae";
+
+    /// <summary> Why <paramref name="files"/> can't go to Blender now, or null when they can. </summary>
+    public string? FilesBlock(IReadOnlyList<string> files)
+    {
+        _blenderConnection.StartCheckIfNeeded();
+        if (files.Count == 0)
+            return "Click a model, or Ctrl or Shift + click several, to send them.";
+        if (!files.Any(IsImportableFile))
+            return "Blender imports .mdl, .fbx, .gltf, .glb and .dae files.";
+        if (_blenderConnection.State == BlenderConnectionState.Offline)
+            return "Blender is offline. Start Blender and enable the XIV Instant Edit add-on.";
+        if (_blenderConnection.State == BlenderConnectionState.VersionMismatch)
+            return BlenderClient.VersionMismatchMessage(_blenderConnection.AddonVersion, ComponentVersions.BlenderAddonMinimum);
+        return Busy.IsBusy ? "Another model is being sent." : null;
+    }
+
+    /// <summary>
+    /// Has Blender import model files from disk, as its Simple Import does: files whose armatures
+    /// match share one. Files Blender can't import are left out.
+    /// </summary>
+    public void SendFiles(IReadOnlyList<string> files)
+    {
+        var importable = files.Where(IsImportableFile).ToList();
+        if (importable.Count == 0)
+            return;
+        if (importable.Count > BlenderClient.MaxImportFiles)
+        {
+            // Blender refuses a longer list outright ("files must list 1 to 64 paths"), and splitting it would
+            // stop models with a matching armature from sharing one.
+            _feed.SetStatus($"Blender takes up to {BlenderClient.MaxImportFiles} models at a time, and {importable.Count} are marked. Unmark some and send again.",
+                FeedbackSeverity.Warning);
+            return;
+        }
+        if (!Busy.TryEnter())
+            return;
+        var port = _config.BlenderPort;
+        var cancellationToken = _lifetime;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (!await _blender.SupportsImportFilesAsync(port, cancellationToken).ConfigureAwait(false))
+                    throw new InvalidOperationException("The XIV Instant Edit add-on is too old to import files. Update the add-on and restart Blender.");
+                var names = importable.Count == 1 ? Path.GetFileName(importable[0]) : $"{importable.Count} models";
+                _feed.SetStatus($"Sending {names} to Blender.", FeedbackSeverity.Info);
+                var result = await _blender.SendImportFilesAsync(port, importable, cancellationToken).ConfigureAwait(false);
+                if (!result.Imported)
+                    _feed.SetStatus($"Blender is busy; it will import {names} when it is free.", FeedbackSeverity.Info);
+                else
+                    _feed.SetStatus(result.Message.Length > 0 ? result.Message : $"Imported {names}.",
+                        result.Warning ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+            catch (Exception e)
+            {
+                _log.Error(e, "Failed to send model files to Blender.");
+                var message = e is BlenderBridgeException bridge ? bridge.Failure.UserMessage : e.Message;
+                _feed.SetStatus($"Failed: {message}", FeedbackSeverity.Error);
+            }
+            finally
+            {
+                Busy.Exit();
+            }
+        });
+    }
+
     public void ReportImportFailure(BridgeFailure failure)
     {
         var message = failure.UserMessage;
@@ -305,7 +376,7 @@ internal sealed class ModelSender
                 if (manipulations is null)
                 {
                     dependencyWarnings.Add(
-                        "Could not snapshot the source mod's effective Meta Manipulations");
+                        "Could not read the source mod's meta manipulations");
                     resourceManifest = null;
                 }
                 else
@@ -385,7 +456,7 @@ internal sealed class ModelSender
             if (resourceManifest is null)
                 notes.Add($"Mashup warning: {(dependencyWarnings.Count > 0
                     ? string.Join("; ", dependencyWarnings.Take(3))
-                    : "exact material/texture sources could not be captured; re-import after resolving the missing resources.")}");
+                    : "material and texture sources could not be read; re-import once the missing files are available.")}");
             if (skeletonWarning is not null)
                 notes.Add($"Skeleton: {skeletonWarning}");
             if (scalingWarning is not null)

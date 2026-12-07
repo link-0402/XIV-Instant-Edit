@@ -211,7 +211,7 @@ def apply_display(job: manifest_module.JobManifest) -> str:
     data = js.evaluate("alg.shaders.shaderInstancesToObject()")
     shaders = data.get("shaders") if isinstance(data, dict) else None
     if not isinstance(shaders, dict) or not shaders or not isinstance(data.get("texturesets"), dict):
-        return "Painter did not report its shaders, so transparency isn't shown."
+        return "Could not read Painter's shaders, so transparency isn't shown."
     base = next(iter(shaders.values()))
     if base.get("shader") != _SHADER:
         # Other shaders name their parameters differently; start the instances from the defaults.
@@ -265,9 +265,9 @@ def run_export(job, folder: str) -> list:
     os.makedirs(folder, exist_ok=True)
     result = export.export_project_textures(manifest_module.export_config(job, folder))
     if result.status == export.ExportStatus.Cancelled:
-        raise SetupError("The export was cancelled.")
+        raise SetupError("Export cancelled.")
     if result.status not in (export.ExportStatus.Success, export.ExportStatus.Warning):
-        raise SetupError(result.message or "The export failed.")
+        raise SetupError(result.message or "Export failed.")
     files = manifest_module.match_exported_files(job, result.textures)
     missing = sorted({t.key for t in job.targets} - {key for key, _ in files})
     if missing:

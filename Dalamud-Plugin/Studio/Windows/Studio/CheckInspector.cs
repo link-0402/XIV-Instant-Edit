@@ -2,6 +2,7 @@ using System.Linq;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -23,7 +24,7 @@ internal sealed class CheckInspector
         var report = _view.Check.Report;
         if (report is null)
         {
-            Gui.HintWrapped("Check the mod, then pick a problem to see it here.");
+            Lu.HintWrapped("Check the mod, then pick a problem to see it here.");
             return;
         }
         if (_view.SelectedFinding is not { } key || report.Findings.FirstOrDefault(f => f.Key == key) is not { } finding)
@@ -32,28 +33,28 @@ internal sealed class CheckInspector
             return;
         }
 
-        Gui.Icon(CheckView.SeverityIcon(finding.Severity), Gui.SeverityColor(finding.Severity));
+        Lu.Icon(CheckView.SeverityIcon(finding.Severity), LocalWidgets.SeverityColor(finding.Severity));
         ImGui.SameLine();
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextWrapped(finding.Title);
         ImGui.Separator();
         ImGui.Spacing();
         ImGui.TextWrapped(finding.Detail);
         ImGui.Spacing();
         if (finding.Where is { } where)
-            Gui.LabeledValue("Where", where);
+            Lu.LabeledValue("Where", where);
         if (finding.GamePath is { } path)
         {
-            Gui.Label("Game path");
+            Lu.Label("Game path");
             ImGui.TextColored(Theme.Muted, path);
             if (ImGui.IsItemClicked())
                 ImGui.SetClipboardText(path);
-            Gui.Tooltip("Click to copy it.");
+            Lu.Tooltip("Click to copy.");
         }
         if (finding.Manual is { } manual)
         {
             ImGui.Spacing();
-            Gui.SectionHeader("What to do");
+            Lu.SectionHeader("What to do");
             ImGui.TextWrapped(manual);
         }
 
@@ -61,14 +62,15 @@ internal sealed class CheckInspector
         if (repairs.Length == 0)
             return;
         ImGui.Spacing();
-        Gui.SectionHeader("Fixes", "Fixes only change the mod's meta.json (and delete files nothing uses). Model and material files are never rewritten.");
+        Lu.SectionHeader("Fixes");
+        Lu.Tooltip("Fixes only edit meta.json and delete unused files. Models and materials are never rewritten.");
         foreach (var repair in repairs)
         {
             ImGui.PushID(repair.Id);
-            Gui.Icon(repair.Preselected ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.Circle, repair.Preselected ? Theme.Good : Theme.Muted);
+            Lu.Icon(repair.Preselected ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.Circle, repair.Preselected ? Theme.Good : Theme.Muted);
             ImGui.SameLine();
             ImGui.TextWrapped(repair.Title);
-            ImGui.TextColored(Theme.Faint, $"{repair.Confidence} confidence{(repair.Preselected ? ", ticked on its own" : string.Empty)}");
+            ImGui.TextColored(Theme.Faint, $"{repair.Confidence} confidence{(repair.Preselected ? ", ticked automatically" : string.Empty)}");
             ImGui.TextWrapped(repair.Explanation);
             foreach (var edit in repair.EditsFor(_view.Check.Selection?.Choice(repair.Id)))
                 ImGui.BulletText(edit.Describe());
@@ -76,7 +78,7 @@ internal sealed class CheckInspector
                 ImGui.BulletText($"Delete {deletion.RelPath}");
             if (repair.Candidates is { Count: > 1 } candidates)
             {
-                Gui.Label("Candidates");
+                Lu.Label("Candidates");
                 foreach (var candidate in candidates.Take(12))
                     ImGui.BulletText($"{candidate.Label} ({candidate.Confidence}): {candidate.Reason}");
             }
@@ -87,13 +89,13 @@ internal sealed class CheckInspector
 
     private static void DrawTexture(Services.CleanUp.TextureCandidate texture)
     {
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextWrapped(System.IO.Path.GetFileName(texture.RelPath));
         ImGui.Separator();
         ImGui.Spacing();
-        Gui.LabeledValue("In the mod", texture.RelPath);
-        Gui.LabeledValue("Size", $"{texture.Info.Width}×{texture.Info.Height}, {texture.Info.Mips} mip level{(texture.Info.Mips == 1 ? string.Empty : "s")}");
-        Gui.LabeledValue("Format", InstantEdit.Services.TextureCompression.TextureCost.FormatName(texture.Info.Format));
+        Lu.LabeledValue("Mod path", texture.RelPath);
+        Lu.LabeledValue("Size", $"{texture.Info.Width}×{texture.Info.Height}, {texture.Info.Mips} mip level{(texture.Info.Mips == 1 ? string.Empty : "s")}");
+        Lu.LabeledValue("Format", InstantEdit.Services.TextureCompression.TextureCost.FormatName(texture.Info.Format));
         if (texture.Note is { } note)
         {
             ImGui.Spacing();
@@ -102,29 +104,30 @@ internal sealed class CheckInspector
         if (texture.GamePaths.Count > 0)
         {
             ImGui.Spacing();
-            Gui.SectionHeader("Game paths");
+            Lu.SectionHeader("Game paths");
             foreach (var path in texture.GamePaths)
                 ImGui.TextColored(Theme.Muted, path);
         }
         ImGui.Spacing();
-        Gui.SectionHeader("Used as", "How the mod's materials read it; the check after encoding looks at what these uses need.");
+        Lu.SectionHeader("Used as");
+        Lu.Tooltip("How the mod's materials use it.");
         foreach (var use in texture.Uses)
             ImGui.BulletText(use.Material.Length > 0 ? $"{use.Role} in {System.IO.Path.GetFileName(use.Material)}" : use.Role.ToString());
     }
 
     private static void DrawSummary(Services.Check.ModCheckReport report)
     {
-        using (Fonts.Title())
-            ImGui.TextUnformatted("The check");
+        using (LinkUi.Fonts.Title())
+            ImGui.TextUnformatted("Check summary");
         ImGui.Separator();
         ImGui.Spacing();
-        Gui.LabeledValue("Errors", report.Count(Services.Severity.Error).ToString());
-        Gui.LabeledValue("Warnings", report.Count(Services.Severity.Warning).ToString());
-        Gui.LabeledValue("Notes", report.Count(Services.Severity.Info).ToString());
-        Gui.LabeledValue("Fixes offered", report.Repairs.Count.ToString());
+        Lu.LabeledValue("Errors", report.Count(Services.Severity.Error).ToString());
+        Lu.LabeledValue("Warnings", report.Count(Services.Severity.Warning).ToString());
+        Lu.LabeledValue("Notes", report.Count(Services.Severity.Info).ToString());
+        Lu.LabeledValue("Available fixes", report.Repairs.Count.ToString());
         if (report.Collection is { } collection)
-            Gui.LabeledValue("Collection", collection.ModEnabled == false ? $"{collection.Name} (the mod is off)" : collection.Name);
+            Lu.LabeledValue("Collection", collection.ModEnabled == false ? $"{collection.Name} (mod disabled)" : collection.Name);
         ImGui.Spacing();
-        Gui.HintWrapped("Pick a problem to see it in full.");
+        Lu.HintWrapped("Pick a problem to see it in full.");
     }
 }

@@ -31,10 +31,12 @@ internal sealed class TextureModBackend : ITextureEditBackend
     private readonly ModActivation _activation;
     private readonly TrySetModSetting _trySetModSetting;
     private readonly RedrawObject _redrawObject;
+    private readonly Func<string?> _author;
 
     public TextureModBackend(PenumbraIpc ipc, IFramework framework, IObjectTable objects, IDataManager data,
-        ModelBackupStore backups, SemaphoreSlim exportGate, SourceMods sources, ModActivation activation)
+        ModelBackupStore backups, SemaphoreSlim exportGate, SourceMods sources, ModActivation activation, Func<string?>? author = null)
     {
+        _author = author ?? (() => null);
         _ipc = ipc;
         _framework = framework;
         _objects = objects;
@@ -67,6 +69,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
     async Task<TextureSource> ITextureEditBackend.CaptureAsync(TextureEditRequest request, CancellationToken token)
     {
         if (!IsSafeGameResourcePath(request.GamePath, ".tex")) throw new IOException("Select a valid TEX game resource.");
+        if (request.Copy is { } copy) return await CaptureCopyAsync(request, copy, token).ConfigureAwait(false);
         var vanilla = string.IsNullOrEmpty(request.ModDirectory);
         var resolvedGamePath = vanilla ? NormalizeGamePath(request.ActualPath) : "";
         var collection = (request.ObjectIndex ?? (vanilla ? request.CollectionObjectIndex : null)) is { } index
@@ -76,7 +79,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         {
             var obj = request.ObjectIndex is { } i ? _objects[i] : null;
             if (request.ObjectIndex.HasValue && (obj is null || obj.Address.ToInt64() != request.ActorAddress))
-                throw new IOException("The selected actor changed. Refresh the character list.");
+                throw new IOException("The selected character changed. Refresh the character list.");
             return (Id: obj?.GameObjectId ?? 0UL, Name: obj?.Name.ToString() ?? "");
         }).ConfigureAwait(false);
         byte[] bytes;
@@ -86,18 +89,18 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (vanilla)
         {
             if (Path.IsPathRooted(request.ActualPath)) throw new IOException("This external file has no verified Penumbra destination.");
-            if (!IsSafeGameResourcePath(resolvedGamePath, ".tex")) throw new IOException("The resolved vanilla texture path is invalid.");
+            if (!IsSafeGameResourcePath(resolvedGamePath, ".tex")) throw new IOException("The vanilla texture path is invalid.");
             if (!IsSafeNewModName(request.NewModName)) throw new IOException("Enter a valid, unused name for the new texture mod.");
-            if (collection is null) throw new IOException("The actor's collection is unavailable. Refresh and try again.");
+            if (collection is null) throw new IOException("The character's collection is unavailable. Refresh and try again.");
             var root = await _framework.RunOnFrameworkThread(_ipc.GetModDirectory).ConfigureAwait(false);
-            if (string.IsNullOrEmpty(root)) throw new IOException("Penumbra's mod directory is unavailable.");
+            if (string.IsNullOrEmpty(root)) throw new IOException("Penumbra's mod folder is unavailable.");
             modDirectory = request.NewModName;
             modRoot = Path.Combine(root, modDirectory);
             relative = "Files/" + request.GamePath;
             TextureFiles.EnsureLocalPath(modRoot);
             await EnsureNewTextureModNameAsync(modDirectory, modRoot).ConfigureAwait(false);
             bytes = await _framework.RunOnFrameworkThread(() => _data.GetFile(resolvedGamePath)?.Data.ToArray()
-                ?? throw new IOException("The resolved vanilla texture could not be read.")).ConfigureAwait(false);
+                ?? throw new IOException("The vanilla texture could not be read.")).ConfigureAwait(false);
         }
         else
         {
@@ -116,8 +119,69 @@ internal sealed class TextureModBackend : ITextureEditBackend
             LastCommittedHash = vanilla ? "" : TextureFiles.Hash(bytes),
             MappingFingerprint = vanilla ? "" : TextureMappingFingerprint(modRoot, relative),
         };
-        await ValidateLiveTextureMappingAsync(session, vanilla ? resolvedGamePath : request.ActualPath, true).ConfigureAwait(false);
+        await ValidateLiveTextureMappingAsync(session, vanilla ? resolvedGamePath : request.ActualPath).ConfigureAwait(false);
         return new TextureSource(bytes, session);
+    }
+
+    /// <summary>
+    /// Opens a texture as a copy for one material (<see cref="TextureCopies"/>). The session already has the copy's
+    /// game path and file in the material's mod; its first save writes them.
+    /// </summary>
+    private async Task<TextureSource> CaptureCopyAsync(TextureEditRequest request, TextureCopyMaterial copy, CancellationToken token)
+    {
+        var vanilla = string.IsNullOrEmpty(request.ModDirectory);
+        var materialFile = Path.Combine(copy.ModRoot, copy.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+        await ValidateTextureDestinationAsync(copy.ModDirectory, copy.ModRoot, copy.RelativePath, materialFile, token, ".mtrl").ConfigureAwait(false);
+        var collection = request.ObjectIndex is { } index ? await _ipc.GetCollectionTargetAsync(index).ConfigureAwait(false) : null;
+        var actor = await _framework.RunOnFrameworkThread(() =>
+        {
+            var obj = request.ObjectIndex is { } i ? _objects[i] : null;
+            if (obj is null || obj.Address.ToInt64() != request.ActorAddress)
+                throw new IOException("The selected character changed. Refresh the character list.");
+            return (Id: obj.GameObjectId, Name: obj.Name.ToString());
+        }).ConfigureAwait(false);
+        byte[] bytes;
+        string source;
+        if (vanilla)
+        {
+            source = NormalizeGamePath(request.ActualPath);
+            if (Path.IsPathRooted(request.ActualPath) || !IsSafeGameResourcePath(source, ".tex"))
+                throw new IOException("The texture has no verified source.");
+            bytes = await _framework.RunOnFrameworkThread(() => _data.GetFile(source)?.Data.ToArray()
+                ?? throw new IOException("The game texture could not be read.")).ConfigureAwait(false);
+        }
+        else
+        {
+            await ValidateTextureDestinationAsync(request.ModDirectory, request.ModRoot, request.RelativePath, request.ActualPath, token).ConfigureAwait(false);
+            source = request.ActualPath;
+            bytes = TextureFiles.Read(request.ActualPath);
+        }
+        var header = TextureFiles.ReadOriginal(bytes).Header;
+        var id = Guid.NewGuid();
+        var (plan, gamePath, relative) = TextureCopies.Plan(TextureFiles.Read(materialFile), copy.GamePath, copy.RelativePath,
+            request.GamePath, source, id);
+        var session = new TextureEditSession
+        {
+            Id = id, GamePath = request.GamePath, ModDirectory = copy.ModDirectory, ModRoot = copy.ModRoot, RelativePath = relative,
+            ObjectIndex = request.ObjectIndex, ActorAddress = request.ActorAddress, ActorId = actor.Id, ActorName = actor.Name,
+            CollectionId = collection?.Id, CollectionName = collection?.Name ?? "",
+            Format = header.Format, Width = header.Width, Height = header.Height, MipMaps = header.Mips > 1,
+            PendingCopy = plan,
+        };
+        // The actor must show the texture being copied, under the path the material names.
+        await ValidateLiveTextureMappingAsync(session, source).ConfigureAwait(false);
+        return new TextureSource(bytes, session with { GamePath = gamePath });
+    }
+
+    /// <summary>
+    /// Checks a copy's first save can go through: the material is still in its registered mod and names the texture.
+    /// Nothing is checked against the actor, which shows the original texture until the copy exists.
+    /// </summary>
+    private async Task CheckCopyAsync(TextureEditSession session, TextureCopyPlan plan, CancellationToken token)
+    {
+        var materialFile = Path.Combine(session.ModRoot, plan.MaterialRelativePath.Replace('/', Path.DirectorySeparatorChar));
+        await ValidateTextureDestinationAsync(session.ModDirectory, session.ModRoot, plan.MaterialRelativePath, materialFile, token, ".mtrl").ConfigureAwait(false);
+        _ = TextureCopies.ReadMaterial(session.ModRoot, plan);
     }
 
     private async Task EnsureNewTextureModNameAsync(string name, string path)
@@ -127,15 +191,18 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (exists || Directory.Exists(path) || File.Exists(path)) throw new TextureConflictException("That mod name is already in use. Start a session with a different name.");
     }
 
-    private async Task ValidateTextureDestinationAsync(string mod, string root, string relative, string file, CancellationToken token)
+    /// <param name="extension">The file's kind: a texture, or the material a texture copy is made for.</param>
+    private async Task ValidateTextureDestinationAsync(string mod, string root, string relative, string file, CancellationToken token,
+        string extension = ".tex")
     {
-        if (!IsSafeModName(mod) || !IsSafeGameResourcePath(relative, ".tex")) throw new IOException("Invalid texture destination.");
+        if (!IsSafeModName(mod) || !IsSafeGameResourcePath(relative, extension)) throw new IOException("Invalid texture destination.");
         TextureFiles.EnsureLocalPath(root);
         TextureFiles.EnsureLocalPath(file);
         if (!PathRules.IsPathWithin(file, root) || !string.Equals(Path.GetFullPath(Path.Combine(root, relative)), Path.GetFullPath(file), StringComparison.OrdinalIgnoreCase))
-            throw new TextureConflictException("The texture no longer belongs to its captured mod directory.");
+            throw new TextureConflictException("The texture no longer belongs to its original mod folder.");
         token.ThrowIfCancellationRequested();
-        var (available, registered) = await _framework.RunOnFrameworkThread(() => (_ipc.Available,_sources.ResolveModScanOnFramework(mod))).ConfigureAwait(false);
+        var available = await _framework.RunOnFrameworkThread(() => _ipc.Available).ConfigureAwait(false);
+        var registered = available ? await _sources.ResolveModScanAsync(mod, null).ConfigureAwait(false) : null;
         // Penumbra lists no mods while it is unavailable, and not every mod while it loads them again.
         if (!available)
             throw new TextureWaitException("Penumbra isn't available right now.");
@@ -146,7 +213,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
                 (Path.GetFileName(candidate).Equals("Files", StringComparison.OrdinalIgnoreCase) &&
                  string.Equals(Path.GetDirectoryName(Path.GetFullPath(candidate)), Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase))) ||
             !File.Exists(file))
-            throw new TextureConflictException("The texture's mod moved, was removed, or is no longer available. Reopen the texture from On Screen or its mod window.");
+            throw new TextureConflictException("The texture's mod is missing or moved. Reopen the texture from On Screen or its mod window.");
     }
 
     private bool MatchesTextureActor(TextureEditSession session)
@@ -156,40 +223,24 @@ internal sealed class TextureModBackend : ITextureEditBackend
             obj.Name.ToString() == session.ActorName;
     }
 
-    private Task ValidateLiveTextureMappingAsync(TextureEditSession session, string expected, bool requireActor)
-        => ValidateLiveTextureMappingAsync(session, [expected], requireActor);
-
-    /// <summary>The files the session may show: its destination, or one of its variants when that option is selected.</summary>
-    private static string[] SessionTextureFiles(TextureEditSession session)
-        => [session.TargetFile, .. session.Variants.Where(v => v.RelativePath.Length > 0).Select(session.VariantTargetFile)];
-
     /// <summary>
-    /// Checks that the actor draws the session's texture from one of the expected files. When a session
-    /// opens it must. Later, a texture that isn't drawn right now passes, since the actor is gone, being
-    /// redrawn or between areas, or wears other gear; one drawn from another file waits, since a redraw
-    /// or an option switched back can end that.
+    /// Checks, when a session opens, that the actor draws the session's texture from the expected file.
+    /// Saves don't check: they go through whatever the character shows right now.
     /// </summary>
-    private async Task ValidateLiveTextureMappingAsync(TextureEditSession session, IReadOnlyCollection<string> expected, bool requireActor)
+    private async Task ValidateLiveTextureMappingAsync(TextureEditSession session, string expected)
     {
         if (!session.ObjectIndex.HasValue) return;
         await _framework.RunOnFrameworkThread(() =>
         {
             if (!MatchesTextureActor(session))
-            {
-                if (requireActor) throw new TextureConflictException("The selected actor changed. Refresh and reopen the texture.");
-                return;
-            }
+                throw new TextureConflictException("The selected character changed. Refresh and reopen the texture.");
             // Penumbra has no paths for an actor without a draw object.
             var shown = _ipc.GetResourcePaths((ushort)session.ObjectIndex.Value)?
                 .Where(p => p.Value.Contains(session.GamePath, StringComparer.OrdinalIgnoreCase))
                 .Select(p => p.Key)
                 .ToList() ?? [];
-            if (shown.Any(file => expected.Any(candidate => SameTextureFile(file, candidate))))
-                return;
-            if (requireActor)
-                throw new TextureConflictException("The actor's texture mapping changed. Refresh and reopen the texture.");
-            if (shown.Count > 0)
-                throw new TextureWaitException("Your character shows another file for this texture right now.");
+            if (!shown.Any(file => SameTextureFile(file, expected)))
+                throw new TextureConflictException("The character's texture mapping changed. Refresh and reopen the texture.");
         }).ConfigureAwait(false);
     }
 
@@ -257,7 +308,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         }
         throw new TextureConflictException(gamePaths.Count == 0
             ? "The mod no longer uses this texture's file. Reopen the texture from On Screen or its mod window."
-            : "The mod now uses this texture's file differently. Reconnect its session in the Sessions tab to keep editing it.");
+            : "The mod now uses this texture's file differently. Reconnect its session in the History tab to keep editing it.");
     }
 
     internal static void EnsureTextureMappingForRegression(TextureEditSession session) => EnsureTextureMapping(session);
@@ -270,12 +321,17 @@ internal sealed class TextureModBackend : ITextureEditBackend
         {
             token.ThrowIfCancellationRequested();
             string backup = "";
+            if (session.PendingCopy is { } copy)
+            {
+                await CheckCopyAsync(session, copy, token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                return CommitCopy(session, copy, tex, _backups, stillCurrent);
+            }
             if (session.NeedsMod && session.JobId is { } job && Directory.Exists(session.ModRoot))
             {
                 // Another texture of the same Painter project created the mod; this one joins it.
                 if (ReadModStableIdentifier(session.ModRoot) != job)
                     throw new TextureConflictException("Another mod now uses this Painter project's mod name. Rename one of them, then reopen the texture.");
-                await ValidateLiveTextureMappingAsync(session, session.ResolvedGamePath, false).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (!stillCurrent()) throw new OperationCanceledException("A newer save is pending.");
                 AddGameTextureToMod(session.ModRoot, session.GamePath, tex);
@@ -286,15 +342,14 @@ internal sealed class TextureModBackend : ITextureEditBackend
             if (session.NeedsMod)
             {
                 await EnsureNewTextureModNameAsync(session.ModDirectory, session.ModRoot).ConfigureAwait(false);
-                await ValidateLiveTextureMappingAsync(session, session.ResolvedGamePath, false).ConfigureAwait(false);
                 TextureFiles.EnsureLocalPath(session.ModRoot);
                 var staging = session.ModRoot + $".instant-edit-{session.Id:N}.tmp";
                 TextureFiles.EnsureLocalPath(staging);
-                if (Directory.Exists(staging)) throw new IOException("A previous staging directory remains; open its parent folder to inspect it.");
+                if (Directory.Exists(staging)) throw new IOException("A previous temporary folder still exists; open its parent folder to inspect it.");
                 Directory.CreateDirectory(staging);
                 try
                 {
-                    StageGameTextureMod(staging, session.ModDirectory, session.GamePath, tex, session.JobId);
+                    StageGameTextureMod(staging, session.ModDirectory, session.GamePath, tex, session.JobId, _author());
                     token.ThrowIfCancellationRequested();
                     if (!stillCurrent()) throw new OperationCanceledException("A newer save is pending.");
                     var mappingFingerprint = TextureMappingFingerprint(staging, session.RelativePath);
@@ -312,8 +367,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
             {
                 await ValidateTextureDestinationAsync(session.ModDirectory, session.ModRoot, session.RelativePath, session.TargetFile, token).ConfigureAwait(false);
                 EnsureTextureMapping(session);
-                await ValidateLiveTextureMappingAsync(session, SessionTextureFiles(session), false).ConfigureAwait(false);
-                backup = TextureFiles.Replace(session.TargetFile, session.ModRoot, session.RelativePath,
+                backup =TextureFiles.Replace(session.TargetFile, session.ModRoot, session.RelativePath,
                     session.ModDirectory, tex, session.LastCommittedHash, _backups, () =>
                     {
                         EnsureTextureMapping(session);
@@ -325,24 +379,49 @@ internal sealed class TextureModBackend : ITextureEditBackend
         finally { _exportGate.Release(); }
     }
 
+    /// <summary>
+    /// Writes a session's pending copy (<see cref="TextureCopies.Write"/>). The commit names the material's backup and its
+    /// hashes before and after; an after-hash that can't be read is empty. Without the before-hash the commit names no backup,
+    /// so the history gets no copy entry: an empty one would read as "the material wasn't there".
+    /// </summary>
+    internal static TextureCommit CommitCopy(TextureEditSession session, TextureCopyPlan copy, byte[] tex, ModelBackupStore backups, Func<bool> stillCurrent)
+    {
+        // The material's backup stays in the backup store; the copy has none, so Restore puts back the captured original.
+        var backup = TextureCopies.Write(session.ModRoot, session.ModDirectory, session.RelativePath, copy, tex, backups, stillCurrent);
+        session.PendingCopy = null;
+        session.MappingFingerprint = TextureMappingFingerprint(session.ModRoot, session.RelativePath);
+        static string HashOf(string file)
+        {
+            try { return TextureFiles.Hash(TextureFiles.Read(file)); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return ""; }
+        }
+        var material = Path.Combine(session.ModRoot, copy.MaterialRelativePath.Replace('/', Path.DirectorySeparatorChar));
+        var beforeHash = HashOf(backup);
+        return beforeHash.Length == 0
+            ? new TextureCommit(TextureFiles.Hash(tex), "", "Texture copy saved")
+            : new TextureCommit(TextureFiles.Hash(tex), "", "Texture copy saved", backup, copy.MaterialRelativePath, beforeHash, HashOf(material));
+    }
+
     async Task ITextureEditBackend.CheckAsync(TextureEditSession session, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        // The first save of a vanilla texture checks its new mod's name while creating it.
-        if (session.NeedsMod)
+        if (session.PendingCopy is { } copy)
         {
-            await ValidateLiveTextureMappingAsync(session, session.ResolvedGamePath, false).ConfigureAwait(false);
+            await CheckCopyAsync(session, copy, token).ConfigureAwait(false);
             return;
         }
+        // The first save of a vanilla texture checks its new mod's name while creating it.
+        if (session.NeedsMod) return;
         await ValidateTextureDestinationAsync(session.ModDirectory, session.ModRoot, session.RelativePath, session.TargetFile, token).ConfigureAwait(false);
         EnsureTextureMapping(session);
-        await ValidateLiveTextureMappingAsync(session, SessionTextureFiles(session), false).ConfigureAwait(false);
     }
 
     async Task<TextureRebase> ITextureEditBackend.RebaseAsync(TextureEditSession session, CancellationToken token)
     {
         if (session.NeedsMod)
             throw new IOException("This texture's mod hasn't been created. Discard the session and open the texture again.");
+        if (session.PendingCopy is not null)
+            throw new IOException("This texture's copy hasn't been made. Discard the session and make the copy again.");
         await _exportGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -350,7 +429,6 @@ internal sealed class TextureModBackend : ITextureEditBackend
             var gamePaths = TextureGamePaths(session.ModRoot, session.RelativePath);
             if (gamePaths.Count == 0)
                 throw new IOException("The mod no longer uses this texture's file. Open the texture again from On Screen or its mod window.");
-            await ValidateLiveTextureMappingAsync(session, SessionTextureFiles(session), false).ConfigureAwait(false);
             var bytes = TextureFiles.Read(session.TargetFile);
             var header = TextureFiles.ReadOriginal(bytes).Header;
             var variants = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -422,9 +500,9 @@ internal sealed class TextureModBackend : ITextureEditBackend
                             if (session.ObjectIndex != _objects.LocalPlayer?.ObjectIndex && redrawn.Add(session.ObjectIndex!.Value))
                                 _redrawObject.Invoke(session.ObjectIndex!.Value);
                         }
-                        else if (session.ObjectIndex.HasValue) warnings.Add("Selected actor is no longer present; its redraw was skipped.");
+                        else if (session.ObjectIndex.HasValue) warnings.Add("The selected character is missing, so its redraw was skipped.");
                     }
-                    catch (Exception error) { warnings.Add("Selected actor redraw failed: " + error.Message); }
+                    catch (Exception error) { warnings.Add("Selected character redraw failed: " + error.Message); }
                 }
                 var owned = _activation.RedrawPlayerOwnedEntitiesOnFramework();
                 if (owned is not null) warnings.Add(owned);
@@ -436,7 +514,8 @@ internal sealed class TextureModBackend : ITextureEditBackend
     }
 
     /// <param name="identifier">The mod's Penumbra identifier; a Painter project passes its job id so its later textures can find the mod.</param>
-    internal static void StageGameTextureMod(string staging, string name, string gamePath, byte[] bytes, Guid? identifier = null)
+    internal static void StageGameTextureMod(string staging, string name, string gamePath, byte[] bytes, Guid? identifier = null,
+        string? author = null)
     {
         if (!IsSafeNewModName(name) || !IsSafeGameResourcePath(gamePath, ".tex")) throw new IOException("Invalid vanilla texture destination.");
         _ = TextureFiles.ReadTex(bytes);
@@ -444,7 +523,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         WriteBytesAtomic(staging, relative, bytes);
         var meta = CreateV4ModMetadata(
             name,
-            "XIV Instant Edit",
+            AuthorOrDefault(author),
             $"Texture edit for {gamePath}",
             "",
             new JsonObject
@@ -462,23 +541,27 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (!IsSafeGameResourcePath(gamePath, ".tex")) throw new IOException("Invalid vanilla texture destination.");
         _ = TextureFiles.ReadTex(bytes);
         TextureFiles.EnsureLocalPath(modRoot);
-        var meta = LoadV4ModMetadata(modRoot);
-        if (meta["DefaultData"] is not JsonObject defaults) throw new InvalidDataException("The mod has no default option.");
-        if (defaults["Files"] is not JsonObject files)
-        {
-            files = new JsonObject();
-            defaults["Files"] = files;
-        }
         var relative = "Files/" + gamePath;
-        WriteBytesAtomic(modRoot, relative, bytes);
-        files[gamePath] = relative;
-        TouchV4ModMetadata(meta);
-        WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        // Read, changed and written under the gate every writer of a mod's meta.json takes, so a Studio save isn't lost.
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var meta = LoadV4ModMetadata(modRoot);
+            if (meta["DefaultData"] is not JsonObject defaults) throw new InvalidDataException("The mod has no default option.");
+            if (defaults["Files"] is not JsonObject files)
+            {
+                files = new JsonObject();
+                defaults["Files"] = files;
+            }
+            WriteBytesAtomic(modRoot, relative, bytes);
+            files[gamePath] = relative;
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(modRoot, "meta.json"), meta);
+        }
     }
 
     private static void DeleteTextureStaging(string path, string expected)
     {
-        if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase)) throw new IOException("Invalid staging path.");
+        if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(expected), StringComparison.OrdinalIgnoreCase)) throw new IOException("Invalid temporary folder path.");
         TextureFiles.EnsureLocalPath(path);
         foreach (var entry in Directory.EnumerateFileSystemEntries(path, "*", SearchOption.AllDirectories)) TextureFiles.EnsureLocalPath(entry);
         Directory.Delete(path, true);
@@ -489,6 +572,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
     {
         TextureFiles.ValidateCommit(tex, session);
         if (session.NeedsMod) throw new IOException("The texture mod has not been created yet.");
+        if (session.PendingCopy is not null) throw new IOException("Save the texture once first to create its copy.");
         await _exportGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -507,7 +591,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         byte[] tex, ModelBackupStore backups, Func<bool> stillCurrent, CancellationToken token)
     {
         if (!PathRules.IsSafeVariantName(variant.Name))
-            throw new IOException($"\"{variant.Name}\" cannot be used as a Penumbra option name.");
+            throw new IOException($"\"{variant.Name}\" can't be a Penumbra option name.");
         if (string.Equals(variant.Name, OriginalTextureOptionName, StringComparison.OrdinalIgnoreCase))
             throw new IOException($"\"{OriginalTextureOptionName}\" is reserved for the edited texture. Save the variant under another name.");
         EnsureTextureMapping(session);
@@ -531,7 +615,11 @@ internal sealed class TextureModBackend : ITextureEditBackend
 
         try
         {
-            var (groupId, originalId, optionId) = WriteTextureVariantGroup(session, variant, relative);
+            // meta.json is read, changed and written under the gate every writer of it takes, so a Studio save isn't lost.
+            (Guid groupId, Guid originalId, Guid optionId) ids;
+            lock (Studio.Services.Project.ModFiles.Gate)
+                ids = WriteTextureVariantGroup(session, variant, relative);
+            var (groupId, originalId, optionId) = ids;
             return new TextureVariantCommit(TextureFiles.Hash(tex), backup, relative, groupId, originalId, optionId,
                 TextureMappingFingerprint(session.ModRoot, session.RelativePath));
         }
@@ -556,7 +644,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
         {
             var candidate = attempt == 1 ? $"{folder}{stem}_{name}.tex" : $"{folder}{stem}_{name} ({attempt}).tex";
             if (!IsSafeGameResourcePath(candidate, ".tex"))
-                throw new IOException($"\"{name}\" does not make a valid texture file name.");
+                throw new IOException($"\"{name}\" can't be used as a texture file name.");
             if (!taken.Contains(candidate) &&
                 !File.Exists(Path.Combine(session.ModRoot, candidate.Replace('/', Path.DirectorySeparatorChar))))
                 return candidate;
@@ -567,7 +655,8 @@ internal sealed class TextureModBackend : ITextureEditBackend
     /// <summary>
     /// Maps the session's game path to <paramref name="relative"/> in the variant's option,
     /// creating the group, its Original option and the variant option as needed. The group and
-    /// options are found by identity first, so renaming them in Penumbra keeps them in use.
+    /// options are found by identity first, so renaming them in Penumbra keeps them in use. A texture
+    /// that already has an option of its own gets its variants in that option's group instead.
     /// </summary>
     private static (Guid GroupId, Guid OriginalId, Guid OptionId) WriteTextureVariantGroup(
         TextureEditSession session, TextureVariant variant, string relative)
@@ -579,6 +668,9 @@ internal sealed class TextureModBackend : ITextureEditBackend
         var group = groups.OfType<JsonObject>().FirstOrDefault(candidate =>
             session.VariantGroupId is { } id && ReadGuid(candidate["Id"]) == id &&
             string.Equals(JsonString(candidate["Type"]), "Single", StringComparison.OrdinalIgnoreCase));
+        JsonObject? own = null;
+        if (group is null && FindTextureOwnOption(groups, session) is { } found)
+            (group, own) = found;
         if (group is null)
         {
             var highest = groups.OfType<JsonObject>().Select(candidate => JsonInt(candidate["Priority"])).DefaultIfEmpty(0).Max();
@@ -600,7 +692,8 @@ internal sealed class TextureModBackend : ITextureEditBackend
         if (group["Options"] is not JsonArray options)
             group["Options"] = options = new JsonArray();
 
-        var original = options.OfType<JsonObject>().FirstOrDefault(option =>
+        var original = own
+                       ?? options.OfType<JsonObject>().FirstOrDefault(option =>
                            session.OriginalOptionId is { } id && ReadGuid(option["Id"]) == id)
                        ?? options.OfType<JsonObject>().FirstOrDefault(option => !MapsGamePath(option, session.GamePath));
         if (original is null)
@@ -610,6 +703,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
             options.Add(original);
         }
 
+        // A same-named option, the mod's own included, takes the variant: its texture is mapped to the variant's file.
         var target = options.OfType<JsonObject>().FirstOrDefault(option =>
                          variant.OptionId is { } id && ReadGuid(option["Id"]) == id && option != original)
                      ?? options.OfType<JsonObject>().FirstOrDefault(option => option != original &&
@@ -630,7 +724,30 @@ internal sealed class TextureModBackend : ITextureEditBackend
         return (ReadGuid(group["Id"])!.Value, EnsureOptionId(original), EnsureOptionId(target));
 
         static Guid EnsureOptionId(JsonObject option)
-            => ReadGuid(option["Id"]) ?? throw new InvalidDataException("A Penumbra option has no identifier.");
+            => ReadGuid(option["Id"]) ?? throw new InvalidDataException("A Penumbra option has no ID.");
+    }
+
+    /// <summary>
+    /// The mod's own Single group with an option that holds nothing but the session's texture, so its
+    /// variants join that group beside it. Null when no option, or more than one, does.
+    /// </summary>
+    private static (JsonObject Group, JsonObject Option)? FindTextureOwnOption(JsonArray groups, TextureEditSession session)
+    {
+        var file = ModRelativeKey(session.RelativePath);
+        var found = groups.OfType<JsonObject>()
+            .Where(group => ReadGuid(group["Id"]) is not null &&
+                            string.Equals(JsonString(group["Type"]), "Single", StringComparison.OrdinalIgnoreCase))
+            .SelectMany(group => (group["Options"] as JsonArray ?? []).OfType<JsonObject>().Select(option => (group, option)))
+            .Where(pair => ReadGuid(pair.option["Id"]) is not null && HoldsOnlyTexture(pair.option))
+            .Take(2).ToList();
+        return found.Count == 1 ? found[0] : null;
+
+        bool HoldsOnlyTexture(JsonObject option)
+            => option["Files"] is JsonObject { Count: 1 } files && files.First() is var (gamePath, mapped) &&
+               SameGamePath(gamePath, session.GamePath) &&
+               JsonString(mapped) is { } path && string.Equals(ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase) &&
+               (option["FileSwaps"] as JsonObject)?.Count is null or 0 &&
+               (option["Manipulations"] as JsonArray)?.Count is null or 0;
     }
 
     private static bool MapsGamePath(JsonObject option, string gamePath)
@@ -665,7 +782,4 @@ internal sealed class TextureModBackend : ITextureEditBackend
             return null;
         }
     }
-
-    internal static (string Group, string Option)? ReadTextureVariantSelectionForRegression(string modRoot, Guid groupId, Guid optionId)
-        => ReadTextureVariantSelection(modRoot, groupId, optionId);
 }

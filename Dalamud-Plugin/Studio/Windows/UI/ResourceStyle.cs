@@ -3,6 +3,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models.Resources;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.UI;
 
@@ -67,12 +68,12 @@ internal static class ResourceStyle
 
     public static string OriginHelp(OriginKind origin) => origin switch
     {
-        OriginKind.ModFile => "A file of this mod.",
-        OriginKind.Swap    => "A file swap: the game serves another game file at this path.",
-        OriginKind.Vanilla => "The game's own file — this mod references it and does not replace it. Drop a file here to replace it.",
-        OriginKind.Added   => "Added to the mod: a file of your own, or something made or reassigned here.",
+        OriginKind.ModFile => "A file in this mod.",
+        OriginKind.Swap    => "A file swap: uses another game file at this path.",
+        OriginKind.Vanilla => "The game's own file, which this mod uses without replacing. Drop a file here to replace it.",
+        OriginKind.Added   => "Added to the mod: your own file, or one created or reassigned here.",
         OriginKind.Missing => "Referenced, but neither this mod nor the game has it. Drop a file here to provide it.",
-        OriginKind.Shared  => "A common material (skin, pubes, piercings) that the player's body mod provides, so it isn't missing. Drop a file here to put one in this mod.",
+        OriginKind.Shared  => "A common body material (skin, pubes, piercings) that the player's body mod provides. Drop a file here to include one.",
         _                  => string.Empty,
     };
 
@@ -99,11 +100,11 @@ internal static class ResourceStyle
 
     public static string GroupTypeHelp(Services.Project.ModGroupType type) => type switch
     {
-        Services.Project.ModGroupType.Single    => "A single-select group: exactly one of its options is in use at a time.",
-        Services.Project.ModGroupType.Multi     => "A multi-select group: any number of its options can be in use at once (at most 32).",
+        Services.Project.ModGroupType.Single    => "A single-select group: one option at a time.",
+        Services.Project.ModGroupType.Multi     => "A multi-select group: any number of options, up to 32.",
         Services.Project.ModGroupType.Imc       => "An IMC group: its options switch an item's attributes on and off. It carries no files.",
         Services.Project.ModGroupType.Combining => "A combining group: each combination of its options has files of its own.",
-        _                                       => "A kind of group this version does not know.",
+        _                                       => "A group type not supported by this version.",
     };
 
     /// <summary>The icon of an option without a picture: the default files, or an option of a group of this type.</summary>
@@ -129,8 +130,9 @@ internal static class ResourceStyle
     /// <summary>A badge laid out like any other item (with its tooltip).</summary>
     public static void BadgeItem(Badge badge)
     {
-        Gui.Pill(badge.Text, badge.Color);
-        Gui.Tooltip(badge.Tooltip);
+        LocalWidgets.Pill(badge.Text, badge.Color);
+        if (badge.Tooltip != null)
+            Lu.Tooltip(badge.Tooltip);
     }
 
     /// <summary>Shortens <paramref name="text"/> with an ellipsis until it fits <paramref name="width"/>.</summary>

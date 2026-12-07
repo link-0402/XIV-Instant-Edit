@@ -68,7 +68,7 @@ internal static partial class ModCheckScenarios
         Directory.Move(mod.Path, moved);
         try
         {
-            Require(RepairApplier.WhyNot(project, report, false, true, stale: MetaFingerprint.Of(project.FolderPath) != report.Fingerprint) == RepairApplier.ChangedReason,
+            Require(RepairApplier.WhyNot(project, report, false, true, stale: MetaFingerprint.Of(project.FolderPath) != report.Fingerprint, replacing: false) == RepairApplier.ChangedReason,
                 "a mod moved after its check is not repaired");
             var (store, cache) = NewBackups(testRoot);
             var result = RepairApplier.ApplyAsync(project, report, new RepairSelection(report), store, cache, new FakeReloader(), new StudioSettings(),
@@ -161,7 +161,7 @@ internal static partial class ModCheckScenarios
         mod.Meta(changed);
 
         var result = ApplyRecommended(mod, report, new FakeReloader(), testRoot);
-        Require(!result.Ok && result.Message == "The mod changed since it was checked. Check it again." && mod.ReadMeta() == changed,
+        Require(!result.Ok && result.Message == "The mod has changed since the last check. Check it again." && mod.ReadMeta() == changed,
             "a mod that changed after its check is not repaired");
     }
 
@@ -240,11 +240,14 @@ internal static partial class ModCheckScenarios
         using var mod = StellarBladeMod();
         var report = CheckStellarBlade(mod);
         var project = ModProject.Load(mod.Path);
-        Require(RepairApplier.WhyNot(null, report, false, true, stale: false) == "The mod is closed." &&
-                RepairApplier.WhyNot(project, report, true, true, stale: false) == "Wait a moment, until every change is written into the mod." &&
-                RepairApplier.WhyNot(project, report, false, false, stale: false) == "Penumbra is not available." &&
-                RepairApplier.WhyNot(project, report, false, true, stale: false) is null,
+        Require(RepairApplier.WhyNot(null, report, false, true, stale: false, replacing: false) == "The mod is closed." &&
+                RepairApplier.WhyNot(project, report, true, true, stale: false, replacing: false) == "Wait until your changes finish saving to the mod." &&
+                RepairApplier.WhyNot(project, report, false, false, stale: false, replacing: false) == "Penumbra is not available." &&
+                RepairApplier.WhyNot(project, report, false, true, stale: false, replacing: false) is null,
             "repairs say why they can't run: closed, still writing, no Penumbra");
+        // A fix that deletes a file a copy in place is about to move back would leave it there unreferenced.
+        Require(RepairApplier.WhyNot(project, report, false, true, stale: false, replacing: true) == InstantEdit.Studio.Services.Project.ModEditor.ReplacingReason,
+            "repairs wait while a local file is being copied into the mod");
     }
 
     private static void ACancelBeforeApplyingChangesNothing(string testRoot)
@@ -288,7 +291,7 @@ internal static partial class ModCheckScenarios
     private static void ABackupFolderThatCantBeUsedSaysWhy()
     {
         var root = BackupFolder.TryResolve(() => throw new IOException("the drive is gone"), out var problem);
-        Require(root is null && problem == "Nothing was changed: the backup folder couldn't be used (the drive is gone).",
+        Require(root is null && problem == "Nothing was changed: could not use the backup folder (the drive is gone).",
             "a cache folder that can't be used stops the operation with the reason");
         Require(BackupFolder.TryResolve(() => @"C:\cache", out var none) == @"C:\cache" && none.Length == 0, "a usable one is passed on");
     }
@@ -299,9 +302,9 @@ internal static partial class ModCheckScenarios
         var report = CheckStellarBlade(mod);
         var project = ModProject.Load(mod.Path);
         mod.Meta(mod.ReadMeta().Replace("\"Author\": \"Luci\"", "\"Author\": \"Someone else\""));
-        Require(RepairApplier.WhyNot(project, report, false, true, stale: false) is null,
+        Require(RepairApplier.WhyNot(project, report, false, true, stale: false, replacing: false) is null,
             "the Apply button doesn't read meta.json itself; the session's watch says whether the report is stale");
-        Require(RepairApplier.WhyNot(project, report, false, true, stale: true) == RepairApplier.ChangedReason, "a stale report can't be applied");
+        Require(RepairApplier.WhyNot(project, report, false, true, stale: true, replacing: false) == RepairApplier.ChangedReason, "a stale report can't be applied");
     }
 
     private static void FilesChangedAfterTheCheckAreNeverDeleted(string testRoot)

@@ -23,6 +23,24 @@ internal static class AnimationMatchingFixture
         check(AnimationCatalog.SiblingStartupPath(idlePath) == "chara/human/c0801/animation/a0001/bt_common/emote/pose05_start.pap" &&
               AnimationCatalog.SiblingStartupPath("chara/human/c0801/animation/a0001/bt_common/emote/pose05_start.pap") == null,
             "idle loop paths discover only their sibling startup path");
+        var start = new AnimationCatalog.Timeline(7404, "emote/pose05_start", "Idle", 2, false, [7404], []);
+        var startCatalog = new AnimationCatalog([idle, start]);
+        check(startCatalog.FindStartup("chara/human/c0801/animation/a0001/bt_common/emote/pose05_start.pap")?.Id == 7404 &&
+              startCatalog.FindStartup(idlePath) == null && startCatalog.FindStartup("chara/human/c0801/animation/a0001/bt_common/emote/pose09_start.pap") == null,
+            "a sibling startup finds its own start timeline by key, never the loop's");
+        var flagged = new AnimationCatalog([new AnimationCatalog.Timeline(4785, "emote/loop_emot01_loop", "Red Ranger Pose A", 2, true, [4785], []),
+            new AnimationCatalog.Timeline(4784, "emote/loop_emot01_start", "Red Ranger Pose A", 2, true, [4784], [])]);
+        check(flagged.FindStartup("chara/human/c0101/animation/a0001/bt_common/emote/loop_emot01_start.pap")?.Id == 4784 &&
+              flagged.FindStartup("chara/human/c0101/animation/a0001/bt_common/emote/loop_emot01_loop.pap") == null,
+            "a startup the sheet marks as a loop is still found by its _start key, and the loop still isn't");
+        // The Emote sheet's rows as read in game: Sit, Sit on Ground, a numbered chair pose, and a made-up loop two emotes start differently.
+        var loops = new HashSet<uint> { 643, 654, 3132, 900 };
+        var emoteStartups = AnimationCatalog.EmoteStartups(
+            [[643, 642, 0, 643], [654, 653, 654], [3132, 3131, 0, 3132], [642, 643], [900, 901], [900, 902], [0, 5]], loops.Contains);
+        check(emoteStartups[643].SequenceEqual([(ushort)642]) && emoteStartups[654].SequenceEqual([(ushort)653]) &&
+              emoteStartups[3132].SequenceEqual([(ushort)3131]) && !emoteStartups.ContainsKey(642) && !emoteStartups.ContainsKey(900) &&
+              emoteStartups.Count == 3,
+            "a looping emote's startup is its intro row, so chair sit (emote/sit) starts from event_base_chair_start");
         check(AnimationCatalog.CandidatePapPaths(idle, [materialPath, tree[2]]).IsEmpty,
             "idle discovery cannot guess the player race from equipment or material animation paths");
         var standing = idle with { Id = 3, Key = "normal/idle", Family = [3] };

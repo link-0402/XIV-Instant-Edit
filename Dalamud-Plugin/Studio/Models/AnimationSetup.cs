@@ -50,7 +50,7 @@ public class AnimationSetup
             return null;
         return string.IsNullOrWhiteSpace(row.TmbSource)
             ? "Not replaced: the game's own animation plays here."
-            : "Only the timeline changes: the game's own motion plays with it.";
+            : "Only the timeline changes. The game's own motion still plays.";
     }
 
     public AnimationSetup Clone() => new()

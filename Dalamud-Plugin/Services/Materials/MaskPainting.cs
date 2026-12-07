@@ -53,8 +53,8 @@ public static class MaskPainting
         return (bgra, changed);
     }
 
-    /// <summary>The share of <paramref name="rows"/> at each index texel, 0 to 1.</summary>
-    private static float[] Shares(DecodedTexture index, IReadOnlyCollection<int> rows)
+    /// <summary>The share of <paramref name="rows"/> at each index texel, 0 to 1. The Texture Editor's rows mask reads it too.</summary>
+    internal static float[] Shares(DecodedTexture index, IReadOnlyCollection<int> rows)
     {
         var wanted = new bool[ColorTable.DtRowCount];
         foreach (var row in rows)

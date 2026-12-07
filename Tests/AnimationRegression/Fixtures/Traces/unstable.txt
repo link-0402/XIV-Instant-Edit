@@ -1,0 +1,1 @@
+save-live-look Live after the save comes back inside the recording when the clip opens again about 2 s after the save, which depends on the game session (seen 2026-11-25 on 4dc52067 and 55eaa335 alike); phase 1's recordings end before it

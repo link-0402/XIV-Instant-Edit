@@ -11,9 +11,41 @@ internal static class TimelineSoundFixture
     public static void Run(Action<bool, string> check, Action<Action, string> reject)
     {
         Edits(check, reject);
+        Trims(check);
         Baking(check, reject);
         Usage(check, reject);
         Listening(check, reject);
+    }
+
+    private static void Trims(Action<bool, string> check)
+    {
+        var edit = TimelineSoundEdits.Initial(ScdModel.Read(ScdModelFixture.RandomSet(3)), 0);
+        check(!edit.Equals(edit with { PlayFrom = 1 }) && !edit.Equals(edit with { PlayTo = 1 }) && !edit.Equals(edit with { FadeOut = 1 }) &&
+              (edit with { PlayFrom = 1 }).Equals(edit with { PlayFrom = 1 }) &&
+              (edit with { PlayFrom = 1, FadeOut = 2 }).GetHashCode() == (edit with { PlayFrom = 1, FadeOut = 2 }).GetHashCode(),
+            "an edit differing only in its cut or fade isn't the same edit");
+        var cut = edit with { PlayFrom = .5f, PlayTo = 1.5f, FadeOut = .2f };
+        check(!SoundTrim.IsSet(edit) && !SoundTrim.IsSet(null) && SoundTrim.IsSet(edit with { PlayTo = 1 }) && SoundTrim.IsSet(edit with { FadeOut = 1 }) &&
+              SoundTrim.Without(cut)!.Equals(edit) && SoundTrim.Without(null) == null, "a cut is set by any of its three, and taken off whole");
+
+        // A random set of a 2 s and a 0.5 s sound: an end cut shortens only the longer one, a start cut both.
+        ImmutableArray<double> full = [2, .5];
+        check(SoundTrim.Seconds(full, edit with { PlayTo = 1 }).SequenceEqual([1.0, .5]) && SoundTrim.Seconds(full, null).SequenceEqual(full) &&
+              SoundTrim.Seconds(full, edit with { PlayFrom = .25f }).SequenceEqual([1.75, .25]) && SoundTrim.Seconds(.5, edit with { PlayFrom = 1 }) == 0 &&
+              SoundTrim.Seconds(full, edit with { FadeOut = 1 }).SequenceEqual(full), "the lengths a cut leaves, per alternative; a fade leaves them");
+        var start = SoundTrim.Clamp(edit with { PlayFrom = 1 }, full);
+        check(start.PlayFrom is { } from && Math.Abs(from - .4) < 1e-6 && start.PlayTo == null && start.FadeOut == null,
+            "a start cut stops 0.1 s before the shortest sound ends");
+        check(SoundTrim.Clamp(edit with { PlayFrom = -1, PlayTo = 3, FadeOut = 0 }, full) is { PlayFrom: null, PlayTo: null, FadeOut: null } &&
+              SoundTrim.Clamp(edit with { PlayTo = 2 }, full).PlayTo == null && SoundTrim.Clamp(edit with { PlayTo = .7f }, [.7, .5]).PlayTo == null,
+            "a cut at or past its edge is no cut");
+        check(SoundTrim.Clamp(edit with { PlayFrom = .3f, PlayTo = .2f }, full) is { PlayFrom: { } f, PlayTo: { } t } && Math.Abs(t - f - SoundTrim.MinSeconds) < 1e-6 &&
+              Math.Abs(SoundTrim.Clamp(edit with { PlayTo = .05f }, full).PlayTo!.Value - SoundTrim.MinSeconds) < 1e-6,
+            "an end cut leaves at least 0.1 s after the start");
+        check(SoundTrim.Clamp(edit with { PlayFrom = .3f, FadeOut = 5 }, full).FadeOut is { } fade && Math.Abs(fade - 1.7) < 1e-6 &&
+              Math.Abs(SoundTrim.Clamp(edit with { PlayTo = 1, FadeOut = .25f }, full).FadeOut!.Value - .25) < 1e-6,
+            "a fade is at most the longest that still plays");
+        check(ReferenceEquals(SoundTrim.Clamp(cut, []), cut) && ReferenceEquals(SoundTrim.Clamp(cut, [0, 0]), cut), "unknown lengths leave the cut as it is");
     }
 
     private static void Listening(Action<bool, string> check, Action<Action, string> reject)
@@ -194,29 +226,16 @@ internal static class TimelineSoundFixture
                   _ => TimelineSoundRoute.Copy).Copies.Length == 1,
             "a sound that can't be read never blocks a document without its edits, and an edit no event plays is dropped");
         reject(() => TimelineSoundEdits.Bake(docWithEdit, _ => null, NoImport, _ => TimelineSoundRoute.Copy), "an edited sound that can't be read is refused");
-        var applied = 0;
-        var (reused, reusedFiles) = TimelineSoundEdits.Redirectable(DocWithEditAndPin("n1", "o2"), Bytes, NoImport, (bytes, sound, edit) =>
+        // A preview builds every sound change into copies and never reloads for one: a sound edited since the build, even a
+        // chance in a file with one sound, leaves the preview stale until Preview again, also under Live.
+        var built = DocWithEditAndPin("n1", "o2");
+        var chances = built with
         {
-            applied++;
-            return TimelineSoundEdits.Apply(bytes, sound, edit, NoImport);
-        });
-        check(applied == 1 && ScdModel.Read(reusedFiles[Moan]).Sounds[0].Volume == 0.5f && reused.SoundEdits.IsEmpty,
-            "preview can reuse a recipe already written for the inspector");
-        var (rest, files) = TimelineSoundEdits.Redirectable(DocWithEditAndPin("n1", "o2"), Bytes, NoImport);
-        check(files.ContainsKey("SOUND/MOAN.SCD") && ScdModel.Read(files[Moan]).Sounds[0].Volume == 0.5f && rest.SoundEdits.IsEmpty && TimelineEdits.Find(rest, "n1")!.Pin == "o2",
-            "preview points the file's own path at the edit and leaves pins for a rebuild");
-        var removedFirst = DocWithEditAndPin("n1", "o2") with
-        {
-            SoundEdits = docWithEdit.SoundEdits.SetItem(key, louder with { Alternatives = [.. louder.Alternatives.Skip(1).Select(a => a with { Share = 50 })] }),
+            SoundEdits = built.SoundEdits.SetItem(key, louder with { Alternatives = [.. louder.Alternatives.Select(a => a with { Share = a.Id == "o0" ? 50 : 25 })] }),
         };
-        var (shifted, shiftedFiles) = TimelineSoundEdits.Redirectable(removedFirst, Bytes, NoImport);
-        var rebuilt = TimelineSoundEdits.Bake(shifted, path => shiftedFiles.GetValueOrDefault(path) ?? Bytes(path), NoImport, _ => TimelineSoundRoute.Copy);
-        check(TimelineEdits.Find(shifted, "n1")!.Pin == "o1" && rebuilt.Copies.Length == 1 && TimelineEdits.Find(rebuilt.Document, "n2")!.Path == Moan &&
-              ScdModel.Read(rebuilt.Copies[0].Files.Values.Single()).Audio.Single().Seconds == ScdModel.Read(scd).Audio[3].Seconds,
-            "a redirected file's pins name their alternative's place in it, so the rebuild cuts the right one");
-        var twoSounds = docOnSound1 with { Events = [.. docOnSound1.Events.Select(e => e with { Pin = null })] };
-        check(TimelineSoundEdits.Redirectable(twoSounds, path => path == Moan ? twoBytes : null, NoImport) is var (twoRest, twoFiles) && twoFiles.IsEmpty &&
-              twoRest.SoundEdits.Count == 1, "a file with several sounds isn't redirected; its edit waits for a rebuild");
+        check(PreviewContent.PreviewShows(built with { }, built, live: false) && !PreviewContent.PreviewShows(chances, built, live: false) &&
+              !PreviewContent.PreviewShows(chances, built, live: true) && !PreviewContent.PreviewShows(Doc(Sound("n1"), Sound("n2")), docWithEdit, live: false),
+            "a sound edited since the preview was built, or one taken off, waits for Preview");
     }
 
     private static TimelineEvent Sound(string key, string path = Moan, int index = 0, string? pin = null) =>
@@ -280,7 +299,7 @@ internal static class TimelineSoundFixture
         check(withModel.Model.Write().AsSpan().SequenceEqual(withModel.Bytes) && withModel.Model.Sounds[0].Volume == 0.5f &&
               ReferenceEquals(unchangedModel.Bytes, scd) && unchangedModel.Model.Write().AsSpan().SequenceEqual(scd),
             "applying a recipe also gives the file's model, so it needn't be read again");
-        // The recipe's order: replace, add, remove, chances, volume and wait per sound.
+        // The recipe's order: replace, remove, add, chances, volume and wait per sound.
         var clipFile = AudioFixture.Template();
         var recipe = edit with
         {
@@ -298,7 +317,7 @@ internal static class TimelineSoundFixture
         check(ids.SequenceEqual(["o0", "o2", "a1"]) && ScdEdits.Shares(applied.Sounds[0]) is { Shares: [30, 40, 30], Nothing: 0 } &&
               applied.Audio[applied.Sounds[0].Entries[0].Audio].Seconds == clipSeconds && applied.Audio[applied.Sounds[0].Entries[2].Audio].Seconds == clipSeconds &&
               ScdEdits.TrackVolume(applied, applied.Sounds[0].Entries[1].Track) == 0.5f && ScdEdits.Wait(applied, applied.Sounds[0].Entries[1].Track) == 777,
-            "the recipe replaces, adds, removes, and sets chances, volume and wait, in written order");
+            "the recipe replaces, removes, adds, and sets chances, volume and wait, in written order");
         reject(() => TimelineSoundEdits.Apply(scd, 0, recipe, _ => null), "a recipe whose added sound is missing is refused");
         reject(() => TimelineSoundEdits.Apply(scd, 0, edit with { Alternatives = [.. edit.Alternatives.Select(a => a with { Share = 50 })] }, _ => null),
             "chances over 100% can't be written");
@@ -307,5 +326,37 @@ internal static class TimelineSoundFixture
         var random = made with { Random = true, Alternatives = [made.Alternatives[0] with { Share = 50 }, new TimelineSoundAlternative("a1", 0, "sound/instant_edit/clip.scd", 50, 0, 0, null, null)] };
         check(ScdModel.Read(TimelineSoundEdits.Apply(oneShot, 0, random, _ => clipFile).Bytes).Sounds[0] is { Type: 12, Entries.Count: 2 },
             "a one-shot becomes a random set through the recipe");
+        // A set holds at most 16 (the game plays no more): sounds removed go before sounds added.
+        var sixteen = ScdModelFixture.RandomSet(16);
+        var sixteenEdit = TimelineSoundEdits.Initial(ScdModel.Read(sixteen), 0);
+        var swapped = sixteenEdit with { Alternatives = [.. sixteenEdit.Alternatives.Skip(1), new TimelineSoundAlternative("a1", 0, "sound/instant_edit/clip.scd", 0, 0, 0, null, null)] };
+        check(TimelineSoundEdits.Apply(sixteen, 0, swapped, _ => clipFile) is var swappedResult && ScdModel.Read(swappedResult.Bytes).Sounds[0].Entries.Count == 16 &&
+              swappedResult.Ids[^1] == "a1" && swappedResult.Ids[0] == "o1", "remove then add stays at 16");
+        var tooMany = swapped with { Alternatives = [.. swapped.Alternatives, new TimelineSoundAlternative("a2", 0, "sound/instant_edit/clip.scd", 0, 0, 0, null, null)] };
+        string? pastSixteen = null;
+        try { TimelineSoundEdits.Apply(sixteen, 0, tooMany, _ => clipFile); }
+        catch (InvalidDataException e) { pastSixteen = e.Message; }
+        check(pastSixteen == "The game plays at most 16 sounds in a set.", "a bake past 16 is refused");
+        var allAdded = sixteenEdit with { Alternatives = [.. Enumerable.Range(1, 16).Select(n => new TimelineSoundAlternative($"a{n}", 0, "sound/instant_edit/clip.scd", n == 16 ? 10 : 6, 0, 0, null, null))] };
+        check(TimelineSoundEdits.Apply(sixteen, 0, allAdded, _ => clipFile) is var allResult && ScdModel.Read(allResult.Bytes).Sounds[0].Entries.Count == 16 &&
+              allResult.Ids.SequenceEqual(Enumerable.Range(1, 16).Select(n => $"a{n}")), "every own sound can go for 16 added ones");
+        // Review I-1: an edit past 16 (kept from before the cap) still shows every row, so its added sounds can be removed.
+        check(TimelineSoundEdits.ApplyModel(sixteen, 0, tooMany, _ => clipFile, maxSounds: byte.MaxValue) is { Model: var shownPast } && shownPast.Sounds[0].Entries.Count == 17,
+            "an edit past 16 can still be shown in full");
+        // Review I-2: an edit keeping only a sound the file no longer has is refused as a file problem, not a lookup crash.
+        var five = TimelineSoundEdits.Initial(ScdModel.Read(ScdModelFixture.RandomSet(5)), 0);
+        var gone = five with { Alternatives = [five.Alternatives[4] with { Share = 100 }] };
+        Exception? goneError = null;
+        try { TimelineSoundEdits.Apply(ScdModelFixture.RandomSet(3), 0, gone, _ => null); }
+        catch (Exception e) { goneError = e; }
+        check(goneError is InvalidDataException, $"an edit keeping only a sound the file lost is refused ({goneError?.GetType().Name})");
+        // Review M-1: an added sound copies the first own track as it was when it was added, even after that sound is removed.
+        var quietFirst = ScdModel.Read(ScdModelFixture.RandomSet(3));
+        ScdEdits.SetTrackVolume(quietFirst, 0, 0, 0.5f);
+        var quietBytes = quietFirst.Write();
+        var quietEdit = TimelineSoundEdits.Initial(ScdModel.Read(quietBytes), 0);
+        var dropFirst = quietEdit with { Alternatives = [.. quietEdit.Alternatives.Skip(1), new TimelineSoundAlternative("a1", 0, "sound/instant_edit/clip.scd", 0, 0, 0, null, null)] };
+        check(TimelineSoundEdits.ApplyModel(quietBytes, 0, dropFirst, _ => clipFile) is { Model: var quietModel } &&
+              ScdEdits.TrackVolume(quietModel, quietModel.Sounds[0].Entries[^1].Track) == 0.5f, "removing the first sound leaves an added one's volume as it was");
     }
 }

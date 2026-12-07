@@ -35,8 +35,7 @@ internal sealed class ModResourceScanner
 
         try
         {
-            var request = await _framework.RunOnFrameworkThread(
-                () => _sources.ResolveModScanOnFramework(modDirectory, stableId)).ConfigureAwait(false);
+            var request = await _sources.ResolveModScanAsync(modDirectory, stableId).ConfigureAwait(false);
             if (request is null)
                 return null;
             return await Task.Run(() => ScanModResources(request, cancellationToken), cancellationToken)
@@ -215,9 +214,9 @@ internal sealed class ModResourceScanner
 
         return missing.Count == 0
             ? new MaterialCoverageResult(true, true, ResultCode.MaterialCoverageComplete,
-                "The output mod contains all captured non-active material and texture dependencies.", missing)
+                "The output mod contains all required materials and textures from other mods.", missing)
             : new MaterialCoverageResult(true, false, ResultCode.MaterialCoverageMissing,
-                "The output mod is missing one or more captured non-active material or texture dependencies.", missing);
+                "The output mod is missing one or more required materials or textures from other mods.", missing);
     }
 
     private static MaterialCoverageResult MaterialCoverageUnavailable()

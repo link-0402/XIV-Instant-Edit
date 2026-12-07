@@ -21,21 +21,22 @@ internal static class CompanionClipFixture
 
     private static AnimationResource Resource(string gamePath, string? mod) => mod == null
         ? new(gamePath, gamePath, "hash-" + gamePath)
-        : new(gamePath, $@"G:\Penumbra\{mod}\{Path.GetFileName(gamePath)}", "hash-" + gamePath, mod, $@"G:\Penumbra\{mod}", Path.GetFileName(gamePath), mod);
+        : new(gamePath, $@"D:\Mods\{mod}\{Path.GetFileName(gamePath)}", "hash-" + gamePath, mod, $@"D:\Mods\{mod}", Path.GetFileName(gamePath), mod);
 
     private static AnimationCapture Capture(string? loopMod, string? startMod, bool hasStartup = true, string start = Start) =>
         new("clip", 1, 1, Guid.NewGuid(), "Test", "Idle", new AnimationClip(Loop, "loop", 0, 0, 1, "s.sklb", IsLoop: true),
             hasStartup ? new AnimationClip(start, "start", 0, 0, 1, "s.sklb") : null, [Loop, start],
-            [Resource(Loop, loopMod), .. start == Loop ? Array.Empty<AnimationResource>() : [Resource(start, startMod)]],
-            new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true);
+            [Resource(Loop, loopMod), .. start == Loop ? Array.Empty<AnimationResource>() : [Resource(start, startMod)]], DateTime.UtcNow, true);
 
     private static void Rule(Action<bool, string> check)
     {
         var both = Capture(Mod, Mod);
-        check(AnimationBakeRules.CompanionClip(both, false, Resource(Loop, Mod), AnimationDestination.NewMod) == Start,
-            "saving a loop to a new mod brings its startup from the same mod");
-        check(AnimationBakeRules.CompanionClip(both, true, Resource(Start, Mod), AnimationDestination.NewMod) == Loop,
-            "saving a startup to a new mod brings its loop from the same mod");
+        check(AnimationBakeRules.CompanionClip(both, false, Resource(Loop, Mod), AnimationDestination.NewMod) == Start &&
+              AnimationBakeRules.CompanionClip(both, false, Resource(Loop, Mod), AnimationDestination.NewOption) == Start,
+            "saving a loop to a new mod or a new option brings its startup from the same mod");
+        check(AnimationBakeRules.CompanionClip(both, true, Resource(Start, Mod), AnimationDestination.NewMod) == Loop &&
+              AnimationBakeRules.CompanionClip(both, true, Resource(Start, Mod), AnimationDestination.NewOption) == Loop,
+            "saving a startup to a new mod or a new option brings its loop from the same mod");
         check(AnimationBakeRules.CompanionClip(both, false, Resource(Loop, Mod), AnimationDestination.InPlace) == null,
             "saving in place writes only the edited clip");
         check(AnimationBakeRules.CompanionClip(Capture(Mod, "Other mod"), false, Resource(Loop, Mod), AnimationDestination.NewMod) == null &&
@@ -59,8 +60,8 @@ internal static class CompanionClipFixture
         check(AnimationBakeRules.CompanionCandidate(both, false, Resource(Loop, Mod), AnimationDestination.InPlace) == null &&
               AnimationBakeRules.CompanionCandidate(Capture(Mod, Mod, start: Loop), false, Resource(Loop, Mod), AnimationDestination.NewMod) == null,
             "saving in place, or a startup in the loop's own file, never asks");
-        check(AnimationBakeRules.CompanionNote(false) == "Its startup goes into the new mod too." &&
-              AnimationBakeRules.CompanionNote(true) == "Its loop goes into the new mod too.",
+        check(AnimationBakeRules.CompanionNote(false) == "Its startup is also saved to the new mod." &&
+              AnimationBakeRules.CompanionNote(true) == "Its loop is also saved to the new mod.",
             "the save footer says which clip comes along");
     }
 

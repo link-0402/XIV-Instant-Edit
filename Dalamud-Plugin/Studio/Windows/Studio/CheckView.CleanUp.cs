@@ -12,7 +12,6 @@ using InstantEdit.Studio.Services.Backups;
 using InstantEdit.Studio.Services.CleanUp;
 using InstantEdit.Studio.Windows.UI;
 using Penumbra.Api.Enums;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -48,7 +47,7 @@ internal sealed partial class CheckView
         SelectedTexture = null;
     }
 
-    private static string? ScanError(Task scan) => scan.IsFaulted ? $"The files couldn't be read: {scan.Exception?.GetBaseException().Message}" : null;
+    private static string? ScanError(Task scan) => scan.IsFaulted ? $"Could not read the files: {scan.Exception?.GetBaseException().Message}" : null;
 
     partial void DrawMoreTabs()
     {
@@ -60,11 +59,6 @@ internal sealed partial class CheckView
             DrawLocations();
             ImGui.Spacing();
             DrawDuplicates();
-            ImGui.EndTabItem();
-        }
-        if (ImGui.BeginTabItem("Backups###backups"))
-        {
-            DrawBackups();
             ImGui.EndTabItem();
         }
     }
@@ -84,16 +78,16 @@ internal sealed partial class CheckView
         }
         if (!ImGui.CollapsingHeader("Duplicate files###duplicates"))
             return;
-        Gui.HintWrapped("Files the mod carries more than once. Each copy's redirections are pointed at one of them, and the other copies are deleted after a backup.");
-        using (Gui.Disabled(_duplicateScan != null || Check.Busy || _session.Project == null))
+        Lu.HintWrapped("Merges duplicate files into one copy and backs up the originals.");
+        using (Lu.Disabled(_duplicateScan != null || Check.Busy || _session.Project == null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Search, _duplicates == null ? "Find duplicates" : "Look again", "Compare the mod's files by size, hash and bytes."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Search, _duplicates == null ? "Find duplicates" : "Look again##duplicates", "Scan the mod for identical files."))
                 StartDuplicateScan();
         }
         if (_duplicateScan != null)
         {
             ImGui.SameLine();
-            Gui.Hint("Comparing files");
+            Lu.Hint("Comparing files");
         }
         if (_duplicatesError is { } duplicatesError)
             ImGui.TextColored(Theme.Bad, duplicatesError);
@@ -101,7 +95,7 @@ internal sealed partial class CheckView
             return;
         if (sets.Count == 0)
         {
-            Gui.Hint("No file is in the mod twice.");
+            Lu.Hint("No duplicate files found.");
             return;
         }
         var bytes = sets.Sum(s => s.BytesFreed);
@@ -109,22 +103,24 @@ internal sealed partial class CheckView
         foreach (var set in sets.Take(8))
         {
             ImGui.TextColored(Theme.Muted, set.Keeper);
-            Gui.Tooltip("Kept. Also used for:\n" + string.Join("\n", set.Others));
+            Lu.Tooltip("Kept. Also used for:\n" + string.Join("\n", set.Others));
         }
         if (sets.Count > 8)
-            Gui.Hint($"and {sets.Count - 8} more");
+            Lu.Hint($"and {sets.Count - 8} more");
 
-        var why = Check.Busy ? "Wait until the change under way is done."
+        var why = Check.Busy ? "Wait until the current change finishes."
             : _editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason
+            : _editor.IsReplacing ? Services.Project.ModEditor.ReplacingReason
+            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
             : !_host.PenumbraIpc.IsAvailable ? "Penumbra is not available."
             : null;
-        using (Gui.Disabled(why != null))
+        using (Lu.Disabled(why != null))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.Clone, "Remove the duplicates", Theme.S(200), why ?? "Point every redirection at one copy, then delete the others."))
+            bool removeClicked = Lu.PrimaryButton("Remove duplicates", FontAwesomeIcon.Clone, width: Theme.S(200));
+            Lu.Tooltip(why ?? "Point every redirection at one copy, then delete the others.");
+            if (removeClicked)
                 StartDuplicates(sets);
         }
-        if (why != null)
-            Gui.Tooltip(why);
     }
 
     private void StartDuplicateScan()
@@ -133,7 +129,7 @@ internal sealed partial class CheckView
             return;
         var meta = project.Meta.Clone();
         var folder = project.FolderPath;
-        var ledger = project.Sidecar.Ledger.Files.Select(f => Services.Project.PathNormalizer.RelKey(f.RelPath)).ToHashSet(StringComparer.Ordinal);
+        var ledger = FileLocations.LedgerKeys(project);
         _duplicatesError = null;
         _duplicateScan = Task.Run(() => DuplicateFiles.Scan(meta, folder, ledger, System.Threading.CancellationToken.None));
     }
@@ -160,58 +156,6 @@ internal sealed partial class CheckView
         }, checkAfter: true);
     }
 
-    // ── Backups ──────────────────────────────────────────────────────────────
-
-    private void DrawBackups()
-    {
-        if (_session.Project is not { } project)
-            return;
-        Gui.HintWrapped("What fixes and clean-up changed in this mod, kept as long as Settings > Cache says. Restoring puts back the files that still hold what the change left; files changed since are left alone.");
-        if (_host.Backups.LoadError is { Length: > 0 } error)
-            ImGui.TextColored(Theme.Warn, error);
-        var entries = _host.Backups.For(project.FolderPath, project.Meta.Identifier ?? Guid.Empty);
-        if (entries.Count == 0)
-        {
-            Gui.Hint("Nothing was changed here yet.");
-            return;
-        }
-        foreach (var entry in entries)
-        {
-            ImGui.PushID(entry.Id.ToString());
-            using (Gui.Disabled(Check.Busy || _editor.Sync.Busy))
-            {
-                if (Gui.IconButton(FontAwesomeIcon.Undo, "restore", $"Restore what \"{entry.Label}\" changed"))
-                    StartRestore(entry.Id);
-            }
-            ImGui.SameLine();
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(entry.Label);
-            ImGui.SameLine();
-            ImGui.TextColored(Theme.Faint, $"{entry.At.ToLocalTime():ddd HH:mm}, {entry.Files.Count} file{(entry.Files.Count == 1 ? string.Empty : "s")}"
-                                         + (entry.RestoredAt is { } restored ? $", restored {restored.ToLocalTime():HH:mm}" : string.Empty));
-            Gui.Tooltip(string.Join("\n", entry.Files.Take(20).Select(f => f.RelPath)) + (entry.Files.Count > 20 ? $"\nand {entry.Files.Count - 20} more" : string.Empty));
-            ImGui.PopID();
-        }
-    }
-
-    private void StartRestore(Guid entryId)
-    {
-        if (_session.Project is not { } project)
-            return;
-        _editor.Flush();
-        var host = _host;
-        var folder = project.FolderPath;
-        Check.StartOperation("Restoring", _ =>
-        {
-            if (BackupFolder.TryResolve(() => host.CacheRoot, out var problem) is not { } cacheRoot)
-                return Task.FromResult((false, problem));
-            var result = host.Backups.Restore(entryId, folder, cacheRoot, host.Reloader);
-            var message = $"Restored {result.Restored} file{(result.Restored == 1 ? string.Empty : "s")}"
-                        + (result.Skipped.Count > 0 ? $"; {result.Skipped.Count} changed since and left alone:\n{string.Join("\n", result.Skipped)}" : ".");
-            return Task.FromResult((result.Skipped.Count == 0, message));
-        }, checkAfter: true);
-    }
-
     // ── File locations ───────────────────────────────────────────────────────
 
     private Task<LocationPlan>? _locationScan;
@@ -227,11 +171,10 @@ internal sealed partial class CheckView
         }
         if (!ImGui.CollapsingHeader("File locations###locations"))
             return;
-        Gui.HintWrapped("Move the mod's files to where Penumbra keeps them: the default files at their game path, an option's under its group and option. "
-                      + "Images and files Instant Edit wrote stay where they are. Old files are backed up before they go.");
-        using (Gui.Disabled(_locationScan != null || Check.Busy || _session.Project == null))
+        Lu.HintWrapped("Moves the mod's files to where Penumbra keeps them and backs up the old ones.");
+        using (Lu.Disabled(_locationScan != null || Check.Busy || _session.Project == null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Search, _locations == null ? "See what would move" : "Look again", "List the moves without changing anything."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Search, _locations == null ? "Preview moves" : "Look again##locations", "Show which files would move without changing anything."))
                 StartLocationScan();
         }
         if (_locationsError is { } locationsError)
@@ -240,26 +183,28 @@ internal sealed partial class CheckView
             return;
         if (plan.Moves.Count == 0 && plan.Obsolete.Count == 0)
         {
-            Gui.Hint("Everything is where Penumbra keeps it.");
+            Lu.Hint("Everything is where Penumbra keeps it.");
             return;
         }
-        ImGui.TextUnformatted($"{plan.Moves.Count} file{(plan.Moves.Count == 1 ? string.Empty : "s")} move, {plan.Obsolete.Count} unused file{(plan.Obsolete.Count == 1 ? string.Empty : "s")} go.");
+        ImGui.TextUnformatted($"{plan.Moves.Count} file{(plan.Moves.Count == 1 ? string.Empty : "s")} to move, {plan.Obsolete.Count} unused file{(plan.Obsolete.Count == 1 ? string.Empty : "s")} to remove.");
         foreach (var move in plan.Moves.Take(8))
             ImGui.TextColored(Theme.Faint, $"{move.FromRel}  to  {move.ToRel}");
         if (plan.Moves.Count > 8)
-            Gui.Hint($"and {plan.Moves.Count - 8} more");
+            Lu.Hint($"and {plan.Moves.Count - 8} more");
 
-        var why = Check.Busy ? "Wait until the change under way is done."
+        var why = Check.Busy ? "Wait until the current change finishes."
             : _editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason
+            : _editor.IsReplacing ? Services.Project.ModEditor.ReplacingReason
+            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
             : !_host.PenumbraIpc.IsAvailable ? "Penumbra is not available."
             : null;
-        using (Gui.Disabled(why != null))
+        using (Lu.Disabled(why != null))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.FolderOpen, "Move the files", Theme.S(200), why ?? "Copy, change the mappings, then delete the old files."))
+            bool moveClicked = Lu.PrimaryButton("Move files", FontAwesomeIcon.FolderOpen, width: Theme.S(200));
+            Lu.Tooltip(why ?? "Copy files to their new locations, update redirections, then delete the old files.");
+            if (moveClicked)
                 StartLocations(plan);
         }
-        if (why != null)
-            Gui.Tooltip(why);
     }
 
     private void StartLocationScan()
@@ -268,7 +213,7 @@ internal sealed partial class CheckView
             return;
         var meta = project.Meta.Clone();
         var folder = project.FolderPath;
-        var ledger = project.Sidecar.Ledger.Files.Select(f => Services.Project.PathNormalizer.RelKey(f.RelPath)).ToHashSet(StringComparer.Ordinal);
+        var ledger = FileLocations.LedgerKeys(project);
         _locationsError = null;
         _locationScan = Task.Run(() => FileLocations.Plan(meta, folder, ledger));
     }
@@ -309,16 +254,16 @@ internal sealed partial class CheckView
 
         if (!ImGui.CollapsingHeader("Textures###textures", ImGuiTreeNodeFlags.DefaultOpen))
             return;
-        Gui.HintWrapped("Make textures smaller and compress them. Every result is checked before it replaces a file, and every original is backed up.");
-        using (Gui.Disabled(_textureScan != null || Check.Busy || ReferenceEquals(_session.Graph, ResourceGraph.Empty)))
+        Lu.HintWrapped("Shrinks and compresses textures, checks the results, and backs up the originals.");
+        using (Lu.Disabled(_textureScan != null || Check.Busy || ReferenceEquals(_session.Graph, ResourceGraph.Empty)))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Search, _textures == null ? "Find the textures" : "Look again", "List the mod's textures and how its materials use them."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Search, _textures == null ? "Find textures" : "Look again##textures", "List the mod's textures and how its materials use them."))
                 StartTextureScan();
         }
         if (_textureScan != null)
         {
             ImGui.SameLine();
-            Gui.Hint("Reading the textures");
+            Lu.Hint("Reading textures");
         }
         if (_texturesError is { } texturesError)
             ImGui.TextColored(Theme.Bad, texturesError);
@@ -326,7 +271,7 @@ internal sealed partial class CheckView
             return;
         if (textures.Count == 0)
         {
-            Gui.Hint("The mod has no textures of its own.");
+            Lu.Hint("The mod has no textures of its own.");
             return;
         }
 
@@ -335,7 +280,7 @@ internal sealed partial class CheckView
         {
             ImGui.TableSetupColumn("", ImGuiTableColumnFlags.WidthFixed, Theme.S(24));
             ImGui.TableSetupColumn("Texture");
-            ImGui.TableSetupColumn("Now", ImGuiTableColumnFlags.WidthFixed, Theme.S(110));
+            ImGui.TableSetupColumn("Current", ImGuiTableColumnFlags.WidthFixed, Theme.S(110));
             ImGui.TableSetupColumn("Used as", ImGuiTableColumnFlags.WidthFixed, Theme.S(90));
             ImGui.TableSetupColumn("Size", ImGuiTableColumnFlags.WidthFixed, Theme.S(100));
             ImGui.TableSetupColumn("Format", ImGuiTableColumnFlags.WidthFixed, Theme.S(110));
@@ -347,7 +292,7 @@ internal sealed partial class CheckView
                 var choice = _textureChoices.GetValueOrDefault(candidate.RelPath);
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
-                using (Gui.Disabled(!candidate.Selectable))
+                using (Lu.Disabled(!candidate.Selectable))
                 {
                     var ticked = choice.Ticked;
                     if (ImGui.Checkbox("##tick", ref ticked))
@@ -359,7 +304,7 @@ internal sealed partial class CheckView
                     SelectedTexture = candidate;
                     SelectedFinding = null;
                 }
-                Gui.Tooltip(candidate.Note is { } note ? $"{candidate.RelPath}\n{note}" : candidate.RelPath);
+                Lu.Tooltip(candidate.Note is { } note ? $"{candidate.RelPath}\n{note}" : candidate.RelPath);
                 ImGui.TableNextColumn();
                 ImGui.TextColored(Theme.Muted, $"{candidate.Info.Width}×{candidate.Info.Height} {TextureCost.FormatName(candidate.Info.Format)}");
                 ImGui.TableNextColumn();
@@ -367,14 +312,14 @@ internal sealed partial class CheckView
                 ImGui.TableNextColumn();
                 ImGui.SetNextItemWidth(-1);
                 var cap = choice.Cap;
-                if (ComboWheel.Combo("##cap", ref cap, SizeCapLabels))
+                if (Lu.Combo("##cap", ref cap, SizeCapLabels))
                     _textureChoices[candidate.RelPath] = (_textureChoices[candidate.RelPath].Ticked, choice.Format, cap);
                 ImGui.TableNextColumn();
                 ImGui.SetNextItemWidth(-1);
                 var format = choice.Format;
-                if (ComboWheel.Combo("##format", ref format, FormatLabels))
+                if (Lu.Combo("##format", ref format, FormatLabels))
                     _textureChoices[candidate.RelPath] = (_textureChoices[candidate.RelPath].Ticked, format, _textureChoices[candidate.RelPath].Cap);
-                Gui.Tooltip("BC5 keeps only red and green, so it only suits index maps.");
+                Lu.Tooltip("BC5 keeps only red and green, so it only suits index maps.");
                 ImGui.PopID();
             }
             ImGui.EndTable();
@@ -391,18 +336,19 @@ internal sealed partial class CheckView
         var unwritable = jobs.Select(j => (j.Candidate, Reason: TextureCleanUp.WhyNotFormat(j.Candidate.Info, j.Format))).FirstOrDefault(j => j.Reason != null);
         var why = jobs.Count == 0 ? "Tick the textures to change."
             : unwritable.Reason is { } formatReason ? $"{Path.GetFileName(unwritable.Candidate.RelPath)}: {formatReason}"
-            : Check.Busy ? "Wait until the change under way is done."
+            : Check.Busy ? "Wait until the current change finishes."
             : _editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason
-            : !_host.PenumbraIpc.CanConvertTextures ? "Penumbra is not available to encode textures."
+            : _editor.IsReplacing ? Services.Project.ModEditor.ReplacingReason
+            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
+            : !_host.PenumbraIpc.CanConvertTextures ? "Penumbra is not available to convert textures."
             : null;
-        using (Gui.Disabled(why != null))
+        using (Lu.Disabled(why != null))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.Compress, jobs.Count == 1 ? "Change 1 texture" : $"Change {jobs.Count} textures", Theme.S(200),
-                    why ?? "Back up each texture, encode it, check it, and replace it only when it passes."))
+            bool changeClicked = Lu.PrimaryButton(jobs.Count == 1 ? "Change 1 texture" : $"Change {jobs.Count} textures", FontAwesomeIcon.Compress, width: Theme.S(200));
+            Lu.Tooltip(why ?? "Back up each texture, convert it, check the result, and replace it only if it passes.");
+            if (changeClicked)
                 StartTextureCleanUp(jobs);
         }
-        if (why != null)
-            Gui.Tooltip(why);
     }
 
     private void StartTextureScan()
@@ -432,7 +378,7 @@ internal sealed partial class CheckView
             var result = await TextureCleanUp.ApplyAsync(project, jobs, PenumbraConvert(host.PenumbraIpc), host.Backups, cacheRoot, host.Reloader,
                 host.Configuration, progress, token).ConfigureAwait(false);
             var message = $"Changed {result.Changed} texture{(result.Changed == 1 ? string.Empty : "s")}, {Size(result.BytesSaved)} saved"
-                        + (result.Problems.Count > 0 ? $"; {result.Problems.Count} left as they were (hover for why)." : ".");
+                        + (result.Problems.Count > 0 ? $"; {result.Problems.Count} unchanged (hover for details)." : ".");
             return (result.Problems.Count == 0 || result.Changed > 0, result.Problems.Count > 0 ? $"{message}\n{string.Join("\n", result.Problems)}" : message);
         }, checkAfter: false);
     }

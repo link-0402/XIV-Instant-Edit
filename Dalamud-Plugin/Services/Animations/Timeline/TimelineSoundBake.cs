@@ -35,6 +35,10 @@ internal static partial class TimelineSoundEdits
 {
     private static readonly Regex HashSuffix = new("_[0-9a-f]{8}$", RegexOptions.CultureInvariant);
 
+    /// <summary>Whether <see cref="Bake"/> moves <paramref name="ev"/> onto a copy: its sound has an edit, or it has a pin.</summary>
+    public static bool Rewrites(TimelineDocument doc, TimelineEvent ev) =>
+        TimelineSoundKey.Of(ev) is { } key && (doc.SoundEdits.ContainsKey(key) || ev.Pin != null);
+
     /// <summary>
     /// The document with every sound edit and pin written into files, ready for
     /// <see cref="TimelineConvert.Apply"/>. A file's edited sounds are written into one file; by its
@@ -57,7 +61,7 @@ internal static partial class TimelineSoundEdits
         var bases = ImmutableDictionary.CreateBuilder<string, string>(StringComparer.OrdinalIgnoreCase);
         var updated = events.ToBuilder();
         var touched = Enumerable.Range(0, events.Length)
-            .Where(i => TimelineSoundKey.Of(events[i]) is { } key && (doc.SoundEdits.ContainsKey(key) || events[i].Pin != null))
+            .Where(i => Rewrites(doc, events[i]))
             .GroupBy(i => events[i].Path, StringComparer.OrdinalIgnoreCase);
         foreach (var group in touched)
         {
@@ -91,7 +95,7 @@ internal static partial class TimelineSoundEdits
                 var index = TimelineSoundKey.Of(ev)!.Value.Sound;
                 var entry = ids[index].IndexOf(pin);
                 if (entry < 0)
-                    throw new InvalidDataException($"{Path.GetFileName(path)} doesn't have the sound an event always plays any more.");
+                    throw new InvalidDataException($"{Path.GetFileName(path)} no longer has the sound this event plays.");
                 var only = ScdEdits.KeepOnly(ScdModel.Read(edited), index, entry).Write();
                 var pinPath = CopyPath($"{BaseName(path)}_{entry + 1}", only);
                 // A file written over in place can't have copies mapped beside it; they go with the animation.
@@ -107,52 +111,6 @@ internal static partial class TimelineSoundEdits
         {
             Bases = bases.ToImmutable(),
         };
-    }
-
-    /// <summary>
-    /// The edits a preview shows by pointing their file's own game path at the edited file: those on
-    /// a file with one sound that some event plays. The game keeps a playing clip's files loaded, so
-    /// the file's own path, asked for again whenever the sound starts, hears later edits without a
-    /// rebuild. Returns the document with those edits taken off and every pin on them naming its
-    /// alternative's place in the edited file ("o" + its index), for a <see cref="Bake"/> that reads
-    /// the returned files first. Edits no event plays are dropped; others stay for <see cref="Bake"/>.
-    /// </summary>
-    /// <param name="apply">Writes an edit into a file as <see cref="Apply"/> does; a caller that already wrote it can hand back its result.</param>
-    public static (TimelineDocument Document, ImmutableDictionary<string, byte[]> Files) Redirectable(TimelineDocument doc,
-        Func<string, byte[]?> sound, Func<string, byte[]?> import,
-        Func<byte[], int, TimelineSoundEdit, (byte[] Bytes, ImmutableArray<string> Ids)>? apply = null)
-    {
-        apply ??= (original, index, edit) => Apply(original, index, edit, import);
-        var files = ImmutableDictionary.CreateBuilder<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        if (doc.SoundEdits.IsEmpty)
-            return (doc, files.ToImmutable());
-        var events = doc.Events.IsDefault ? [] : doc.Events;
-        var updated = events.ToBuilder();
-        var edits = doc.SoundEdits;
-        foreach (var (key, edit) in doc.SoundEdits)
-        {
-            var playing = Enumerable.Range(0, events.Length).Where(i => TimelineSoundKey.Of(events[i]) == key).ToArray();
-            if (playing.Length == 0)
-            {
-                edits = edits.Remove(key);
-                continue;
-            }
-            var original = key.Sound == 0 ? sound(key.Path) ?? throw Unreadable(key.Path) : null;
-            if (original == null || ScdFile.Read(original).Sounds.Length != 1)
-                continue;
-            var (bytes, ids) = apply(original, 0, edit);
-            if (!ReferenceEquals(bytes, original))
-                files[key.Path] = bytes;
-            edits = edits.Remove(key);
-            foreach (var i in playing)
-                if (events[i].Pin is { } pin)
-                    updated[i] = events[i] with
-                    {
-                        Pin = ids.IndexOf(pin) is >= 0 and var at ? $"{TimelineSoundAlternative.OwnPrefix}{at}"
-                            : throw new InvalidDataException($"{Path.GetFileName(key.Path)} doesn't have the sound an event always plays any more."),
-                    };
-        }
-        return (doc with { SoundEdits = edits, Events = updated.ToImmutable() }, files.ToImmutable());
     }
 
     /// <summary>The file with the edits of <paramref name="sounds"/> written in, one after another, and each sound's alternative ids in written order.</summary>
@@ -197,5 +155,5 @@ internal static partial class TimelineSoundEdits
         return gamePath.StartsWith("sound/instant_edit/", StringComparison.OrdinalIgnoreCase) ? HashSuffix.Replace(name, string.Empty) : name;
     }
 
-    private static InvalidDataException Unreadable(string path) => new($"{Path.GetFileName(path)} could not be read, so its changes can't be used.");
+    private static InvalidDataException Unreadable(string path) => new($"{Path.GetFileName(path)} could not be read, so its changes can't be applied.");
 }

@@ -66,7 +66,7 @@ internal static class MsAdpcm
     public static byte[] Encode(ReadOnlySpan<short> interleaved, int channels)
     {
         if (channels is not (1 or 2))
-            throw new InvalidDataException("MS-ADPCM encoding takes mono or stereo audio.");
+            throw new InvalidDataException("MS-ADPCM only supports mono or stereo audio.");
         var frames = interleaved.Length / channels;
         var blocks = Math.Max(1, (frames + SamplesPerBlock - 1) / SamplesPerBlock);
         var align = BlockAlign(channels);
@@ -183,7 +183,7 @@ internal static class MsAdpcm
             {
                 var predictor = block[c];
                 if (predictor >= Coef1.Length)
-                    throw new InvalidDataException("An MS-ADPCM block names an unknown predictor.");
+                    throw new InvalidDataException("An MS-ADPCM block uses an unknown predictor.");
                 c1[c] = Coef1[predictor];
                 c2[c] = Coef2[predictor];
                 delta[c] = BinaryPrimitives.ReadInt16LittleEndian(block[(channels + c * 2)..]);

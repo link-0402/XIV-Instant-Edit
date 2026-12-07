@@ -46,7 +46,7 @@ public sealed class MaterialPlan
         if (KeyChanges.Count > 0)    parts.Add(string.Join(", ", KeyChanges));
         var notWired = Textures.Where(t => t.Wiring == TextureWiring.NotWired).ToList();
         if (notWired.Count > 0)      parts.Add($"not wired: {string.Join("; ", notWired.Select(t => $"{t.Type} ({t.Reason})"))}");
-        if (!ParametersEditable)     parts.Add("shader data unreadable, only texture paths swapped");
+        if (!ParametersEditable)     parts.Add("shader data unreadable — only texture paths swapped");
         return string.Join("; ", parts);
     }
 }
@@ -304,7 +304,7 @@ public static class MaterialPatcher
     public static byte[] Write(MtrlInfo m)
     {
         if (!m.ShaderDataParsed)
-            throw new InvalidOperationException("Material shader data was not parsed; it cannot be rewritten.");
+            throw new InvalidOperationException("Material shader data couldn't be read, so it can't be rewritten.");
 
         var (strings, textureOffsets, uvSets, colorSets, shpkOffset) = BuildStrings(m);
 

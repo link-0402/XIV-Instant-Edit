@@ -186,6 +186,26 @@ internal sealed class CheckModel
                 {
                     case "single":
                     case "multi":
+                    default:   // a type this version does not know: its options still carry files, so nothing in them is ever "unused"
+                        if (options is null && !(type is not ("single" or "multi") && group["Containers"] is JArray)) break;
+                        if (type is not ("single" or "multi") && group["Containers"] is JArray unknownContainers)
+                            for (var ci = 0; ci < unknownContainers.Count; ++ci)
+                            {
+                                if (unknownContainers[ci] is not JObject unknown) continue;
+                                var unknownRef = new OptionRef(groupId, $"c#{ci}");
+                                containers.Add(new CheckContainer
+                                {
+                                    Option        = unknownRef,
+                                    Kind          = ContainerKind.CombiningContainer,
+                                    DisplayName   = meta.OptionLabel(unknownRef),
+                                    Root          = unknown,
+                                    GroupIndex    = gi,
+                                    OptionIndex   = ci,
+                                    SiblingCount  = unknownContainers.Count,
+                                    GroupPriority = priority,
+                                    HasCondition  = groupCondition,
+                                });
+                            }
                         if (options is null) break;
                         for (var oi = 0; oi < options.Count; ++oi)
                         {
@@ -195,7 +215,7 @@ internal sealed class CheckModel
                             containers.Add(new CheckContainer
                             {
                                 Option         = optionRef,
-                                Kind           = type == "single" ? ContainerKind.SingleOption : ContainerKind.MultiOption,
+                                Kind           = type == "single" ? ContainerKind.SingleOption : ContainerKind.MultiOption,   // unknown types count as multi: no false exclusivity
                                 DisplayName    = meta.OptionLabel(optionRef),
                                 Root           = option,
                                 GroupIndex     = gi,
@@ -258,13 +278,23 @@ internal sealed class CheckModel
                         continue;
                     }
                     var stored = (string)property.Value!;
-                    if (!PathNormalizer.IsSafeRel(stored))
+                    // Penumbra reads a value without its leading slashes and trailing spaces, so that is the file it uses.
+                    var read = PathNormalizer.IsAbsolute(stored) ? stored : stored.Replace('\\', '/').TrimStart('/').TrimEnd();
+                    var reached = FileReached(folder, read);
+                    if (!PathNormalizer.IsSafeRel(read))
                     {
                         issues.Add(new MetaIssue(MetaIssueKind.EscapingPath, property.Path,
                             $"{property.Name} in {container.DisplayName} points at {stored}, outside the mod folder.", property.Name));
+                        // A value that climbs and comes back names a file of the mod: it still counts as used.
+                        if (reached is not null)
+                            skipped.Add(new SkippedMapping(container, property.Name, reached));
                         continue;
                     }
-                    var relPath = stored.Replace('\\', '/');
+                    // The value keeps its spelling, which edits compare against meta.json; the file it reaches
+                    // under another one ("./a", a trailing dot) still counts as used.
+                    var relPath = read;
+                    if (reached is not null && !string.Equals(reached, read, StringComparison.OrdinalIgnoreCase))
+                        auxiliary.Add(reached);
                     var trimmed = property.Name.Replace('\\', '/').TrimStart('/');
                     if (trimmed.Length == 0 || trimmed.Split('/').Any(segment => segment is "" or "." or ".."))
                     {
@@ -315,6 +345,29 @@ internal sealed class CheckModel
 
     private static bool HasCondition(JObject obj)
         => obj["Condition"] is { } condition && condition.Type is not JTokenType.Null && (condition is not JContainer container || container.HasValues);
+
+    /// <summary>
+    /// The file of the mod a stored value reaches, as Windows resolves it ("." parts and doubled slashes
+    /// folded), relative to the mod folder with forward slashes: the spelling files on disk are listed
+    /// with. Null for an absolute value or one that ends outside the folder.
+    /// </summary>
+    private static string? FileReached(string folder, string read)
+    {
+        if (string.IsNullOrWhiteSpace(read) || PathNormalizer.IsAbsolute(read) || Path.IsPathRooted(read))
+            return null;
+        try
+        {
+            var root = Path.GetFullPath(folder);
+            var relative = Path.GetRelativePath(root, Path.GetFullPath(Path.Combine(root, read)));
+            return relative == "." || relative.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(relative)
+                ? null
+                : relative.Replace('\\', '/');
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
 
     private static void AddImage(JObject obj, HashSet<string> auxiliary)
     {

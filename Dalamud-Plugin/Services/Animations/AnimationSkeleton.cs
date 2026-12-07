@@ -24,10 +24,10 @@ internal static unsafe class AnimationSkeleton
     /// </summary>
     internal static SkeletonDescription DescribeMain(hkaAnimationContainer* container)
     {
-        if (container == null) throw new InvalidDataException("Missing skeleton container.");
+        if (container == null) throw new InvalidDataException("The skeleton file has no skeleton data.");
         AnimationNative.ValidateArray(container->Skeletons, 16, "skeletons");
         if (container->Skeletons.Length == 0 || container->Skeletons[0].ptr == null)
-            throw new InvalidDataException("No skeleton in resource.");
+            throw new InvalidDataException("No skeleton found in the file.");
         return Describe(container->Skeletons[0].ptr);
     }
 
@@ -47,7 +47,7 @@ internal static unsafe class AnimationSkeleton
         var main = DescribeMain(container);
         var source = leadingBones > 0 ? Leading(main, leadingBones) : main;
         return source?.Fingerprint == fingerprint ? source
-            : throw new InvalidDataException("The selected source skeleton is no longer in its SKLB. Rebuild the skeleton library in Settings.");
+            : throw new InvalidDataException("The selected source skeleton is no longer in its SKLB file. Rebuild the skeleton library in Settings.");
     }
 
     /// <summary>
@@ -94,18 +94,18 @@ internal static unsafe class AnimationSkeleton
     {
         if (s.Bones.IsDefault || s.FloatNames.IsDefault || s.ReferenceFloats.IsDefault || s.Partitions.IsDefault ||
             s.Bones.Length is < 1 or > 4096 || s.FloatNames.Length > 4096 || s.FloatNames.Length != s.ReferenceFloats.Length || s.Partitions.Length > 4096)
-            throw new InvalidDataException("Invalid skeleton channel counts.");
+            throw new InvalidDataException("The skeleton has invalid bone or channel counts.");
         var names = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < s.Bones.Length; i++)
         {
             var b = s.Bones[i];
             if (b == null || b.Reference == null || string.IsNullOrEmpty(b.Name) || !names.Add(b.Name) || b.Parent < -1 || b.Parent >= i)
-                throw new InvalidDataException("Skeleton bone names or hierarchy are ambiguous.");
+                throw new InvalidDataException("The skeleton has invalid bone names or hierarchy.");
             AnimationNative.CheckTransform(Transform(b.Reference));
         }
         if (s.FloatNames.Any(n => n == null) || s.ReferenceFloats.Any(f => !float.IsFinite(f)) ||
             s.Partitions.Any(p => p == null || p.Name == null || p.Start < 0 || p.Count < 0 || p.Start + p.Count > s.Bones.Length))
-            throw new InvalidDataException("Invalid skeleton floats or partition ranges.");
+            throw new InvalidDataException("Invalid skeleton float channels or partitions.");
     }
     public static hkaSkeleton* Materialize(SkeletonDescription s, AnimationNative.Arena arena)
     {
@@ -137,7 +137,7 @@ internal static unsafe class AnimationSkeleton
         _ = AnimationNative.Fingerprint(b); // Checks all buffers before copying them.
         var a = b->Animation.ptr;
         if (b->TransformTrackToBoneIndices.Length != a->NumberOfTransformTracks || b->FloatTrackToFloatSlotIndices.Length != a->NumberOfFloatTracks)
-            throw new InvalidDataException("Implicit or mismatched animation bindings are unsupported.");
+            throw new InvalidDataException("This animation's track bindings aren't supported.");
         ImmutableArray<short> Copy(short* values, int count) => new ReadOnlySpan<short>(values, count).ToArray().ToImmutableArray();
         var predictive = a->Type == hkaAnimation.AnimationType.PredictiveCompressedAnimation ? (AnimationNative.Predictive*)a : null;
         var quantized = a->Type == hkaAnimation.AnimationType.QuantizedCompressedAnimation
@@ -154,6 +154,51 @@ internal static unsafe class AnimationSkeleton
         if (index < 0 || index >= doc.Container->Bindings.Length) throw new InvalidDataException("Missing animation binding.");
         return Channels(doc.Container->Bindings[index].ptr);
     }
+    /// <summary>
+    /// Whether every one of <paramref name="tracks"/> tracks lands on one of a skeleton's <paramref name="count"/> bones or
+    /// float slots; an empty <paramref name="map"/> is Havok's implicit one, track i on channel i. The game samples a track
+    /// past them into memory beyond the pose, and the damage crashes it later in an unrelated call.
+    /// </summary>
+    public static bool TracksFit(ReadOnlySpan<short> map, int tracks, int count)
+    {
+        if (map.IsEmpty) return tracks <= count;
+        foreach (var i in map)
+            if (i >= count) return false;
+        return true;
+    }
+
+    /// <summary>Whether every track of <paramref name="b"/> lands on one of <paramref name="bones"/> bones and <paramref name="floats"/> float slots.</summary>
+    public static bool FitsSize(hkaAnimationBinding* b, int bones, int floats)
+    {
+        _ = AnimationNative.Fingerprint(b); // Checks all buffers before reading them.
+        var a = b->Animation.ptr;
+        return TracksFit(new ReadOnlySpan<short>(b->TransformTrackToBoneIndices.Data, b->TransformTrackToBoneIndices.Length), a->NumberOfTransformTracks, bones) &&
+            TracksFit(new ReadOnlySpan<short>(b->FloatTrackToFloatSlotIndices.Data, b->FloatTrackToFloatSlotIndices.Length), a->NumberOfFloatTracks, floats);
+    }
+
+    /// <summary>
+    /// Whether the clips of a PAP's bytes fit a skeleton of <paramref name="bones"/> bones and <paramref name="floats"/> float
+    /// slots: every clip, or with <paramref name="fingerprint"/> the clip of that binding fingerprint, null when the file has none.
+    /// A binding that can't be read is skipped. Framework thread.
+    /// </summary>
+    public static bool? PapFitsSize(byte[] pap, int bones, int floats, string? fingerprint = null)
+    {
+        using var doc = new AnimationNative.Document(new AnimationPap(pap).Havok);
+        var found = fingerprint == null;
+        for (var i = 0; i < doc.Container->Bindings.Length; i++)
+        {
+            var b = doc.Container->Bindings[i].ptr;
+            try
+            {
+                if (fingerprint != null && AnimationNative.Fingerprint(b) != fingerprint) continue;
+                found = true;
+                if (!FitsSize(b, bones, floats)) return false;
+            }
+            catch (InvalidDataException) { }
+        }
+        return found ? true : null;
+    }
+
     public static bool Fits(AnimationChannels a, SkeletonDescription s)
     {
         return BindingsFit(a, s) &&

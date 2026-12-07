@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 from pathlib import Path
 import re
 
@@ -56,9 +57,12 @@ class GameSkeleton:
     race: str = ""
     skeletons: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    # The hair rig of a custom hair skeleton among them (see hair_rig): {"race": "c0801", "chains":
+    # [{"kind": "back", "bones": [...], "tip": [x, y, z]}]}, the tips in the game's model space.
+    hair_rig: dict | None = None
 
     def to_payload(self) -> dict:
-        return {
+        payload = {
             "schema": SCHEMA,
             "version": VERSION,
             "source": self.source,
@@ -70,6 +74,9 @@ class GameSkeleton:
                 for name, parent, values in zip(self.bones, self.parents, self.reference)
             ],
         }
+        if self.hair_rig is not None:
+            payload["hairRig"] = self.hair_rig
+        return payload
 
 
 @dataclass
@@ -84,8 +91,8 @@ class ArmatureReport:
     def summary(self) -> str:
         if self.blocked:
             names = ", ".join(self.blocked[:6]) + (f" (+{len(self.blocked) - 6} more)" if len(self.blocked) > 6 else "")
-            return (f"the armature is not in the view layer, so {len(self.blocked)} bone"
-                    f"{'s' if len(self.blocked) != 1 else ''} the model weights could not be added: {names}")
+            return (f"the armature is not in the view layer, so {len(self.blocked)} bone{'s' if len(self.blocked) != 1 else ''} "
+                    f"used by the model could not be added: {names}")
         if self.skeleton is None and self.placeholders:
             return "bones have no rest pose (no game skeleton was sent)"
         if not self.added:
@@ -100,7 +107,7 @@ class ArmatureReport:
 
 
 def _reject(code: str, cause: str,
-            remedy: str = "Update both XIV Instant Edit components and retry the import.") -> None:
+            remedy: str = "Update the XIV Instant Edit plugin and Blender add-on, then retry the import.") -> None:
     raise BridgeRequestError("request_validation", code, cause, remedy)
 
 
@@ -121,52 +128,85 @@ def _text(value, name: str, max_length: int) -> str:
     return value
 
 
+_RACE = re.compile(r"c\d{4}")
+
+
+def _finite(value) -> bool:
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _hair_rig(value, names: set[str]) -> dict | None:
+    """The skeleton's hair rig, its chains over the skeleton's own bones. Raises BridgeRequestError for bad input."""
+    if value is None:
+        return None
+    chains = value.get("chains") if isinstance(value, dict) else None
+    race = value.get("race") if isinstance(value, dict) else None
+    if not isinstance(race, str) or not _RACE.fullmatch(race) or not isinstance(chains, list) or len(chains) > MAX_BONES:
+        _reject("invalid_skeleton", "The skeleton's hair rig is invalid.")
+    parsed = []
+    for chain in chains:
+        kind = chain.get("kind") if isinstance(chain, dict) else None
+        bones = chain.get("bones") if isinstance(chain, dict) else None
+        tip = chain.get("tip") if isinstance(chain, dict) else None
+        if (not isinstance(kind, str) or len(kind) > 16 or not isinstance(bones, list) or not bones
+                or not all(isinstance(bone, str) and bone in names for bone in bones)
+                or not isinstance(tip, list) or len(tip) != 3
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and _finite(v) for v in tip)):
+            _reject("invalid_skeleton", "A chain in the skeleton's hair rig is invalid.")
+        parsed.append({"kind": kind, "bones": list(bones), "tip": [float(v) for v in tip]})
+    return {"race": race, "chains": parsed}
+
+
 def parse_skeleton(value) -> GameSkeleton:
     """Validate a skeleton sent by the plugin. Raises BridgeRequestError for bad input."""
     if not isinstance(value, dict):
-        _reject("invalid_skeleton", "The skeleton is not an object.")
+        _reject("invalid_skeleton", "The skeleton data has an invalid format.")
     if value.get("schema") != SCHEMA or value.get("version") != VERSION:
-        _reject("unsupported_skeleton_schema", "The skeleton uses an unsupported schema.",
+        _reject("unsupported_skeleton_schema", "The skeleton uses an unsupported format.",
                 "Install matching versions of the Dalamud plugin and Blender add-on.")
     bones = value.get("bones")
     if not isinstance(bones, list) or not 1 <= len(bones) <= MAX_BONES:
-        _reject("invalid_skeleton_bones", f"The skeleton must name between 1 and {MAX_BONES} bones.")
+        _reject("invalid_skeleton_bones", f"The skeleton must have between 1 and {MAX_BONES} bones.")
     names, parents, reference = [], [], []
     for index, bone in enumerate(bones):
         if not isinstance(bone, dict):
-            _reject("invalid_skeleton_bones", "A skeleton bone entry is not an object.")
+            _reject("invalid_skeleton_bones", "A skeleton bone entry has an invalid format.")
         name = bone.get("name")
         parent = bone.get("parent")
         values = bone.get("reference")
         if not isinstance(name, str) or not name or len(name) > 128:
-            _reject("invalid_skeleton_bones", "A skeleton bone has no valid name.")
+            _reject("invalid_skeleton_bones", "A skeleton bone has an invalid name.")
         if isinstance(parent, bool) or not isinstance(parent, int) or not -1 <= parent < index:
             _reject("invalid_skeleton_hierarchy",
-                    f'Bone "{name[:64]}" does not follow its parent in the skeleton.')
+                    f'Bone "{name[:64]}" has an invalid parent in the skeleton.')
         if (not isinstance(values, list) or len(values) != STRIDE
                 or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values)):
-            _reject("invalid_skeleton_bones", f'Bone "{name[:64]}" has no valid reference pose.')
+            _reject("invalid_skeleton_bones", f'Bone "{name[:64]}" has an invalid reference pose.')
         names.append(name)
         parents.append(parent)
         reference.append(values)
     if len(set(names)) != len(names):
-        _reject("invalid_skeleton_bones", "The skeleton names a bone more than once.")
+        _reject("invalid_skeleton_bones", "The skeleton contains duplicate bone names.")
     try:
         transforms = np.asarray(reference, dtype=np.float64).reshape(len(names), STRIDE)
     except (OverflowError, ValueError):
         transforms = np.full((len(names), STRIDE), np.nan)
     if not np.isfinite(transforms).all():
-        _reject("invalid_skeleton_values", "The skeleton's reference pose contains values that are not finite.")
+        _reject("invalid_skeleton_values", "The skeleton's reference pose contains invalid values.")
     if (np.abs(np.linalg.norm(transforms[:, 3:7], axis=1) - 1.0) > 0.01).any():
-        _reject("invalid_skeleton_rotation", "The skeleton's reference pose contains rotations that are not unit quaternions.")
+        _reject("invalid_skeleton_rotation", "The skeleton's reference pose contains invalid rotations.")
     return GameSkeleton(
         bones=tuple(names),
         parents=np.asarray(parents, dtype=np.int64),
         reference=transforms,
         source=_text(value.get("source"), "source", 32),
         race=_text(value.get("race"), "race", 16),
-        skeletons=_strings(value.get("skeletons"), "skeleton files", 256),
+        skeletons=_strings(value.get("skeletons"), "files", 256),
         warnings=_strings(value.get("warnings"), "warnings", 512),
+        hair_rig=_hair_rig(value.get("hairRig"), set(names)),
     )
 
 
@@ -202,7 +242,7 @@ def load_skeleton(path: str | Path) -> GameSkeleton:
     """Read a skeleton staged by `stage_skeleton`."""
     path = Path(path)
     if path.stat().st_size > MAX_FILE_BYTES:
-        raise ValueError("the staged skeleton is too large")
+        raise ValueError("the skeleton file is too large")
     return parse_skeleton(json.loads(path.read_text(encoding="utf-8")))
 
 
@@ -230,18 +270,18 @@ def request_skeleton(file_path: str | Path, port: int | None = None) -> tuple[Ga
         status, body = post_json(port, "/skeleton", payload, timeout=REQUEST_TIMEOUT_SECONDS,
                                  max_response_size=MAX_RESPONSE_BYTES)
     except PluginResponseTooLarge:
-        return None, "the plugin's skeleton was too large"
+        return None, "the skeleton from the plugin was too large"
     except OSError:
         return None, "the XIV Instant Edit plugin isn't running"
     try:
         response = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, f"the plugin gave an unreadable answer (HTTP {status})"
+        return None, f"the plugin returned an unreadable response (HTTP {status})"
     if not isinstance(response, dict):
-        return None, f"the plugin gave an unreadable answer (HTTP {status})"
+        return None, f"the plugin returned an unreadable response (HTTP {status})"
     if not 200 <= status < 300:
         message = response.get("cause") or response.get("message")
-        return None, str(message or f"the plugin refused (HTTP {status})")[:300]
+        return None, str(message or f"the plugin rejected the request (HTTP {status})")[:300]
     try:
         return parse_skeleton(response.get("skeleton")), ""
     except BridgeRequestError as error:
@@ -326,7 +366,8 @@ def create_armature(context, collection, name: str, bone_names, mesh_objects,
     that the skeleton lacks are placed at their vertices in ``mesh_objects``. Without it, every
     model bone sits at the origin without a parent. The armature object is left at identity and
     becomes the active, selected object; it is added to ``created_objects`` as soon as it exists,
-    so a failed import can remove it."""
+    so a failed import can remove it. A skeleton with a hair rig gives the armature that rig, its bones
+    turned as Quick Export reads them (`hair_rig.rig_bone_rests`), so it sends the hair skeleton again."""
     import bpy
     from mathutils import Matrix
 
@@ -343,8 +384,14 @@ def create_armature(context, collection, name: str, bone_names, mesh_objects,
 
     placements = {}
     rests = {}
+    lengths = {}
     if skeleton is not None:
         rests = dict(zip(skeleton.bones, rest_matrices(skeleton)))
+        if skeleton.hair_rig is not None:
+            from .hair_rig import rig_bone_rests
+            for bone_name, (rest, length) in rig_bone_rests(skeleton, rests).items():
+                rests[bone_name] = rest
+                lengths[bone_name] = length
         known = set(skeleton.bones)
         report.added = [bone for bone in dict.fromkeys(bone_names) if bone not in known]
         if report.added:
@@ -365,7 +412,7 @@ def create_armature(context, collection, name: str, bone_names, mesh_objects,
                 edit_bone = bones.new(bone_name)
                 # A bone without length ignores its matrix.
                 edit_bone.head = (0.0, 0.0, 0.0)
-                edit_bone.tail = (0.0, BONE_LENGTH, 0.0)
+                edit_bone.tail = (0.0, lengths.get(bone_name, BONE_LENGTH), 0.0)
                 edit_bone.matrix = Matrix(rest.tolist())
                 return edit_bone
 
@@ -381,6 +428,9 @@ def create_armature(context, collection, name: str, bone_names, mesh_objects,
                     edit_bone.parent = bones[parent]
     finally:
         bpy.ops.object.mode_set(mode="OBJECT")
+    if skeleton is not None and skeleton.hair_rig is not None:
+        from .hair_rig import write_rig
+        write_rig(armature, skeleton.hair_rig)
     return armature, report
 
 

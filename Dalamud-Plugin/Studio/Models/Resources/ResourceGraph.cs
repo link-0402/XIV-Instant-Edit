@@ -80,6 +80,9 @@ internal sealed class ResourceNode
     /// </summary>
     public IReadOnlyList<string> MaterialSlots { get; set; } = Array.Empty<string>();
 
+    /// <summary>For a model: the file it is made from is a dummy model (see <see cref="Services.DummyModelBuilder.IsDummy"/>).</summary>
+    public bool Dummy { get; set; }
+
     /// <summary>A game model listed because an item was added to the mod from the game (see <see cref="Project.AddedItem"/>), in this option.</summary>
     public bool Pinned { get; set; }
 
@@ -88,6 +91,9 @@ internal sealed class ResourceNode
 
     /// <summary>Header facts for a texture the mod carries.</summary>
     public TexHeaderInfo? Texture { get; set; }
+
+    /// <summary>For a material the mod carries: the shader package its file names ("character.shpk").</summary>
+    public string? ShaderPackage { get; set; }
 
     /// <summary>Something worth saying about it ("not found in the mod or the game", "copies the hair material" …).</summary>
     public string? Note { get; set; }
@@ -107,13 +113,35 @@ internal sealed class ResourceNode
 
     public bool IsModContent => Origin is OriginKind.ModFile or OriginKind.Swap or OriginKind.Added;
 
-    /// <summary>The material slot <paramref name="slot"/> loads: reassigned here, else the file's own.</summary>
-    public string EffectiveMaterial(int slot)
+    /// <summary>
+    /// For a model: the material slot each mesh of its first LOD uses, in the same file as
+    /// <see cref="MaterialSlots"/>. Unknown reads as one mesh per slot.
+    /// </summary>
+    public IReadOnlyList<int> MeshSlots
     {
-        var names = Replacement?.MaterialNames;
-        if (names != null && slot < names.Count && !string.IsNullOrWhiteSpace(names[slot]))
-            return names[slot];
-        return slot < MaterialSlots.Count ? MaterialSlots[slot] : string.Empty;
+        get => _meshSlots.Count > 0 || MaterialSlots.Count == 0 ? _meshSlots : Enumerable.Range(0, MaterialSlots.Count).ToArray();
+        set => _meshSlots = value;
+    }
+    private IReadOnlyList<int> _meshSlots = Array.Empty<int>();
+
+    /// <summary>The material mesh <paramref name="mesh"/> names in the file, before any reassignment here.</summary>
+    public string OwnMaterial(int mesh)
+    {
+        var slots = MeshSlots;
+        int slot = mesh >= 0 && mesh < slots.Count ? slots[mesh] : -1;
+        return slot >= 0 && slot < MaterialSlots.Count ? MaterialSlots[slot] : string.Empty;
+    }
+
+    /// <summary>The material mesh <paramref name="mesh"/> loads: reassigned here, else the file's own.</summary>
+    public string EffectiveMaterial(int mesh)
+    {
+        if (Replacement is { ReassignsMaterials: true } replacement)
+        {
+            var names = replacement.MeshMaterialNames(MeshSlots);
+            if (mesh >= 0 && mesh < names.Count && !string.IsNullOrWhiteSpace(names[mesh]))
+                return names[mesh];
+        }
+        return OwnMaterial(mesh);
     }
 
     /// <summary>The selection target: this file, in the entry it is listed under.</summary>
@@ -154,8 +182,17 @@ internal sealed class ResourceRoot
     public string? ThumbDiskPath { get; set; }
     public string? ThumbGamePath { get; set; }
 
+    /// <summary>
+    /// For a gear set's entry that holds only textures (a recolor on the game's materials): the game's
+    /// materials of the slots its textures are named for that load any of them. Empty for every other entry.
+    /// </summary>
+    public IReadOnlyList<GameMaterial> GameMaterials { get; set; } = Array.Empty<GameMaterial>();
+
     public Target Target => Target.ForRoot(Id);
 }
+
+/// <summary>One of the game's own materials: its path, its shader and the textures it loads, each with what it is for ("Normal" …).</summary>
+internal sealed record GameMaterial(string GamePath, string? ShaderPackage, IReadOnlyList<(string GamePath, string? Role)> Textures);
 
 /// <summary>
 /// Every file of the open mod, linked into trees under their top-level resources: models to their
@@ -241,6 +278,9 @@ internal sealed class ResourceGraph
     public int Revision { get; }
     public TimeSpan BuildTime { get; }
 
+    /// <summary>When the input this was built from was taken (UTC): what was on disk and set up then is in it.</summary>
+    public DateTime BuiltAt { get; init; }
+
     public int Unresolved => Nodes.Values.Count(n => n.Origin == OriginKind.Missing);
 
     // Answers the views ask every frame, worked out once per graph (on the render thread, which is
@@ -294,6 +334,14 @@ internal sealed class ResourceGraph
         return all.FirstOrDefault(n => n.IsModContent && n.Option == option)
             ?? all.FirstOrDefault(n => n.Origin is OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared);
     }
+
+    /// <summary>
+    /// The node to show for a game path asked for in one option: its node there, else the path wherever
+    /// the mod has it. A file <paramref name="expected"/> in that option (just added, no graph built
+    /// since) has no node yet: another option's file at the same path never stands in for it.
+    /// </summary>
+    public ResourceNode? FindOrElsewhere(string gamePath, OptionRef option, bool expected)
+        => Find(gamePath, option) ?? (expected ? null : FindAll(gamePath).FirstOrDefault());
 
     /// <summary>The node a resource target names, if it still exists.</summary>
     public ResourceNode? Find(Target target)

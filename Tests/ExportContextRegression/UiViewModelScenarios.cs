@@ -1,6 +1,18 @@
+using System.Globalization;
+using System.Numerics;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.Animations;
+using InstantEdit.Services.Animations.Motion;
+using InstantEdit.Services.Animations.Timeline;
+using InstantEdit.Services.FaceAsymmetry;
+using InstantEdit.Services.History;
+using InstantEdit.Services.PreviewMods;
+using InstantEdit.Services.TextureEditor;
 using InstantEdit.Ui;
+using InstantEdit.Ui.Main;
+using InstantEdit.Ui.TextureEditing;
+using InstantEdit.Ui.Timeline;
 using Lumina.Data.Files;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -75,6 +87,13 @@ internal static class UiViewModelScenarios
                 Role("g_SamplerSpecular", "chara/x_m.tex") == TextureRole.Other &&
                 Role("g_SamplerCatchlight", "chara/common/texture/sphere_d_array.tex") == TextureRole.Other,
             "Penumbra's sampler names decide the role over the file name");
+        string Shown(string name) => ResourceViews.FromNode(Node("Tex", name, "chara/x.tex", @"C:\mods\Mod\x.tex")).DisplayName;
+        Require(Shown("g_SamplerNormal") == "Normal" && Shown("g_SamplerDiffuse") == "Diffuse" &&
+                Shown("g_SamplerMask") == "Mask" && Shown("g_SamplerIndex") == "Index" &&
+                Shown("g_SamplerNormal2") == "Second normal" && Shown("g_SamplerWrinklesMask") == "Wrinkles mask" &&
+                Shown("g_SamplerTileNormal") == "Tile normal" && Shown("g_SamplerNormal3") == "Normal 3" &&
+                Shown("Texture #2") == "Texture #2" && Shown("") == "x.tex",
+            "sampler names show as plain names; other names are kept");
         Require(Role("Texture #2", "chara/equipment/e0001/texture/v01_c0101e0001_top_norm.tex") == TextureRole.Normal &&
                 Role("Texture 0x1A2B3C4D", "chara/x_mask.tex") == TextureRole.Mask &&
                 Role("x_id.tex", "chara/x_id.tex") == TextureRole.Index &&
@@ -224,5 +243,867 @@ internal static class UiViewModelScenarios
                 && sectioned.RootsInSection(ResourceSection.CharacterFeatures).Count == 1
                 && sectioned.RootsInSection(ResourceSection.Other).Count == 0,
             "section roots are grouped and ordered once per view");
+    }
+
+    /// <summary> On Screen lists the body materials gear shares once, under Body Features, not under each model. </summary>
+    /// <summary>A new builder item's EQP default: every slot shows everything and hides nothing.</summary>
+    public static void RunEqpShowAll()
+    {
+        const ulong otherBits = 0xA5A5_A5A5_A5A5_A5A5ul;
+        foreach (var slot in new[] { InstantEdit.Studio.Models.EquipSlot.Body, InstantEdit.Studio.Models.EquipSlot.Legs,
+                     InstantEdit.Studio.Models.EquipSlot.Hands, InstantEdit.Studio.Models.EquipSlot.Feet, InstantEdit.Studio.Models.EquipSlot.Head })
+        {
+            var mask = InstantEdit.Studio.Models.EqpInfo.Mask(slot);
+            foreach (var start in new[] { 0ul, ulong.MaxValue, otherBits })
+            {
+                var result = InstantEdit.Studio.Models.EqpInfo.ShowAll(slot, start);
+                Check((result & ~mask) == (start & ~mask), $"{slot}: other slots' bytes stay");
+                foreach (var flag in InstantEdit.Studio.Models.EqpInfo.Flags(slot))
+                {
+                    bool on = (result & flag.Bit) != 0;
+                    if (flag.Label.StartsWith("Hide", StringComparison.Ordinal))
+                        Check(!on, $"{slot}: {flag.Label} off");
+                    else if (flag.Label.StartsWith("Show", StringComparison.Ordinal) || flag.Label == "Enabled")
+                        Check(on, $"{slot}: {flag.Label} on");
+                    else
+                        Check(on == ((start & flag.Bit) != 0), $"{slot}: {flag.Label} kept");
+                }
+            }
+        }
+        Check(InstantEdit.Studio.Models.EqpInfo.ShowAll(InstantEdit.Studio.Models.EquipSlot.Neck, 123ul) == 123ul, "accessories unchanged");
+    }
+
+    /// <summary>The Show-all a new builder item starts with is written only once the item has work; an EQP the user set always is.</summary>
+    public static void RunEqpDefaultWrite()
+    {
+        const ulong vanilla = 0x0000_3FE0_0000_00FEul;
+        var all = InstantEdit.Studio.Models.EqpInfo.ShowAll(InstantEdit.Studio.Models.EquipSlot.Body, vanilla);
+        var fresh = new InstantEdit.Studio.Models.ItemMeta { EqpEntry = all, EqpIsDefault = true };
+        Check(all != vanilla && fresh.EqpToBuild(vanilla, hasWork: false) == null, "an untouched item with no set-up writes no EQP");
+        Check(fresh.EqpToBuild(vanilla, hasWork: true) == all, "an item with work writes the Show-all default");
+        Check(fresh.Clone().EqpIsDefault && fresh.Clone().EqpToBuild(vanilla, hasWork: false) == null, "a copy of the item's metadata stays the default");
+
+        var edited = fresh.Clone();
+        edited.SetEqp(all & ~0x0100ul);
+        Check(!edited.EqpIsDefault && edited.EqpToBuild(vanilla, hasWork: false) == (all & ~0x0100ul),
+            "an EQP the user changed is written for an item with no other set-up");
+        var kept = fresh.Clone();
+        kept.SetEqp(all);
+        Check(kept.EqpToBuild(vanilla, hasWork: false) == all, "a user edit back to Show-all is still written");
+        var reset = fresh.Clone();
+        reset.SetEqp(null);
+        Check(reset.EqpEntry == null && !reset.EqpIsDefault && reset.EqpToBuild(vanilla, hasWork: true) == null, "Reset to vanilla writes nothing");
+        Check(new InstantEdit.Studio.Models.ItemMeta { EqpEntry = vanilla }.EqpToBuild(vanilla, hasWork: true) == null, "an entry equal to the game's writes nothing");
+    }
+
+    public static void RunBodyFeatures()
+    {
+        const string bibo = "chara/human/c0201/obj/body/b0001/material/v0001/mt_c0201b0001_bibo.mtrl";
+        const string pube = "chara/human/c0201/obj/body/b0001/material/v0001/mt_c0201b0001_bibopube.mtrl";
+        ResourceNode Skin(string gamePath, string file)
+            => Node("Mtrl", "Skin", gamePath, file, children: [Node("Tex", "skin_base.tex", "chara/x/skin_base.tex", @"C:\mods\Skin\skin_base.tex")]);
+        var top = Node("Mdl", "Robe", "chara/equipment/e0039/model/c0201e0039_top.mdl", @"C:\mods\Mod\top.mdl", order: 1, children:
+        [
+            Skin(bibo, @"C:\mods\Skin\bibo.mtrl"),
+            Node("Mtrl", "Material #2", "chara/equipment/e0039/material/v0001/mt_c0201e0039_top_shirt.mtrl", @"C:\mods\Mod\shirt.mtrl"),
+        ]);
+        var legs = Node("Mdl", "Culottes", "chara/equipment/e0039/model/c0201e0039_dwn.mdl", @"C:\mods\Mod\dwn.mdl", order: 3, children:
+        [
+            Skin(bibo, @"C:\mods\Skin\bibo.mtrl"),
+            Skin(pube, @"C:\mods\Skin\pube.mtrl"),
+            Node("Mtrl", "Material #3", "chara/equipment/e0039/material/v0001/mt_c0201e0039_dwn_skirt.mtrl", @"C:\mods\Mod\skirt.mtrl"),
+        ]);
+        // A vanilla body model with hidden game files leaves its modded skin material as a root of its own.
+        var loose = Skin(bibo, @"C:\mods\Skin\bibo.mtrl") with { ResourceSection = ResourceSection.Other };
+        var face = Node("Mdl", "Face", "chara/human/c0201/obj/face/f0001/model/c0201f0001_fac.mdl", @"C:\mods\Face\fac.mdl",
+            section: ResourceSection.CharacterFeatures, children:
+            [Node("Mtrl", "Face", "chara/human/c0201/obj/face/f0001/material/mt_c0201f0001_fac_a.mtrl", @"C:\mods\Face\fac_a.mtrl")]);
+
+        var byModel = new[] { top, legs, loose, face }.Select(ResourceViews.FromNode).ToList();
+        var grouped = ResourceViews.GroupBodyFeatures(byModel);
+        var group = grouped.SingleOrDefault(ResourceViews.IsGroup);
+        Require(group is { SectionValue: ResourceSection.CharacterFeatures, DisplayName: ResourceViews.BodyFeaturesLabel },
+            "body materials gather under one Body features row in Character features");
+        Require(group!.Children.Select(c => c.GamePath).SequenceEqual([bibo, pube]) && group.Children.All(c => c.Children.Count == 1),
+            "each body material is listed once, with its textures");
+        Require(grouped.Where(r => !ResourceViews.IsGroup(r)).SelectMany(r => r.Flattened).All(r => !ResourceViews.IsBodyMaterial(r)),
+            "no model or section keeps a body material");
+        var groupedTop = grouped.Single(r => r.GamePath == top.GamePath);
+        Require(groupedTop.Children.Count == 1 && (groupedTop.DescendantKinds & ResourceKinds.Texture) == 0,
+            "a model keeps its own materials, and its kinds follow its remaining rows");
+        Require(grouped.Single(r => r.GamePath == face.GamePath).Children.Count == 1,
+            "face materials stay with the face");
+        Require(byModel[0].Children.Count == 2,
+            "the by-model roots, which find a material's models, are left as they were");
+        var gearOnly = new[] { Node("Mdl", "Ring", "chara/accessory/a0001/model/c0201a0001_rir.mdl", @"C:\mods\Mod\rir.mdl") }
+            .Select(ResourceViews.FromNode).ToList();
+        Require(ReferenceEquals(ResourceViews.GroupBodyFeatures(gearOnly), gearOnly),
+            "without body materials there is no Body features row");
+    }
+
+    /// <summary> The Make face asymmetric card: its state from the service's, and its face and apply lines. </summary>
+    public static void RunFaceAsymmetry()
+    {
+        var ready = new FaceCheck(FaceCheckKind.Ready, "", null);
+        var asymmetric = new FaceCheck(FaceCheckKind.Asymmetric, "", null);
+        var unsupported = new FaceCheck(FaceCheckKind.Unsupported, "", null);
+        Require(FaceAsymmetryView.State(false, true, asymmetric, true, true) == FaceCardState.NoFace, "no face wins over everything");
+        Require(FaceAsymmetryView.State(true, false, null, false, false) == FaceCardState.Ready, "a face never checked is ready");
+        Require(FaceAsymmetryView.State(true, false, ready, false, false) == FaceCardState.Ready, "a face checked ready without a preview is ready");
+        Require(FaceAsymmetryView.State(true, true, asymmetric, true, true) == FaceCardState.Working, "a running step wins over the preview and the check");
+        Require(FaceAsymmetryView.State(true, false, asymmetric, false, false) == FaceCardState.Asymmetric, "an asymmetric check shows as asymmetric");
+        Require(FaceAsymmetryView.State(true, false, unsupported, false, false) == FaceCardState.Unsupported, "a refused check shows as unsupported");
+        Require(FaceAsymmetryView.State(true, false, unsupported, true, false) == FaceCardState.Preview, "the preview wins over the last check");
+        Require(FaceAsymmetryView.State(true, false, ready, true, true) == FaceCardState.ConfirmApply, "confirming with a preview asks to apply");
+        Require(FaceAsymmetryView.State(true, false, ready, false, true) == FaceCardState.Ready, "confirming needs a preview");
+        Require(FaceAsymmetryView.UnsupportedLine(unsupported) == FaceAsymmetryView.UnsupportedDefault &&
+                FaceAsymmetryView.UnsupportedLine(new FaceCheck(FaceCheckKind.Unsupported, "The face has no main face material.", null)) == "The face has no main face material.",
+            "a refusal shows its reason, else the default line");
+
+        const string modelPath = "chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl";
+        Require(FaceAsymmetryView.FaceLine(modelPath, "Face Mod") == "c0801 f0002 face · Face Mod" &&
+                FaceAsymmetryView.FaceLine("/Chara\\Human\\c1401\\obj\\face\\f0101\\model\\c1401f0101_fac.mdl", null) == "c1401 f0101 face · game data",
+            "the face line names the race, the face and the model's mod or game data");
+        var faceNode = Node("Mdl", "Face", modelPath, @"C:\mods\Face Mod\fac.mdl", section: ResourceSection.CharacterFeatures);
+        var tree = new[] { Node("Mdl", "Top", "chara/equipment/e0001/model/c0801e0001_top.mdl", @"C:\mods\Mod\top.mdl"),
+            Node("Mdl", "Human", "chara/human/c0801/obj/body/b0001/model/c0801b0001_top.mdl", @"C:\mods\Mod\b.mdl", children: [faceNode]) };
+        Require(ReferenceEquals(FaceAsymmetryPlanner.FaceNode(tree), faceNode) && FaceAsymmetryPlanner.FaceNode([tree[0]]) is null,
+            "the face model is found anywhere in the tree, and only a face model");
+
+        // The card shows a check or error only for the face it belongs to.
+        const string drawnFile = @"C:\mods\Face Mod\fac.mdl";
+        var checkedFace = new FaceKey(modelPath, drawnFile);
+        Require(FaceAsymmetryView.ForFace(checkedFace, "/" + modelPath.ToUpperInvariant(), drawnFile.ToLowerInvariant()),
+            "a result shows for the face it checked, its game path and file compared as paths");
+        Require(!FaceAsymmetryView.ForFace(checkedFace, modelPath, @"C:\mods\Other Face Mod\fac.mdl"),
+            "a result doesn't show for another file at the same game path (another face mod)");
+        Require(!FaceAsymmetryView.ForFace(checkedFace, "chara/human/c0801/obj/face/f0003/model/c0801f0003_fac.mdl", drawnFile),
+            "a result doesn't show for another face");
+        Require(!FaceAsymmetryView.ForFace(checkedFace, null, null), "a result doesn't show while no face is drawn");
+        Require(FaceAsymmetryView.ForFace(new FaceKey(modelPath, null), modelPath, @"C:\Penumbra\IE - Face Asymmetry Preview\fac.mdl"),
+            "a preview's result shows for any file at its model's game path");
+        Require(FaceAsymmetryView.ForFace(null, modelPath, drawnFile) && FaceAsymmetryView.ForFace(null, null, null),
+            "a result whose face isn't known shows for any face");
+
+        const string materialPath = "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl";
+        PreviewSource Mod(string gamePath, string mod = "Face Mod") => new()
+        {
+            GamePath = gamePath, ActualPath = @"C:\mods\" + mod + @"\" + gamePath.Replace('/', '\\'), State = ResourceSourceState.LoadedMod,
+            ModName = mod, ModDirectory = mod, RelativePath = gamePath, Sha256 = "AB",
+        };
+        PreviewSource Game(string gamePath) => new() { GamePath = gamePath, ActualPath = gamePath, State = ResourceSourceState.GameData, Sha256 = "AB" };
+        PreviewModFile Record(string kind, string gamePath, PreviewSource source, bool newFile) => new()
+        {
+            Kind = kind, GamePath = gamePath, PreviewRelativePath = "Files/" + gamePath, PreviewSha256 = "CD", Source = source, NewFile = newFile,
+        };
+        // The model's and material's records (each with its source and whether it is a new file there), then the textures beside the texture anchor.
+        PreviewMod Preview((PreviewSource Source, bool NewFile) model, (PreviewSource Source, bool NewFile) material, PreviewSource textures, int textureCount) => new()
+        {
+            Id = Guid.Parse("5b7c1d2e-8f43-4a61-9e0b-3c2d4f6a7b81"), ModDirectory = "IE - Face Asymmetry Preview", ModIdentifier = Guid.Parse("a3e9f0c4-2b6d-4e18-8c7a-91d05f3b2e64"),
+            CollectionId = Guid.Parse("e1f4a8b2-6c3d-4f97-a05e-7d2b9c1e4f30"), CollectionName = "Test Collection", ActorName = "Test Player", ObjectIndex = 0,
+            Created = DateTimeOffset.UnixEpoch,
+            Files =
+            [
+                Record(FaceAsymmetryPlanner.ModelKind, modelPath, model.Source, model.NewFile),
+                Record(FaceAsymmetryPlanner.MaterialKind, materialPath, material.Source, material.NewFile),
+                .. new[] { "base", "norm", "mask" }.Take(textureCount)
+                    .Select(t => Record("face texture", $"chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_{t}_asym.tex", textures, true)),
+            ],
+        };
+        string Lines(PreviewMod preview) => string.Join(" | ", FaceAsymmetryView.ApplyLines(preview));
+
+        // As the planner's records come for a mod model with a game-data material: the model is written in place, the material and the textures are added beside it.
+        var modModel = Preview((Mod(modelPath), false), (Mod(modelPath), true), Mod(modelPath), 3);
+        Require(FaceAsymmetryView.ApplyLines(modModel).SequenceEqual(["Face Mod: writes the face model and adds the face material", "Face Mod: adds 3 new textures"]),
+            $"a mod model takes its game-data material and the new textures (got {Lines(modModel)})");
+        var sameMod = Preview((Mod(modelPath), false), (Mod(materialPath), false), Mod(materialPath), 3);
+        Require(FaceAsymmetryView.ApplyLines(sameMod).SequenceEqual(["Face Mod: writes the face model and material", "Face Mod: adds 3 new textures"]),
+            $"a mod's own model and material are both written (got {Lines(sameMod)})");
+        var otherMod = Preview((Mod(modelPath), false), (Mod(materialPath, "Skin Mod"), false), Mod(materialPath, "Skin Mod"), 1);
+        Require(FaceAsymmetryView.ApplyLines(otherMod).SequenceEqual(["Face Mod: writes the face model", "Skin Mod: writes the face material", "Skin Mod: adds 1 new texture"]),
+            $"a material from another mod gets a line of its own, with its one new texture (got {Lines(otherMod)})");
+        var vanillaModel = Preview((Mod(materialPath, "Skin Mod"), true), (Mod(materialPath, "Skin Mod"), false), Mod(materialPath, "Skin Mod"), 3);
+        Require(FaceAsymmetryView.ApplyLines(vanillaModel).SequenceEqual(["Skin Mod: writes the face material and adds the face model", "Skin Mod: adds 3 new textures"]),
+            $"a game-data model is added beside the mod's material (got {Lines(vanillaModel)})");
+        var gameData = Preview((Game(modelPath), false), (Game(materialPath), false), Game(materialPath), 3);
+        Require(FaceAsymmetryView.ApplyLines(gameData).SequenceEqual(["Game data: goes into IE - Face Asymmetry"]),
+            "an all game-data face goes into the new mod");
+        // A face already split: its model and material stay as they are, the textures are mirrored over their own files.
+        var splitFace = Preview((Mod(modelPath), false), (Mod(materialPath, "Skin Mod"), false), Mod(materialPath, "Skin Mod"), 0) with
+        {
+            Files =
+            [
+                Record(FaceAsymmetryPlanner.ModelKind, modelPath, Mod(modelPath), false) with { PreviewSha256 = "AB" },
+                Record(FaceAsymmetryPlanner.MaterialKind, materialPath, Mod(materialPath, "Skin Mod"), false) with { PreviewSha256 = "AB" },
+                .. new[] { "base", "norm", "mask" }.Select(t => $"chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_{t}_asym.tex")
+                    .Select(path => Record("face texture", path, Mod(path, "Skin Mod"), false)),
+            ],
+        };
+        Require(FaceAsymmetryView.ApplyLines(splitFace).SequenceEqual(["Skin Mod: writes 3 textures"]),
+            $"unchanged files are left out and textures mirrored in place are written (got {Lines(splitFace)})");
+        // Brows and lashes: their material joins the model's line, their textures the count.
+        const string browsPath = "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_etc_a.mtrl";
+        var browsOnly = splitFace with
+        {
+            Files =
+            [
+                Record(FaceAsymmetryPlanner.ModelKind, modelPath, Mod(modelPath), false),
+                Record(FaceAsymmetryPlanner.BrowsMaterialKind, browsPath, Mod(modelPath), true),
+                .. new[] { "norm", "mask" }.Select(t => Record("brows texture", $"chara/human/c0801/obj/face/f0002/texture/c0801f0002_etc_{t}_asym.tex", Mod(modelPath), true)),
+            ],
+        };
+        Require(FaceAsymmetryView.ApplyLines(browsOnly).SequenceEqual(["Face Mod: writes the face model and adds the brows material", "Face Mod: adds 2 new textures"]),
+            $"a brows material is named beside the model (got {Lines(browsOnly)})");
+        var withBrows = modModel with { Files = [.. modModel.Files, Record(FaceAsymmetryPlanner.BrowsMaterialKind, browsPath, Mod(browsPath), false)] };
+        Require(FaceAsymmetryView.ApplyLines(withBrows).SequenceEqual(["Face Mod: writes the face model and the brows material and adds the face material", "Face Mod: adds 3 new textures"]),
+            $"a mod's own brows material is written with the model (got {Lines(withBrows)})");
+        // A check shows only for the parts ticked now.
+        var skinCheck = new FaceCheckResult(asymmetric, null, FaceParts.Skin);
+        Require(FaceAsymmetryView.Parts(true, false) == FaceParts.Skin && FaceAsymmetryView.Parts(true, true) == (FaceParts.Skin | FaceParts.Brows) &&
+                FaceAsymmetryView.Parts(false, false) == FaceParts.None, "the ticks make the parts");
+        Require(FaceAsymmetryView.ShowsCheck(skinCheck, FaceParts.Skin, modelPath, drawnFile) &&
+                !FaceAsymmetryView.ShowsCheck(skinCheck, FaceParts.Skin | FaceParts.Brows, modelPath, drawnFile),
+            "a check of the skin alone isn't shown once the brows are ticked too");
+        Require(!FaceAsymmetryView.ShowsCheck(new FaceCheckResult(asymmetric, checkedFace, FaceParts.Skin), FaceParts.Skin, modelPath, @"C:\mods\Other Face Mod\fac.mdl"),
+            "a check of another face isn't shown whatever is ticked");
+        Require(FaceAsymmetryView.PreviewLine(modModel) == "Preview mod IE - Face Asymmetry Preview is active in Test Collection.",
+            "the banner names the preview mod and its collection");
+    }
+
+    /// <summary> The Timeline's key map: every row filled in, and the keys that work on the posed character marked so. </summary>
+    public static void RunTimelineKeyMap()
+    {
+        var rows = InstantEdit.Ui.Timeline.TimelineKeyMap.Sections.SelectMany(section => section.Rows).ToList();
+        Require(InstantEdit.Ui.Timeline.TimelineKeyMap.Sections.All(section => section.Heading.Length > 0 && section.Rows.Length > 0) &&
+                rows.All(row => row.Keys.Length > 0 && row.Action.Length > 0),
+            "key map: every section and row names its keys and what they do");
+        Require(rows.All(row => !row.Keys.Contains("...") && !row.Action.Contains("...") && !row.Keys.Contains('…') && !row.Action.Contains('…')),
+            "key map: no ellipsis reaches the game font");
+        string[] character = ["Space", "Left / Right", "Shift+Left / Right"];
+        Require(character.All(keys => rows.Any(row => row.Keys == keys && row.Place == InstantEdit.Ui.Timeline.KeyMapPlace.Everywhere)),
+            "key map: the keys that work on the posed character read Everywhere");
+        Require(!rows.Any(row => row.Keys is "F" or "G") && rows.Any(row => row.Keys == "Shift+F" && row.Action == "Fit"),
+            "key map: F and G pick no gizmo and Shift+F fits");
+    }
+
+    /// <summary> An open mod's window: what the centre shows for the item or file picked on the left, and the read-only scope. </summary>
+    public static void RunLiveFocus()
+    {
+        const string setRoot = "set:chara/equipment/e6000";
+        var top = new InstantEdit.Studio.Models.PortItem(new InstantEdit.Studio.Models.GearSubject(
+            new InstantEdit.Studio.Services.GameDataService.GameItem { RowId = 1, Name = "Top", ModelId = 6000, Slot = InstantEdit.Studio.Models.EquipSlot.Body }));
+        var empty = InstantEdit.Studio.Services.Project.ModItems.Empty;
+        var read = empty with
+        {
+            Items = [top],
+            RootsByItem = new Dictionary<uint, IReadOnlyList<string>> { [top.Key] = [setRoot] },
+        };
+        var gone = empty;
+
+        var focus = new InstantEdit.Studio.Windows.Studio.LiveFocus();
+        var cleared = focus.Track(top.Key, null, read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.ItemSetUp && focus.Item == top.Key && !focus.Files
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Root,
+            "live focus: picking an item shows its set-up and lets go of the file picked before");
+
+        cleared = focus.Track(top.Key, setRoot, read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.ItemFiles && focus.Item == top.Key && focus.Files
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.None,
+            "live focus: picking one of the item's own entries shows its files and keeps the item");
+
+        cleared = focus.Track(top.Key, "file:sound/fake.scd", read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Root && focus.Item == 0
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
+            "live focus: picking an entry of another file shows that file and lets go of the item");
+
+        var again = new InstantEdit.Studio.Windows.Studio.LiveFocus();
+        again.Track(top.Key, null, read);
+        cleared = again.Track(top.Key, null, gone);
+        Require(again.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Root && again.Item == 0
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
+            "live focus: an item the mod no longer has is let go");
+
+        bool before = InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active;
+        bool inner, afterInner;
+        using (InstantEdit.Studio.Windows.UI.ReadOnlyUi.Begin())
+        {
+            using (InstantEdit.Studio.Windows.UI.ReadOnlyUi.Begin())
+                inner = InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active;
+            afterInner = InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active;
+        }
+        Require(!before && inner && afterInner && !InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active,
+            "read-only scopes nest: the outer one still holds after the inner one ends");
+    }
+
+    /// <summary> A face edited over the body's build, which plays on under it (ruling 2026-11-29). </summary>
+    public static void RunUnderlay()
+    {
+        Require(UnderlayRules.CanHandOver(true, false, true, false, false, false, false),
+            "underlay: a body build that plays can be handed over");
+        Require(!UnderlayRules.CanHandOver(false, false, true, false, false, false, false) &&
+                !UnderlayRules.CanHandOver(true, true, true, false, false, false, false) &&
+                !UnderlayRules.CanHandOver(true, false, false, false, false, false, false) &&
+                !UnderlayRules.CanHandOver(true, false, true, true, false, false, false),
+            "underlay: nothing shown, a face's build, no build kept or a build running hands nothing over");
+        Require(UnderlayRules.CanHandOver(true, false, true, false, true, true, false) &&
+                !UnderlayRules.CanHandOver(true, false, true, false, true, false, false) &&
+                !UnderlayRules.CanHandOver(true, false, true, false, true, true, true),
+            "underlay: Live over the build hands it over; Live on the clip's own file or with looks of its own doesn't");
+        Require(UnderlayRules.HandsOver(true, false) && UnderlayRules.HandsOver(false, true) && !UnderlayRules.HandsOver(false, false),
+            "underlay: a face opening hands over a build that can be, or one already under a face; else it stops");
+        Require(UnderlayRules.BuildsFirst(false, false, true) && !UnderlayRules.BuildsFirst(true, false, true) &&
+                !UnderlayRules.BuildsFirst(false, true, true) && !UnderlayRules.BuildsFirst(false, false, false),
+            "underlay: Edit face under Live on the clip's own file builds the body first; a build to hand over, or none and no Live, doesn't");
+        Require(UnderlayRules.Waits(true, true) == UnderlayRules.FaceWait.Open && UnderlayRules.Waits(false, true) == UnderlayRules.FaceWait.Wait &&
+                UnderlayRules.Waits(false, false) == UnderlayRules.FaceWait.Cancel,
+            "underlay: the face waits while the body builds, opens once it plays, and is let go when the build ends without playing");
+        Require(UnderlayRules.MemberIsBody(true, true, true) && !UnderlayRules.MemberIsBody(false, true, true) &&
+                !UnderlayRules.MemberIsBody(true, false, true) && !UnderlayRules.MemberIsBody(true, true, false),
+            "underlay: in the play group a face over the body's build plays on the body's time; a body, a face alone or one out of the group on its own");
+        Require(UnderlayRules.Parks(true, false, true, true) && UnderlayRules.Parks(false, true, false, true) &&
+                !UnderlayRules.Parks(false, true, true, true) && !UnderlayRules.Parks(true, false, true, false) && !UnderlayRules.Parks(false, false, false, true),
+            "underlay: an expression opening sets the body clip aside, or swaps a clean face over it; a dirty face or a body clip still asks");
+        Require(UnderlayRules.KeepsPlaying(true, true, false, false, false, false) && UnderlayRules.KeepsPlaying(true, true, false, false, true, true) &&
+                !UnderlayRules.KeepsPlaying(true, true, false, false, true, false) && !UnderlayRules.KeepsPlaying(true, false, false, false, false, true) &&
+                !UnderlayRules.KeepsPlaying(true, true, true, false, false, true) && !UnderlayRules.KeepsPlaying(false, true, false, false, false, true),
+            "underlay: a clip opening keeps what plays, also while a handed-over body's mod still comes down");
+        Require(UnderlayRules.Note(null, true, false, false) == null && UnderlayRules.Note("Idle", true, true, false) == "Idle" + UnderlayRules.UnderFace &&
+                UnderlayRules.Note("Idle", false, false, false) == UnderlayRules.PlaysOn && UnderlayRules.Note("Idle", false, true, false) == null &&
+                UnderlayRules.Note("Idle", false, false, true) == null,
+            "underlay: the note names the clip under a face, says it plays on after Back, and goes once the body's own preview runs");
+        Require(!UnderlayRules.UnderFace.Contains("...", StringComparison.Ordinal) && !UnderlayRules.PlaysOn.Contains('…'),
+            "underlay: the notes have no ellipsis");
+    }
+
+    /// <summary> The Material window's pick mode: waiting, cancelling, the click's pick, and what stays held after. </summary>
+    public static void RunMaterialPick()
+    {
+        var session = new object();
+        var mode = new InstantEdit.Ui.Material.MaterialPickMode();
+        mode.Toggle(session);
+        Require(mode.Waiting && mode.HoldsEscape && !mode.Running, "pick: the button starts waiting and keeps Escape from closing the window");
+        mode.Toggle(session);
+        Require(!mode.Waiting && !mode.HoldsEscape && !mode.HoldsMouse, "pick: the button again cancels with nothing held");
+
+        mode.Toggle(session);
+        mode.Cancel(escape: true);
+        mode.Release(mouseDown: false, escapeDown: true);
+        Require(!mode.Waiting && mode.HoldsEscape, "pick: Escape cancels and keeps the window open while it is down");
+        mode.Release(mouseDown: false, escapeDown: false);
+        Require(!mode.HoldsEscape, "pick: letting go of Escape gives the close key back");
+
+        mode.Toggle(session);
+        mode.Cancel(mouse: true);
+        mode.Release(mouseDown: true, escapeDown: false);
+        Require(!mode.Waiting && mode.HoldsMouse && !mode.HoldsEscape, "pick: a right click cancels and keeps the mouse until let go");
+        mode.Release(mouseDown: false, escapeDown: false);
+        Require(!mode.HoldsMouse, "pick: letting go of the mouse gives it back to the game");
+
+        mode.Toggle(session);
+        mode.Follow(session);
+        Require(mode.Waiting, "pick: the same material keeps waiting");
+        mode.Follow(new object());
+        Require(!mode.Waiting, "pick: another material ends waiting");
+
+        var clicked = new TaskCompletionSource<InstantEdit.Services.Materials.LookPickResult>();
+        mode.Toggle(session);
+        mode.Start(clicked.Task);
+        Require(!mode.Waiting && mode.Running && mode.HoldsMouse && mode.Poll() == null, "pick: the click ends waiting and runs the pick");
+        mode.Toggle(session);
+        Require(!mode.Waiting, "pick: the button does nothing while a pick runs");
+        clicked.SetResult(new InstantEdit.Services.Materials.LookPickResult(default, null, "Body", 4, InstantEdit.Services.Materials.LookPickFailure.None));
+        var copied = mode.Poll();
+        Require(copied is { Copied: true } && copied.Text.Contains('5') && !copied.Text.Contains('4') && copied.Text.Contains("Body") && !mode.Running && mode.Poll() == null,
+            "pick: a found row is copied once, numbered from 1, with its slot");
+
+        mode.Start(Task.FromResult(InstantEdit.Services.Materials.LookPickResult.Failed(InstantEdit.Services.Materials.LookPickFailure.LegacyShader, "Legs")));
+        var refused = mode.Poll();
+        Require(refused is { Copied: false } && refused.Text == InstantEdit.Ui.Material.MaterialPickMode.Missed,
+            "pick: every miss gives the one nothing-there text");
+
+        mode.Start(Task.FromException<InstantEdit.Services.Materials.LookPickResult>(new InvalidDataException("bad file")));
+        var failed = mode.Poll();
+        Require(failed is { Copied: false, Error: InvalidDataException } && failed.Text == InstantEdit.Ui.Material.MaterialPickMode.Missed,
+            "pick: a pick that throws gives the nothing-there text and its error for the log");
+
+        mode.Start(Task.FromCanceled<InstantEdit.Services.Materials.LookPickResult>(new CancellationToken(true)));
+        Require(mode.Poll() == null && !mode.Running, "pick: a pick cancelled with the plugin shows nothing");
+    }
+
+    /// <summary> A Fix clipping layer's Body line, its summary, its marks' tip and how a measure lands in the undo steps. </summary>
+    public static void RunClipMeasure()
+    {
+        // ---- Body line ----
+        Require(ClipBodyLine.For(false, false, false, null) == new ClipBodyLine("Works on your character only.", ClipLineTone.Muted, false),
+            "clip body: a partner workspace says it works on your character only, with no button");
+        Require(ClipBodyLine.For(true, false, true, null) == new ClipBodyLine("Measuring your body", ClipLineTone.Busy, false),
+            "clip body: a running measure says so, with no button");
+        Require(ClipBodyLine.For(true, true, false, null) == new ClipBodyLine("Measured with your outfit", ClipLineTone.Muted, true),
+            "clip body: a measured body says it has your outfit, with Measure again");
+        Require(ClipBodyLine.For(true, true, false, null, face: false) == new ClipBodyLine("Measured without your face", ClipLineTone.Muted, true),
+            "clip body: a body measured without the face says so");
+        Require(ClipBodyLine.For(true, false, false, "Your character can't be read.") ==
+                new ClipBodyLine("Your character can't be read.", ClipLineTone.Error, true),
+            "clip body: a measure's problem shows in the error colour, with Measure again");
+        Require(ClipBodyLine.For(true, true, false, "Your character can't be read.").Tone == ClipLineTone.Error,
+            "clip body: a measure again that failed shows its problem over the old body");
+        Require(ClipBodyLine.For(true, false, false, null) == new ClipBodyLine("", ClipLineTone.Muted, true),
+            "clip body: an unmeasured layer with no measure running offers only Measure again");
+
+        // ---- Landed and Amends ----
+        var body = new ClipBody(ClipBody.CurrentVersion, [], null, Vector3.One, []);
+        var empty = new TimelineDocument(100, 100, null, [], 1);
+        var added = MotionEdits.AddFix(empty, new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f), out var key, out var error);
+        Require(error == null && MotionEdits.Find(added, key) is { Fix: { Kind: MotionFixKind.Clipping, Body: null } }, "clip measure: the layer is added unmeasured");
+        var landed = ClipMeasure.Landed(added, key, body);
+        Require(landed != null && ReferenceEquals(MotionEdits.Find(landed, key)?.Fix?.Body, body), "clip measure: a measure lands as the layer's body");
+        Require(ClipMeasure.Landed(MotionEdits.Remove(added, key), key, body) == null, "clip measure: a measure for a deleted layer is dropped");
+        Require(ClipMeasure.Amends(added, key, added), "clip measure: right after the add, the measure folds into it");
+        var edited = MotionEdits.Replace(added, MotionEdits.Find(added, key)! with { Amount = .5f });
+        Require(!ClipMeasure.Amends(edited, key, added), "clip measure: after another commit, the measure is its own step");
+
+        // ---- The measure's flow ----
+        var editor = new TimelineEditor(empty);
+        Require(editor.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f)) && editor.SelectedLayer != null, "clip flow: the layer is added and selected");
+        var layerKey = editor.SelectedLayer!;
+        var added2 = editor.Document;
+        var steps = editor.History.UndoCount;
+        var measures = new ClipMeasure { Run = run => run() };
+        var asked = 0;
+        Task<ClipBodyMeasure> Never(CancellationToken _) { asked++; return new TaskCompletionSource<ClipBodyMeasure>().Task; }
+        Require(!measures.Start(false, "clip", layerKey, added2, Never) && asked == 0 && !measures.Measuring(layerKey),
+            "clip flow: a partner workspace never measures");
+        Require(!measures.Start(true, "clip", layerKey, added2, null) && !measures.Measuring(layerKey), "clip flow: without a game nothing is measured");
+        var result = new TaskCompletionSource<ClipBodyMeasure>();
+        Require(measures.Start(true, "clip", layerKey, added2, _ => result.Task) && measures.Measuring(layerKey), "clip flow: the measure runs");
+        measures.Poll(editor, "clip", false);
+        Require(measures.Measuring(layerKey) && MotionEdits.Find(editor.Document, layerKey)?.Fix?.Body == null, "clip flow: nothing lands while it runs");
+        result.SetResult(new ClipBodyMeasure(body, false));
+        measures.Poll(editor, "clip", readOnly: true);
+        Require(measures.Measuring(layerKey), "clip flow: a finished measure waits while the document can't change");
+        measures.Poll(editor, "clip", false);
+        Require(!measures.Measuring(layerKey) && ReferenceEquals(MotionEdits.Find(editor.Document, layerKey)?.Fix?.Body, body) && editor.History.UndoCount == steps,
+            "clip flow: a measure landing right after the add folds into it");
+        Require(measures.Faceless(body), "clip flow: a body measured without the face is remembered so");
+        Require(editor.Undo() && MotionEdits.Find(editor.Document, layerKey) == null, "clip flow: one undo takes the add and its measure away");
+        editor.Redo();
+
+        var again = new TaskCompletionSource<ClipBodyMeasure>();
+        var other = new ClipBody(ClipBody.CurrentVersion, [], null, Vector3.One, []);
+        measures.Start(true, "clip", layerKey, null, _ => again.Task);
+        again.SetResult(new ClipBodyMeasure(other, true));
+        var before = editor.History.UndoCount;
+        measures.Poll(editor, "clip", false);
+        Require(ReferenceEquals(MotionEdits.Find(editor.Document, layerKey)?.Fix?.Body, other) && editor.History.UndoCount == before + 1 && !measures.Faceless(other),
+            "clip flow: Measure again is its own undo step");
+
+        var late = new TaskCompletionSource<ClipBodyMeasure>();
+        measures.Start(true, "clip", layerKey, editor.Document, _ => late.Task);
+        editor.Commit(MotionEdits.Remove(editor.Document, layerKey));
+        var gone = editor.Document;
+        late.SetResult(new ClipBodyMeasure(body, true));
+        measures.Poll(editor, "clip", false);
+        Require(ReferenceEquals(editor.Document, gone) && !measures.Measuring(layerKey), "clip flow: a measure for a deleted layer is dropped");
+        editor.Undo();
+
+        var elsewhere = new TaskCompletionSource<ClipBodyMeasure>();
+        measures.Start(true, "clip", layerKey, null, _ => elsewhere.Task);
+        elsewhere.SetResult(new ClipBodyMeasure(body, true));
+        var open = editor.Document;
+        measures.Poll(editor, "another clip", false);
+        Require(ReferenceEquals(editor.Document, open) && !measures.Measuring(layerKey), "clip flow: a measure for a clip no longer open is dropped");
+
+        measures.Start(true, "clip", layerKey, null, _ => Task.FromException<ClipBodyMeasure>(new IOException("Your body mod can't be read.")));
+        measures.Poll(editor, "clip", false);
+        Require(measures.Problem(layerKey) == "Your body mod can't be read." && ReferenceEquals(editor.Document, open), "clip flow: a measure's problem is shown as it says");
+        Exception? logged = null;
+        measures.Start(true, "clip", layerKey, null, _ => Task.FromException<ClipBodyMeasure>(new InvalidOperationException("Actor table changed.")));
+        Require(measures.Problem(layerKey) == null, "clip flow: measuring again clears the last problem");
+        measures.Poll(editor, "clip", false, e => logged = e);
+        Require(measures.Problem(layerKey) == ClipMeasure.Unreadable && logged == null, "clip flow: a character that can't be read gets the short problem");
+        measures.Start(true, "clip", layerKey, null, _ => Task.FromException<ClipBodyMeasure>(new OperationCanceledException()));
+        measures.Poll(editor, "clip", false);
+        Require(measures.Problem(layerKey) == null && !measures.Measuring(layerKey) && ReferenceEquals(editor.Document, open), "clip flow: a cancelled measure is no result");
+        measures.Start(true, "clip", layerKey, null, _ => new TaskCompletionSource<ClipBodyMeasure>().Task);
+        measures.Drop();
+        Require(!measures.Measuring(layerKey), "clip flow: Drop forgets a running measure");
+
+        // An add undone while measuring, then added again under the same key: the new add's measure replaces the first and folds into it.
+        var readd = new TimelineEditor(empty);
+        var remeasures = new ClipMeasure { Run = run => run() };
+        readd.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f));
+        var firstKey = readd.SelectedLayer!;
+        var firstRun = new TaskCompletionSource<ClipBodyMeasure>();
+        remeasures.Start(true, "clip", firstKey, readd.Document, _ => firstRun.Task);
+        readd.Undo();
+        remeasures.Poll(readd, "clip", false);
+        Require(remeasures.Measuring(firstKey), "clip flow: undoing the add leaves its measure running, in case of a redo");
+        readd.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f));
+        var secondKey = readd.SelectedLayer!;
+        var secondRun = new TaskCompletionSource<ClipBodyMeasure>();
+        Require(secondKey == firstKey && remeasures.Start(true, "clip", secondKey, readd.Document, _ => secondRun.Task),
+            "clip flow: the layer added again under the same key starts its own measure");
+        var thirdRun = new TaskCompletionSource<ClipBodyMeasure>();
+        var readdSteps = readd.History.UndoCount;
+        Require(remeasures.Start(true, "clip", secondKey, readd.Document, _ => thirdRun.Task), "clip flow: an add replaces a measure still running for its key");
+        secondRun.SetResult(new ClipBodyMeasure(other, true));
+        firstRun.SetResult(new ClipBodyMeasure(other, true));
+        remeasures.Poll(readd, "clip", false);
+        Require(remeasures.Measuring(secondKey) && MotionEdits.Find(readd.Document, secondKey)?.Fix?.Body == null, "clip flow: a replaced measure's result never lands");
+        thirdRun.SetResult(new ClipBodyMeasure(body, true));
+        remeasures.Poll(readd, "clip", false);
+        Require(ReferenceEquals(MotionEdits.Find(readd.Document, secondKey)?.Fix?.Body, body) && readd.History.UndoCount == readdSteps,
+            "clip flow: the replacing measure folds into its add");
+        Require(remeasures.Start(true, "clip", secondKey, null, _ => new TaskCompletionSource<ClipBodyMeasure>().Task) && remeasures.Measuring(secondKey),
+            "clip flow: Measure again starts when none runs");
+        Require(!remeasures.Start(true, "clip", secondKey, null, _ => Task.FromResult(new ClipBodyMeasure(other, true))),
+            "clip flow: Measure again does nothing while one runs");
+        remeasures.Drop();
+        remeasures.Start(true, "clip", secondKey, null, _ => Task.FromException<ClipBodyMeasure>(new IOException("Your body mod can't be read.")));
+        remeasures.Poll(readd, "clip", false);
+        Require(remeasures.Problem(secondKey) != null, "clip flow: the problem shows while the layer is there");
+        var deleted = new TaskCompletionSource<ClipBodyMeasure>();
+        Require(remeasures.Start(true, "clip", secondKey, null, _ => deleted.Task) && remeasures.Problem(secondKey) == null,
+            "clip flow: a new measure clears the key's last problem");
+        readd.Commit(MotionEdits.Remove(readd.Document, secondKey));
+        var afterDelete = (Document: readd.Document, Steps: readd.History.UndoCount);
+        remeasures.Poll(readd, "clip", false);
+        Require(remeasures.Measuring(secondKey), "clip flow: a deleted layer's measure runs on");
+        deleted.SetResult(new ClipBodyMeasure(body, true));
+        remeasures.Poll(readd, "clip", false);
+        Require(!remeasures.Measuring(secondKey) && ReferenceEquals(readd.Document, afterDelete.Document) && readd.History.UndoCount == afterDelete.Steps,
+            "clip flow: a measure for a layer deleted before it lands is dropped, with no commit");
+
+        // An add undone and redone before its measure lands: the measure still folds into the add.
+        var redone = new TimelineEditor(empty);
+        var redoMeasures = new ClipMeasure { Run = run => run() };
+        redone.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f));
+        var redoneKey = redone.SelectedLayer!;
+        var redoneSteps = redone.History.UndoCount;
+        var redoneRun = new TaskCompletionSource<ClipBodyMeasure>();
+        redoMeasures.Start(true, "clip", redoneKey, redone.Document, _ => redoneRun.Task);
+        redone.Undo();
+        redoMeasures.Poll(redone, "clip", false);
+        redone.Redo();
+        redoneRun.SetResult(new ClipBodyMeasure(body, true));
+        redoMeasures.Poll(redone, "clip", false);
+        Require(ReferenceEquals(MotionEdits.Find(redone.Document, redoneKey)?.Fix?.Body, body) && redone.History.UndoCount == redoneSteps,
+            "clip flow: an add undone and redone before its measure lands takes the measure into the add");
+        Require(redone.Undo() && MotionEdits.Find(redone.Document, redoneKey) == null, "clip flow: then one undo takes the layer away");
+
+        // ---- Whose character ----
+        Require(ClipMeasure.OwnBody(true, null) && ClipMeasure.OwnBody(true, 201) && !ClipMeasure.OwnBody(true, 205) && !ClipMeasure.OwnBody(false, null),
+            "clip own body: your workspace out of GPose or on your posed character, not on another GPose actor or a partner");
+        Require(ClipBodyLine.For(ClipMeasure.OwnBody(true, 205), false, false, null) == new ClipBodyLine("Works on your character only.", ClipLineTone.Muted, false),
+            "clip own body: on a Brio actor an unmeasured layer says it works on your character only, with no button");
+        Require(ClipBodyLine.For(ClipMeasure.OwnBody(true, 205), true, false, null) == new ClipBodyLine("Measured with your outfit", ClipLineTone.Muted, false) &&
+                ClipBodyLine.For(ClipMeasure.OwnBody(true, 205), true, false, null, face: false) == new ClipBodyLine("Measured without your face", ClipLineTone.Muted, false),
+            "clip own body: on a Brio actor a measured layer still says what it was measured with, with no Measure again");
+
+        // ---- A document landing in a workspace ----
+        var layer0 = MotionEdits.Find(added, key)!;
+        var savedEdit = MotionEdits.Replace(added, layer0 with { Fix = layer0.Fix! with { Body = body } });
+        Require(MotionEdits.ForWorkspace(savedEdit, false) is var inPartner && MotionEdits.Find(inPartner, key) is { Fix: { Kind: MotionFixKind.Clipping, Body: null } } landedLayer &&
+                !MotionEvaluator.Active(landedLayer, null),
+            "clip landing: a saved edit with a measured layer opened in a partner's workspace comes unmeasured");
+        Require(ReferenceEquals(MotionEdits.ForWorkspace(savedEdit, true), savedEdit) && ReferenceEquals(MotionEdits.ForWorkspace(added, false), added),
+            "clip landing: in your own workspace, or with nothing measured, the document lands as it is");
+
+        // ---- Paste into a partner's workspace ----
+        var source = new TimelineEditor(empty);
+        source.AddFix(new MotionFix(MotionFixKind.Clipping, Clip: ClipChecks.All, Gap: .003f));
+        var sourceKey = source.SelectedLayer!;
+        source.Commit(ClipMeasure.Landed(source.Document, sourceKey, body)!);
+        source.CopyLayers(sourceKey);
+        var partnerEditor = new TimelineEditor(empty) { SelfWorkspace = false };
+        var selfEditor = new TimelineEditor(empty);
+        Require(partnerEditor.PasteLayers() && MotionEdits.Find(partnerEditor.Document, partnerEditor.SelectedLayer) is { Fix: { Kind: MotionFixKind.Clipping, Body: null } } partnerLayer &&
+                !MotionEvaluator.Active(partnerLayer, null),
+            "clip paste: into a partner's workspace the layer comes unmeasured and changes nothing");
+        Require(selfEditor.PasteLayers() && MotionEdits.Find(selfEditor.Document, selfEditor.SelectedLayer) is { } selfLayer &&
+                ReferenceEquals(selfLayer.Fix?.Body, body) && MotionEvaluator.Active(selfLayer, null),
+            "clip paste: into your own workspace the layer keeps its body");
+
+        // ---- Summary and marks ----
+        var layer = MotionEdits.Find(added, key)!;
+        var measured = layer with { Fix = layer.Fix! with { Body = body } };
+        Require(LayerPanel.Summary(measured, changedFrames: 466) == "Every arm bone. Changed 466 frames.", "clip summary: a measured layer counts the frames it changed");
+        Require(LayerPanel.Summary(layer, changedFrames: 466) == "Every arm bone. Has no effect until the body is measured.",
+            "clip summary: an unmeasured layer says it changes nothing yet");
+        Require(LayerPanel.Summary(measured) == "Every arm bone.", "clip summary: a measured layer whose marks aren't found yet names its bones only");
+        Require(LayerPanel.Summary(layer, ownBody: false) == "Every arm bone.", "clip summary: where it can't be measured it never says it waits for a measure");
+        var marks = new NaturalMarks([new NaturalSpan(0, 9, false, "j_te_l", 1.24f, 0), new NaturalSpan(10, 12, true, "", 0, 0), new NaturalSpan(40, 40, false, "j_te_r", 2, 0)]);
+        Require(ClipMeasure.ChangedFrames(marks) == 14 && ClipMeasure.ChangedFrames(NaturalMarks.None) == 0, "clip marks: the changed frames are each span's frames");
+        var stale = new Dictionary<string, NaturalMarks> { [key] = NaturalMarks.None };
+        var landedMarks = new Dictionary<string, NaturalMarks> { [key] = marks };
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(null, false, key)) == "Every arm bone.",
+            "clip summary: while the first search runs, no count shows");
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(stale, false, key)) == "Every arm bone.",
+            "clip summary: the unmeasured layer's older empty marks never read as Changed 0 frames");
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(new Dictionary<string, NaturalMarks>(), true, key)) == "Every arm bone.",
+            "clip summary: marks for the document without this layer give no count");
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(landedMarks, true, key)) == "Every arm bone. Changed 14 frames.",
+            "clip summary: marks found for the current document give the count");
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(new Dictionary<string, NaturalMarks> { [key] = new([new NaturalSpan(5, 5, false, "j_te_l", 1, 0)]) }, true, key)) ==
+                "Every arm bone. Changed 1 frame.",
+            "clip summary: one changed frame reads in the singular");
+        Require(LayerPanel.Summary(measured, changedFrames: ClipMeasure.SummaryFrames(stale, true, key)) == "Every arm bone. Changed 0 frames.",
+            "clip summary: a current pass that changed nothing says so");
+        var culture = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+        var tip = TimelineWindowViews.MarkTip(MotionFixKind.Clipping, marks.Spans[0]);
+        CultureInfo.CurrentCulture = culture;
+        Require(tip == $"{AnimationPresentation.BoneName("j_te_l")}: 1.2 cm deep", "clip marks: a span's tip says the touched bone and how deep it went in, whatever the language");
+        Require(TimelineWindowViews.MarkTip(MotionFixKind.Clipping, marks.Spans[1]) == "Eased next to a fix.", "clip marks: an eased span without a touch says so");
+        Require(TimelineWindowViews.MarkTip(MotionFixKind.NaturalJoints, marks.Spans[0]) == TimelineWindowViews.NaturalSpanTip(marks.Spans[0]),
+            "clip marks: Natural joints marks keep their tip");
+        Require(TimelineWindowViews.LayerHint(layer) == "Move hands and forearms out of the body and away from each other.", "clip hint: the panel says what the layer does");
+        Require(TimelineWindowViews.ClipParts.Select(part => part.Label).SequenceEqual(["Hands", "Forearms", "Hands together"]) &&
+                TimelineWindowViews.ClipParts.Aggregate(ClipChecks.None, (all, part) => all | part.Check) == ClipChecks.All,
+            "clip fixes: three ticks cover every check");
+
+        // ---- Texture Editor ----
+        Require(TextureEditorStatus.LiveText(true, LiveSwapState.Shown, false) == "Character updates 1 second after your last change"
+                && TextureEditorStatus.LiveText(false, LiveSwapState.Shown, false) == "Character up to date"
+                && TextureEditorStatus.LiveText(false, LiveSwapState.Off, false) == "Character up to date"
+                && TextureEditorStatus.LiveText(false, LiveSwapState.Lost, false) == "Not shown on the character",
+            "texture_editor_live_text: a pending change, a shown or idle swap and a lost one each say so");
+        Require(TextureEditorStatus.LiveText(false, LiveSwapState.Shown, true) == "Not shown on the character"
+                && TextureEditorStatus.LiveText(true, LiveSwapState.Shown, true) == "Character updates 1 second after your last change",
+            "texture_editor_live_failed: after a failed live update the footer doesn't say the character is up to date");
+        Require(TextureEditorStatus.OnClose(false) == CloseAction.CloseNow && TextureEditorStatus.OnClose(true) == CloseAction.AskUnsaved,
+            "texture_editor_close: a clean editor closes at once, unsaved changes ask first");
+        Require(TextureEditorStatus.CanEdit(false, false) && !TextureEditorStatus.CanEdit(true, false) && !TextureEditorStatus.CanEdit(false, true),
+            "texture_editor_edit_off: tools, adjustments and undo wait while a save or a fill runs");
+        Require(TextureEditorStatus.CanPaint(false, false, false, false) && !TextureEditorStatus.CanPaint(false, false, true, false)
+                && !TextureEditorStatus.CanPaint(false, false, false, true) && !TextureEditorStatus.CanPaint(true, false, false, false)
+                && !TextureEditorStatus.CanPaint(false, true, false, false),
+            "texture_editor_paint_off: Before, a mask still being made, a save and a fill each stop painting");
+        Require(TextureEditorStatus.CanStep(true, false, false, false) && !TextureEditorStatus.CanStep(false, false, false, false)
+                && !TextureEditorStatus.CanStep(true, true, false, false) && !TextureEditorStatus.CanStep(true, false, true, false)
+                && !TextureEditorStatus.CanStep(true, false, false, true),
+            "texture_editor_undo_enabled: undo and redo need a step and wait for a save, a fill or a stroke");
+        Require(TextureEditorStatus.RowsMaskHint(false, false, true) == TextureEditorStatus.FromOnScreen
+                && TextureEditorStatus.UvMaskHint(false, false, true) == TextureEditorStatus.FromOnScreen,
+            "texture_editor_masks_no_row: opened without an On Screen row, both masks say where to open it from");
+        Require(TextureEditorStatus.RowsMaskHint(true, false, false) == "This material has no index map."
+                && TextureEditorStatus.RowsMaskHint(true, false, true) == null && TextureEditorStatus.UvMaskHint(true, false, true) == null
+                && TextureEditorStatus.RowsMaskHint(true, true, false) != null && TextureEditorStatus.UvMaskHint(true, false, false) != null,
+            "texture_editor_masks_available: a material without an index map has no rows mask; read sources are usable; reading ones wait");
+        Require(TextureEditorStatus.FillTolerance(0) == 0 && TextureEditorStatus.FillTolerance(100) == 255 && TextureEditorStatus.FillTolerance(50) == 128
+                && TextureEditorStatus.FillTolerance(150) == 255,
+            "texture_editor_fill_tolerance: 0 to 100 maps onto 0 to 255");
+    }
+
+    public static void RunHistory()
+    {
+        var zone = TimeZoneInfo.CreateCustomTimeZone("test", TimeSpan.FromHours(2), "test", "test");
+        var now = new DateTimeOffset(2026, 11, 22, 0, 30, 0, TimeSpan.FromHours(2));
+        HistoryFile File(string name, string mod = "ring-mod") => new() { ModDirectory = mod, ModName = mod, RelativePath = $"chara/{name}" };
+        HistoryEntry Entry(HistorySource source, string mod, DateTimeOffset at, int files = 1, string record = "", HistoryState state = HistoryState.Done) => new()
+        {
+            Source = source, Label = "Label", ModDirectory = mod, ModName = mod, At = at, LastAt = at, Record = record, State = state,
+            Files = Enumerable.Range(0, files).Select(i => File($"file{i}.tex", mod)).ToList(),
+        };
+
+        // ---- Rows, days and time ----
+        var lateToday = Entry(HistorySource.Material, "Ring Mod", now.AddMinutes(-10));
+        var lastNight = Entry(HistorySource.Refit, "Body Mod", now.AddMinutes(-40));
+        var older = Entry(HistorySource.Compression, "Body Mod", now.AddDays(-5));
+        var rows = new[] { older, lastNight, lateToday }.Select(entry => HistoryViews.RowOf(entry, false)).ToList();
+        var unfinished = HistoryViews.UnfinishedRow(Guid.Parse("5c1f0a7e-3b2d-4c11-9a52-0f7d6e8b4a31"), "Timeline save", "Ring Mod", "walk.pap", now.AddMinutes(-35));
+        rows.Add(unfinished);
+        var groups = HistoryViews.Group(rows, now, zone);
+        Require(groups.Select(group => group.Day).SequenceEqual(["Today", "Yesterday", "Earlier"]),
+            "history_days: midnight in the zone splits today, yesterday and earlier");
+        Require(groups[0].Rows.Count == 1 && groups[0].Rows[0].Mod == "Ring Mod",
+            "history_days: only the entry after midnight is today");
+        Require(groups[1].Rows.Count == 2 && groups[1].Rows[0].State == HistoryRowState.Unfinished && groups[1].Rows[1].Mod == "Body Mod",
+            "history_days: an unfinished edit leads its day");
+        Require(groups[2].Rows.Count == 1, "history_days: older entries are Earlier");
+        Require(HistoryViews.Time(groups[0].Rows[0], now, zone) == "00:20" && HistoryViews.Time(groups[1].Rows[1], now, zone) == "23:50"
+                && HistoryViews.Time(groups[2].Rows[0], now, zone) == "11/17 00:30",
+            "history_time: today and yesterday show the clock, earlier adds the date");
+        Require(unfinished.JournalId == Guid.Parse("5c1f0a7e-3b2d-4c11-9a52-0f7d6e8b4a31") && unfinished.EntryId is null && unfinished.Files == "walk.pap",
+            "history_unfinished: the row names its journal and file");
+        var stopped = HistoryViews.UnfinishedRow(Guid.Parse("9b4e2d61-7a35-4f08-8c1d-5e6f7a8b9c02"), "Timeline save", "Ring Mod", "walk.pap", now, "RecoveryRequired", "The disk is full.");
+        Require(unfinished.StateLabel == "Interrupted" && unfinished.Message.Length == 0
+                && HistoryViews.UnfinishedState("Prepared") == "Interrupted" && HistoryViews.UnfinishedState("ClearingOffsets") == "Interrupted"
+                && stopped.StateLabel == "RecoveryRequired" && stopped.Message == "The disk is full."
+                && HistoryViews.RowOf(lateToday, false).StateLabel.Length == 0,
+            "history_unfinished: the badge reads Interrupted or the journal's state, with its message for the tooltip");
+
+        // ---- Row state ----
+        var undoneEntry = Entry(HistorySource.Material, "Ring Mod", now, state: HistoryState.Undone);
+        undoneEntry.UndoneAt = now;
+        Require(HistoryViews.RowOf(undoneEntry, true).State == HistoryRowState.Undone && HistoryViews.RowOf(undoneEntry, true).UndoneAt == now
+                && HistoryViews.RowOf(lateToday, true).State == HistoryRowState.Expired && HistoryViews.RowOf(lateToday, false).State == HistoryRowState.Done,
+            "history_state: undone beats expired, expired beats done");
+        var batchId = Guid.Parse("a1b2c3d4-0000-4000-8000-00000000aaaa");
+        var batch = Entry(HistorySource.AnimationBatch, "Ring Mod", now, 3, batchId.ToString("N"));
+        var batchRow = HistoryViews.RowOf(batch, false);
+        Require(batchRow.IsBatch && batchRow.JournalId == batchId && batchRow.Kind == HistoryKind.Animations && !HistoryViews.RowOf(lateToday, false).IsBatch,
+            "history_row: a batch row carries its id and kind");
+
+        // ---- Filter ----
+        var all = new[] { HistoryViews.RowOf(lateToday, false), HistoryViews.RowOf(lastNight, false), HistoryViews.RowOf(Entry(HistorySource.TextureSession, "Ring Mod", now), false) };
+        Require(HistoryViews.Filter(all, "ring", null).Count() == 2 && HistoryViews.Filter(all, "", null).Count() == 3 && HistoryViews.Filter(all, "FILE0", null).Count() == 3,
+            "history_filter: search matches mod or file names without case");
+        Require(HistoryViews.Filter(all, "", HistoryKind.Materials).Single().Mod == "Ring Mod" && !HistoryViews.Filter(all, "body", HistoryKind.Materials).Any(),
+            "history_filter: a kind narrows the rows");
+
+        var twelve = HistoryViews.RowOf(Entry(HistorySource.Refit, "Ring Mod", now, 12), false);
+        Require(HistoryViews.Filter([twelve], "file11.tex", null).Count() == 1 && HistoryViews.Filter([batchRow], "file2.tex", null).Count() == 1
+                && !HistoryViews.Filter([twelve], "file12.tex", null).Any(),
+            "history_filter: a many-file or batch row matches any of its file names");
+
+        // ---- Edit again ----
+        var animation = Entry(HistorySource.Animation, "Ring Mod", now);
+        Require(HistoryViews.RowOf(animation, false).CanEditAgain && !batchRow.CanEditAgain
+                && !HistoryViews.RowOf(Entry(HistorySource.TextureSession, "Ring Mod", now), false).CanEditAgain
+                && !HistoryViews.RowOf(animation, true).CanEditAgain
+                && !HistoryViews.RowOf(Entry(HistorySource.Animation, "Ring Mod", now, state: HistoryState.Undone), false).CanEditAgain,
+            "history_edit_again: only a done, unexpired single animation row");
+
+        // ---- Summaries ----
+        Require(HistoryViews.FilesSummary(Entry(HistorySource.Material, "Ring Mod", now)) == "file0.tex", "history_files: one file shows its name");
+        var session = Entry(HistorySource.TextureSession, "Ring Mod", now);
+        session.Saves = Enumerable.Range(0, 4).Select(_ => new HistorySave()).ToList();
+        Require(HistoryViews.FilesSummary(session) == "file0.tex · 4 saves" && HistoryViews.FilesSummary(batch) == "3 actors"
+                && HistoryViews.FilesSummary(Entry(HistorySource.Refit, "Ring Mod", now, 12)) == "12 files",
+            "history_files: sessions, batches and many files");
+        Require(HistoryViews.UndoLine(Entry(HistorySource.Material, "Ring Mod", now)) == "Undo restores 1 file and reloads the mod."
+                && HistoryViews.UndoLine(Entry(HistorySource.Refit, "Ring Mod", now, 12)) == "Undo restores 12 files and reloads the mod."
+                && HistoryViews.UndoLine(batch) == "Undo restores all 3." && HistoryViews.UndoLine(session) == "Undo restores the original.",
+            "history_undo_line: one, many, batch and session");
+        Require(HistoryViews.TabLabel(0, 0) == "History" && HistoryViews.TabLabel(1, 1) == "History (2)" && HistoryViews.TabLabel(0, 3) == "History (3)",
+            "history_tab: the count is open sessions plus unfinished edits");
+
+        // ---- Finders ----
+        var journalId = Guid.Parse("0e9d8c7b-1111-4222-8333-444455556666");
+        var doneJournal = Entry(HistorySource.Animation, "Ring Mod", now, record: journalId.ToString("N"));
+        var undoneJournal = Entry(HistorySource.Animation, "Ring Mod", now, record: Guid.Parse("0e9d8c7b-1111-4222-8333-444455557777").ToString("N"), state: HistoryState.Undone);
+        Require(HistoryViews.ForJournal([undoneJournal, doneJournal, batch], journalId) == doneJournal
+                && HistoryViews.ForJournal([undoneJournal], Guid.Parse("0e9d8c7b-1111-4222-8333-444455557777")) is null
+                && HistoryViews.ForJournal([batch], batchId) == batch,
+            "history_find_journal: a done animation row or batch, never an undone one");
+        var older1 = Entry(HistorySource.Material, "Ring Mod", now.AddHours(-3));
+        var newer1 = Entry(HistorySource.Material, "Ring Mod", now.AddHours(-1));
+        newer1.Files[0] = newer1.Files[0] with { RelativePath = "chara/a.mtrl" };
+        older1.Files[0] = older1.Files[0] with { RelativePath = "chara/a.mtrl" };
+        var other = Entry(HistorySource.Material, "Body Mod", now);
+        Require(HistoryViews.NewestPreview([older1, newer1, other], HistorySource.Material, "Ring Mod", ["chara/a.mtrl"]) == newer1
+                && HistoryViews.NewestPreview([older1, newer1, other], HistorySource.Material, "Ring Mod", []) == newer1
+                && HistoryViews.NewestPreview([older1, newer1], HistorySource.Material, "Ring Mod", ["chara/b.mtrl"]) is null,
+            "history_find_preview: the newest done entry for the mod and files");
+        // Two heels fixes of one model: once the newer is undone, the card's fix (the newer's after-hash) finds nothing, never the older fix.
+        var fix0 = Entry(HistorySource.Heels, "Ring Mod", now.AddHours(-2));
+        fix0.Files[0] = fix0.Files[0] with { RelativePath = "chara/shoe.mdl", BeforeHash = "a0", AfterHash = "b1" };
+        var fix1 = Entry(HistorySource.Heels, "Ring Mod", now.AddHours(-1));
+        fix1.Files[0] = fix1.Files[0] with { RelativePath = "chara/shoe.mdl", BeforeHash = "b1", AfterHash = "c2" };
+        Require(HistoryViews.ForFix([fix0, fix1], HistorySource.Heels, "ring mod", "chara\\shoe.mdl", "C2") == fix1
+                && HistoryViews.ForFix([fix0, fix1], HistorySource.Heels, "Ring Mod", "chara/shoe.mdl", "b1") == fix0
+                && HistoryViews.ForFix([fix0, fix1], HistorySource.Heels, "Ring Mod", "chara/shoe.mdl", "") is null,
+            "history_find_fix: the fix whose after-hash the file holds, by mod and path");
+        fix1.State = HistoryState.Undone;
+        Require(HistoryViews.ForFix([fix0, fix1], HistorySource.Heels, "Ring Mod", "chara/shoe.mdl", "c2") is null
+                && HistoryViews.NewestPreview([fix0, fix1], HistorySource.Heels, "Ring Mod", ["chara/shoe.mdl"]) == fix0,
+            "history_find_fix: an undone newer fix isn't swapped for the older one");
+        var sessionId = Guid.Parse("77777777-1111-4222-8333-444455556666");
+        var sessionRow = Entry(HistorySource.TextureSession, "Ring Mod", now, record: sessionId.ToString("N"));
+        Require(HistoryViews.ForSession([sessionRow, older1], sessionId) == sessionRow && HistoryViews.ForSession([older1], sessionId) is null,
+            "history_find_session: the row keyed by the session");
+        var run = Guid.Parse("33333333-1111-4222-8333-444455556666");
+        var refit = new DateTimeOffset(2026, 11, 21, 10, 0, 0, TimeSpan.Zero);
+        var runOld = Entry(HistorySource.Compression, "Ring Mod", now.AddHours(-5), record: run.ToString("N"));
+        var runNew = Entry(HistorySource.Compression, "Ring Mod", now.AddHours(-1), record: run.ToString("N"));
+        var runUndone = Entry(HistorySource.Compression, "Ring Mod", now, record: run.ToString("N"), state: HistoryState.Undone);
+        var refitRow = Entry(HistorySource.Refit, "Ring Mod", now.AddHours(-2), record: refit.ToString("O"));
+        var covering = HistoryViews.Covering([runOld, runUndone, refitRow, runNew, older1], new HashSet<Guid> { run }, new HashSet<DateTimeOffset> { refit });
+        Require(covering.SequenceEqual([runNew, refitRow, runOld]), "history_covering: done compression and refit rows, newest first");
+    }
+
+    /// <summary> The redesigned Physics window navigation: unified focus, plain names, L/R targets, scope text and multi-chain variation. </summary>
+    public static void RunPhysicsNavigation()
+    {
+        var chest = new InstantEdit.Services.Physics.PhybSimulator();
+        var leftBreast = new InstantEdit.Services.Physics.PhybChain();
+        leftBreast.Nodes.Add(new InstantEdit.Services.Physics.PhybNode { Bone = InstantEdit.Services.Physics.PhybName.From("j_mune_l"), ConeMaxAngle = 0.5f });
+        leftBreast.Nodes.Add(new InstantEdit.Services.Physics.PhybNode { Radius = 0.04f, GravityScale = 0.1f, CollisionFlags = 1 });
+        var rightBreast = new InstantEdit.Services.Physics.PhybChain();
+        rightBreast.Nodes.Add(new InstantEdit.Services.Physics.PhybNode { Bone = InstantEdit.Services.Physics.PhybName.From("j_mune_r"), ConeMaxAngle = 0.5f });
+        rightBreast.Nodes.Add(new InstantEdit.Services.Physics.PhybNode { Radius = 0.04f, GravityScale = 0.25f, CollisionFlags = 1 });
+        chest.Chains.Add(leftBreast);
+        chest.Chains.Add(rightBreast);
+        chest.Collisions.Add(new InstantEdit.Services.Physics.PhybCollisionRef { Name = InstantEdit.Services.Physics.PhybName.From("ude_b_l") });
+
+        var file = new InstantEdit.Services.Physics.PhybFile();
+        file.Simulators.Add(chest);
+        file.Collision.Capsules.Add(new InstantEdit.Services.Physics.PhybCapsule
+        {
+            Name = InstantEdit.Services.Physics.PhybName.From("ude_b_l"),
+            StartBone = InstantEdit.Services.Physics.PhybName.From("j_ude_b_l"),
+            EndBone = InstantEdit.Services.Physics.PhybName.From("j_te_l"),
+            Radius = 0.05f,
+        });
+        file.Collision.Capsules.Add(new InstantEdit.Services.Physics.PhybCapsule
+        {
+            Name = InstantEdit.Services.Physics.PhybName.From("ude_b_r"),
+            StartBone = InstantEdit.Services.Physics.PhybName.From("j_ude_b_r"),
+            EndBone = InstantEdit.Services.Physics.PhybName.From("j_te_r"),
+            Radius = 0.05f,
+        });
+
+        // Plain human names (raw IDs stay out of the main label).
+        var chainLabels = InstantEdit.Services.Physics.PhysicsNavigation.ChainLabels(chest);
+        Require(chainLabels.SequenceEqual(["Left breast", "Right breast"]),
+            $"physics nav: chain labels use plain names (got {string.Join(", ", chainLabels)})");
+        Require(InstantEdit.Services.Physics.PhysicsNavigation.PointLabel(leftBreast, 0) == "Root" &&
+                InstantEdit.Services.Physics.PhysicsNavigation.PointLabel(leftBreast, 1) == "Tip",
+            "physics nav: root and tip get plain labels");
+        Require(InstantEdit.Services.Physics.PhysicsNavigation.BonePlainName("j_sk_f_a_l") == "Front skirt, left" &&
+                InstantEdit.Services.Physics.PhysicsNavigation.BonePlainName("j_ex_hair_02_a_r") == "Hair strand 2, right",
+            "physics nav: skirt and custom hair bones get plain names");
+        Require(InstantEdit.Services.Physics.PhysicsNavigation.ShapeDisplayName(file.Collision, "ude_b_l", null) == "Left forearm" &&
+                InstantEdit.Services.Physics.PhysicsNavigation.MirrorShape(file.Collision, "ude_b_l") == "ude_b_r",
+            "physics nav: shapes get plain names and find their mirror shape");
+
+        // Unified selection & fallback validation.
+        var areaFocus = InstantEdit.Services.Physics.PhysicsNavigation.Default(file);
+        Require(areaFocus == InstantEdit.Services.Physics.PhysicsFocus.ForArea(0), "physics nav: default focuses the first area");
+        var chainFocus = InstantEdit.Services.Physics.PhysicsFocus.ForChain(0, 0);
+        var pointFocus = InstantEdit.Services.Physics.PhysicsFocus.ForPoint(new InstantEdit.Services.Physics.PhysicsPoint(0, 0, 1));
+        var shapeFocus = InstantEdit.Services.Physics.PhysicsFocus.ForShape("ude_b_l");
+
+        Require(InstantEdit.Services.Physics.PhysicsNavigation.Validate(file, InstantEdit.Services.Physics.PhysicsFocus.ForPoint(new InstantEdit.Services.Physics.PhysicsPoint(0, 0, 9))) == chainFocus &&
+                InstantEdit.Services.Physics.PhysicsNavigation.Validate(file, InstantEdit.Services.Physics.PhysicsFocus.ForChain(0, 5)) == areaFocus &&
+                InstantEdit.Services.Physics.PhysicsNavigation.Validate(file, InstantEdit.Services.Physics.PhysicsFocus.ForShape("missing")) == shapeFocus,
+            "physics nav: invalid focus falls back cleanly up the hierarchy");
+
+        // Targets, sibling chains, mirror rings and scope description.
+        var mirroredTargets = InstantEdit.Services.Physics.PhysicsNavigation.Targets(file, chainFocus, mirrorSides: true);
+        var singleTargets = InstantEdit.Services.Physics.PhysicsNavigation.Targets(file, chainFocus, mirrorSides: false);
+        Require(mirroredTargets.SequenceEqual([(0, 0), (0, 1)]) && singleTargets.SequenceEqual([(0, 0)]),
+            "physics nav: chain targets include mirror only when Mirror L/R is on");
+        Require(InstantEdit.Services.Physics.PhysicsNavigation.SiblingChains(file, chainFocus, singleTargets).SequenceEqual([(0, 1)]) &&
+                InstantEdit.Services.Physics.PhysicsNavigation.SiblingChains(file, chainFocus, mirroredTargets).Count == 0,
+            "physics nav: unselected sibling chains are identified for dimmed overlay context");
+        var rings = InstantEdit.Services.Physics.PhysicsNavigation.SelectedPoints(file, pointFocus, mirrorSides: true);
+        Require(rings.SequenceEqual([new(0, 0, 1), new(0, 1, 1)]),
+            "physics nav: selected point rings include the mirror twin when Mirror L/R is on");
+
+        var scopeMirrored = InstantEdit.Services.Physics.PhysicsNavigation.DescribeScope(file, pointFocus, mirrorSides: true, null);
+        var scopeSingle = InstantEdit.Services.Physics.PhysicsNavigation.DescribeScope(file, pointFocus, mirrorSides: false, null);
+        var scopeShape = InstantEdit.Services.Physics.PhysicsNavigation.DescribeScope(file, shapeFocus, mirrorSides: true, null);
+        Require(scopeMirrored.CanMirror && scopeMirrored.MirrorActive && scopeMirrored.Affects.Contains("mirrored", StringComparison.Ordinal) &&
+                scopeSingle.CanMirror && !scopeSingle.MirrorActive && scopeSingle.Affects.Contains("only", StringComparison.Ordinal) &&
+                scopeShape.KindLabel == "Capsule" && scopeShape.Affects.Contains("Chest", StringComparison.Ordinal),
+            "physics nav: scope descriptions name exact affected targets and mirror state");
+
+        // Multi-chain knob variation detection.
+        var weightRange = InstantEdit.Services.Physics.PhysicsNavigation.KnobRange(file, mirroredTargets, InstantEdit.Services.Physics.PhysicsKnob.Weight);
+        var sizeRange = InstantEdit.Services.Physics.PhysicsNavigation.KnobRange(file, mirroredTargets, InstantEdit.Services.Physics.PhysicsKnob.Size);
+        Require(weightRange.Varies && MathF.Abs(weightRange.Min - 0.1f) < 1e-5f && MathF.Abs(weightRange.Max - 0.25f) < 1e-5f && !sizeRange.Varies,
+            "physics nav: knob range flags differing chains and stays quiet when values match");
     }
 }

@@ -27,6 +27,9 @@ internal sealed class ActiveSettings
     /// <summary>Whether the mod is enabled in that collection; null when not known.</summary>
     public bool? Enabled { get; private set; }
 
+    /// <summary>Asks Penumbra again with the next <see cref="Update"/>, not after the usual wait.</summary>
+    public void Refresh() => _next = DateTime.MinValue;
+
     public void Update(ModProject? project)
     {
         if (project == null)

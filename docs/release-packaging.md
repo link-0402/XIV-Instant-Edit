@@ -33,7 +33,7 @@ for Blender, which names the local extension folder after the repository URL.
 
 | Script | Output |
 | --- | --- |
-| `scripts/prepare-release.ps1` | Refuses to run with uncommitted add-on, plugin or `Tools` changes (`-AllowDirty` overrides). Builds the plugin with `-p:OutputPath=dist/plugin-build/`. Empties `dist/plugin-build/` first. Copies both assets to `dist/release/`, points the in-repo `repo.json` download links and the tracked `index.json` at release `-Tag` (default: the plugin version), and refuses a tag whose release already holds that asset. `repo.json`'s `AssemblyVersion` must match the csproj. Skips the Blender package when the add-on is already released and unchanged, and refuses unbumped component changes or minimums above the shipped versions (`-CheckOnly` only runs these checks). `-SkipPlugin` and `-SkipBlender` work as before. |
+| `scripts/prepare-release.ps1` | Refuses to run with uncommitted add-on, plugin, `LinkUi` or `Tools` changes (`-AllowDirty` overrides). Builds the plugin with `-p:OutputPath=dist/plugin-build/`. Empties `dist/plugin-build/` first. Copies both assets to `dist/release/`, points the in-repo `repo.json` download links and the tracked `index.json` at release `-Tag` (default: the plugin version), and refuses a tag whose release already holds that asset. `repo.json`'s `AssemblyVersion` must match the csproj. Skips the Blender package when the add-on is already released and unchanged, and refuses unbumped component changes or minimums above the shipped versions (`-CheckOnly` only runs these checks). `-SkipPlugin` and `-SkipBlender` work as before. |
 | `scripts/generate-blender-repository.ps1` | `dist/blender_repo/` holds the package, `index.json` and `index.html`. `-ArchiveUrl` swaps the relative URL for an absolute one. |
 | `scripts/package-blender-addon.ps1` | `dist/blender_repo/XIV-Instant-Edit-Blender.zip` |
 | `scripts/verify-blender-repository.ps1` | Checks size and hash against a local `./` file, `-ArchivePath`, or by downloading an `https` `archive_url`. |
@@ -41,6 +41,9 @@ for Blender, which names the local extension folder after the repository URL.
 
 `prepare-release.ps1` never builds into `Dalamud-Plugin\bin\Release`. That folder is a Dalamud
 dev-plugin location with automatic reloading, so building there would hot-reload a running game.
+
+The plugin builds against the `LinkUi` submodule. A fresh clone or worktree needs
+`git submodule update --init` (or `git clone --recurse-submodules`) before the script can build it.
 
 ### Equivalence with the committed ZIPs
 
@@ -102,10 +105,14 @@ the `2.1.0` tag). Keep the committed ZIP at those bytes until step 2 is done.
    Check it with `./scripts/verify-blender-repository.ps1 -RepositoryPath Blender-Addon/blender_repo`,
    then commit.
 3. **The branch is already merged into local main** (`claude/release-zips-fb04ec`: scripts,
-   `.gitignore`, csproj, in-repo `repo.json`, Pages workflow). Local main has since been bumped to
-   3.0.0, so its `repo.json` points at `releases/download/3.0.0/`, which doesn't exist yet.
-   **Never push main on its own before the 3.0.0 release:** in-repo users would be offered 3.0.0
-   and the download would fail with a 404.
+   `.gitignore`, csproj, in-repo `repo.json`, Pages workflow). The csproj on local main is at
+   3.0.0 while the committed `repo.json` files still say 2.1.0 (distribution was reverted to 2.1.0
+   until 3.0 is ready; the 3.0.0 entry is only an uncommitted edit). When
+   `prepare-release.ps1` rewrites `repo.json` for 3.0.0 it points at `releases/download/3.0.0/`,
+   which doesn't exist until the release does.
+   **Never push main on its own before the 3.0.0 release:** the Blender repository is published
+   from main by CI, and a pushed 3.0.0 `repo.json` would offer in-repo users a download that
+   fails with a 404.
 4. **Push main as step 7 of the 3.0.0 release** ("Release steps from now on"), after its tag and
    release exist. Check afterwards: the Pages workflow is green, Blender's "Check for updates" on
    the raw URL reports no error, and Dalamud offers 3.0.0 from the in-repo `repo.json`.

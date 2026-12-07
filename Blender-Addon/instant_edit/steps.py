@@ -36,7 +36,7 @@ class Step:
         self.text, self.done, self.total, self.wait = text, done, total, wait
 
     def status(self) -> str:
-        return self.text if self.wait is not None else f"{self.text} Esc cancels."
+        return self.text if self.wait is not None else f"{self.text} Press Esc to cancel."
 
     def cancelled(self) -> str:
         """The status after Esc stopped the export at this step."""
@@ -115,6 +115,8 @@ def start(context, steps, done, failed, report, cancelled: str = "") -> set[str]
         steps.close()
         return {"CANCELLED"}
     if bpy.app.background or getattr(context, "window", None) is None:
+        # An Esc during an earlier modal run's wait must not stop this run's waits.
+        stop_waiting.clear()
         _inline = True
         try:
             result = run(steps)
@@ -158,7 +160,7 @@ class RunExportSteps(bpy.types.Operator):
         self._progress = False
         _running = True
         stop_waiting.clear()
-        self._show(context, "Starting the export. Esc cancels.")
+        self._show(context, "Starting export. Press Esc to cancel.")
         return {"RUNNING_MODAL"}
 
     def modal(self, context, event):
@@ -179,7 +181,7 @@ class RunExportSteps(bpy.types.Operator):
         if event.type == "ESC" and event.value == "PRESS" and waiting and not stop_waiting.is_set():
             # What was sent stays sent; only waiting for the plugin's answer stops.
             stop_waiting.set()
-            self._show(context, f"{step.text} Stopping the wait; the plugin may still finish it.")
+            self._show(context, f"{step.text} Stopped waiting; the plugin may still finish the export.")
             return {"RUNNING_MODAL"}
         if event.type != "TIMER":
             return {"PASS_THROUGH"} if event.type in _VIEW_EVENTS else {"RUNNING_MODAL"}

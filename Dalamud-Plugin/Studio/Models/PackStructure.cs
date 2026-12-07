@@ -54,7 +54,17 @@ public class PackOption
     /// </summary>
     public string Key { get; set; } = string.Empty;
 
-    public PackOption Clone() => new() { Id = Id, Name = Name, Description = Description, Key = Key };
+    /// <summary>
+    /// Names of variant files of other options moved into this one (see <c>PortSession.Move</c>): a
+    /// variant file named so goes into it too, as one named <see cref="Key"/> does.
+    /// </summary>
+    public List<string> AlsoKeys { get; set; } = new();
+
+    /// <summary>Whether a variant file named <paramref name="key"/> goes into it by name (its own or one moved in).</summary>
+    public bool Takes(string key)
+        => key.Length > 0 && (string.Equals(Key, key, StringComparison.OrdinalIgnoreCase) || AlsoKeys.Contains(key, StringComparer.OrdinalIgnoreCase));
+
+    public PackOption Clone() => new() { Id = Id, Name = Name, Description = Description, Key = Key, AlsoKeys = AlsoKeys.ToList() };
 }
 
 /// <summary>

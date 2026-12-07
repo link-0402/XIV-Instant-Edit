@@ -259,6 +259,7 @@ internal static class SkinToneScenarios
         PreviewModWriter.CommitFileAdditions(again, null);
         Require(File.ReadAllBytes(Path.Combine(mod, "ears a", copy.Replace('/', '\\'))).SequenceEqual(new byte[] { 4, 5 }),
             "skin tone: applying again replaces the mod's own copy");
+        var stale = PreviewModWriter.PlanFileAdditions(mod, "Ears Mod", material, EarMaterialPath, [(copy, [6])], "Measure again");
 
         options[0]!["Files"]![copy] = "somewhere\\else.tex";
         File.WriteAllText(Path.Combine(mod, "meta.json"), written.ToJsonString());
@@ -277,22 +278,31 @@ internal static class SkinToneScenarios
             new JsonObject { ["Files"] = new JsonObject { [EarMaterialPath] = "Files\\" + EarMaterialPath.Replace('/', '\\') } }).ToJsonString());
         Require(PreviewModWriter.PlanFileAdditions(files, "Files Mod", filesMaterial, EarMaterialPath, [(copy, [1])], "Measure again").Files.Single().RelativePath == "Files/" + copy,
             "skin tone: a mod that keeps its files under Files gets the new texture there too");
+
+        // The Ears Mod plan was made before its option mapped the game path elsewhere.
+        var filesPlan = PreviewModWriter.PlanFileAdditions(files, "Files Mod", filesMaterial, EarMaterialPath, [(copy, [7])], "Measure again");
+        conflict = false;
+        try { PreviewModWriter.CommitFileAdditions([filesPlan, stale], null); }
+        catch (TextureConflictException) { conflict = true; }
+        Require(conflict && !File.Exists(Path.Combine(files, "Files", copy.Replace('/', '\\'))) &&
+                JsonNode.Parse(File.ReadAllText(Path.Combine(files, "meta.json")))!["DefaultData"]!["Files"]![copy] is null,
+            "skin tone: a conflict in a later mod's new files stops every mod's before any is written");
     }
 
     private static void CheckViews(SkinToneReport report)
     {
         var comparison = report.Compare(report.IndexOf(EarMaterialPath)!.Value, report.IndexOf(FaceMaterialPath)!.Value);
-        Require(NeckSeamViews.ToneSummary(comparison).StartsWith("3 differences show, 4 smaller differences between the a skin and the fac_a skin", StringComparison.Ordinal) &&
+        Require(NeckSeamViews.ToneSummary(comparison).StartsWith("3 visible differences, 4 smaller differences between the a skin and the fac_a skin", StringComparison.Ordinal) &&
                 NeckSeamViews.ToneWhere(comparison).Contains("30 points", StringComparison.Ordinal) &&
-                NeckSeamViews.PartTooltip(report.Parts[0]).Contains("drawn by c1801f0001_fac.mdl", StringComparison.Ordinal),
+                NeckSeamViews.PartTooltip(report.Parts[0]).Contains("used by c1801f0001_fac.mdl", StringComparison.Ordinal),
             "skin tone: the tab sums up the comparison and where it was read");
         var plan = NeckSeamViews.TonePlan(comparison, true, true, true, true);
         var shine = 20f / 255;
-        Require(plan.Any(l => l.StartsWith($"Colour: the a skin's diffuse × {170f / 150:0.00} red", StringComparison.Ordinal)) &&
+        Require(plan.Any(l => l.StartsWith($"Colour: a skin diffuse × {170f / 150:0.00} red", StringComparison.Ordinal)) &&
                 plan.Any(l => l.StartsWith($"Skin tone influence: {0f:0.00} → {1f:0.00}", StringComparison.Ordinal)) &&
                 plan.Any(l => l == $"Shine: specular strength {shine:+0.00;-0.00}, roughness {shine:+0.00;-0.00}") &&
                 plan.Any(l => l.StartsWith("Settings: Pore tile strength", StringComparison.Ordinal)) &&
-                NeckSeamViews.TonePlan(comparison, true, false, false, false).Any(l => l.Contains("one skin colour only", StringComparison.Ordinal)),
+                NeckSeamViews.TonePlan(comparison, true, false, false, false).Any(l => l.Contains("only match for one skin colour", StringComparison.Ordinal)),
             "skin tone: the fix section lists what each tick changes, and warns when the colour is matched without the skin tone influence");
 
         var source = new NeckSeamSource
@@ -321,7 +331,7 @@ internal static class SkinToneScenarios
         };
         var lines = NeckSeamViews.ApplyLines(preview);
         Require(lines[0] == "Add c1801z0001_a_v0001_tone_base.tex to Ears Mod (skin diffuse texture), mapped wherever mt_c1801z0001_a.mtrl is" &&
-                lines[1].StartsWith("Put the new skin diffuse texture chara/human/c1801/obj/zear/z0001/texture/c1801z0001_a_v0001_tone_base.tex in a new mod", StringComparison.Ordinal),
+                lines[1].StartsWith("Save the new skin diffuse texture chara/human/c1801/obj/zear/z0001/texture/c1801z0001_a_v0001_tone_base.tex in a new mod", StringComparison.Ordinal),
             "skin tone: applying lists each new texture with the mod it joins");
         Require(new PreviewApplyResult(["Ears Mod"], 1, null, 0, [], NewFiles: 3).Describe("Skin seam fix applied") ==
                 "Skin seam fix applied: wrote 1 file and added 3 new files in Ears Mod (backups kept for 7 days)." &&

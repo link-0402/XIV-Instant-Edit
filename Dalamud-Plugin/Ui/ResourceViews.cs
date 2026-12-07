@@ -5,13 +5,18 @@ using InstantEdit.Services.PenumbraMods;
 namespace InstantEdit.Ui;
 
 /// <summary> An actor (or a browsed mod) and the resource roots the browser shows for it. </summary>
+/// <param name="ModelRoots">The roots with each material still under the models that use it, when <paramref name="Roots"/> regroups them (<see cref="ResourceViews.GroupBodyFeatures"/>).</param>
 internal sealed record ActorView(
     OnScreenObject? Entity,
     string Category,
     string Name,
     List<ResourceView> Roots,
-    int ImportObjectIndex)
+    int ImportObjectIndex,
+    List<ResourceView>? ModelRoots = null)
 {
+    /// <summary> The roots with every material under the models that use it. </summary>
+    public List<ResourceView> RootsByModel => ModelRoots ?? Roots;
+
     private Dictionary<ResourceSection, ResourceView[]>? _sectionRoots;
     private string? _header;
     private string? _summary;
@@ -94,7 +99,7 @@ internal sealed record ResourceView(
     /// <summary> This view followed by all of its descendants, depth first. </summary>
     public IReadOnlyList<ResourceView> Flattened => _flattened ??= ResourceViews.Flatten(this).ToArray();
 
-    /// <summary> The name shown in the browser: the resource name or, failing that, its file name. </summary>
+    /// <summary> The name shown in the browser: the resource name (plain for a sampler name) or, failing that, its file name. </summary>
     public string DisplayName => _displayName ??= ResourceViews.DisplayName(Name, ActualPath);
 
     private string? _labelId;
@@ -148,7 +153,7 @@ internal static class ResourceViews
             name,
             gamePath,
             gamePath,
-            "Game Data",
+            "Game data",
             string.Empty,
             string.Empty,
             string.Empty,
@@ -190,7 +195,7 @@ internal static class ResourceViews
             Services.Animations.AnimationPresentation.AnimationName(capture, startup),
             clip.GamePath,
             source?.ResolvedPath ?? clip.GamePath,
-            mod is null ? "Game Data" : $"Loaded from: {mod}",
+            mod is null ? "Game data" : $"Loaded from: {mod}",
             mod ?? string.Empty,
             source?.ModDirectory ?? string.Empty,
             source?.ModRoot ?? string.Empty,
@@ -203,6 +208,98 @@ internal static class ResourceViews
             string.Empty,
             Array.Empty<string>(),
             new List<ResourceView>());
+    }
+
+    /// <summary> The type of a row that only groups other rows, such as <see cref="GroupBodyFeatures"/>'s. </summary>
+    public const string GroupType = "Group";
+
+    public const string BodyFeaturesLabel = "Body features";
+
+    // After Face, Hair, Ears and Tail (OnScreenService's ResourcePresentation).
+    private const int BodyFeaturesOrder = 4;
+
+    public static bool IsGroup(ResourceView node) => node.Type == GroupType;
+
+    /// <summary> The material row the texture row sits under in the actor's tree, or null. </summary>
+    public static ResourceView? ParentMaterial(ActorView actor, ResourceView texture)
+    {
+        foreach (var roots in new[] { actor.Roots, actor.RootsByModel })
+            foreach (var root in roots)
+                foreach (var row in root.Flattened)
+                    if ((row.Kinds & ResourceKinds.Material) != 0 && row.Children.Any(child => ReferenceEquals(child, texture)))
+                        return row;
+        return null;
+    }
+
+    /// <summary>
+    /// Whether the row is a material of the body (<c>chara/human/cNNNN/obj/body/bNNNN/material/…</c>): the
+    /// skin, and body-mod materials such as pubes or piercings that gear names with a leading slash.
+    /// </summary>
+    public static bool IsBodyMaterial(ResourceView node)
+        => (node.Kinds & ResourceKinds.Material) != 0 && BodyMaterialPath.IsMatch(node.GamePath.Replace('\\', '/'));
+
+    private static readonly System.Text.RegularExpressions.Regex BodyMaterialPath = new(
+        @"^chara/human/c\d{4}/obj/body/b\d{4}/material/",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// Takes the body materials (<see cref="IsBodyMaterial"/>) out of every model and section and lists each
+    /// once (by game path and file) under a "Body Features" row in Character features. Returns the roots
+    /// unchanged when there are none.
+    /// </summary>
+    public static List<ResourceView> GroupBodyFeatures(List<ResourceView> roots)
+    {
+        var body = new List<ResourceView>();
+        var seen = new HashSet<(string, string)>();
+        var kept = new List<ResourceView>(roots.Count);
+        foreach (var root in roots)
+            if (WithoutBodyMaterials(root, body, seen) is { } rest)
+                kept.Add(rest);
+        if (body.Count == 0)
+            return roots;
+
+        kept.Add(new ResourceView(
+            GroupType,
+            string.Empty,
+            BodyFeaturesLabel,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            string.Empty,
+            null,
+            ResourceSourceState.LoadedMod,
+            ResourceSection.CharacterFeatures.ToString(),
+            BodyFeaturesLabel,
+            BodyFeaturesOrder,
+            string.Empty,
+            Array.Empty<string>(),
+            body));
+        return kept;
+    }
+
+    /// <summary> The row without its body materials, which go to <paramref name="body"/> once each; null when it is one. </summary>
+    private static ResourceView? WithoutBodyMaterials(ResourceView node, List<ResourceView> body, HashSet<(string, string)> seen)
+    {
+        if (IsBodyMaterial(node))
+        {
+            if (seen.Add((node.GamePath.ToLowerInvariant(), node.ActualPath.ToLowerInvariant())))
+                body.Add(node);
+            return null;
+        }
+        if (!node.Children.Any(child => child.Flattened.Any(IsBodyMaterial)))
+            return node;
+
+        var children = new List<ResourceView>(node.Children.Count);
+        foreach (var child in node.Children)
+            if (WithoutBodyMaterials(child, body, seen) is { } rest)
+                children.Add(rest);
+        // Built anew rather than with `with`, which would keep the old children's kinds.
+        return new ResourceView(node.Type, node.Icon, node.Name, node.GamePath, node.ActualPath, node.SourceLabel,
+            node.SourceModName, node.SourceModDirectory, node.SourceModRootPath, node.SourceRelativePath, node.SourceModStableId,
+            node.SourceState, node.Section, node.Slot, node.Order, node.OptionMapping, node.OptionMemberships, children);
     }
 
     /// <summary> The root followed by its descendants, depth first. </summary>
@@ -223,7 +320,8 @@ internal static class ResourceViews
 
     public static string DisplayName(string name, string actualPath)
     {
-        if (!string.IsNullOrWhiteSpace(name)) return name;
+        // Penumbra names a material's textures after their shader samplers (g_SamplerNormal); shown as "Normal".
+        if (!string.IsNullOrWhiteSpace(name)) return TextureRoleClassifier.SamplerLabel(name) ?? name;
         return UiText.Safe(Path.GetFileName(actualPath), "Unnamed resource");
     }
 

@@ -34,6 +34,7 @@ internal static class GameIcons
     {
         GearSubject gear     => gear.Item.Icon,
         WeaponSubject weapon       => weapon.Model.Icon,
+        CreatureSubject creature   => creature.Model.Icon,
         AnimationSubject animation => animation.Target.Icon,
         _                          => 0,
     };
@@ -44,6 +45,8 @@ internal static class GameIcons
         SubjectKind.Gear   => Dalamud.Interface.FontAwesomeIcon.Tshirt,
         SubjectKind.Weapon    => Dalamud.Interface.FontAwesomeIcon.ShieldAlt,
         SubjectKind.Animation => Dalamud.Interface.FontAwesomeIcon.Running,
+        SubjectKind.Minion    => Dalamud.Interface.FontAwesomeIcon.Paw,
+        SubjectKind.Mount     => Dalamud.Interface.FontAwesomeIcon.Horse,
         _                     => Dalamud.Interface.FontAwesomeIcon.User,
     };
 }

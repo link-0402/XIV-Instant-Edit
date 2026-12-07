@@ -37,6 +37,29 @@ internal sealed record GameExportSource(
     string PluginVersion,
     string GameVersion);
 
+/// <summary>
+/// A check that touches the file system, worked out again only when its path changes: a dialog drawn every frame
+/// would otherwise ask the disk each frame, and a sleeping network folder stalls every one of them.
+/// </summary>
+internal sealed class PathCheck<T>(Func<string, T> check)
+{
+    private string? path;
+    private T result = default!;
+
+    public T For(string current)
+    {
+        if (path is null || !string.Equals(path, current, StringComparison.Ordinal))
+        {
+            result = check(current);
+            path = current;
+        }
+        return result;
+    }
+
+    /// <summary> Checks again on the next call, for when something besides the path changed. </summary>
+    public void Reset() => path = null;
+}
+
 internal static class GameExportPaths
 {
     /// <summary>

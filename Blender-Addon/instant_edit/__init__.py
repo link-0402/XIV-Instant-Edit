@@ -11,12 +11,15 @@ from .revocation import cancel_revocations, schedule_revocations
 
 _visibility_check_pending = False
 _last_visible_context_ids = None
+# (picked Context id, its Penumbra target, Context switched to) after hiding the picked Context's parts
+# switched away from it; it comes back when its parts show again, unless another Context was picked since.
+_switched_from = None
 
 
 @persistent
 def _prepare_for_scene_load(_dummy) -> None:
     """Invalidate work before Blender discards nonpersistent timers and scene IDs."""
-    global _visibility_check_pending, _last_visible_context_ids
+    global _visibility_check_pending, _last_visible_context_ids, _switched_from
     from .ops import reset_material_coverage_state
 
     cancel_recovery()
@@ -26,6 +29,7 @@ def _prepare_for_scene_load(_dummy) -> None:
         bpy.app.timers.unregister(_run_visibility_check)
     _visibility_check_pending = False
     _last_visible_context_ids = None
+    _switched_from = None
 
 
 @persistent
@@ -39,9 +43,20 @@ def _recover_after_scene_load(_dummy) -> None:
     schedule_recovery()
 
 
+def _restore_variant_target(props, target: str) -> None:
+    """Put back a Penumbra target picked before a switch, when it is still offered."""
+    from .ops import MASHUP_TARGET, RACE_TARGET, SAVE_NEW_MOD_TARGET
+    from .props import IN_PLACE_TARGET
+
+    if target in {"NEW_GROUP", IN_PLACE_TARGET, MASHUP_TARGET, SAVE_NEW_MOD_TARGET, RACE_TARGET} or any(
+            item.selection_id == target for item in props.variant_targets):
+        props.variant_target = target
+
+
 def _switch_hidden_export_context() -> None:
-    """Keep the selector on a visible context when visibility changes."""
-    global _last_visible_context_ids
+    """Keep the selector on a Context with visible parts when visibility changes, and go back to
+    the picked one when its parts show again."""
+    global _last_visible_context_ids, _switched_from
     from .context import visible_collections_in_view_layer, context_collections, context_id_for_object, _value
     from .props import NO_EXPORT_CONTEXT
 
@@ -61,7 +76,13 @@ def _switch_hidden_export_context() -> None:
     # every depsgraph update, so a per-collection tree walk noticeably added
     # up during continuous viewport interaction (dragging, painting, sculpting).
     visible_set = visible_collections_in_view_layer(collections, view_layer)
-    visible = [value for value in collections if value in visible_set]
+    # A Context is a target while one of its parts shows. One without meshes (a new mod's mashup)
+    # never is one, but stays selected while its collection shows.
+    visible = [
+        value for value in collections
+        if value in visible_set and any(
+            obj.type == "MESH" and obj.visible_get(view_layer=view_layer) for obj in value.objects)
+    ]
     visible_ids = {
         str(_value(value, "context_id", "")) for value in visible
     }
@@ -70,6 +91,17 @@ def _switch_hidden_export_context() -> None:
 
     props = get_instant_edit_props()
     selected_id = props.export_destination or NO_EXPORT_CONTEXT
+    if _switched_from is not None:
+        picked_id, picked_target, switched_to = _switched_from
+        if selected_id != switched_to or not any(
+                str(_value(value, "context_id", "")) == picked_id for value in collections):
+            # Another Context was picked since, or the picked one is gone.
+            _switched_from = None
+        elif picked_id in visible_ids:
+            _switched_from = None
+            props.export_destination = picked_id
+            _restore_variant_target(props, picked_target)
+            return
     selected_index = next(
         (index for index, value in enumerate(collections)
          if str(_value(value, "context_id", "")) == selected_id),
@@ -111,10 +143,14 @@ def _switch_hidden_export_context() -> None:
             if props.variant_targets_context_id:
                 props.variant_targets_context_id = ""
         return
-    if len(collections) < 2 or collections[selected_index] in visible_set:
+    selected_collection = collections[selected_index]
+    if len(collections) < 2 or selected_collection in visible or (
+            selected_collection in visible_set
+            and not any(obj.type == "MESH" for obj in selected_collection.objects)):
         return
 
-    target_id = NO_EXPORT_CONTEXT
+    # With no other Context showing parts, the selection stays as it is.
+    target_id = None
     preferred_objects = []
     active = getattr(view_layer.objects, "active", None)
     if active is not None:
@@ -136,7 +172,11 @@ def _switch_hidden_export_context() -> None:
                 target_id = candidate_id
                 break
 
-    if props.export_destination != target_id:
+    if target_id is not None and props.export_destination != target_id:
+        # Remember the Context the user picked, also across a second switch.
+        _switched_from = (
+            (_switched_from[0], _switched_from[1], target_id) if _switched_from is not None
+            else (selected_id, props.variant_target, target_id))
         # Enum assignment deliberately reuses _export_destination_changed so
         # cached Penumbra target data is cleared and rebuilt for the new Context.
         props.export_destination = target_id
@@ -194,7 +234,7 @@ def register() -> None:
             stage="preferences",
             code="addon_preferences_unavailable",
             cause="Blender could not read the XIV Instant Edit add-on preferences.",
-            remedy="Verify the Blender add-on installation and restart Blender.",
+            remedy="Check the Blender add-on installation and restart Blender.",
             endpoint="/startup",
             exception=error,
         )

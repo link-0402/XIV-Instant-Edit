@@ -60,7 +60,7 @@ public static class ShaderLabels
 
     public static readonly string[] WrapModes = ["Repeat", "Mirror", "Clamp", "Border"];
 
-    private const string UnknownHelp = "The game reads this, but what it does is not known.";
+    private const string UnknownHelp = "The game reads this; its effect is unknown.";
     private const string UnusedHelp = "No character shader reads this.";
 
     private static ConstantLabel C(uint id, string name, string label, string help, ValueKind kind, string group, float min = 0, float max = 0, float step = 0.01f)
@@ -71,7 +71,7 @@ public static class ShaderLabels
     private static readonly ConstantLabel[] ConstantTable =
     [
         C(0x2C2A34DD, "g_DiffuseColor", "Base colour", "Tints the base colour.", ValueKind.Color, Surface, 0, 4),
-        C(0x29AC0223, "g_AlphaThreshold", "Alpha cutoff", "Pixels under this alpha are not drawn.", ValueKind.Percent, Alpha, 0, 1),
+        C(0x29AC0223, "g_AlphaThreshold", "Alpha cutoff", "Pixels under this alpha are not drawn.",ValueKind.Percent, Alpha, 0, 2),
         C(0xCB0338DC, "g_SpecularColorMask", "Shine colour", "Tints the shine.", ValueKind.Color, Surface, 0, 4),
         C(0xD925FF32, "g_ShadowAlphaThreshold", "Shadow cutoff", "Pixels under this alpha cast no shadow.", ValueKind.Float, Shadows, 0, 2),
         C(0x11C90091, "g_WhiteEyeColor", "Eye white colour", "Colour of the white of the eye.", ValueKind.Color, Iris, 0, 4),
@@ -99,18 +99,18 @@ public static class ShaderLabels
         C(0x1F264897, "g_SheenTintRate", "Sheen tint", "How much the sheen takes the base colour.", ValueKind.Percent, Surface, 0, 1),
         C(0xF490F76E, "g_SheenAperture", "Sheen spread", "Lower spreads the sheen wider.", ValueKind.Float, Surface, 0, 20, 0.1f),
         C(0x641E0F22, "g_VertexMovementScale", "Sway", "How much the mesh moves in the wind.", ValueKind.Float, Other, 0, 2),
-        C(0xD26FF0AE, "g_VertexMovementMaxLength", "Sway limit", "How far the mesh may move.", ValueKind.Float, Other, 0, 2),
+        C(0xD26FF0AE, "g_VertexMovementMaxLength", "Sway limit", "How far the mesh can move.", ValueKind.Float, Other, 0, 2),
         C(0x37DEA328, "g_IrisUvRadius", "Iris size", "Size of the iris.", ValueKind.Float, Iris, 0, 1, 0.001f),
         C(0x7DABA471, "g_IrisRingEmissiveIntensity", "Limbal ring glow", "How much the ring glows.", ValueKind.Float, Iris, 0, 4),
         C(0x285F72D2, "g_IrisRingOddRate", "Limbal ring style", "A whole number the iris shader reads.", ValueKind.Int, Iris, 0, 16, 1),
         C(0x66C93D3E, "g_IrisThickness", "Iris depth", "How deep the iris looks.", ValueKind.Float, Iris, 0, 2),
         C(0x29253809, "g_IrisOptionColorRate", "Option colour", "How much the second eye colour shows.", ValueKind.Percent, Iris, 0, 1),
         C(0x8EA14846, "g_IrisOptionColorEmissiveRate", "Option colour glow", "How much the second eye colour glows.", ValueKind.Percent, Iris, 0, 1),
-        C(0x7918D232, "g_IrisOptionColorEmissiveIntensity", "Option glow strength", "Brightness of that glow.", ValueKind.Float, Iris, 0, 8),
+        C(0x7918D232, "g_IrisOptionColorEmissiveIntensity", "Option glow strength", "Brightness of the second eye colour glow.", ValueKind.Float, Iris, 0, 8),
         C(0xD62BF368, "g_AlphaAperture", "Alpha sharpness", "Higher makes alpha edges harder.", ValueKind.Float, Alpha, 0, 10, 0.05f),
         C(0xD07A6A65, "g_AlphaOffset", "Alpha offset", "Shifts the alpha up or down.", ValueKind.Float, Alpha, -2, 2),
         Unknown(0xAD94E254, Other, UnknownHelp),
-        Unknown(0xAE4F649C, Glass, "The glass shader reads this; what it does is not known."),
+        Unknown(0xAE4F649C, Glass, "The glass shader reads this; its effect is unknown."),
         C(0x7801E004, "g_GlassIOR", "Refraction", "How much the glass bends what is behind it.", ValueKind.Float, Glass, 0, 3),
         C(0xC4647F37, "g_GlassThicknessMax", "Glass thickness", "How thick the glass looks.", ValueKind.Float, Glass, 0, 1, 0.001f),
         C(0x39551220, "g_TextureMipBias", "Texture blur", "Below 0 is sharper, above 0 blurrier.", ValueKind.Float, Other, -4, 4, 0.1f),
@@ -165,7 +165,7 @@ public static class ShaderLabels
 
     private static readonly KeyLabel[] KeyTable =
     [
-        K(0xB616DC5A, "Texture mode", "Colour table mode, or a plain diffuse texture.",
+        K(0xB616DC5A, "Texture mode", "Uses a colour table or a plain diffuse texture.",
             (0x5CC605B5, "Colour table"), (0x600EF9DF, "Diffuse texture")),
         K(0x40D1481E, "Flow map", "A flow texture bends the shine, like on hair.",
             (0x337C6BC4, "Off"), (0x71ADA939, "On")),

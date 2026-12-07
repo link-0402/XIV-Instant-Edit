@@ -256,16 +256,16 @@ internal static class CompressionCheck
     {
         tolerances ??= CompressionTolerances.Default;
         if (result.CutoutChange > tolerances.MaxCutoutChange || result.CutoutTileChange > tolerances.MaxCutoutTileChange)
-            return "compressing would change the edges of its see-through parts";
+            return "compressing would change its transparent edges";
         if (result.OpacityChange > tolerances.MaxOpacityChange || result.OpacityTileChange > tolerances.MaxOpacityTileChange)
             return "compressing would change how see-through it is";
         if (result.RowChange > tolerances.MaxRowChange || result.RowTileChange > tolerances.MaxRowTileChange)
-            return "compressing would change which dye colors parts of it use";
+            return "compressing would change its dye channels";
         if (result.NormalAngleP99 > tolerances.MaxNormalAngleP99 || result.NormalTurnedShare > tolerances.MaxNormalTurnedShare ||
             result.NormalTileTurned > tolerances.MaxNormalTileTurned)
             return "compressing would change how light falls on it";
         if (result.LargeErrorShare > tolerances.MaxLargeErrorShare)
-            return "compressing would change its colors noticeably";
+            return "compressing would change its colours noticeably";
         return string.Empty;
     }
 

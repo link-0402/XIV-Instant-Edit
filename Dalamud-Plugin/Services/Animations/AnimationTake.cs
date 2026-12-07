@@ -37,10 +37,10 @@ internal sealed class AnimationTake
         {
             var bone = bones[i];
             if (string.IsNullOrEmpty(bone.Name) || !names.Add(bone.Name) || bone.Parent < -1 || bone.Parent >= i)
-                throw new InvalidDataException("The take's bone names or hierarchy are ambiguous.");
+                throw new InvalidDataException("The take has invalid bone names or hierarchy.");
         }
         if (times.Length == 0 || times.Any(t => !double.IsFinite(t)) || times.Zip(times.Skip(1)).Any(p => p.Second <= p.First))
-            throw new InvalidDataException("The take's frame times must be finite and increasing.");
+            throw new InvalidDataException("The take's frame times must be valid and increasing.");
         if (samples.LongLength != (long)times.Length * bones.Length * Stride)
             throw new InvalidDataException("The take's samples do not match its frames and bones.");
         for (var i = 0; i < samples.Length; i += Stride)
@@ -77,9 +77,9 @@ internal sealed class AnimationTake
     private static void Normalize(Span<float> slot)
     {
         foreach (var value in slot)
-            if (!float.IsFinite(value)) throw new InvalidDataException("The take contains a transform that is not finite.");
+            if (!float.IsFinite(value)) throw new InvalidDataException("The take contains an invalid transform.");
         var length = MathF.Sqrt(slot[3] * slot[3] + slot[4] * slot[4] + slot[5] * slot[5] + slot[6] * slot[6]);
-        if (length is < 0.5f or > 1.5f) throw new InvalidDataException("The take contains a rotation that is not a unit quaternion.");
+        if (length is < 0.5f or > 1.5f) throw new InvalidDataException("The take contains an invalid rotation.");
         for (var i = 3; i < 7; i++) slot[i] /= length;
     }
 }
@@ -128,7 +128,7 @@ internal static class AnimationTakeFormat
         {
             var reference = new float[AnimationTake.Stride];
             AnimationTake.Write(b.Reference, reference);
-            if (reference.Any(v => !float.IsFinite(v))) throw new InvalidDataException($"Bone {b.Name} has a reference pose that is not finite.");
+            if (reference.Any(v => !float.IsFinite(v))) throw new InvalidDataException($"Bone {b.Name} has an invalid reference pose.");
             return new Bone(b.Name, b.Parent, reference);
         }).ToArray();
         var header = JsonSerializer.SerializeToUtf8Bytes(new Header(Schema, Version, pluginVersion, take.Kind, take.Name,

@@ -309,6 +309,17 @@ def run_parse_cases(animation):
     broken[2][3][6] = float("nan")
     rejects(animation.parse_take, take_body(times=times, frames=broken), "invalid_animation_values",
             "non-finite samples are refused")
+    # Numbers no float64 can hold and JSON nested past Python's recursion limit used to escape the
+    # parser as OverflowError/RecursionError: the handler thread died and the client got an empty reply.
+    huge_reference = [list(reference) for _, _, reference in SKELETON]
+    huge_reference[0][0] = 10 ** 400
+    rejects(animation.parse_take, take_body(references=huge_reference, times=times, frames=frames),
+            "invalid_animation_values", "a reference value too large for a float is refused, not raised")
+    rejects(animation.parse_take, take_body(times=[0.0, 10 ** 400], frames=frames[:2]), "invalid_animation_times",
+            "a frame time too large for a float is refused, not raised")
+    nested = b"[" * 20000 + b"]" * 20000
+    rejects(animation.parse_take, b"XIEA" + struct.pack("<II", 1, len(nested)) + nested, "invalid_animation_header",
+            "a header nested past the recursion limit is refused, not raised")
     header = json.loads(body[12:12 + struct.unpack_from("<I", body, 8)[0]])
     header["kind"] = "pose"
     data = json.dumps(header).encode()
@@ -407,6 +418,11 @@ def run_conversion_cases(animation):
         require(any(curve.data_path.endswith(".scale") for curve in _fcurves(rig.animation_data.action)),
                 "scale is keyed when the take asks for it")
         scene.render.fps = 30
+        # The plugin's times are single floats: 70 frames of 2.3333333 s fall a hair short of frame 70.
+        times, frames = moving_frames(71)
+        result = animation.apply_take(animation.parse_take(take_body(times=[float(np.float32(t)) for t in times], frames=frames)))
+        require(result["frames"] == 71 and result["frameEnd"] == scene.frame_start + 70,
+                "a take whose single-float length falls just short of a frame keeps its last frame")
 
 
 # Uneven scaling like a Customize+ body template: (translation, scaling) per bone.
@@ -439,7 +455,7 @@ def run_scale_cases(animation):
                               "puts them and bone axes scaled like the game's")
         aligned = {bone.name for bone in rig.data.bones if bone.inherit_scale == "ALIGNED"}
         require(aligned == below_uneven and result["alignedBoneCount"] == len(below_uneven)
-                and set(result["alignedBones"]) == below_uneven and "inherit scale Aligned" in animation.summary(result),
+                and set(result["alignedBones"]) == below_uneven and "Inherit Scale: Aligned" in animation.summary(result),
                 "bones under an unevenly scaled parent, and only those, now inherit scale Aligned and the result says so")
         for name in below_uneven:
             rig.data.bones[name].inherit_scale = "FULL"
@@ -771,8 +787,8 @@ def run_read_cases(animation, reader):
             reader.read_motion(request)
         except reader.AnimationApplyError as error:
             require(error.code == "animation_hierarchy_mismatch"
-                    and error.cause == 'Bone "j_mune_l" sits under "j_asi_a_l" in Blender, but not in the game skeleton.'
-                    and error.remedy == "Parent it as in the game skeleton, then read the animation again.",
+                    and error.cause == 'Bone "j_mune_l" is parented under "j_asi_a_l" in Blender, but not in the game skeleton.'
+                    and error.remedy == "Match its parent to the game skeleton, then read the animation again.",
                     f"a bone parented unlike the game skeleton is refused, naming both bones ({error.code})")
         else:
             raise AssertionError("a bone parented unlike the game skeleton was read")
@@ -788,6 +804,39 @@ def run_read_cases(animation, reader):
         header, _samples = read_body(reader.read_motion(request)[1])
         require(header["keyedScale"] is False and header.get("scaleIgnored") is True,
                 "a scale keyed onto a motion sent without scale is left out, and the reply says so")
+
+    # The send and the read take an object turn under 15 degrees, and a scale within 2/3 to 1.5,
+    # as part of the conversion; bigger ones they leave out. Both kinds read back the take.
+    turn = Matrix.Rotation(math.radians(10), 4, "Z")
+    for world, what in ((Matrix.Translation((2.0, -1.0, 0.5)), "moved"),
+                        (turn, "turned 10 degrees"),
+                        (Matrix.Translation((2.0, -1.0, 0.0)) @ Matrix.Rotation(math.radians(90), 4, "Z"),
+                         "moved and turned 90 degrees"),
+                        (Matrix.Scale(1.25, 4), "scaled 1.25"),
+                        (Matrix.Scale(2.0, 4), "scaled 2"),
+                        (Matrix.Translation((0.5, 0.3, 0.0)) @ turn @ Matrix.Scale(0.8, 4),
+                         "moved, turned 10 degrees and scaled 0.8")):
+        with temporary_scene_data():
+            build_armature(world=world)
+            animation.apply_take(take)
+            header, samples = read_body(reader.read_motion(request)[1])
+            error = read_error(header, samples, frames)
+            require(header["evaluated"] == "keys" and error < 1e-5,
+                    f"an armature object {what} reads back the take (error {error:.2e})")
+
+    with temporary_scene_data():
+        settings = scene.xiv_ie_settings
+        shown, active = build_armature("Shown Character"), build_armature("Active Character")
+        for rig in (shown, active):
+            animation.apply_take(animation.parse_take(take_body(times=times, frames=frames, target=rig.name)))
+        bpy.context.view_layer.objects.active = active
+        settings.pose_armature = shown
+        try:
+            unnamed = reader.parse_read_request(read_request(target=""))
+            require(reader.read_motion(unnamed)[0]["armature"] == active.name,
+                    "with two armatures a read without a name takes the active one, not the Pose section's")
+        finally:
+            settings.pose_armature = None
 
     with temporary_scene_data():
         rig = build_armature()
@@ -830,8 +879,81 @@ def run_read_cases(animation, reader):
     rejects(reader.parse_read_request, read_request(schema="instant-edit.animation"), "unsupported_read_schema",
             "a read request with another schema is refused")
     rejects(reader.parse_read_request, read_request(rate=0), "invalid_read_rate", "a read rate of zero is refused")
+    rejects(reader.parse_read_request, read_request(rate=10 ** 400), "invalid_read_rate",
+            "a read rate too large for a float is refused, not raised")
+    rejects(reader.parse_read_request, b"[" * 20000 + b"]" * 20000, "invalid_read_request",
+            "a read request nested past the recursion limit is refused, not raised")
     rejects(reader.parse_read_request, read_request(parents=[-1, 0, 1, 2, 5, 4, 5]), "invalid_animation_hierarchy",
             "a read request listing a bone before its parent is refused")
+
+
+def actions_request(target="Skeleton", game_path="chara/human/c0101/animation/a0001/bt_common/emote/regression.pap", **changes):
+    """A request for the picker's actions as the plugin writes it."""
+    payload = {
+        "schema": "instant-edit.animation-actions-request",
+        "version": 1,
+        "pluginVersion": "1.2.4",
+        "targetObject": target,
+        "clip": {"gamePath": game_path},
+    }
+    payload.update(changes)
+    return json.dumps(payload).encode("utf-8")
+
+
+def run_picker_cases(animation, reader):
+    """The plugin's picker: the actions the Pose panel lists for the read's armature, and a read of an
+    action Blender doesn't show, which shows it over its own frames first."""
+    scene = bpy.context.scene
+    scene.render.fps, scene.render.fps_base = 30, 1.0
+    scene.frame_start, scene.frame_end = 1, 31
+    times, frames = moving_frames(31)
+    short_times, short_frames = moving_frames(11, seed=5)
+    clip = "chara/human/c0101/animation/a0001/bt_common/emote/regression.pap"
+    listing = reader.parse_actions_request(actions_request())
+    with temporary_scene_data():
+        rig = build_armature()
+        animation.apply_take(animation.parse_take(take_body(times=short_times, frames=short_frames, name="Short take")))
+        animation.apply_take(animation.parse_take(take_body(times=times, frames=frames, name="Long take")))
+        long = rig.animation_data.action
+        metadata = long[animation.METADATA_PROPERTY].to_dict()
+        metadata["source"]["gamePath"] = clip
+        long[animation.METADATA_PROPERTY] = metadata
+        bpy.data.actions.new("Empty take").use_fake_user = True
+        result = reader.list_actions(listing)
+        rows = {row["name"]: row for row in result["actions"]}
+        require(result["schema"] == "instant-edit.animation-actions" and result["armature"] == "Skeleton"
+                and {"Short take", "Long take"} <= set(rows) and "Empty take" not in rows,
+                "the picker lists the actions that key the armature's bones")
+        require(rows["Long take"]["shown"] and not rows["Short take"]["shown"]
+                and rows["Long take"]["fromClip"] and not rows["Short take"]["fromClip"],
+                "the picker says which action Blender shows and which was sent from the clip")
+        require(abs(rows["Long take"]["duration"] - 1.0) < 1e-9 and abs(rows["Short take"]["duration"] - 10 / 30) < 1e-9,
+                "the picker gives each action the length a read of it takes")
+
+        header, samples = read_body(reader.read_motion(reader.parse_read_request(read_request(action="Short take")))[1])
+        error = read_error(header, samples, short_frames)
+        require(header["action"] == "Short take" and len(header["times"]) == 11 and error < 1e-5
+                and rig.animation_data.action.name == "Short take" and (scene.frame_start, scene.frame_end) == (1, 11),
+                f"a picked action Blender doesn't show is shown over its own frames and read (error {error:.2e})")
+        scene.frame_end = 21
+        header, _samples = read_body(reader.read_motion(reader.parse_read_request(read_request(action="Short take")))[1])
+        require(len(header["times"]) == 21 and scene.frame_end == 21,
+                "the action Blender shows is read over the scene's range, as without a pick")
+        refuses_read(reader, reader.parse_read_request(read_request(action="Gone take")), "animation_action_missing",
+                     "a picked action Blender no longer has is refused")
+        refuses_read(reader, reader.parse_read_request(read_request(action="Empty take")), "animation_action_other_armature",
+                     "a picked action that keys none of the armature's bones is refused")
+        require(rig.animation_data.action.name == "Short take", "a refused pick leaves the shown action")
+        single = bpy.data.actions["Short take"].copy()
+        single.name = "Single frame take"
+        single_metadata = single[animation.METADATA_PROPERTY].to_dict()
+        single_metadata["frameStart"] = single_metadata["frameEnd"] = 1
+        single_metadata.pop("duration", None)
+        single[animation.METADATA_PROPERTY] = single_metadata
+        refuses_read(reader, reader.parse_read_request(read_request(action="Single frame take")), "animation_read_too_short",
+                     "a picked action one frame long is refused")
+        require(rig.animation_data.action.name == "Short take" and (scene.frame_start, scene.frame_end) == (1, 21),
+                "a pick refused after it was shown puts the action and the scene's range back")
 
 
 def run_failure_cases(animation):
@@ -868,6 +990,31 @@ def run_failure_cases(animation):
                 pass
         require(rig.animation_data is None, "an armature that had no animation data gets none from a failed animation")
         bpy.data.actions.remove(before)
+
+    with temporary_scene_data():
+        # In NLA tweak mode the armature's action cannot be replaced; the take must be refused before
+        # it creates an action that nothing could ever be keyed into or removed again.
+        rig = build_armature()
+        animation_data = rig.animation_data_create()
+        tweaked = bpy.data.actions.new("Tweaked action")
+        animation_data.action = tweaked
+        curve = tweaked.fcurve_ensure_for_datablock(rig, f'pose.bones["{NAMES[0]}"].location', index=0)
+        curve.keyframe_points.insert(1, 1.0)
+        animation_data.nla_tracks.new().strips.new("Strip", 1, tweaked)
+        animation_data.action = None
+        animation_data.use_tweak_mode = True
+        require(animation_data.use_tweak_mode, "the fixture's armature is in NLA tweak mode")
+        actions_before = sorted(action.name for action in bpy.data.actions)
+        try:
+            animation.apply_take(take)
+        except animation.AnimationApplyError as error:
+            require(error.code == "animation_target_tweak_mode" and "NLA" in error.remedy,
+                    "an armature in NLA tweak mode is refused with a message that says how to leave it")
+        else:
+            raise AssertionError("a take was applied to an armature in NLA tweak mode")
+        require(sorted(action.name for action in bpy.data.actions) == actions_before,
+                "the refused take leaves no action behind")
+        animation_data.use_tweak_mode = False
 
 
 def run_target_cases(animation):
@@ -956,12 +1103,12 @@ def run_endpoint_cases(server):
                     and missing["body"]["stage"] == "animation_processing",
                     "a take the scene cannot use reports why from the main thread")
 
-            def post_read(body, content_type="application/json"):
+            def post_read(body, content_type="application/json", path="/animation/read"):
                 outcome = {}
 
                 def send():
                     request = urllib.request.Request(
-                        f"http://127.0.0.1:{listener.server_address[1]}/animation/read", data=body, method="POST",
+                        f"http://127.0.0.1:{listener.server_address[1]}{path}", data=body, method="POST",
                         headers={"Content-Type": content_type})
                     try:
                         with urllib.request.urlopen(request, timeout=30) as response:
@@ -996,6 +1143,14 @@ def run_endpoint_cases(server):
                     "a malformed read request is refused with a structured failure")
             wrong = post_read(read_request(), content_type="application/octet-stream")
             require(wrong.get("status") == 415, "a read request must be JSON")
+            require(server.ANIMATION_ACTIONS_CAPABILITY in status["capabilities"], "the add-on advertises the picker's list")
+            listed = post_read(actions_request(), path="/animation/actions")
+            shown = [row["name"] for row in json.loads(listed.get("body", b"{}")).get("actions", []) if row["shown"]]
+            require(listed.get("status") == 200 and listed["type"] == "application/json" and shown == ["Endpoint take"],
+                    "the endpoint lists the armature's actions on Blender's main thread")
+            bad = post_read(b"{", path="/animation/actions")
+            require(bad.get("status") == 400 and json.loads(bad["body"])["operation"] == "animation_actions",
+                    "a malformed list request is refused with a structured failure")
             import http.client
             connection = http.client.HTTPConnection("127.0.0.1", listener.server_address[1], timeout=30)
             connection.putrequest("POST", "/animation/read")
@@ -1028,6 +1183,7 @@ if __name__ == "__main__":
         run_scale_cases(animation_module)
         run_inverse_cases(animation_module)
         run_read_cases(animation_module, importlib.import_module(f"{PACKAGE}.instant_edit.animation_read"))
+        run_picker_cases(animation_module, importlib.import_module(f"{PACKAGE}.instant_edit.animation_read"))
         run_failure_cases(animation_module)
         run_target_cases(animation_module)
         run_endpoint_cases(server_module)

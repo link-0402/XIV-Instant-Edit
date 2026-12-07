@@ -9,15 +9,18 @@ import http.client
 import importlib
 import json
 import ntpath
+import os
 import struct
 import sys
 import tempfile
+import types
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
 
 import bpy
 import numpy as np
+from mathutils import Quaternion, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_fixtures import addon_session, temporary_scene_data
@@ -106,6 +109,72 @@ def assert_manifest_status(server, addon_root):
             server._load_addon_version(invalid_manifest) is None,
             "an invalid Blender manifest produces an unknown add-on version",
         )
+
+
+def assert_model_file_safety(package_name):
+    validators = importlib.import_module(f"{package_name}.io.model.exp.validators")
+    model_file = importlib.import_module(f"{package_name}.xivpy.model.file")
+
+    clean = validators.clean_material_path
+    _require(
+        clean("mt_c0101e0001_top_a") == "/mt_c0101e0001_top_a.mtrl" and clean("/mt_a.mtrl") == "/mt_a.mtrl" and
+        clean("mt_a.mtrl.001") == "/mt_a.mtrl" and clean("mt_a.mtrl [Some Mod]") == "/mt_a.mtrl",
+        "a bare material name is relative to the model's material folder: it gets the leading slash",
+    )
+    full = "chara/monster/m0001/obj/body/b0001/material/v0001/mt_m0001b0001_a.mtrl"
+    _require(
+        clean(full) == full and clean(full + ".001") == full and clean("bgcommon/hou/indoor/mt_x.mtrl") == "bgcommon/hou/indoor/mt_x.mtrl",
+        "a full game material path is left as the model had it, not turned into a path under the model's folder",
+    )
+
+    # A model written over an existing one is written beside it and swapped in: a failure leaves the old file.
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-model-write-") as folder:
+        target = Path(folder) / "model.mdl"
+        target.write_bytes(b"old model")
+        stub = types.SimpleNamespace(to_bytes=lambda: b"new model")
+        model_file.XIVModel.to_file(stub, str(target))
+        _require(target.read_bytes() == b"new model" and [path.name for path in Path(folder).iterdir()] == ["model.mdl"],
+                 "writing a model replaces the file and leaves nothing beside it")
+        original_replace = os.replace
+
+        def failing_replace(*_args, **_kwargs):
+            raise OSError("disk full")
+
+        os.replace = failing_replace
+        try:
+            try:
+                model_file.XIVModel.to_file(stub, str(target))
+            except OSError:
+                pass
+            else:
+                raise AssertionError("a failed replace did not surface")
+        finally:
+            os.replace = original_replace
+        _require(target.read_bytes() == b"new model" and [path.name for path in Path(folder).iterdir()] == ["model.mdl"],
+                 "a write that fails leaves the existing model as it was and removes its temporary file")
+
+
+def assert_ambiguous_context_panels(package_name):
+    """An object linked to two Instant Edit collections must not stop the Mesh Groups panel or the Material dialog from drawing."""
+    materials_module = importlib.import_module(f"{package_name}.materials")
+    mesh = bpy.data.meshes.new("Ambiguous mesh")
+    obj = bpy.data.objects.new("0.0 Ambiguous", mesh)
+    collections = [bpy.data.collections.new(f"Context {name}") for name in "AB"]
+    try:
+        for index, collection in enumerate(collections):
+            collection["collection_kind"] = "instant_edit"
+            collection["context_id"] = f"ambiguous-context-{index}"
+            bpy.context.scene.collection.children.link(collection)
+            collection.objects.link(obj)
+        _require(
+            materials_module._context_of(obj) == "" and materials_module.shared_base_contexts([obj]) == {},
+            "an object in two Instant Edit collections is ambiguous to the panels without stopping them",
+        )
+    finally:
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        for collection in collections:
+            bpy.data.collections.remove(collection)
 
 
 def assert_model_stream_options(package_name):
@@ -755,6 +824,8 @@ def run_staging_isolation_regression(addon) -> None:
             "an empty scene retains the permanent Context sentinel",
         )
         assert_model_stream_options(package_name)
+        assert_model_file_safety(package_name)
+        assert_ambiguous_context_panels(package_name)
 
         base_import = {
             "schema": "instant-edit.context",
@@ -778,6 +849,21 @@ def run_staging_isolation_regression(addon) -> None:
             "resourceManifestStatus": "capture_failed",
         }
         validated = server._ImportHandler._validate_import(base_import)
+        _require(
+            "skeletonPath" not in server._ImportHandler._validate_import(
+                {**base_import, "skeletonPath": "/etc/passwd"}),
+            "a skeletonPath sent with an import is dropped: only the staging step may name the skeleton file",
+        )
+        with tempfile.TemporaryDirectory(prefix="xiv-ie-open-folder-") as mod_root:
+            a_file = Path(mod_root) / "payload.exe"
+            a_file.write_bytes(b"")
+            _require(
+                ops.mod_folder_to_open(mod_root) == Path(mod_root)
+                and all(ops.mod_folder_to_open(bad) is None
+                        for bad in ("", str(a_file), str(Path(mod_root) / "missing"), "relative/folder",
+                                    "\\\\host\\share\\mod", "//host/share/mod", "/\\host\\share\\mod", r"D:\Penumbra\Not\Here")),
+                "Open Mod Folder only opens an existing local folder, never a file or a network path stored in a .blend",
+            )
         try:
             server._ImportHandler._validate_import({**base_import, "schema": "instant-edit.import"})
         except ValueError:
@@ -973,6 +1059,10 @@ def run_staging_isolation_regression(addon) -> None:
             context_module.VERSION == protocol["currentVersion"] and
             context_module.SUPPORTED_VERSIONS == set(protocol["supportedVersions"]),
             "the add-on's context fields, schema and versions match Tests/TestSupport/context-protocol.json",
+        )
+        _require(
+            server.MAX_IMPORT_FILES == protocol["importFilesLimit"],
+            "the add-on's /import/files limit matches the plugin's (Tests/TestSupport/context-protocol.json)",
         )
         operator = bpy.ops.xiv_ie.instant_import.get_rna_type().properties
         mismatched = [
@@ -1193,8 +1283,8 @@ def run_staging_isolation_regression(addon) -> None:
                 scaling_module.marks(tagged) == {"c0201 to c0801": ["Tagged A"], "c0101 to c0801": ["Tagged B"]} and
                 scaling_module.shaped_races(tagged) == {801: ["Tagged A", "Tagged B"]} and
                 scaling_module.mismatch_refusal(tagged[2:], top) == "" and scaling_module.simple_export_warning(tagged[2:]) == "" and
-                refusal == "Tagged A, Tagged B are shaped for Female Miqo'te (c0801), so they can't go into a c0201 model. "
-                           "Pick Save as c0801 Model as the target." and
+                refusal == "Tagged A, Tagged B are shaped for Female Miqo'te (c0801), so they can't be exported to a c0201 model. "
+                           "Select Save as c0801 Model as the target." and
                 warning.startswith("Tagged A, Tagged B are racially scaled") and
                 single.startswith("Tagged A is racially scaled (c0201 to c0801) for preview."),
                 "Quick Export's refusal and Simple Export's warning name the scaled meshes and their race",
@@ -1204,7 +1294,7 @@ def run_staging_isolation_regression(addon) -> None:
                 scaling_module.mismatch_refusal(tagged, "chara/equipment/e6000/model/c0801e6000_top.mdl") == "" and
                 scaling_module.mismatch_refusal(tagged[:2], top).startswith("These meshes are shaped for Female Miqo'te (c0801), so they") and
                 scaling_module.mismatch_refusal(tagged[:1], top).startswith("This mesh is shaped for Female Miqo'te (c0801), so it") and
-                "Re-import it with racial scaling off" in scaling_module.mismatch_refusal(tagged[:1], hair) and
+                "Re-import with racial scaling off" in scaling_module.mismatch_refusal(tagged[:1], hair) and
                 scaling_module.path_race(top) == 201 and scaling_module.path_race(hair) == 201 and
                 scaling_module.path_race("chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl") is None,
                 "meshes scaled for a race go into that race's models only, and the refusal offers the race model where there is one",
@@ -1220,7 +1310,7 @@ def run_staging_isolation_regression(addon) -> None:
             _require(
                 scaling_module.race_model(tagged[:2], top) == (801, "") and
                 scaling_module.race_model(tagged, top) == (801, "Plain is not shaped for c0801. Apply racial scaling to it too, or hide it.") and
-                scaling_module.race_model(tagged[2:], top) == (None, "Nothing here is racially scaled.") and
+                scaling_module.race_model(tagged[2:], top) == (None, "No meshes are racially scaled.") and
                 scaling_module.race_model(tagged[:2], hair)[1] == "Only gear and accessory models can be saved for another race." and
                 scaling_module.race_model(tagged[:2], "chara/equipment/e6000/model/c0801e6000_top.mdl")[1].endswith("Export it in place."),
                 "Save as Race Model takes meshes all shaped for one race, for gear and accessories only",
@@ -1230,7 +1320,7 @@ def run_staging_isolation_regression(addon) -> None:
                 scaling_module.race_model(tagged[:2], top)[0] is None and
                 scaling_module.race_model(tagged[:2], top)[1].startswith("The meshes are shaped for different races") and
                 "Female Miqo'te (c0801) and Female Au Ra (c1401)" in scaling_module.mismatch_refusal(tagged, top) and
-                "Re-import it with racial scaling off" in scaling_module.mismatch_refusal(tagged, top),
+                "Re-import with racial scaling off" in scaling_module.mismatch_refusal(tagged, top),
                 "meshes shaped for different races go into no race model",
             )
             for obj in tagged:
@@ -1295,6 +1385,307 @@ def run_staging_isolation_regression(addon) -> None:
                 "chara/equipment/e0001/model/c0801e0001_top.mdl", tag),
             "hair skeleton tags: the Context's path warns about another race or a model that is not hair",
         )
+
+        hair_rig = importlib.import_module(f"{package_name}.instant_edit.hair_rig")
+        previous_active = bpy.context.view_layer.objects.active
+        with temporary_scene_data():
+            def rig_armature(name, rig_property, extra_bones=()):
+                data = bpy.data.armatures.new(f"{name} Data")
+                armature = bpy.data.objects.new(name, data)
+                bpy.context.collection.objects.link(armature)
+                bpy.context.view_layer.objects.active = armature
+                bpy.ops.object.mode_set(mode="EDIT")
+                kao = data.edit_bones.new("j_kao")
+                kao.head, kao.tail = (0, 0, 0), (0, 0, 0.1)
+                bone_a = data.edit_bones.new("j_ex_hair_01_a")
+                bone_a.head, bone_a.tail = (0, 0.08, 1.45), (0, 0.08, 1.35)
+                bone_a.parent = kao
+                bone_b = data.edit_bones.new("j_ex_hair_01_b")
+                bone_b.head, bone_b.tail = (0, 0.08, 1.35), (0, 0.08, 1.25)
+                bone_b.parent = bone_a
+                for extra in extra_bones:
+                    bone = data.edit_bones.new(extra)
+                    bone.head, bone.tail = (0, 0.1, 1.4), (0, 0.1, 1.3)
+                    bone.parent = kao
+                bpy.ops.object.mode_set(mode="OBJECT")
+                bpy.context.view_layer.objects.active = previous_active
+                if rig_property is not None:
+                    armature[hair_rig.RIG_PROPERTY] = rig_property
+                return armature
+
+            def weighted_mesh(name, groups, armature=None):
+                data = bpy.data.meshes.new(f"{name} Data")
+                data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+                mesh = bpy.data.objects.new(name, data)
+                bpy.context.collection.objects.link(mesh)
+                for group in groups:
+                    mesh.vertex_groups.new(name=group).add([0, 1, 2], 1.0 / len(groups), "REPLACE")
+                if armature is not None:
+                    mesh.modifiers.new("Armature", "ARMATURE").object = armature
+                return mesh
+
+            rig_json = json.dumps({"race": "c0801", "chains": [
+                {"kind": "back", "bones": ["j_ex_hair_01_a", "j_ex_hair_01_b"]}]})
+            rig = rig_armature("Hair Rig", rig_json)
+            hair = weighted_mesh("0.0 Hair", ["j_kao", "j_ex_hair_01_a", "j_ex_hair_01_b"], rig)
+            payload, issue = hair_rig.hair_skeleton_payload([hair])
+            _require(
+                issue == "" and payload is not None and payload["race"] == "c0801" and
+                [bone["name"] for bone in payload["bones"]] == ["j_ex_hair_01_a", "j_ex_hair_01_b"] and
+                [bone["parent"] for bone in payload["bones"]] == ["j_kao", "j_ex_hair_01_a"] and
+                [(chain["kind"], chain["bones"]) for chain in payload["chains"]] ==
+                [("back", ["j_ex_hair_01_a", "j_ex_hair_01_b"])],
+                "hair rig: the rig's j_ex_hair_ bones are sent parents first, under j_kao or a rig bone",
+            )
+            tip = payload["chains"][0].get("tip") or ()
+            _require(
+                len(tip) == 3 and all(abs(got - want) < 1e-5 for got, want in zip(tip, (0.0, 1.25, -0.08))),
+                "hair rig: a chain sends its last bone's tail as its tip, in the game's model space",
+            )
+            model_a = payload["bones"][0]["model"]
+            _require(
+                len(model_a) == 10 and
+                all(abs(got - want) < 1e-5 for got, want in zip(model_a[:3], (0.0, 1.45, -0.08))) and
+                abs(sum(value * value for value in model_a[3:7]) - 1.0) < 1e-5 and
+                model_a[7:] == [1.0, 1.0, 1.0],
+                "hair rig: bone transforms are sent in the game's Y-up model space with unit scale",
+            )
+            rotation = Quaternion((model_a[6], model_a[3], model_a[4], model_a[5]))
+            along = rotation @ Vector((1.0, 0.0, 0.0))
+            _require(
+                (along - Vector((0.0, -1.0, 0.0))).length < 1e-5,
+                "hair rig: a rig bone's game X axis runs along the bone, like vanilla hair chains",
+            )
+            _require(
+                ops.build_export_payload(
+                    est_ref, "rig-export-id", Path(tempfile.gettempdir()) / "rig-test.mdl", 1, "0" * 64,
+                    instant_props, None, hair_skeleton=payload)["hairSkeleton"] == payload and
+                "hairSkeleton" not in redraw_payload,
+                "hair rig: the export envelope carries the rig as hairSkeleton",
+            )
+            kept_skeleton = hair_rig.with_keep_flags(payload, [hair], False, True)
+            _require(
+                hair_rig.with_keep_flags(payload, [hair], True, True) == payload and
+                kept_skeleton == {**payload, "keepSkeleton": True, "weightedBones": ["j_ex_hair_01_a", "j_ex_hair_01_b"]} and
+                hair_rig.with_keep_flags(payload, [hair], False, False) == kept_skeleton and
+                hair_rig.with_keep_flags(payload, [hair], True, False) == {**payload, "keepPhysics": True} and
+                "keepSkeleton" not in payload,
+                "hair rig: the keep flags ride on the rig only when a hair box is off, with the weighted rig bones",
+            )
+            _require(
+                instant_props.build_hair_skeleton is True and instant_props.build_hair_physics is True,
+                "hair rig: both hair boxes start ticked",
+            )
+
+            class _Layout:
+                """Records what a draw function puts in a layout, with each item's row."""
+
+                def __init__(self, log):
+                    self.log, self.enabled, self.active, self.alignment = log, True, True, ""
+
+                def column(self, **_kwargs):
+                    return _Layout(self.log)
+
+                row = column
+
+                def label(self, text="", **_kwargs):
+                    self.log.append(("label", text, self))
+
+                def prop(self, _data, name, **_kwargs):
+                    self.log.append(("prop", name, self))
+
+                def separator(self, **_kwargs):
+                    pass
+
+            ui_module = importlib.import_module(f"{package_name}.ui")
+            original_cached = ui_module.cached_hair_skeleton
+
+            def drawn(skeleton, build_skeleton, hair=None, target="NEW_GROUP"):
+                ui_module.cached_hair_skeleton = lambda: hair
+                log = []
+                props = SimpleNamespace(export_scope="VISIBLE", create_attribute_groups=False,
+                                        build_hair_skeleton=build_skeleton, build_hair_physics=True,
+                                        variant_target=target)
+                ui_module._draw_scope_summary(
+                    _Layout(log), props, SimpleNamespace(collection=SimpleNamespace(objects=[])))
+                return {item[1]: item[2] for item in log}
+
+            try:
+                ticked, unticked, none = drawn(None, True, "custom"), drawn(None, False, "custom"), drawn(None, True, "")
+                new_mods = [drawn(None, False, "custom", target) for target in (ops.MASHUP_TARGET, ops.SAVE_NEW_MOD_TARGET)]
+            finally:
+                ui_module.cached_hair_skeleton = original_cached
+            _require(
+                set(ticked) == {"build_hair_skeleton", "build_hair_physics"} and
+                ticked["build_hair_physics"].enabled and not unticked["build_hair_physics"].enabled and
+                unticked["build_hair_skeleton"].enabled and ticked["build_hair_skeleton"].active and none == {},
+                "hair rig: a custom hair skeleton shows both boxes, the physics box greyed while the skeleton box is off",
+            )
+            _require(new_mods == [{}, {}], "hair rig: Create Mashup and Save as New Mod show no keep boxes")
+            stray = weighted_mesh("0.1 Hair Stray", ["j_ex_hair_02_a"], rig)
+            payload, issue = hair_rig.hair_skeleton_payload([hair, stray])
+            _require(
+                payload is None and "j_ex_hair_02_a" in issue,
+                "hair rig: a j_ex_hair_ group the rig lacks is named",
+            )
+            bpy.data.objects.remove(stray, do_unlink=True)
+            crowded = weighted_mesh(
+                "0.1 Hair Crowded", [f"j_ex_bone_{index:02d}" for index in range(64)], rig)
+            payload, issue = hair_rig.hair_skeleton_payload([hair, crowded])
+            _require(
+                payload is None and "64" in issue,
+                "hair rig: a mesh group weighting more than 64 bones is refused",
+            )
+            bpy.data.objects.remove(crowded, do_unlink=True)
+            unweighted = weighted_mesh("0.1 Hair Unweighted", ["j_kao"], rig)
+            for index in range(64):
+                unweighted.vertex_groups.new(name=f"j_ex_bone_{index:02d}")
+            _require(
+                hair_rig.hair_skeleton_payload([hair, unweighted])[1] == "",
+                "hair rig: vertex groups that weight nothing don't count toward the 64 bones",
+            )
+            bpy.data.objects.remove(unweighted, do_unlink=True)
+            second = rig_armature("Second Rig", rig_json)
+            other = weighted_mesh("1.0 Other Hair", ["j_ex_hair_01_a"], second)
+            payload, issue = hair_rig.hair_skeleton_payload([hair, other])
+            _require(payload is None and "Second Rig" in issue, "hair rig: two rigs are refused, named")
+            bpy.data.objects.remove(other, do_unlink=True)
+
+            # A rig comes from the hair groups: a body bound to the rig armature sends none.
+            body = weighted_mesh("3.0 Body", ["j_kosi", "j_kao"], rig)
+            body.vertex_groups.new(name="j_ex_hair_01_a")
+            _require(
+                hair_rig.hair_skeleton_payload([body]) == (None, ""),
+                "hair rig: meshes on the rig armature without weighted j_ex_hair_ groups send none",
+            )
+            _require(
+                hair_rig.hair_skeleton_payload([hair, body])[1] == "",
+                "hair rig: a body exported with the hair keeps the rig",
+            )
+            bpy.data.objects.remove(body, do_unlink=True)
+
+            def rig_issue(rig_property=rig_json, extra_bones=(), groups=("j_ex_hair_01_a",)):
+                armature = rig_armature("Checked Rig", rig_property, extra_bones)
+                mesh = weighted_mesh("4.0 Checked Hair", list(groups), armature)
+                try:
+                    return hair_rig.hair_skeleton_payload([mesh])
+                finally:
+                    bpy.data.objects.remove(mesh, do_unlink=True)
+                    bpy.data.objects.remove(armature, do_unlink=True)
+
+            def rig_with(race="c0801", chains=None):
+                return json.dumps({"race": race, "chains": chains if chains is not None else []})
+
+            payload, issue = rig_issue(extra_bones=("j_ex_hair_01_a.001",))
+            _require(payload is None and "j_ex_hair_01_a.001" in issue,
+                     "hair rig: a j_ex_hair_ bone off the name pattern is named")
+            payload, issue = rig_issue(rig_with(race="c0804"))
+            _require(payload is None and "c0804" in issue, "hair rig: a race that is no player race is named")
+            payload, issue = rig_issue(
+                extra_bones=[f"j_ex_hair_{index:02d}_c" for index in range(63)])
+            _require(payload is None and "65" in issue and "64" in issue,
+                     "hair rig: more than 64 rig bones are refused with the count")
+            payload, issue = rig_issue(rig_with(chains=[{"kind": "tail", "bones": ["j_ex_hair_01_a"]}]))
+            _require(payload is None and "tail" in issue, "hair rig: an unknown chain kind is named")
+            payload, issue = rig_issue(rig_with(chains=[{"kind": "back", "bones": ["j_ex_hair_09_z"]}]))
+            _require(payload is None and "j_ex_hair_09_z" in issue,
+                     "hair rig: a chain bone the rig lacks is named")
+            payload, issue = rig_issue(rig_with(chains=[
+                {"kind": "back", "bones": ["j_ex_hair_01_a"]},
+                {"kind": "side", "bones": ["j_ex_hair_01_a", "j_ex_hair_01_b"]}]))
+            _require(payload is None and "j_ex_hair_01_a" in issue and "more than one hair rig chain" in issue,
+                     "hair rig: a bone in two chains is named")
+            payload, issue = rig_issue(rig_with(chains=[{"kind": "side", "bones": []}]))
+            _require(payload is None and "side" in issue and "no bones" in issue,
+                     "hair rig: an empty chain is refused")
+            payload, issue = rig_issue(rig_with(chains=[
+                {"kind": "back", "bones": ["j_ex_hair_01_b", "j_ex_hair_01_a"]}]))
+            _require(payload is None and "List chain bones from the root down" in issue,
+                     "hair rig: a chain listed tip first is refused")
+            # An unconnected child can start at its parent's head; the plugin refuses chain bones under 1 mm apart.
+            coincident = rig_armature("Coincident Rig", rig_json)
+            bpy.context.view_layer.objects.active = coincident
+            bpy.ops.object.mode_set(mode="EDIT")
+            coincident.data.edit_bones["j_ex_hair_01_b"].head = (0, 0.08, 1.45)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            bpy.context.view_layer.objects.active = previous_active
+            coincident_hair = weighted_mesh("4.0 Coincident Hair", ["j_ex_hair_01_a"], coincident)
+            payload, issue = hair_rig.hair_skeleton_payload([coincident_hair])
+            _require(payload is None and issue == (
+                "j_ex_hair_01_b overlaps j_ex_hair_01_a in the back chain on Coincident Rig. "
+                "Move it at least 1 mm away."),
+                     "hair rig: a chain bone on the one before is named with the one it sits on")
+            bpy.data.objects.remove(coincident_hair, do_unlink=True)
+            bpy.data.objects.remove(coincident, do_unlink=True)
+            payload, issue = rig_issue(groups=("j_ex_hair_01_a", "j_ex_h0108_01"))
+            _require(payload is None and "j_ex_h0108_01" in issue and "4.0 Checked Hair" in issue,
+                     "hair rig: weights left on the vanilla hair skeleton's bones are named with their mesh")
+
+            # Reset Armature Scaling exports the mesh at scale 1, so the bones lose the armature's scale too.
+            rig.scale = (2.0, 2.0, 2.0)
+            bpy.context.view_layer.update()
+            scaled_payload = hair_rig.hair_skeleton_payload([hair])[0]
+            reset_payload = hair_rig.hair_skeleton_payload([hair], reset_scaling=True)[0]
+            scaled = scaled_payload["bones"][0]["model"]
+            reset = reset_payload["bones"][0]["model"]
+            _require(
+                all(abs(got - want) < 1e-5 for got, want in zip(scaled[:3], (0.0, 2.9, -0.16))) and
+                all(abs(got - want) < 1e-5 for got, want in zip(reset[:3], (0.0, 1.45, -0.08))),
+                "hair rig: Reset Armature Scaling divides the armature's scale out of the bones",
+            )
+            scaled_tip = scaled_payload["chains"][0].get("tip") or ()
+            reset_tip = reset_payload["chains"][0].get("tip") or ()
+            _require(
+                len(scaled_tip) == 3 and len(reset_tip) == 3 and
+                all(abs(got - want) < 1e-5 for got, want in zip(scaled_tip, (0.0, 2.5, -0.16))) and
+                all(abs(got - want) < 1e-5 for got, want in zip(reset_tip, (0.0, 1.25, -0.08))),
+                "hair rig: Reset Armature Scaling divides the armature's scale out of the tips too",
+            )
+            # The plugin measures a chain's last bone in the game's model space, scale included.
+            rig.scale = (0.001, 0.001, 0.001)
+            bpy.context.view_layer.update()
+            payload, issue = hair_rig.hair_skeleton_payload([hair])
+            _require(payload is None and "j_ex_hair_01_b" in issue and "has zero length" in issue,
+                     "hair rig: a chain whose last bone is under 1 mm long is refused")
+            for bad_scale in ((1.0, 2.0, 1.0), (-1.0, -1.0, -1.0)):
+                rig.scale = bad_scale
+                bpy.context.view_layer.update()
+                payload, issue = hair_rig.hair_skeleton_payload([hair], reset_scaling=True)
+                _require(payload is None and "Hair Rig" in issue and "scale" in issue,
+                         f"hair rig: an armature scale of {bad_scale} is refused")
+            rig.scale = (1.0, 1.0, 1.0)
+            bpy.context.view_layer.update()
+
+            # Exports that can't carry a rig say what is wrong with it before saying so.
+            try:
+                ops._refuse_hair_rig([hair])
+                refused = ""
+            except ValueError as error:
+                refused = str(error)
+            _require(refused == ops.HAIR_RIG_QUICK_EXPORT_ONLY,
+                     "hair rig: a valid rig is refused outside Quick Export")
+            rig[hair_rig.RIG_PROPERTY] = rig_with(race="c0804")
+            try:
+                ops._refuse_hair_rig([hair])
+                refused = ""
+            except ValueError as error:
+                refused = str(error)
+            _require("c0804" in refused, "hair rig: an invalid rig's own issue is raised first")
+
+            rig[hair_rig.RIG_PROPERTY] = "{not json"
+            payload, issue = hair_rig.hair_skeleton_payload([hair])
+            _require(payload is None and "JSON" in issue, "hair rig: a rig property that is not JSON is refused")
+            del rig[hair_rig.RIG_PROPERTY]
+            payload, issue = hair_rig.hair_skeleton_payload([hair])
+            _require(
+                payload is None and issue != "",
+                "hair rig: j_ex_hair_ groups without a rig armature are refused",
+            )
+            plain = weighted_mesh("2.0 Plain", ["j_kao"], rig)
+            _require(
+                hair_rig.hair_skeleton_payload([plain]) == (None, ""),
+                "hair rig: meshes without hair groups or a rig send none",
+            )
 
         with temporary_scene_data():
             detection_mesh_data = bpy.data.meshes.new("AttributeDetectionMeshData")
@@ -1494,7 +1885,7 @@ def run_staging_isolation_regression(addon) -> None:
                 ops._send_plugin_export_to(export_ref, redraw_payload, "/export", receipt_wait=0.05)
             except ops.PluginResponseError as error:
                 _require(
-                    error.code == "export_still_pending" and "second time" in error.remedy and
+                    error.code == "export_still_pending" and "twice" in error.remedy and
                     request_counts["export"] == 1,
                     "an export still being written after the wait says so instead of calling the reply lost",
                 )
@@ -1530,7 +1921,7 @@ def run_staging_isolation_regression(addon) -> None:
             except ops.PluginResponseError as error:
                 _require(
                     error.status is None and error.code == "export_receipt_unavailable" and
-                    "second time" in error.remedy and request_counts["export"] == 1,
+                    "twice" in error.remedy and request_counts["export"] == 1,
                     "a receipt poll the restarted plugin refuses is not taken for an expired context to send again for",
                 )
             else:
@@ -1644,14 +2035,13 @@ def run_staging_isolation_regression(addon) -> None:
             SimpleNamespace(plugin_instance_id="plugin-instance", context_id="vanilla-context", capability="capability"),
             "vanilla-export-id", Path(tempfile.gettempdir()) / "vanilla-test.mdl", 1, "0" * 64,
             instant_props, None, None, None,
-            backup_existing=False,
             setup_in_penumbra=False,
             new_mod_name="Vanilla Edit",
         )
         _require(
             pending_payload["version"] == 3 and
             pending_payload["newModName"] == "Vanilla Edit" and
-            not pending_payload["backupExisting"] and
+            "backupExisting" not in pending_payload and
             all(field not in pending_payload for field in (
                 "variantName", "variantGroupName", "variantTarget", "variantTargetId"
             )),
@@ -1778,6 +2168,30 @@ def run_staging_isolation_regression(addon) -> None:
                 refresh_contexts == ["explicit-context"],
                 "post-operation target refresh reloads the selected Context",
             )
+            recovery_module = importlib.import_module(f"{package_name}.instant_edit.recovery")
+            original_reattach = recovery_module.reattach_collection
+            reattached = []
+            stale_answers = {"left": 1}
+
+            def stale_then_fresh(ref):
+                if stale_answers["left"]:
+                    stale_answers["left"] -= 1
+                    raise ops.PluginResponseError(401, "plugin_instance_mismatch", "export context was rejected")
+                return fake_variant_request(ref)
+
+            ops._request_variant_targets = stale_then_fresh
+            recovery_module.reattach_collection = lambda collection, _scene: reattached.append(collection.name) or True
+            refresh_contexts.clear()
+            try:
+                recovered_count = ops.refresh_variant_targets(bpy.context)
+            finally:
+                recovery_module.reattach_collection = original_reattach
+                ops._request_variant_targets = fake_variant_request
+            _require(
+                recovered_count == 3 and reattached == [explicit_context_collection.name] and
+                refresh_contexts == ["explicit-context"],
+                "a target refresh the reloaded plugin rejects reattaches the Context and asks again",
+            )
             selected_ref = ops.export_destination_context(bpy.context)
             _require(
                 ops.export_objects_for_scope(selected_ref, "CURRENT_COLLECTION") == [explicit_context_mesh],
@@ -1867,6 +2281,10 @@ def run_staging_isolation_regression(addon) -> None:
         )
         created_objects = tuple(staging.objects)
         assert_staging_isolated(staging, created_objects, (sentinel,))
+        _require(
+            any(_same_object(staging.get("xiv_ie_armature"), item) for item in created_objects if item.type == "ARMATURE"),
+            "the import records the armature it bound the Context's meshes to",
+        )
 
         _require(
             any(_same_object(item, sentinel) for item in ambient.objects),

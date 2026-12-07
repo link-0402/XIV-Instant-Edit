@@ -37,12 +37,12 @@ internal sealed class MotionClip
         if (!float.IsFinite(duration) || duration < 0 || duration > 3600)
             throw new InvalidDataException("The animation's length is invalid.");
         if (samples < 2)
-            throw new InvalidDataException("An animation needs at least two samples to edit.");
+            throw new InvalidDataException("An animation needs at least two frames to edit.");
         var values = (long)samples * skeleton.Bones.Length * Stride;
         if (values * sizeof(float) > MaxBytes)
-            throw new InvalidDataException("This animation is too long to edit its motion.");
+            throw new InvalidDataException("This animation is too long to edit.");
         if (floatTracks < 0 || trackFloats != null && trackFloats.LongLength != (long)samples * floatTracks)
-            throw new InvalidDataException("The animation's float tracks do not match its samples.");
+            throw new InvalidDataException("The animation's float tracks do not match its frames.");
         Skeleton = skeleton;
         Duration = duration;
         Samples = samples;
@@ -73,6 +73,13 @@ internal sealed class MotionClip
     /// <summary>Whether the game plays the clip as a loop, its last sample running back into its first.</summary>
     public bool Loops { get; init; }
 
+    /// <summary>
+    /// Whether a layer's move of the hips (<c>j_kosi</c>) goes onto <c>n_hara</c>: a clip borrowed from another race and rebuilt for
+    /// the character's, which Live shows through the game's race conversion. The document, Live and the save then all move the
+    /// hips the same way, with the back along (<see cref="MotionEvaluator.Apply"/>).
+    /// </summary>
+    public bool HipsOnHara { get; init; }
+
     /// <summary>A sample's time in seconds; the last is exactly the duration, as the bake samples it.</summary>
     public float Time(int sample) => sample == Samples - 1 ? Duration : Duration * sample / (Samples - 1);
 
@@ -85,8 +92,15 @@ internal sealed class MotionClip
         return new(new Vector3(s[0], s[1], s[2]), new Quaternion(s[3], s[4], s[5], s[6]), new Vector3(s[7], s[8], s[9]));
     }
 
+    /// <summary>Goes up with every write, so a cache can tell a clip it saw from one changed since (<see cref="MotionKeyMarkers.FindCached"/>).</summary>
+    internal int Version { get; private set; }
+
+    /// <summary>The transforms as packed floats, read only.</summary>
+    internal ReadOnlySpan<float> Values => data;
+
     public void Set(int sample, int bone, MotionTransform value)
     {
+        Version++;
         var s = data.AsSpan(Offset(sample, bone), Stride);
         s[0] = value.Position.X; s[1] = value.Position.Y; s[2] = value.Position.Z;
         s[3] = value.Rotation.X; s[4] = value.Rotation.Y; s[5] = value.Rotation.Z; s[6] = value.Rotation.W;
@@ -109,9 +123,26 @@ internal sealed class MotionClip
     /// <summary>A copy to apply layers to, so this decode stays the unedited motion.</summary>
     public MotionClip Clone()
     {
-        var copy = new MotionClip(Skeleton, Duration, Samples, TrackFloats, FloatTracks) { SourceTracks = SourceTracks, ReferenceFollowers = ReferenceFollowers, BlendHint = BlendHint, Loops = Loops };
+        var copy = new MotionClip(Skeleton, Duration, Samples, TrackFloats, FloatTracks)
+            { SourceTracks = SourceTracks, ReferenceFollowers = ReferenceFollowers, BlendHint = BlendHint, Loops = Loops, HipsOnHara = HipsOnHara };
         data.CopyTo(copy.data, 0);
         return copy;
+    }
+
+    /// <summary>
+    /// What <see cref="Clone"/> gives, written into <paramref name="reuse"/> when it has this clip's skeleton, timing, float tracks and
+    /// every value <see cref="Clone"/> copies, else a new clone. A rebuild that repeats (Live through a drag) keeps one buffer rather than
+    /// a large array per build, which only a full collection frees.
+    /// </summary>
+    public MotionClip CloneInto(MotionClip? reuse)
+    {
+        if (reuse == null || ReferenceEquals(reuse, this) || !ReferenceEquals(reuse.Skeleton, Skeleton) || reuse.Duration != Duration ||
+            reuse.Samples != Samples || !ReferenceEquals(reuse.TrackFloats, TrackFloats) || reuse.FloatTracks != FloatTracks ||
+            reuse.SourceTracks != SourceTracks || reuse.ReferenceFollowers != ReferenceFollowers || reuse.BlendHint != BlendHint ||
+            reuse.Loops != Loops || reuse.HipsOnHara != HipsOnHara)
+            return Clone();
+        reuse.CopyFrom(this);
+        return reuse;
     }
 
     /// <summary>Copies another clip's transforms over this one's; both must be the same shape.</summary>
@@ -119,6 +150,7 @@ internal sealed class MotionClip
     {
         if (source.Samples != Samples || !ReferenceEquals(source.Skeleton, Skeleton) && source.Skeleton.Fingerprint != Skeleton.Fingerprint)
             throw new InvalidDataException("The decoded clips do not match.");
+        Version++;
         source.data.CopyTo(data, 0);
     }
 

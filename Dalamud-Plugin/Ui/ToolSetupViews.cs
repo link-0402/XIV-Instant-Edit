@@ -18,6 +18,7 @@ internal sealed class ToolSetupViews
     private sealed record Detection(
         IReadOnlyList<BlenderInstall> Blenders,
         IReadOnlyDictionary<string, IReadOnlyList<BlenderAddonCopy>> AddonCopies,
+        IReadOnlyDictionary<string, IReadOnlyList<BlenderAddonCopy>> MagicFitCopies,
         IReadOnlySet<string> RunningBlenders,
         IReadOnlyList<TextureEditor> Editors,
         IReadOnlyDictionary<string, SaveScriptState> Scripts,
@@ -138,6 +139,7 @@ internal sealed class ToolSetupViews
                 found = new Detection(
                     blenders,
                     blenders.ToDictionary(install => install.Executable, install => BlenderSetup.InstalledCopies(install), StringComparer.OrdinalIgnoreCase),
+                    blenders.ToDictionary(install => install.Executable, install => BlenderSetup.InstalledCopies(install, BlenderSetup.MagicFitPackage), StringComparer.OrdinalIgnoreCase),
                     blenders.Where(BlenderSetup.IsRunning).Select(install => install.Executable).ToHashSet(StringComparer.OrdinalIgnoreCase),
                     editors,
                     editors.ToDictionary(editor => editor.Executable, editor => TextureEditorSetup.ScriptState(editor), StringComparer.OrdinalIgnoreCase),
@@ -211,15 +213,15 @@ internal sealed class ToolSetupViews
         var action = Action(key);
         if (action is null || action.Busy || action.Message.Length == 0)
             return;
-        Widgets.Banner("##tool-action-" + key, action.Severity, action.Message);
+        Lu.Banner("##tool-action-" + key, action.Severity switch { FeedbackSeverity.Warning => LinkUi.Severity.Warning, FeedbackSeverity.Error => LinkUi.Severity.Error, FeedbackSeverity.Info => LinkUi.Severity.Info, _ => LinkUi.Severity.Success }, action.Message);
     }
 
     private static void Searching(string what)
     {
-        Widgets.Spinner();
+        Lu.Spinner();
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
-        Widgets.Hint($"Looking for {what}");
+        Lu.Hint($"Looking for {what}");
     }
 
     // ---- Blender ---------------------------------------------------------------------------
@@ -237,8 +239,8 @@ internal sealed class ToolSetupViews
         }
 
         if (detection.Blenders.Count == 0)
-            Widgets.Banner("##blender-none", FeedbackSeverity.Warning,
-                "No Blender was found. Install Blender 4.5 or newer from blender.org or Steam; it shows up here once installed.");
+            Lu.Banner("##blender-none", LinkUi.Severity.Warning,
+                "Blender not found. Install Blender 4.5 or newer from blender.org or Steam; it appears here once installed.");
         foreach (var install in detection.Blenders)
         {
             using var id = ImRaii.PushId(install.Executable);
@@ -247,7 +249,7 @@ internal sealed class ToolSetupViews
             ImGui.Spacing();
         }
 
-        if (ImGui.Button("Add a Blender that isn't listed"))
+        if (ImGui.Button("Add Blender manually"))
         {
             var start = detection.Blenders.Count > 0
                 ? Path.GetDirectoryName(Path.GetDirectoryName(detection.Blenders[0].Executable)!)!
@@ -269,17 +271,16 @@ internal sealed class ToolSetupViews
             }, 1, start, true);
         }
         ImGui.SameLine();
-        Widgets.Hint("For example a Blender unpacked from a ZIP.");
+        Lu.Hint("For example, Blender unpacked from a ZIP.");
         DrawActionMessage("blender:add");
         ImGui.Spacing();
 
-        Widgets.HintWrapped("Installing adds the XIV Instant Edit repository to Blender's Get Extensions, with Check for Updates on " +
-                            "Startup turned on, and turns on Blender's Allow Online Access so that check can run. Blender then offers " +
-                            "each new version of the add-on when it starts.");
+        Lu.HintWrapped("Adds the XIV Instant Edit repository to Blender and enables " +
+                            "Allow Online Access so Blender offers add-on updates at startup.");
         if (ImGui.SmallButton("Copy repository URL"))
             ImGui.SetClipboardText(BlenderSetup.RepositoryUrl);
         ImGui.SameLine();
-        Widgets.Hint("To add it by hand: Edit > Preferences > Get Extensions > Repositories > + > Add Remote Repository.");
+        Lu.Hint("To add it manually: Edit > Preferences > Get Extensions > Repositories > + > Add Remote Repository.");
     }
 
     private void DrawBlenderConnection()
@@ -311,19 +312,19 @@ internal sealed class ToolSetupViews
         switch (_blenderStatus?.Classify(minimum))
         {
             case BlenderConnectionState.Online:
-                Widgets.StatusDot("Blender", Theme.Online, $"connected, add-on {_blenderStatus!.AddonVersion}");
+                Lu.StatusDot("Blender", Theme.Online, $"connected, add-on {_blenderStatus!.AddonVersion}");
                 break;
             case BlenderConnectionState.VersionMismatch:
-                Widgets.StatusDot("Blender", Theme.Mismatch,
-                    $"connected, but the add-on is {_blenderStatus!.AddonVersion ?? "an older version"} and this plugin needs {minimum} or newer. Update it below.");
+                Lu.StatusDot("Blender", Theme.Mismatch,
+                    $"connected, but the add-on is {_blenderStatus!.AddonVersion ?? "an older version"}; Instant Edit needs {minimum} or newer. Update it below.");
                 break;
             default:
-                Widgets.StatusDot("Blender", Theme.Offline, "not connected. Start Blender once the add-on is installed.");
+                Lu.StatusDot("Blender", Theme.Offline, "not connected. Start Blender once the add-on is installed.");
                 break;
         }
     }
 
-    private void DrawBlenderInstall(BlenderInstall install, IReadOnlyList<BlenderAddonCopy> copies, bool running)
+    private void DrawBlenderHeader(BlenderInstall install)
     {
         ImGui.TextColored(Theme.Text, $"Blender {install.Version}");
         ImGui.SameLine(0, Theme.Gap);
@@ -338,7 +339,11 @@ internal sealed class ToolSetupViews
                 Refresh();
             }
         }
+    }
 
+    private void DrawBlenderInstall(BlenderInstall install, IReadOnlyList<BlenderAddonCopy> copies, bool running)
+    {
+        DrawBlenderHeader(install);
         if (BlenderSetup.UnsupportedReason(install) is { Length: > 0 } unsupported)
         {
             ImGui.TextColored(Theme.Mismatch, "●");
@@ -357,14 +362,14 @@ internal sealed class ToolSetupViews
             ImGui.TextColored(current ? Theme.Success : Theme.Mismatch, current ? "✓" : "●");
             ImGui.SameLine(0, Theme.Scaled(4));
             ImGui.TextColored(Theme.Muted, current
-                ? $"Add-on {online.Version}, updated from GitHub."
-                : $"Add-on {online.Version} from GitHub; this plugin needs {minimum} or newer.");
+                ? $"Add-on {online.Version}, updates from GitHub."
+                : $"Add-on {online.Version} from GitHub; Instant Edit needs {minimum} or newer.");
         }
         else if (fromFile is not null)
         {
             ImGui.TextColored(Theme.Mismatch, "●");
             ImGui.SameLine(0, Theme.Scaled(4));
-            ImGui.TextColored(Theme.Muted, $"Add-on {fromFile.Version} installed from a file, so it doesn't update itself.");
+            ImGui.TextColored(Theme.Muted, $"Add-on {fromFile.Version} installed from a file, so it won't update automatically.");
         }
         else
         {
@@ -373,15 +378,16 @@ internal sealed class ToolSetupViews
             ImGui.TextColored(Theme.Muted, "Add-on not installed.");
         }
         if (online is not null && fromFile is not null)
-            Widgets.Hint($"A second copy ({fromFile.Version}, from a file) is also installed; only one can be enabled.");
+            Lu.Hint($"A second copy ({fromFile.Version}, from a file) is also installed; only one can be enabled.");
 
         var key = "blender:" + install.Executable;
         var action = Action(key);
-        var busy = action?.Busy == true;
+        // Two background Blenders saving the same preferences would lose one repository.
+        var busy = action?.Busy == true || Busy(MagicFitKey(install));
         // A copy from a file clashes with the GitHub one, so switching replaces it.
         var replace = (online is null && fromFile is not null) || action?.OfferReplace == true;
         var label = online is null
-            ? fromFile is null ? "Install add-on" : "Switch to the GitHub add-on"
+            ? fromFile is null ? "Install add-on" : "Switch add-on to GitHub"
             : BlenderAddonLabels.ButtonLabel(online.Version);
         if (action?.OfferReplace == true)
             label = "Replace the other copy";
@@ -396,7 +402,7 @@ internal sealed class ToolSetupViews
                             OfferReplace: !replace && result.OtherCopies.Count > 0);
                     var message = $"Installed add-on {result.InstalledVersion} in Blender {install.Version}, with update checks at startup.";
                     if (ComponentVersions.IsOlder(result.InstalledVersion, latest))
-                        message += $" GitHub doesn't have {latest} yet; Blender offers it once it's published.";
+                        message += $" GitHub doesn't have {latest} yet; Blender will offer it once published.";
                     return new ActionState(false, FeedbackSeverity.Success, message + " Start Blender to use it.");
                 });
         }
@@ -411,7 +417,7 @@ internal sealed class ToolSetupViews
                 catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
                 {
                     lock (_lock)
-                        _actions[key] = new ActionState(false, FeedbackSeverity.Error, "Blender could not be started: " + error.Message);
+                        _actions[key] = new ActionState(false, FeedbackSeverity.Error, "Could not start Blender: " + error.Message);
                 }
                 Refresh();
             }
@@ -419,15 +425,117 @@ internal sealed class ToolSetupViews
         ImGui.SameLine();
         if (busy)
         {
-            Widgets.Spinner();
+            Lu.Spinner();
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
-            Widgets.Hint("Installing from GitHub");
+            Lu.Hint("Installing from GitHub");
         }
         else if (running)
         {
             ImGui.AlignTextToFramePadding();
-            Widgets.Hint("Close this Blender to install or update the add-on.");
+            Lu.Hint("Close this Blender to install or update the add-on.");
+        }
+        DrawActionMessage(key);
+    }
+
+    // ---- Magic Fit -------------------------------------------------------------------------
+
+    private static string MagicFitKey(BlenderInstall install) => "magicfit:" + install.Executable;
+
+    /// <summary> Each Blender with Magic Fit's state in it, and buttons that set it up from Magic Fit's own GitHub repository. </summary>
+    public void DrawMagicFit()
+    {
+        var detection = CurrentDetection();
+        if (detection is null)
+        {
+            Searching("Blender");
+            return;
+        }
+
+        if (detection.Blenders.Count == 0)
+            Lu.Banner("##magicfit-none", LinkUi.Severity.Warning,
+                $"Blender not found. Magic Fit needs Blender {BlenderSetup.MagicFitMinimumVersion} or newer.");
+        foreach (var install in detection.Blenders)
+        {
+            using var id = ImRaii.PushId("magicfit:" + install.Executable);
+            DrawMagicFitInstall(install, detection.MagicFitCopies.GetValueOrDefault(install.Executable) ?? [],
+                detection.RunningBlenders.Contains(install.Executable));
+            ImGui.Spacing();
+        }
+
+        Lu.HintWrapped("Adds the Magic Fit repository to Blender and enables Allow Online " +
+                            "Access so Blender offers Magic Fit updates at startup.");
+        if (ImGui.SmallButton("Copy repository URL##magicfit"))
+            ImGui.SetClipboardText(BlenderSetup.MagicFitRepositoryUrl);
+    }
+
+    private void DrawMagicFitInstall(BlenderInstall install, IReadOnlyList<BlenderAddonCopy> copies, bool running)
+    {
+        DrawBlenderHeader(install);
+        if (BlenderSetup.MagicFitUnsupportedReason(install) is { Length: > 0 } unsupported)
+        {
+            ImGui.TextColored(Theme.Mismatch, "●");
+            ImGui.SameLine(0, Theme.Scaled(4));
+            ImGui.TextColored(Theme.Muted, unsupported);
+            return;
+        }
+
+        var online = copies.FirstOrDefault(copy => !copy.FromFile);
+        var fromFile = copies.FirstOrDefault(copy => copy.FromFile);
+        if (online is not null)
+        {
+            ImGui.TextColored(Theme.Success, "✓");
+            ImGui.SameLine(0, Theme.Scaled(4));
+            ImGui.TextColored(Theme.Muted, $"Magic Fit {online.Version}, updates from GitHub.");
+        }
+        else if (fromFile is not null)
+        {
+            ImGui.TextColored(Theme.Mismatch, "●");
+            ImGui.SameLine(0, Theme.Scaled(4));
+            ImGui.TextColored(Theme.Muted, $"Magic Fit {fromFile.Version} installed from a file, so it won't update automatically.");
+        }
+        else
+        {
+            ImGui.TextColored(Theme.Inactive, "○");
+            ImGui.SameLine(0, Theme.Scaled(4));
+            ImGui.TextColored(Theme.Muted, "Magic Fit not installed.");
+        }
+
+        var key = MagicFitKey(install);
+        var action = Action(key);
+        var busy = action?.Busy == true || Busy("blender:" + install.Executable);
+        var replace = (online is null && fromFile is not null) || action?.OfferReplace == true;
+        var label = action?.OfferReplace == true ? "Replace the other copy"
+            : online is not null ? "Update Magic Fit"
+            : fromFile is not null ? "Switch Magic Fit to GitHub"
+            : "Install Magic Fit";
+        using (ImRaii.Disabled(busy || running))
+        {
+            if (ImGui.Button(label))
+                Run(key, async () =>
+                {
+                    var result = await BlenderSetup.InstallAsync(install, replace, BlenderSetup.MagicFitPackage).ConfigureAwait(false);
+                    if (!result.Ok)
+                        return new ActionState(false, FeedbackSeverity.Error, result.Error,
+                            OfferReplace: !replace && result.OtherCopies.Count > 0);
+                    return new ActionState(false, FeedbackSeverity.Success,
+                        $"Installed Magic Fit {result.InstalledVersion} in Blender {install.Version}, with update checks at startup. Start Blender to use it.");
+                });
+        }
+        if (replace && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Removes the copy of Magic Fit installed from a file, then installs it from GitHub.");
+        ImGui.SameLine();
+        if (busy)
+        {
+            Lu.Spinner();
+            ImGui.SameLine(0, Theme.Gap);
+            ImGui.AlignTextToFramePadding();
+            Lu.Hint("Installing from GitHub, about 32 MB");
+        }
+        else if (running)
+        {
+            ImGui.AlignTextToFramePadding();
+            Lu.Hint("Close this Blender to install or update Magic Fit.");
         }
         DrawActionMessage(key);
     }
@@ -440,7 +548,7 @@ internal sealed class ToolSetupViews
     /// </summary>
     public void DrawTextureEditors(string path, Action<string> setPath)
     {
-        ImGui.Text("Texture editor executable");
+        ImGui.Text("Texture editor program");
         var edited = path;
         ImGui.SetNextItemWidth(-Theme.Scaled(80));
         if (ImGui.InputTextWithHint("##texture-editor-path", "Full path to Photoshop.exe or another TGA editor", ref edited, 2048))
@@ -467,11 +575,11 @@ internal sealed class ToolSetupViews
         }
         if (detection.Editors.Count == 0)
         {
-            Widgets.HintWrapped("No Photoshop, GIMP, Krita or Paint.NET was found. Any editor that opens and saves 32-bit TGA files works; choose its program above.");
+            Lu.HintWrapped("Photoshop, GIMP, Krita or Paint.NET not found. Any editor that saves 32-bit TGA files works; choose its program above.");
             return;
         }
 
-        Widgets.SectionHeader("Found on this PC");
+        Lu.SectionHeader("Found on this PC");
         foreach (var editor in detection.Editors)
         {
             using var id = ImRaii.PushId(editor.Executable);
@@ -485,10 +593,9 @@ internal sealed class ToolSetupViews
             DrawActionMessage("editor:" + editor.Executable);
         }
         ImGui.Spacing();
-        Widgets.HintWrapped("The save scripts add two actions: 'SaveFlattenedTGA' and 'SaveFlattenedTGAVariant', which save the current texture back as a flattened 32-bit TGA in one " +
-                            "step while keeping layers in your editing copy. Saving as a variant automatically sets up a Penumbra mapping for this texture under the new name.");
-        Widgets.HintWrapped("Give both a keyboard shortcut in your editor to save with one key press: Edit > Keyboard Shortcuts in Photoshop and GIMP, " +
-                            "Settings > Configure Krita > Keyboard Shortcuts in Krita.");
+        Lu.HintWrapped("SaveFlattenedTGA saves the texture as a flattened 32-bit TGA in one step, keeping your layers. SaveFlattenedTGAVariant saves it as a new variant.");
+        Lu.HintWrapped("Assign a keyboard shortcut to both in your editor: Edit > Keyboard Shortcuts in " +
+                            "Photoshop and GIMP, or Settings > Configure Krita > Keyboard Shortcuts in Krita.");
     }
 
     private void DrawSaveScripts(TextureEditor editor, SaveScriptState state)
@@ -503,7 +610,7 @@ internal sealed class ToolSetupViews
         if (state == SaveScriptState.NotNeeded)
         {
             ImGui.AlignTextToFramePadding();
-            Widgets.Hint("Saves flattened TGAs on its own; choose 32-bit when saving.");
+            Lu.Hint("Saves flattened TGAs on its own; choose 32-bit when saving.");
             return;
         }
         if (state == SaveScriptState.Installed && !Busy(key))
@@ -521,11 +628,11 @@ internal sealed class ToolSetupViews
                     await TextureEditorSetup.InstallScriptsAsync(editor).ConfigureAwait(false)));
         }
         if (editor.Kind == TextureEditorKind.Photoshop && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip($"Photoshop reads scripts only from {editor.ScriptFolder}.\nWindows asks for administrator permission to copy them there.");
+            ImGui.SetTooltip($"Photoshop only reads scripts from {editor.ScriptFolder}.\nWindows will ask for administrator permission to copy them there.");
         if (Busy(key))
         {
             ImGui.SameLine();
-            Widgets.Spinner();
+            Lu.Spinner();
         }
     }
 
@@ -536,28 +643,28 @@ internal sealed class ToolSetupViews
     {
         var enabled = _config.PainterIntegrationEnabled;
         if (ImGui.Checkbox("Paint textures in Substance Painter", ref enabled)) { _config.PainterIntegrationEnabled = enabled; _saveConfig(); }
-        Widgets.Hint("Adds a paint-roller action to On Screen models, Paint my skin to Quick Actions, a Painter status dot, and Painter projects under Sessions.");
+        Lu.Hint("Adds a paint-roller action to On Screen models, Paint my skin to Quick Actions, a Painter status dot, and Painter projects under Sessions.");
 
         var detection = CurrentDetection();
         var configured = _config.PainterExecutablePath;
         if (configured.Length > 0)
-            Widgets.StatusDot("Painter", File.Exists(configured) ? Theme.Online : Theme.Offline,
-                File.Exists(configured) ? configured : "the executable set below doesn't exist");
+            Lu.StatusDot("Painter", File.Exists(configured) ? Theme.Online : Theme.Offline,
+                File.Exists(configured) ? configured : "the program set below doesn't exist");
         else if (detection is null)
             Searching("Substance Painter");
         else if (detection.PainterExecutable.Length > 0)
-            Widgets.StatusDot("Painter", Theme.Online, "found at " + detection.PainterExecutable);
+            Lu.StatusDot("Painter", Theme.Online, "found at " + detection.PainterExecutable);
         else
-            Widgets.StatusDot("Painter", Theme.Offline, $"not found. Painter {PainterInstallation.MinimumVersion} or newer from Adobe or Steam is needed.");
+            Lu.StatusDot("Painter", Theme.Offline, $"not found. Needs version {PainterInstallation.MinimumVersion} or newer from Adobe or Steam.");
 
         // The version belongs to the Painter shown above once the search has caught up with the setting.
         var effective = configured.Length > 0 ? configured : detection?.PainterExecutable ?? "";
         var version = detection?.PainterVersion is { } known && InstalledSoftware.SamePath(known.Executable, effective) ? known.Version : "";
         var tooOld = PainterInstallation.TooOld(version);
         if (tooOld)
-            Widgets.Banner("##painter-too-old", FeedbackSeverity.Warning,
-                $"This Painter is version {version}, and the Instant Edit plugin needs {PainterInstallation.MinimumVersion} or newer. " +
-                (advanced ? "Update Painter, or set a newer Painter's program below." : "Update Painter, or choose a newer one in Settings."));
+            Lu.Banner("##painter-too-old", LinkUi.Severity.Warning,
+                $"This Painter is version {version}; Instant Edit needs {PainterInstallation.MinimumVersion} or newer. " +
+                (advanced ? "Update Painter, or set a newer one below." : "Update Painter, or choose a newer one in Settings."));
         if (!_config.PainterIntegrationEnabled)
             return;
 
@@ -584,11 +691,11 @@ internal sealed class ToolSetupViews
             }
             if (!tooOld)
                 ImGui.SameLine();
-            Widgets.Hint(installed.Length == 0 ? "Not installed yet."
+            Lu.Hint(installed.Length == 0 ? "Not installed yet."
                 : upToDate ? $"Version {installed} is installed."
                 : ComponentVersions.IsOlder(installed, latest) ? $"Version {installed} is installed; this build has {latest}. Update it, then restart Painter."
-                : $"Version {installed} is installed, but its files differ from this build's. Update it, then restart Painter.");
-            Widgets.Hint("Plugin folder: " + plugin.Folder);
+                : $"Version {installed} is installed, but its files don't match this version of Instant Edit. Update it, then restart Painter.");
+            Lu.Hint("Plugin folder: " + plugin.Folder);
         }
         if (_painterMessage.Length > 0)
             ImGui.TextWrapped(_painterMessage);
@@ -597,9 +704,9 @@ internal sealed class ToolSetupViews
 
         var executable = _config.PainterExecutablePath;
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.InputTextWithHint("##painter-exe", "Painter executable (empty: use the one found above)", ref executable, 2048))
+        if (ImGui.InputTextWithHint("##painter-exe", "Painter program (leave empty to use the one found above)", ref executable, 2048))
         { _config.PainterExecutablePath = executable.Trim().Trim('"'); _saveConfig(); }
-        Widgets.Hint("Used to start Painter when a model is sent while Painter is closed.");
+        Lu.Hint("Used to start Painter when you send a model while it is closed.");
     }
 
     /// <summary> The port the Painter plugin listens on; a new one is written to the installed plugin once the field is left. </summary>

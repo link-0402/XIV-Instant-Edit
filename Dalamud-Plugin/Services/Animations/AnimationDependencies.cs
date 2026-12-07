@@ -34,7 +34,7 @@ internal static class AnimationDependencies
 
     public static AnimationReferences Read(string gamePath, byte[] bytes)
     {
-        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("Dependency exceeds the file size limit.");
+        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("File exceeds the size limit.");
         var references = new List<AnimationReference>(); var problems = new List<string>();
         switch (Path.GetExtension(gamePath).ToLowerInvariant())
         {
@@ -52,7 +52,7 @@ internal static class AnimationDependencies
                     references.Add(new AnimationReference(materialName, "material"));
                 break;
             case ".tex": case ".scd": case ".sklb": case ".skp": case ".eid": case ".phyb": break;
-            default: problems.Add($"No dependency reader exists for {Path.GetExtension(gamePath)}."); break;
+            default: problems.Add($"Cannot read dependencies for {Path.GetExtension(gamePath)} files."); break;
         }
         return new AnimationReferences(references.Distinct().ToImmutableArray(), problems.Distinct().ToImmutableArray());
     }
@@ -63,13 +63,13 @@ internal static class AnimationDependencies
     /// </summary>
     internal static ImmutableArray<AnimationTimelineEntry> TimelineEntries(string gamePath, byte[] bytes)
     {
-        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("Dependency exceeds the file size limit.");
+        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("File exceeds the size limit.");
         var entries = new List<AnimationTimelineEntry>();
         switch (Path.GetExtension(gamePath).ToLowerInvariant())
         {
             case ".pap": Walk(true, bytes, [], [], entries); break;
             case ".tmb": Walk(false, bytes, [], [], entries); break;
-            default: throw new InvalidDataException("Only PAP and TMB files hold timelines.");
+            default: throw new InvalidDataException("Only PAP and TMB files contain timelines.");
         }
         return [.. entries];
     }
@@ -93,7 +93,7 @@ internal static class AnimationDependencies
     {
         if (!pap)
         {
-            if (ReadTimeline(bytes, 0, 0, references, problems, entries) != bytes.Length) problems.Add("Unrecognized bytes after the timeline.");
+            if (ReadTimeline(bytes, 0, 0, references, problems, entries) != bytes.Length) problems.Add("Unrecognised bytes after the timeline.");
             return;
         }
         var file = new AnimationPap(bytes);
@@ -104,7 +104,7 @@ internal static class AnimationDependencies
             offset = checked(offset + count);
             if (i + 1 < file.Entries.Length) offset += (file.TimelineOffset - offset) & 3;
         }
-        if (offset != bytes.Length) problems.Add("Unrecognized bytes after PAP timelines.");
+        if (offset != bytes.Length) problems.Add("Unrecognised bytes after PAP timelines.");
     }
 
     private static int ReadTimeline(byte[] bytes, int start, int timeline, List<AnimationReference> references, List<string> problems,
@@ -117,7 +117,7 @@ internal static class AnimationDependencies
         var end = start + length; var cursor = start + 12;
         for (var i = 0; i < entries; i++)
         {
-            if (cursor > end - 8) throw new InvalidDataException("Truncated animation timeline entry.");
+            if (cursor > end - 8) throw new InvalidDataException("Incomplete animation timeline entry.");
             var magic = Encoding.ASCII.GetString(bytes, cursor, 4); var size = AnimationPap.ReadInt(bytes, cursor + 4);
             if (size < 8 || size > end - cursor) throw new InvalidDataException($"Invalid {magic} timeline entry size.");
             // Only the entries whose path fields are read below name a file; VFXEditor's
@@ -164,7 +164,7 @@ internal static class AnimationDependencies
     /// </summary>
     internal static AnimationVfxPaths ReadVfxPaths(byte[] bytes)
     {
-        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("Dependency exceeds the file size limit.");
+        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("File exceeds the size limit.");
         var textures = new List<string>(); var sounds = new List<string>(); var problems = new List<string>();
         ReadVfx(bytes, (path, sound) => { if (path.Length > 0) (sound ? sounds : textures).Add(path); }, problems);
         return new AnimationVfxPaths([.. textures.Distinct(StringComparer.OrdinalIgnoreCase)],
@@ -177,7 +177,7 @@ internal static class AnimationDependencies
     /// </summary>
     internal static ImmutableArray<(int Start, int End)> ReadVfxLoops(byte[] bytes)
     {
-        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("Dependency exceeds the file size limit.");
+        if (bytes.Length > AnimationPap.MaxFileSize) throw new InvalidDataException("File exceeds the size limit.");
         if (bytes.Length < 8 || FourCc(bytes, 0) != "AVFX") throw new InvalidDataException("Invalid AVFX header.");
         var length = AnimationPap.ReadInt(bytes, 4);
         if (length < 0 || length != bytes.Length - 8) throw new InvalidDataException("Invalid AVFX length.");
@@ -220,7 +220,7 @@ internal static class AnimationDependencies
                     }
             }
             else if (name is not ("Schd" or "TmLn" or "Ptcl" or "Efct" or "Bind" or "Modl") && !rootFields.Contains(name))
-                problems.Add($"Unknown AVFX root chunk '{name}' prevents establishing dependency completeness.");
+                problems.Add($"Unknown AVFX root chunk '{name}'; cannot verify all dependencies.");
         }
     }
     // Names are stored reversed; the game pads three-letter names with a NUL after the reversed

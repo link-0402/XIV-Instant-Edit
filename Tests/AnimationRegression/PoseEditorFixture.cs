@@ -21,6 +21,7 @@ internal static class PoseEditorFixture
         Layout(check);
         Groups(check);
         Selection(check);
+        Overlay(check);
         Values(check);
         Edits(check);
         Turns(check);
@@ -31,6 +32,7 @@ internal static class PoseEditorFixture
         Frames(check);
         Mirrors(check);
         Poses(check);
+        Clipboard(check);
     }
 
     private static Quaternion Q(Vector3 axis, float degrees) => Quaternion.CreateFromAxisAngle(axis, degrees * MathF.PI / 180);
@@ -88,8 +90,8 @@ internal static class PoseEditorFixture
         var body = PoseMap.Place(PoseMap.Body, false).ToList();
         var swapped = PoseMap.Place(PoseMap.Body, true).ToList();
         PoseSpot Find(List<PoseSpot> spots, string bone) => spots.Single(spot => spot.Bone == bone);
-        check(Find(body, "n_hte_l").Position == new Vector2(170, 970) && Find(body, "n_hte_r").Position == new Vector2(1100, 970) &&
-              Find(swapped, "n_hte_l").Position == new Vector2(1100, 970) && Find(swapped, "n_hte_r").Position == new Vector2(170, 970),
+        check(Find(body, "j_te_l").Position == new Vector2(140, 1045) && Find(body, "j_te_r").Position == new Vector2(1130, 1045) &&
+              Find(swapped, "j_te_l").Position == new Vector2(1130, 1045) && Find(swapped, "j_te_r").Position == new Vector2(140, 1045),
             "the left side's bones sit on the picture's left, their twins mirrored across it, and swapping sides trades them");
         check(Find(body, Neck).Position == Find(swapped, Neck).Position && Find(body, "n_hara").Handle && !Find(body, Neck).Handle,
             "bones in the middle stay put when the sides swap, and the body's handle draws no lines");
@@ -151,7 +153,7 @@ internal static class PoseEditorFixture
         check(Group("Right leg").Contains("j_asi_c_r") && Group("Right leg").Contains("iv_asi_oya_a_r") && !Group("Right leg").Contains("j_asi_c_l") &&
               Group("Spine").Contains("j_sebo_b") && Group("Neck and head").Contains(Neck) && Group("Tail").Contains("n_sippo_c") &&
               Group("Hair").Contains("j_kami_a") && Group("Skirt").Contains("j_sk_f_a_l") &&
-              Group("Armor and weapons").Contains("n_buki_l") && Group("Armor and weapons").Contains("j_buki_sebo_r") &&
+              Group("Armour and weapons").Contains("n_buki_l") && Group("Armour and weapons").Contains("j_buki_sebo_r") &&
               Group("Groin").Contains("iv_ochinko_c") && Group("Groin").Contains("iv_koumon_r") && !Group("Groin").Contains("iv_shiri_l"),
             "the other groups take their bones by name");
     }
@@ -173,10 +175,56 @@ internal static class PoseEditorFixture
         selection.Set(["q", "r"], false, "r");
         check(selection.Primary == "r" && selection.Bones.SequenceEqual(["q", "r"]), "a branch can name its primary bone");
         selection.Keep(bone => bone != "r");
-        check(selection.Bones.SequenceEqual(["q"]) && selection.Primary == "q", "bones another skeleton lacks drop out");
+        check(selection.Bones.SequenceEqual(["q"]) && selection.Primary == "q", "bones another skeleton is missing drop out");
         selection.Click("z", false);
         check(selection.Bones.SequenceEqual(["z"]) && selection.Primary == "z" && selection.Contains("z") && !selection.Contains("q"),
             "a plain click selects only that bone");
+    }
+
+    private static void Overlay(Action<bool, string> check)
+    {
+        check(BoneOverlayModes.Next(BoneOverlayMode.Off) == BoneOverlayMode.Selected && BoneOverlayModes.Next(BoneOverlayMode.Selected) == BoneOverlayMode.All &&
+              BoneOverlayModes.Next(BoneOverlayMode.All) == BoneOverlayMode.Off,
+            "the overlay's switch goes off, selected, all and round again");
+        check(!BoneOverlayModes.Dot(BoneOverlayMode.Off, true, true, true), "an overlay that is off shows no dot");
+        check(BoneOverlayModes.Dot(BoneOverlayMode.Selected, true, false, false) && !BoneOverlayModes.Dot(BoneOverlayMode.Selected, false, true, true),
+            "the selected overlay shows only the selected bones, not the map's or the layer's");
+        check(BoneOverlayModes.Dot(BoneOverlayMode.All, false, true, false) && BoneOverlayModes.Dot(BoneOverlayMode.All, false, false, true) &&
+              BoneOverlayModes.Dot(BoneOverlayMode.All, true, false, false) && !BoneOverlayModes.Dot(BoneOverlayMode.All, false, false, false),
+            "the full overlay shows the map's bones, the selected ones and the ones the layer changes");
+
+        var still = T(Vector3.Zero, Quaternion.Identity);
+        ImmutableArray<MotionKey> keys = [Key(40, Hand, still), Key(5, Hand, still), Key(20, Hand, still)];
+        check(BoneOverlayModes.GhostFrames(keys, 0) == (null, 5), "before the first key only the next key has a ghost");
+        check(BoneOverlayModes.GhostFrames(keys, 20) == (5, 40), "on a key the ghosts are the keys either side of it");
+        check(BoneOverlayModes.GhostFrames(keys, 25) == (20, 40), "between keys the ghosts are the nearest ones, in any key order");
+        check(BoneOverlayModes.GhostFrames(keys, 40) == (20, null), "on the last key only the key before has a ghost");
+        check(BoneOverlayModes.GhostFrames([], 10) == (null, null), "a layer without keys has no ghosts");
+    }
+
+    /// <summary>Reset to rest: a pose keys the rest transform; an offset keys what takes the motion under it there, its parent's too.</summary>
+    private static void Rests(Action<bool, string> check)
+    {
+        var rig = Rig();
+        var rest = rig.Bones.Select(bone => MotionTransform.From(bone.Reference)).ToArray();
+        var before = (MotionTransform[])rest.Clone();
+        before[0] = M(new Vector3(0, 0, .5f), Q(Vector3.UnitY, 40));
+        before[2] = M(new Vector3(1.3f, .8f, .2f), Q(Vector3.UnitX, 70), new Vector3(1.2f));
+        bool AtRest(TimelineDocument doc, params int[] bones)
+        {
+            var applied = MotionEvaluator.ApplyAt(rig, before, doc.Motion, 5);
+            return bones.All(b => Near(applied[b].Position, rest[b].Position) && Degrees(applied[b].Rotation, rest[b].Rotation) < .01f &&
+                Near(applied[b].Scale, rest[b].Scale));
+        }
+        var offset = Doc(MotionLayerKind.Offset);
+        var hand = PoseEdits.ResetToRest(offset, offset.Motion[0], 5, rig, [Hand], before, before);
+        check(AtRest(hand, 2), "Reset to rest keys an offset that takes the bone's turn, move and scale back to rest under its turned parent");
+        var both = PoseEdits.ResetToRest(offset, offset.Motion[0], 5, rig, [Hand, Root], before, before);
+        check(AtRest(both, 0, 2), "Reset to rest of a bone and its parent moves the bone under the parent at rest");
+        var pose = Doc(MotionLayerKind.Pose);
+        var posed = PoseEdits.ResetToRest(pose, pose.Motion[0], 5, rig, [Hand], [], []);
+        check(At(posed, 5, Hand) == rig.Bones[2].Reference && posed.Motion[0].Keys.Single().Moved.SequenceEqual([Hand]) && AtRest(posed, 2),
+            "Reset to rest keys a pose's bone at its rest transform, setting its position");
     }
 
     private static void Values(Action<bool, string> check)
@@ -193,6 +241,20 @@ internal static class PoseEditorFixture
         check(PoseEdits.Keyed(offset, Hand, 10) && !PoseEdits.Keyed(offset, Hand, 11) && PoseEdits.Changes(offset, Hand) && !PoseEdits.Changes(offset, Twin) &&
               PoseEdits.Changes(offset with { Kind = MotionLayerKind.Amplitude, Bones = [Twin] }, Twin),
             "a bone is keyed only at its key's frame; a layer changes the bones it keys, or an amplitude the ones it is limited to");
+        var swing = new MotionLayer("m2", MotionLayerKind.Swing, "Swing 1", 0, 30, 0, 0, 1, PoseComponents.Rotation, MotionInterpolation.Smooth,
+            Bones: [Twin], Swing: new MotionSwing());
+        var smooth = swing with { Kind = MotionLayerKind.Smooth, Swing = null, Window = 10 };
+        check(PoseEdits.Changes(swing, Twin) && !PoseEdits.Changes(swing, Hand) && PoseEdits.Changes(smooth, Twin) && !PoseEdits.Changes(smooth, Hand),
+            "a swing or a smooth motion changes the bones it is limited to");
+        var noise = swing with { Kind = MotionLayerKind.Noise, Swing = null, Noise = new MotionNoise() };
+        check(PoseEdits.Changes(noise, Twin) && !PoseEdits.Changes(noise, Hand), "a noise changes the bones it is limited to");
+        var repeat = swing with { Kind = MotionLayerKind.Repeat, Swing = null, Repeat = new MotionRepeat(0, 10) };
+        check(PoseEdits.Changes(repeat, Twin) && !PoseEdits.Changes(repeat, Hand) && PoseEdits.Changes(repeat with { Bones = [] }, Twin) &&
+              PoseEdits.Changes(repeat with { Bones = [] }, Hand), "a repeat changes the bones it is limited to, or every bone");
+        check(!PoseEdits.Changes(swing with { Bones = [] }, Twin), "a swing without bones changes none");
+        var balance = swing with { Kind = MotionLayerKind.Balance, Swing = null, Bones = [], Balance = new MotionBalance() };
+        check(PoseEdits.Changes(balance, PinChains.Hips) && PoseEdits.Changes(balance, PinChains.FootL) && !PoseEdits.Changes(balance, Hand),
+            "a balance changes the hips and the legs");
     }
 
     /// <summary>Two bones' frames, the rotations from character space to the spaces their values turn in, pointing different ways.</summary>
@@ -236,6 +298,7 @@ internal static class PoseEditorFixture
             "Reset keys a pose's bones back to the clip's own transform, leaving positions to the clip and bones whose motion is unknown alone");
         check(At(PoseEdits.Reset(both, "m1", 15, [Twin], false, _ => null), 15, Twin) == MotionTransform.Identity.ToBone(),
             "Reset keys no change in an offset");
+        Rests(check);
         var unkeyed = PoseEdits.Unkey(both, "m1", 15, [Hand, Twin]);
         check(unkeyed.Motion[0].Keys.IsEmpty, "Delete key takes every selected bone out of the key, and an empty key goes");
         var twice = PoseEdits.Set(both, "m1", 25, hand, target, [], Space, true);
@@ -333,6 +396,21 @@ internal static class PoseEditorFixture
         check(Degrees(none, Quaternion.Identity) < 1e-3f && Near(moved, new Vector3(0, .5f, -.1f)), "a gizmo move reads back as the move in character space");
         var (back, _) = PoseGizmo.Delta(PoseGizmo.Bone(Vector3.Zero, Q(Vector3.UnitY, 170)), PoseGizmo.Bone(Vector3.Zero, Q(Vector3.UnitY, -170)));
         check(back.W >= 0 && Degrees(back, Q(Vector3.UnitY, 20)) < 1e-3f, "a turn reads back the short way, with one sign");
+
+        // A face's frames stand on its skeleton's own head at rest; a lying pose holds the real head turned nearly right round
+        // (175 degrees measured in game), so a drag to the character's right must reach the frames as one to their left.
+        var framedHead = Q(Vector3.UnitX, 20);
+        var around = Q(Vector3.Normalize(new Vector3(.02f, .92f, .39f)), 175);
+        var rootTurn = PoseGizmo.RootTurn(around * framedHead, framedHead);
+        var drag = new Vector3(.01f, .004f, 0);
+        var pitch = Q(Vector3.UnitX, 30);
+        var (faceTurn, faceMove) = PoseGizmo.Into(rootTurn, pitch, drag);
+        check(Degrees(rootTurn, around) < 1e-3f && Near(Vector3.Transform(faceMove, around), drag) && faceMove.X < -.009f &&
+              Degrees(around * faceTurn * Quaternion.Inverse(around), pitch) < 1e-3f && Degrees(faceTurn, pitch) > 50,
+            "a drag on a face reaches its frames through the head's own turn: the bone goes where the gizmo went on the character");
+        check(PoseGizmo.Into(Quaternion.Identity, pitch, drag) == (pitch, drag) &&
+              Degrees(PoseGizmo.RootTurn(framedHead, framedHead), Quaternion.Identity) < 1e-3f,
+            "a head held as the frames have it changes nothing");
     }
 
     /// <summary>
@@ -491,5 +569,79 @@ internal static class PoseEditorFixture
         check(Near(slide.Pose(15)[0].Position, new Vector3(.5f, 0, 0)) && slide.Pose(-5)[0].Position == Vector3.Zero &&
               slide.Pose(1000)[0].Position == Vector3.UnitX && slide.Pose(float.NaN)[0].Position == Vector3.Zero,
             "a clip's pose at a frame is interpolated between samples and held at its ends");
+    }
+
+    /// <summary>Copy pose and Paste pose: a round trip, a mirrored paste swapping the hands, and bones the skeleton lacks.</summary>
+    private static void Clipboard(Action<bool, string> check)
+    {
+        var rig = Rig();
+        var local = Clip().Pose(20);
+        var model = MotionEvaluator.ModelSpace(rig, local);
+        PoseTarget hand = new(Hand, M(local[2].Position + new Vector3(.1f, 0, 0), local[2].Rotation * Q(Vector3.UnitX, 30)), true),
+            twin = new(Twin, M(local[3].Position, local[3].Rotation * Q(Vector3.UnitY, -25)), false);
+        var copy = new PoseCopy(MotionLayerKind.Pose, [hand, twin]);
+        var pose = Doc(MotionLayerKind.Pose);
+        var pasted = PoseEdits.Paste(pose, "m1", 20, copy, false, rig, null, out var none);
+        check(pasted != null && none == 0 && At(pasted, 20, Hand) == hand.Value.ToBone() && At(pasted, 20, Twin) == twin.Value.ToBone() &&
+              pasted.Motion[0].Keys.Single().Moved.SequenceEqual([Hand]),
+            "Paste pose keys the copied bones as they were copied, in one key, keeping whether each sets its position");
+
+        // Mirrored, each hand gets the mirror image of the other's copied pose in their parent's (the root's) frame. The motion
+        // here is left out: a clip whose right hand is turned its own way at the playhead (a pose like no mirror of the left's)
+        // gives the same keys, and so does no motion at all.
+        var swapped = PoseEdits.Paste(pose, "m1", 20, copy, true, rig, local, out _);
+        var skewed = local.ToArray();
+        skewed[3] = skewed[3] with { Rotation = skewed[3].Rotation * Q(Vector3.UnitX, 40) };
+        var asymmetric = PoseEdits.Paste(pose, "m1", 20, copy, true, rig, skewed, out _);
+        var unread = PoseEdits.Paste(pose, "m1", 20, copy, true, rig, null, out _);
+        static bool Mirrors(BoneTransform pasted, MotionTransform copied) =>
+            Degrees(pasted.Rotation, PoseEdits.MirrorRotation(copied.Rotation)) < 1e-2f && Near(pasted.Position, PoseEdits.MirrorPosition(copied.Position), 1e-4f);
+        check(swapped != null && At(swapped, 20, Twin) is { } toTwin && At(swapped, 20, Hand) is { } toHand &&
+              Mirrors(toTwin, hand.Value) && Mirrors(toHand, twin.Value) &&
+              asymmetric != null && At(asymmetric, 20, Twin) == toTwin && At(asymmetric, 20, Hand) == toHand &&
+              unread != null && At(unread, 20, Twin) == toTwin &&
+              swapped.Motion[0].Keys.Single().Moved.SequenceEqual([Twin]),
+            "Paste mirrored swaps the hands, each the mirror image of the other's copied pose whatever the motion does there, and the twin takes over setting the position");
+
+        var neck = new PoseCopy(MotionLayerKind.Offset, [new(Neck, M(Vector3.Zero, Q(Vector3.UnitY, 20)), false)]);
+        var middle = PoseEdits.Paste(Doc(MotionLayerKind.Offset), "m1", 4, neck, true, rig, local, out _);
+        check(middle != null && At(middle, 4, Neck) is { } turned && Degrees(turned.Rotation, Q(Vector3.UnitY, -20)) < 1e-2f,
+            "a middle bone mirrors onto itself: a turn to one side becomes a turn to the other");
+
+        var foreign = copy with { Bones = [hand, new("j_foo_l", MotionTransform.Identity, false)] };
+        var kept = PoseEdits.Paste(pose, "m1", 20, foreign, false, rig, null, out var skipped);
+        var mirroredSkip = PoseEdits.Paste(pose, "m1", 20, foreign, true, rig, local, out var skippedMirrored);
+        check(kept != null && skipped == 1 && kept.Motion[0].Keys.Single().Bones.Keys.SequenceEqual([Hand]) &&
+              mirroredSkip != null && skippedMirrored == 1 && mirroredSkip.Motion[0].Keys.Single().Bones.Keys.SequenceEqual([Twin]),
+            "bones the skeleton is missing are skipped and counted, the rest still paste");
+
+        var offset = Doc(MotionLayerKind.Offset);
+        check(ReferenceEquals(PoseEdits.Paste(offset, "m1", 20, copy, false, rig, null, out _), offset) &&
+              PoseEdits.Paste(Doc(MotionLayerKind.Offset), "m1", 4, neck, true, rig, null, out _) == null,
+            "a pose copy never pastes into an offset layer, and a mirrored offset paste waits for the clip's own pose");
+
+        // Copy what you see: the lowest pose layer that is on, every bone but the root as the frames through it leave it.
+        var two = Doc(MotionLayerKind.Pose, new MotionKey(20, ImmutableDictionary<string, BoneTransform>.Empty.Add(Hand, hand.Value.ToBone()), [Hand]));
+        two = two with { Motion = [two.Motion[0], two.Motion[0] with { Key = "m2" }, two.Motion[0] with { Key = "m3", Enabled = false }] };
+        var lowest = PoseEdits.LowestPose(two);
+        var shown = PoseEdits.Shown(lowest!, 20, rig, local, null);
+        check(lowest?.Key == "m2" && PoseEdits.LowestPose(Doc(MotionLayerKind.Offset)) == null &&
+              shown.Kind == MotionLayerKind.Pose && !shown.Bones.Any(bone => bone.Bone == Root) && shown.Bones.Count == rig.Bones.Length - 1 &&
+              shown.Bones.All(bone => bone.Value == local[MotionEvaluator.Index(rig)[bone.Bone]]) &&
+              shown.Bones.Single(bone => bone.Bone == Hand).Moved && !shown.Bones.Single(bone => bone.Bone == Twin).Moved,
+            "Copy what you see copies every bone but the root from the lowest pose layer that is on, moving those its key moves");
+
+        // With the clip's tracks known, only the tracked bones and the ones the layers through the lowest pose key.
+        var moving = MotionSymmetry.Animated(rig, [(short)MotionEvaluator.Index(rig)[Twin]], two.Motion, 2);
+        var tracked = PoseEdits.Shown(lowest!, 20, rig, local, moving);
+        check(tracked.Bones.Select(bone => bone.Bone).Order(StringComparer.Ordinal).SequenceEqual(new[] { Hand, Twin }.Order(StringComparer.Ordinal)),
+            "Copy what you see leaves out bones the clip has no track for and no layer moves");
+
+        // Ctrl+V: the copy as one key pastes every copied bone into the lowest pose layer, moving the same ones.
+        var pastedKeys = MotionEdits.PasteKeys(two, "m2", 40, PoseEdits.AsKeys(tracked), out _);
+        var keyed = MotionEdits.Find(pastedKeys, "m2")!.Keys.Single(key => key.Frame == 40);
+        check(keyed.Bones.Count == 2 && keyed.Bones[Twin] == local[MotionEvaluator.Index(rig)[Twin]].ToBone() &&
+              keyed.Moved.Contains(Hand) && !keyed.Moved.Contains(Twin),
+            "Copy what you see pastes every copied bone with Paste keys too, moving those the copy moves");
     }
 }

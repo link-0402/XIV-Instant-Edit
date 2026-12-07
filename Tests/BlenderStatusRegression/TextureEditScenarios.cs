@@ -4,6 +4,7 @@ using System.Text.Json.Nodes;
 using InstantEdit;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.TestSupport;
 using Lumina.Data.Files;
@@ -58,9 +59,12 @@ internal static partial class TextureEditScenarios
             Reject(() => TextureFiles.ValidateTga(Tga(4, 8, 1), 8, 8), "initial conversion must match the captured size");
             Check(TextureFiles.ValidateTga(Tga(4, 12, 1)) == (4, 12), "resized TGA saves report their dimensions");
             Reject(() => TextureFiles.ValidateTga(Tga(0, 8, 1)), "zero-width TGA rejected");
-            Reject(() => TextureFiles.ValidateEncodable((uint)TexFile.TextureFormat.BC7, 6, 8), "block-compressed saves need whole 4 × 4 tiles");
-            TextureFiles.ValidateEncodable((uint)TexFile.TextureFormat.B8G8R8A8, 6, 7);
-            Check(true, "uncompressed saves accept any supported size");
+            Check(TextureFiles.SizeProblem(4, 8192) == "" && TextureFiles.SizeProblem(1024, 16) == "" &&
+                  TextureFiles.SizeProblem(4, 12) == "" && TextureFiles.SizeProblem(3840, 2160) == "" &&
+                  TextureFiles.SizeProblem(6, 8).Length > 0 && TextureFiles.SizeProblem(5, 12).Length > 0 && TextureFiles.SizeProblem(2, 2).Length > 0 &&
+                  TextureFiles.SizeProblem(8196, 16).Length > 0 && TextureFiles.SizeProblem(16384, 16).Length > 0 &&
+                  TextureFiles.SizeProblem(65, 66).Contains("65 × 66"),
+                "new textures must have sides that are a multiple of 4, up to 8192");
             var rgba = Tex((uint)TexFile.TextureFormat.B8G8R8A8, 8, 8, 1, 0);
             var hash = TextureFiles.PixelHash(rgba);
             rgba[80] = 123; // RGB under alpha zero must participate in no-op detection.
@@ -76,10 +80,13 @@ internal static partial class TextureEditScenarios
                 "working TGA keeps the original texture filename");
             await SessionFailuresAsync(Path.Combine(root, "failures"));
             await ResizeAndEncodingAsync(Path.Combine(root, "resize"));
+            await VersionsAsync(Path.Combine(root, "versions"));
+            await HistoryAsync(Path.Combine(root, "history"));
             await IncompleteSessionAsync(Path.Combine(root, "incomplete"));
             await VanillaAsync(Path.Combine(root, "vanilla"));
             await VariantsAsync(Path.Combine(root, "variants"));
             await VanillaVariantAsync(Path.Combine(root, "vanilla-variant"));
+            await OwnOptionVariantAsync(Path.Combine(root, "own-option-variant"));
             await WatcherAsync(Path.Combine(root, "watcher"));
             await UnchangedFilesAsync(Path.Combine(root, "unchanged"));
             await RestartAsync(Path.Combine(root, "restart"));
@@ -94,9 +101,22 @@ internal static partial class TextureEditScenarios
             await PainterBatchAsync(Path.Combine(root, "painter"));
             PainterJobMod(Path.Combine(root, "painter-mod"));
             await MisplacedMipsAsync(Path.Combine(root, "misplaced-mips"));
+            await RestoredImageAgainAsync(Path.Combine(root, "restored-again"));
+            await RestoredEditorSaveAsync(Path.Combine(root, "restored-editor"));
             await DroppedImageAsync(Path.Combine(root, "dropped"));
             await DroppedVanillaImageAsync(Path.Combine(root, "dropped-vanilla"));
             await CopiedTextureAsync(Path.Combine(root, "copied"));
+            await ResizedAndDummyTextureAsync(Path.Combine(root, "resized"));
+            await DuplicateIntoModAsync(Path.Combine(root, "duplicate"));
+            await ClaimIsExclusiveAndInMemoryAsync(Path.Combine(root, "claim"));
+            await ClaimedSessionIgnoresWatcherAsync(Path.Combine(root, "claim-watcher"));
+            await EditorSaveCommitsOnceAsync(Path.Combine(root, "editor-save"));
+            await EditorFailedSaveNotRetriedAsync(Path.Combine(root, "editor-failed-save"));
+            await EditorSaveVariantAsync(Path.Combine(root, "editor-variant"));
+            await ClaimedRefusesSessionActionsAsync(Path.Combine(root, "claim-refuses"));
+            await ClaimedRefusesStartWithEditorAsync(Path.Combine(root, "claim-start"));
+            await DiscardAllKeepsClaimedAsync(Path.Combine(root, "claim-discard-all"));
+            await CleanupKeepsClaimedAsync(Path.Combine(root, "claim-cleanup"));
         }
         finally
         {
@@ -128,6 +148,14 @@ internal static partial class TextureEditScenarios
                 TextureFiles.Hash(original), f.Backups, () => true, CancellationToken.None), "locked destination rejects atomic replacement");
         }
         Check(File.ReadAllBytes(target).SequenceEqual(original), "replacement failure retains original bytes");
+        using (var briefly = new FileStream(target, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            _ = Task.Delay(400).ContinueWith(_ => briefly.Dispose());
+            TextureFiles.Replace(target, f.Backend.ModRoot, "Files/chara/test.tex", "Mod", candidate,
+                TextureFiles.Hash(original), f.Backups, () => true, CancellationToken.None);
+        }
+        Check(File.ReadAllBytes(target).SequenceEqual(candidate), "a destination that is only briefly open is replaced once it is free");
+        File.WriteAllBytes(target, original);
         var bc7 = (uint)TexFile.TextureFormat.BC7;
         var bgra = (uint)TexFile.TextureFormat.B8G8R8A8;
         Reject(() => TextureFiles.ValidateOutput(Tex(bc7, 8, 8, 1, 1), bc7, 8, 8, true), "missing generated mipmaps rejected");
@@ -160,15 +188,13 @@ internal static partial class TextureEditScenarios
 
         File.WriteAllBytes(s.WorkingFile, Tga(6, 4, 51));
         await f.Service.ProcessPendingAsync(true);
-        Check(f.Backend.Commits == 1 && TextureFiles.Hash(File.ReadAllBytes(s.TargetFile)) == resized,
-            "a BC save that is not whole 4 × 4 tiles leaves the destination unchanged");
-
-        f.Config.RecompressTextures = false;
+        Check(f.Backend.Commits == 1 && TextureFiles.Hash(File.ReadAllBytes(s.TargetFile)) == resized &&
+              f.Service.Sessions.Single() is { Width: 16, Height: 4, Status: var note } && note.Contains("6 × 4"),
+            "a save whose side isn't a multiple of 4 is refused, and its status says so");
+        File.WriteAllBytes(s.WorkingFile, Tga(12, 16, 51));
         await f.Service.ProcessPendingAsync(true);
-        header = TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile));
-        Check(f.Backend.Commits == 2 && f.Backend.LastFormat == TextureType.RgbaTex && header.Format == bgra &&
-              header is { Width: 6, Height: 4 } && f.Service.Sessions.Single().SavedFormat == bgra,
-            "with recompression off, saves are written uncompressed at any size");
+        Check(f.Backend.Commits == 2 && TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile)) is { Width: 12, Height: 16 } next && next.Format == bc7,
+            "the next save at multiples of 4 commits, compressed");
 
         await f.Service.RestoreAsync(id);
         Check(TextureFiles.Hash(File.ReadAllBytes(s.TargetFile)) == resized &&
@@ -177,18 +203,94 @@ internal static partial class TextureEditScenarios
         Check(await f.Service.StartAsync(f.Request, false) == id && !f.Service.Sessions.Single().Paused,
             "opening a paused texture again resumes its session");
 
-        f.Config.RecompressTextures = true;
+        f.Backend.Lossy = true;
         File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 52));
         await f.Service.ProcessPendingAsync(true);
-        f.Config.RecompressTextures = false;
-        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 52).Concat(new byte[] { 1, 2, 3 }).ToArray());
+        header = TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile));
+        // Commits: two saves, the restore, then this one.
+        Check(f.Backend.Commits == 4 && header.Format == bgra && header.Mips == TextureFiles.FullMipCount(8, 8) &&
+              f.Service.Sessions.Single() is { SavedFormat: var kept, Status: var why } && kept == bgra && why.Contains("saved uncompressed"),
+            "a save the compression check fails is written uncompressed with its mip chain");
+        f.Backend.Lossy = false;
+        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 53));
         await f.Service.ProcessPendingAsync(true);
-        // Commits: two saves, the restore, then the recompressed and the uncompressed save.
-        Check(f.Backend.Commits == 5 && f.Service.Sessions.Single().SavedFormat == bgra,
-            "a recompression change applies on the next save even when pixels are unchanged");
-        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 52).Concat(new byte[] { 4, 5, 6 }).ToArray());
+        Check(f.Backend.Commits == 5 && TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile)).Format == bc7 &&
+              f.Service.Sessions.Single() is { SavedFormat: var passed, Status: var plain } && passed == bc7 && !plain.Contains("uncompressed"),
+            "a save the compression check passes goes back to the captured format");
+        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 53).Concat(new byte[] { 4, 5, 6 }).ToArray());
         await f.Service.ProcessPendingAsync(true);
-        Check(f.Backend.Commits == 5, "unchanged pixels and encoding skip recompression");
+        Check(f.Backend.Commits == 5, "unchanged pixels skip the encode");
+        Check(!Directory.Exists(Path.Combine(s.Directory, "compression-work")), "the compression check's work folder is removed after a save");
+    }
+
+    private static async Task VersionsAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        static string Pixels(byte[] tex) => TextureFiles.Hash(TextureFiles.NormalizeMipOffsets(tex));
+        var saves = new List<string>();
+        for (var i = 0; i < 6; i++)
+        {
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, (byte)(60 + i)));
+            await f.Service.ProcessPendingAsync(true);
+            saves.Add(Pixels(File.ReadAllBytes(s.TargetFile)));
+        }
+        var versions = f.Service.Sessions.Single().Versions;
+        Check(f.Backend.Commits == 6 && versions.Count == TextureEditService.KeptVersions && versions.All(v => v.Saved is not null),
+            "the history keeps the last four earlier saves, without the file the first save replaced");
+        Check(versions.Select(v => Pixels(File.ReadAllBytes(v.Backup))).SequenceEqual([saves[4], saves[3], saves[2], saves[1]]),
+            "the history lists earlier saves newest first");
+
+        await f.Service.RestoreVersionAsync(id, versions[2]);
+        var after = f.Service.Sessions.Single();
+        Check(Pixels(File.ReadAllBytes(s.TargetFile)) == saves[2] && after.Paused, "restoring a version writes that save and pauses");
+        Check(after.Versions.Count == TextureEditService.KeptVersions && Pixels(File.ReadAllBytes(after.Versions[0].Backup)) == saves[5],
+            "a restore keeps the save it replaced as the newest version");
+
+        await f.Service.RestoreVersionAsync(id, null);
+        Check(Pixels(File.ReadAllBytes(s.TargetFile)) == Pixels(f.Backend.Original), "restoring the original writes the captured texture");
+
+        f.Service.Dispose();
+        await f.Service.Completion;
+        using var restarted = new TextureEditService(f.Backend, f.Config, f.ConfigDir, f.Backups, (_, _) => { }, false);
+        Check(restarted.Sessions.Single().Versions.Select(v => v.Backup).SequenceEqual(f.Service.Sessions.Single().Versions.Select(v => v.Backup)),
+            "the history survives a restart");
+    }
+
+    /// <summary> Saves and drops add to the session's one history row; undoing the drop and restoring add nothing. </summary>
+    private static async Task HistoryAsync(string root)
+    {
+        var history = new HistoryLog(null);
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7, history: history);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        var hashes = new List<string> { TextureFiles.Hash(f.Backend.Original) };
+        foreach (var value in new byte[] { 70, 71 })
+        {
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, value));
+            await f.Service.ProcessPendingAsync(true);
+            hashes.Add(TextureFiles.Hash(File.ReadAllBytes(s.TargetFile)));
+        }
+        var images = Path.Combine(root, "images");
+        Directory.CreateDirectory(images);
+        await f.Service.ReplaceAsync(f.Request, Png(Path.Combine(images, "Blue Top.png"), 8, 8, 72));
+        hashes.Add(TextureFiles.Hash(File.ReadAllBytes(s.TargetFile)));
+        HistoryEntry Row() => history.Entries.Single();
+        var row = Row();
+        var target = f.Backups.Describe("Mod", s.RelativePath).Id;
+        Check(f.Backend.Commits == 3 && row is { Source: HistorySource.TextureSession, Label: "Texture edit", Files.Count: 1, Saves.Count: 3 } &&
+              row.Record == id.ToString("N") && row.Files[0].BeforeHash == hashes[0] && row.Files[0].AfterHash == hashes[3] &&
+              string.Equals(row.Files[0].FullPath, s.TargetFile, StringComparison.OrdinalIgnoreCase) && row.Files[0].BackupTargetId == target &&
+              File.ReadAllBytes(f.Backups.Resolve(target, row.Files[0].BackupName)).SequenceEqual(f.Backend.Original) &&
+              row.Saves.Select(save => save.BeforeHash).SequenceEqual(hashes.Take(3)) && row.Saves.Select(save => save.AfterHash).SequenceEqual(hashes.Skip(1)) &&
+              row.Saves.Select(save => save.Replaced).SequenceEqual([false, false, true]),
+            "two saves and a drop are one history row with three saves, the first backup holding the original");
+
+        await f.Service.UndoReplaceAsync(id);
+        await f.Service.RestoreAsync(id);
+        Check(f.Backend.Commits == 5 && history.Entries.Count == 1 && Row().Saves.Count == 3 && Row().Files[0].AfterHash == hashes[3],
+            "undoing a drop and restoring a backup add nothing to the history");
     }
 
     private static async Task IncompleteSessionAsync(string root)
@@ -389,6 +491,75 @@ internal static partial class TextureEditScenarios
             "the vanilla session's main image then saves into that mod");
     }
 
+    /// <summary>A texture that already has an option of its own gets its variants in that option's group.</summary>
+    private static async Task OwnOptionVariantAsync(string root)
+    {
+        const string Other = "Files/chara/other.tex";
+        Guid groupId = Guid.NewGuid(), splitId = Guid.NewGuid();
+        // The texture alone in Own, or with another file beside it.
+        static void UseGroups(string modRoot, Guid groupId, Guid splitId, bool alone)
+        {
+            var path = Path.Combine(modRoot, "meta.json");
+            var meta = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            meta["DefaultData"]!["Files"] = new JsonObject();
+            var split = new JsonObject { ["chara/test.tex"] = "Files/chara/test.tex" };
+            if (!alone) split["chara/other.tex"] = Other;
+            meta["Groups"] = new JsonArray
+            {
+                new JsonObject
+                {
+                    ["Type"] = "Single", ["Id"] = groupId.ToString("D"), ["Name"] = "Style", ["Priority"] = 0, ["DefaultSettings"] = 0,
+                    ["Options"] = new JsonArray
+                    {
+                        new JsonObject { ["Id"] = splitId.ToString("D"), ["Name"] = "Own", ["Files"] = split },
+                        new JsonObject { ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Other",
+                            ["Files"] = new JsonObject { ["chara/test.tex"] = Other } },
+                    },
+                },
+            };
+            File.WriteAllText(path, meta.ToJsonString());
+        }
+
+        using (var f = new Fixture(Path.Combine(root, "alone"), (uint)TexFile.TextureFormat.BC7, withMeta: true))
+        {
+            UseGroups(f.Backend.ModRoot, groupId, splitId, alone: true);
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 90));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            var options = VariantGroup(s).GetProperty("Options");
+            using (var metadata = JsonDocument.Parse(File.ReadAllText(Path.Combine(s.ModRoot, "meta.json"))))
+                Check(metadata.RootElement.GetProperty("Groups").GetArrayLength() == 1 && s.VariantGroupId == groupId &&
+                      s.OriginalOptionId == splitId && options.GetArrayLength() == 3 &&
+                      options[2].GetProperty("Name").GetString() == "Alt" &&
+                      options[2].GetProperty("Files").GetProperty("chara/test.tex").GetString() == "Files/chara/test_Alt.tex" &&
+                      f.Backend.LastShown == s.Variants.Single().OptionId,
+                    "a variant of a texture alone in its option joins that option's group, beside it");
+
+            File.WriteAllBytes(Path.Combine(s.Directory, "Other.tga"), Tga(8, 8, 91));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            options = VariantGroup(s).GetProperty("Options");
+            Check(options.GetArrayLength() == 3 &&
+                  options[1].GetProperty("Files").GetProperty("chara/test.tex").GetString() == "Files/chara/test_Other.tex" &&
+                  s.Variants.Single(v => v.Name == "Other").OptionId == options[1].GetProperty("Id").GetGuid(),
+                "a variant named like the group's other option saves into that option");
+        }
+
+        using (var f = new Fixture(Path.Combine(root, "shared"), (uint)TexFile.TextureFormat.BC7, withMeta: true))
+        {
+            UseGroups(f.Backend.ModRoot, groupId, splitId, alone: false);
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 92));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            Check(s.VariantGroupId != groupId && VariantGroup(s).GetProperty("Name").GetString() == "test variants",
+                "an option holding more than the texture keeps it, and the variant gets its own group");
+        }
+    }
+
     private static JsonElement VariantGroup(TextureEditSession s)
     {
         using var metadata = JsonDocument.Parse(File.ReadAllText(Path.Combine(s.ModRoot, "meta.json")));
@@ -583,7 +754,7 @@ internal static partial class TextureEditScenarios
     }
 
     /// <summary>
-    /// A save that can't go through right now, while Penumbra loads or the character shows another file,
+    /// A save that can't go through right now, while Penumbra loads or doesn't list the mod,
     /// waits without encoding and goes through later. It never turns into a conflict.
     /// </summary>
     private static async Task WaitingAsync(string root)
@@ -602,11 +773,11 @@ internal static partial class TextureEditScenarios
         Check(f.Backend.Commits == 1 && f.Service.Sessions.Single() is { Waiting: false, Conflict: false }, "the waiting save goes through once it can");
 
         // Painter sends aren't tried again: the send says why, and the session carries on.
-        f.Backend.Wait = "Your character shows another file for this texture right now.";
+        f.Backend.Wait = "Penumbra doesn't list the texture's mod right now.";
         var results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 67))], CancellationToken.None);
         Check(results.Single() is { Outcome: ExternalTextureOutcome.Failed } r && r.Message == f.Backend.Wait &&
-              f.Service.Sessions.Single() is { Waiting: false, Conflict: false, Paused: false } p && p.Status.StartsWith("Painter texture not applied:", StringComparison.Ordinal),
-            "a Painter texture that can't be applied now fails that send without stopping the session");
+              f.Service.Sessions.Single() is { Waiting: false, Conflict: false, Paused: false } p && p.Status.StartsWith("Substance Painter texture not applied:", StringComparison.Ordinal),
+            "a Substance Painter texture that can't be applied now fails that send without stopping the session");
         f.Backend.Wait = null;
         results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 67))], CancellationToken.None);
         Check(results.Single().Outcome == ExternalTextureOutcome.Applied && f.Backend.Commits == 2, "sending it again applies it");
@@ -823,9 +994,11 @@ internal static partial class TextureEditScenarios
 
         results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(Guid.NewGuid(), red)], CancellationToken.None);
         Check(results.Single().Outcome == ExternalTextureOutcome.Failed, "a missing session is reported, not thrown");
+        var secondBefore = File.ReadAllBytes(secondTarget);
         results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(secondId, Tga(6, 8, 1))], CancellationToken.None);
-        Check(results.Single().Outcome == ExternalTextureOutcome.Failed && File.ReadAllBytes(secondTarget)[80] == 88,
-            "an image the texture's compression can't hold is refused and the file stays");
+        Check(results.Single() is { Outcome: ExternalTextureOutcome.Failed, Message: var why } && why.Contains("6 × 8") &&
+              File.ReadAllBytes(secondTarget).SequenceEqual(secondBefore),
+            "an image whose side isn't a multiple of 4 is refused, and the result says why");
 
         // A Painter project keeps its sessions even when they look stale.
         f.Service.KeepSession = id => id == firstId;
@@ -979,7 +1152,7 @@ internal static partial class TextureEditScenarios
             var results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, null)], CancellationToken.None);
             Check(results.Single().Outcome == ExternalTextureOutcome.Unchanged && f.Backend.Commits == 0 &&
                   File.ReadAllBytes(s.TargetFile).SequenceEqual(broken),
-                "an untouched Painter texture leaves the mod file with its own offsets alone");
+                "an untouched Substance Painter texture leaves the mod file with its own offsets alone");
 
             File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 90));
             await f.Service.ProcessPendingAsync(true);
@@ -1013,6 +1186,86 @@ internal static partial class TextureEditScenarios
             Check(!s.NeedsMod && s.Variants.Single().RelativePath.Length > 0 && File.ReadAllBytes(s.TargetFile).SequenceEqual(intact),
                 "a variant of such a texture creates its mod with the original's offsets normalized");
         }
+    }
+
+    /// <summary>
+    /// A Restore keeps the working TGA, and the image it replaced counts as a change again: a Painter send of it, or the
+    /// working TGA saved again unedited, goes over the restored file. Resuming alone saves nothing, also after a restart.
+    /// </summary>
+    private static async Task RestoredImageAgainAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        var results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 80))], CancellationToken.None);
+        Check(results.Single().Outcome == ExternalTextureOutcome.Applied && f.Backend.Commits == 1, "a Painter send first");
+        await f.Service.RestoreAsync(id);
+        Check(f.Backend.Commits == 2 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original), "the restore puts the original back");
+        await f.Service.SetPausedAsync(id, false);
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 2 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original),
+            "resuming alone doesn't save the kept TGA over the restore");
+
+        results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 80))], CancellationToken.None);
+        Check(results.Single().Outcome == ExternalTextureOutcome.Applied && f.Backend.Commits == 3 && File.ReadAllBytes(s.TargetFile)[80] == 80,
+            "sending the image the restore replaced applies it again");
+        results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 80))], CancellationToken.None);
+        Check(results.Single().Outcome == ExternalTextureOutcome.Unchanged && f.Backend.Commits == 3, "sending it once more changes nothing");
+
+        await f.Service.RestoreAsync(id);
+        await f.Service.SetPausedAsync(id, false);
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 4 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original), "a second restore, then resume, saves nothing");
+        File.WriteAllBytes(s.WorkingFile, File.ReadAllBytes(s.WorkingFile));
+        File.SetLastWriteTimeUtc(s.WorkingFile, DateTime.UtcNow.AddMinutes(1));
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 5 && File.ReadAllBytes(s.TargetFile)[80] == 80, "the working TGA saved again unedited goes over the restore");
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 5, "and only once");
+
+        await f.Service.RestoreAsync(id);
+        f.Service.Dispose();
+        await f.Service.Completion;
+        using var restarted = new TextureEditService(f.Backend, f.Config, f.ConfigDir, f.Backups, (_, _) => { }, false);
+        await restarted.SetPausedAsync(id, false);
+        await restarted.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 6 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original), "after a restart, resuming still saves nothing");
+        results = await restarted.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 80))], CancellationToken.None);
+        Check(results.Single().Outcome == ExternalTextureOutcome.Applied && f.Backend.Commits == 7, "after a restart, the replaced image applies again");
+    }
+
+    /// <summary>
+    /// After a Restore, the Texture Editor saving the image it replaced commits it; a failed editor save, of that image or
+    /// another, leaves the restored file, and the watcher doesn't commit the put-back TGA afterwards.
+    /// </summary>
+    private static async Task RestoredEditorSaveAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        var dismissed = EditorImage(80);
+        await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, InstantEdit.Services.Painter.TgaImage.WriteBgra32(dismissed))], CancellationToken.None);
+        await f.Service.RestoreAsync(id);
+        Check(f.Backend.Commits == 2 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original), "a send, then a restore");
+
+        Check(f.Service.Claim(id), "the session is claimed");
+        f.Backend.FailCommit = true;
+        var failures = 0;
+        foreach (var image in new[] { dismissed, EditorImage(67) })
+        {
+            try { await f.Service.SaveFromEditorAsync(id, image, null); }
+            catch (IOException) { failures++; }
+        }
+        f.Backend.FailCommit = false;
+        f.Service.Release(id);
+        await f.Service.ProcessPendingAsync(true);
+        Check(failures == 2 && f.Backend.Commits == 2 && File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original),
+            "failed editor saves after a restore leave the restored file, and the watcher commits nothing after them");
+
+        Check(f.Service.Claim(id), "the session is claimed again");
+        await f.Service.SaveFromEditorAsync(id, dismissed, null);
+        f.Service.Release(id);
+        Check(f.Backend.Commits == 3 && File.ReadAllBytes(s.TargetFile)[80] == 80, "the editor saving the replaced image commits it");
     }
 
     /// <summary>
@@ -1069,10 +1322,11 @@ internal static partial class TextureEditScenarios
         await RejectAsync(() => service.UndoReplaceAsync(s.Id), "undo refuses once the texture changed after the drop");
 
         await RejectAsync(() => service.ReplaceAsync(f.Request, Path.Combine(images, "notes.txt")), "a file that isn't an image is refused");
+        var beforeOdd = File.ReadAllBytes(s.TargetFile);
         result = await service.ReplaceAsync(f.Request, Png(Path.Combine(images, "Odd.png"), 6, 8, 50));
-        Check(result.Outcome == ExternalTextureOutcome.Failed && result.Message.Contains("divisible by 4"),
-            "an image the texture's block compression can't hold is refused with why");
-        Check(f.Backend.Commits == 4 && File.ReadAllBytes(s.TargetFile)[80] == 40, "refused drops leave the texture alone");
+        Check(result.Outcome == ExternalTextureOutcome.Failed && result.Message.Contains("6 × 8") && f.Backend.Commits == 4 &&
+              File.ReadAllBytes(s.TargetFile).SequenceEqual(beforeOdd),
+            "an image whose side isn't a multiple of 4 is refused, the result says why, and the file stays");
     }
 
     /// <summary>
@@ -1103,6 +1357,55 @@ internal static partial class TextureEditScenarios
             "a refused copy reads nothing and leaves the texture alone");
     }
 
+    /// <summary>
+    /// Resize texture and Replace with dummy texture from a texture's menu in On Screen: the image is made in
+    /// memory and goes through the texture's session as a dropped image does, Undo included.
+    /// </summary>
+    private static async Task ResizedAndDummyTextureAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var png = File.ReadAllBytes(Png(Path.Combine(root, "images", "Blue.png"), 8, 8, 40));
+        var result = await f.Service.ResizeAsync(f.Request, "test.png", _ => Task.FromResult(png), 4, 4, index: false);
+        var s = f.Service.Sessions.Single();
+        var header = TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile));
+        Check(result.Outcome == ExternalTextureOutcome.Applied && header is { Width: 4, Height: 4 } && File.ReadAllBytes(s.TargetFile)[80] == 40 &&
+              s.Replacement is { File: "a 4 × 4 version" } && f.Service.FindUndoableReplace(f.Request)?.Id == s.Id,
+            "a resize commits the texture's own pixels at the new size and can be undone");
+
+        var before = File.ReadAllBytes(s.TargetFile);
+        result = await f.Service.ResizeAsync(f.Request, "test.png", _ => Task.FromResult(png), 6, 6, index: false);
+        Check(result.Outcome == ExternalTextureOutcome.Failed && result.Message.Contains("6 × 6") && File.ReadAllBytes(s.TargetFile).SequenceEqual(before),
+            "a resize to a side that isn't a multiple of 4 is refused and the file stays");
+
+        var flat = new InstantEdit.Services.Painter.RgbaImage(16, 16);
+        for (var i = 0; i < flat.Pixels.Length; i += 4) { flat.Pixels[i] = 128; flat.Pixels[i + 1] = 128; flat.Pixels[i + 2] = 255; flat.Pixels[i + 3] = 255; }
+        result = await f.Service.ReplaceWithImageAsync(f.Request, "a flat (no bump) dummy", _ => Task.FromResult(flat));
+        s = f.Service.Sessions.Single();
+        Check(result.Outcome == ExternalTextureOutcome.Applied && TextureFiles.ReadTex(File.ReadAllBytes(s.TargetFile)) is { Width: 16, Height: 16 } &&
+              File.ReadAllBytes(s.TargetFile)[80] == 255 && s.Replacement is { File: "a flat (no bump) dummy" },
+            "a dummy is committed at its own size and recorded for Undo");
+        await f.Service.UndoReplaceAsync(s.Id);
+        Check(File.ReadAllBytes(s.TargetFile).SequenceEqual(before) && f.Service.Sessions.Single().Replacement is null,
+            "undo puts back the texture from before the dummy");
+    }
+
+    /// <summary>
+    /// Duplicate into source mod: a texture from another mod is captured as a copy for its material and committed
+    /// unchanged at once, then refreshed. No session, working image or conversion is left behind.
+    /// </summary>
+    private static async Task DuplicateIntoModAsync(string root)
+    {
+        var bc7 = (uint)TexFile.TextureFormat.BC7;
+        var intact = Tex(bc7, 8, 8, 3, 12);
+        using var f = new Fixture(root, bc7, original: UncompressedOffsets(intact));
+        var request = f.Request with { Copy = new TextureCopyMaterial("chara/test.mtrl", "Top Mod", Path.Combine(root, "Top Mod"), "chara/test.mtrl") };
+        var status = await f.Service.DuplicateIntoModAsync(request);
+        Check(f.Backend.Commits == 1 && f.Backend.Refreshes == 1 && f.Backend.LastShown is null && status == "Saved and redrawn",
+            "a duplicate commits the texture once and refreshes its mod");
+        Check(File.ReadAllBytes(f.Backend.Target).SequenceEqual(intact), "the duplicate is written with its mip offsets normalized");
+        Check(f.Service.Sessions.Count == 0 && f.Backend.Conversions == 0, "a duplicate opens no session and converts nothing");
+    }
+
     /// <summary> An image dropped on a vanilla texture creates its mod; undo puts the game's texture back in that mod. </summary>
     private static async Task DroppedVanillaImageAsync(string root)
     {
@@ -1116,6 +1419,198 @@ internal static partial class TextureEditScenarios
         await f.Service.UndoReplaceAsync(s.Id);
         Check(File.ReadAllBytes(s.TargetFile).SequenceEqual(f.Backend.Original) && f.Service.Sessions.Single().Replacement is null,
             "undo writes the captured game texture back into the new mod");
+    }
+
+    /// <summary> An 8 × 8 image of one colour; the fake converter keeps its blue channel, which a commit writes at byte 80. </summary>
+    private static InstantEdit.Services.Painter.RgbaImage EditorImage(byte blue)
+    {
+        var image = new InstantEdit.Services.Painter.RgbaImage(8, 8);
+        for (var i = 0; i < image.Pixels.Length; i += 4) { image.Pixels[i] = 200; image.Pixels[i + 1] = 100; image.Pixels[i + 2] = blue; image.Pixels[i + 3] = 255; }
+        return image;
+    }
+
+    private static async Task RefusedWhileClaimedAsync(Func<Task> action, string message)
+    {
+        try { await action(); }
+        catch (InvalidOperationException e) when (e.Message == TextureEditService.ClaimedMessage) { Check(true, message); return; }
+        catch (Exception e) { Assertions.Fail($"Expected the claim to refuse: texture: {message} (threw {e.GetType().Name}: {e.Message})"); return; }
+        Check(false, message);
+    }
+
+    /// <summary> claim_is_exclusive_and_in_memory: the Texture Editor's claim is one at a time and never stored. </summary>
+    private static async Task ClaimIsExclusiveAndInMemoryAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var paused = f.Service.Sessions.Single().Paused;
+        Check(f.Service.Claim(id) && !f.Service.Claim(id) && f.Service.IsClaimed(id), "a session is claimed once at a time");
+        Check(!f.Service.Claim(Guid.NewGuid()) && !f.Service.IsClaimed(Guid.NewGuid()), "an unknown session can't be claimed");
+        Check(f.Service.Sessions.Single().Paused == paused, "claiming leaves the session's pause alone");
+        f.Service.Dispose();
+        await f.Service.Completion;
+        using var restarted = new TextureEditService(f.Backend, f.Config, f.ConfigDir, f.Backups, (_, _) => { }, false);
+        Check(!restarted.IsClaimed(id) && restarted.Sessions.Single().Paused == paused, "a claim doesn't survive a restart");
+    }
+
+    /// <summary> claimed_session_ignores_watcher: while the Texture Editor owns a session, its working TGA isn't saved. </summary>
+    private static async Task ClaimedSessionIgnoresWatcherAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7, watch: true);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        Check(f.Service.Claim(id), "the session is claimed");
+        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 62));
+        await Task.Delay(1500);
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 0, "the watcher leaves a claimed session's working TGA alone");
+        f.Service.Release(id);
+        for (var i = 0; i < 60 && f.Backend.Commits == 0; i++) await Task.Delay(100);
+        Check(f.Backend.Commits == 1, "after the release the watcher saves the working TGA again");
+        f.Service.Dispose();
+        await f.Service.Completion;
+    }
+
+    /// <summary> editor_save_commits_once: the editor's save goes through backup, encode and commit once. </summary>
+    private static async Task EditorSaveCommitsOnceAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 63));
+        await f.Service.ProcessPendingAsync(true);
+        var versions = f.Service.Sessions.Single().Versions.Count;
+        Check(f.Backend.Commits == 1, "an ordinary save first");
+
+        Check(f.Service.Claim(id), "the session is claimed");
+        await f.Service.SaveFromEditorAsync(id, EditorImage(64), null);
+        s = f.Service.Sessions.Single();
+        Check(f.Backend.Commits == 2 && File.ReadAllBytes(s.TargetFile).AsSpan(80).IndexOfAnyExcept((byte)64) < 0,
+            "the editor's save commits its pixels once");
+        Check(s.LastBackup.Length > 0 && File.Exists(s.LastBackup) && s.Versions.Count == versions + 1 && File.Exists(s.Versions[0].Backup),
+            "the editor's save keeps a backup and a new version");
+        Check(TextureFiles.Hash(File.ReadAllBytes(s.WorkingFile)) == s.WorkingHash, "the working TGA holds what was saved");
+        f.Service.Release(id);
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 2, "after the release the watcher sees nothing new to save");
+    }
+
+    /// <summary> editor_failed_save_not_retried: a failed editor save puts the working TGA back, so the watcher never commits the discarded image. </summary>
+    private static async Task EditorFailedSaveNotRetriedAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7, watch: true);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        var before = File.ReadAllBytes(s.WorkingFile);
+        Check(f.Service.Claim(id), "the session is claimed");
+        f.Backend.FailCommit = true;
+        var failed = false;
+        try { await f.Service.SaveFromEditorAsync(id, EditorImage(67), null); }
+        catch (IOException) { failed = true; }
+        Check(failed && f.Backend.Commits == 0, "a failed commit fails the editor's save");
+        Check(File.ReadAllBytes(s.WorkingFile).SequenceEqual(before), "the failed save puts the working TGA back");
+        // A retry would go through now, so only the restored TGA keeps the discarded image from being committed.
+        f.Backend.FailCommit = false;
+        f.Service.Release(id);
+        await Task.Delay(2500);
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 0 && TextureFiles.Hash(File.ReadAllBytes(s.WorkingFile)) == f.Service.Sessions.Single().WorkingHash,
+            "after the editor lets go, the watcher commits nothing");
+        Check(f.Service.Sessions.Single().Status == "Watching for saves", "the put-back TGA leaves nothing to save, so the status says watching again");
+        f.Service.Dispose();
+        await f.Service.Completion;
+    }
+
+    /// <summary> editor_save_variant: a texture showing a variant saves through the variant's TGA and TEX. </summary>
+    private static async Task EditorSaveVariantAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7, withMeta: true);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        File.WriteAllBytes(Path.Combine(s.Directory, "Red.tga"), Tga(8, 8, 70));
+        await f.Service.ProcessPendingAsync(true);
+        s = f.Service.Sessions.Single();
+        var redTarget = s.VariantTargetFile(s.Variants.Single());
+        Check(f.Backend.VariantCommits == 1 && f.Backend.Commits == 0, "a variant saved first");
+        Check(f.Service.EditorTarget(id, f.Request) == (s.WorkingFile, null), "the texture itself opens the working TGA");
+        var request = f.Request with { ActualPath = redTarget };
+        Check(f.Service.EditorTarget(id, request) == (Path.Combine(s.Directory, "Red.tga"), "Red"),
+            "a texture showing a variant opens the variant's TGA");
+
+        Check(f.Service.Claim(id), "the session is claimed");
+        await f.Service.SaveFromEditorAsync(id, EditorImage(75), "Red");
+        Check(f.Backend.VariantCommits == 2 && f.Backend.Commits == 0 && File.ReadAllBytes(redTarget)[80] == 75,
+            "the editor's save of a variant commits through the variant");
+        f.Service.Release(id);
+    }
+
+    /// <summary> claimed_refuses_session_actions: restore, discard, undo and the external editor wait for the Texture Editor to close. </summary>
+    private static async Task ClaimedRefusesSessionActionsAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 65));
+        await f.Service.ProcessPendingAsync(true);
+        Check(f.Backend.Commits == 1, "an ordinary save first");
+
+        Check(f.Service.Claim(id), "the session is claimed");
+        await RefusedWhileClaimedAsync(() => f.Service.RestoreAsync(id), "restore waits for the Texture Editor");
+        await RefusedWhileClaimedAsync(() => f.Service.RestoreVersionAsync(id, null), "version restore waits for the Texture Editor");
+        await RefusedWhileClaimedAsync(() => f.Service.DiscardAsync(id), "discard waits for the Texture Editor");
+        await RefusedWhileClaimedAsync(() => f.Service.UndoReplaceAsync(id), "undo replace waits for the Texture Editor");
+        await RefusedWhileClaimedAsync(() => f.Service.OpenEditorAsync(id), "the external editor waits for the Texture Editor");
+        var results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(id, Tga(8, 8, 66))], CancellationToken.None);
+        Check(results.Single() is { Outcome: ExternalTextureOutcome.Failed, Message: TextureEditService.ClaimedMessage },
+            "a Painter save waits for the Texture Editor");
+        Check(f.Backend.Commits == 1 && f.Service.Sessions.SingleOrDefault() is { Paused: false } && f.Service.IsClaimed(id),
+            "refused actions leave the session as it was");
+
+        f.Service.Release(id);
+        await f.Service.RestoreAsync(id);
+        Check(f.Backend.Commits == 2 && f.Service.Sessions.Single().Paused, "after the release restore works");
+    }
+
+    /// <summary> claimed_refuses_start_with_editor: opening a claimed texture in the external editor waits; the Texture Editor's own open doesn't. </summary>
+    private static async Task ClaimedRefusesStartWithEditorAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        Check(f.Service.Claim(id), "the session is claimed");
+        await RefusedWhileClaimedAsync(() => f.Service.StartAsync(f.Request), "opening a claimed texture in the external editor waits for the Texture Editor");
+        Check(await f.Service.StartAsync(f.Request, launchEditor: false) == id && f.Service.IsClaimed(id),
+            "opening it without the external editor reuses the claimed session");
+    }
+
+    /// <summary> cleanup_keeps_claimed: automatic cache cleanup leaves the Texture Editor's session, however stale. </summary>
+    private static async Task CleanupKeepsClaimedAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var id = await f.Service.StartAsync(f.Request, false);
+        var s = f.Service.Sessions.Single();
+        await f.Service.SetPausedAsync(id, true);
+        SetStale(s.Directory);
+        Check(f.Service.Claim(id), "the session is claimed");
+        Check(await f.Service.CleanupStaleSessionsAsync() == 0 && Directory.Exists(s.Directory) && f.Service.IsClaimed(id),
+            "automatic cleanup keeps a stale session the Texture Editor has open");
+        f.Service.Release(id);
+        Check(await f.Service.CleanupStaleSessionsAsync() == 1 && !Directory.Exists(s.Directory), "once released, it is cleaned up");
+    }
+
+    /// <summary> discard_all_keeps_claimed: clean up all leaves the Texture Editor's session and says why. </summary>
+    private static async Task DiscardAllKeepsClaimedAsync(string root)
+    {
+        using var f = new Fixture(root, (uint)TexFile.TextureFormat.BC7);
+        var claimedId = await f.Service.StartAsync(f.Request, false);
+        var otherTarget = Path.Combine(f.Backend.ModRoot, "Files", "chara", "other.tex");
+        var otherId = await f.Service.StartAsync(new TextureEditRequest("chara/other.tex", otherTarget, "Mod", f.Backend.ModRoot,
+            "Files/chara/other.tex", null, 0), false);
+        var claimed = f.Service.Sessions.Single(s => s.Id == claimedId);
+        var other = f.Service.Sessions.Single(s => s.Id == otherId);
+        Check(f.Service.Claim(claimedId), "the session is claimed");
+        var kept = await f.Service.DiscardAllAsync();
+        Check(kept.SequenceEqual([$"test.tex: {TextureEditService.ClaimedMessage}"]) &&
+              f.Service.Sessions.Select(s => s.Id).SequenceEqual([claimedId]) && Directory.Exists(claimed.Directory) && !Directory.Exists(other.Directory),
+            "clean up all removes only the unclaimed session and reports the claimed one");
     }
 
     /// <summary> An 8-bit RGBA PNG of one colour whose blue channel is <paramref name="blue"/>; the fake converter keeps a TGA's first byte (blue). </summary>
@@ -1151,7 +1646,7 @@ internal static partial class TextureEditScenarios
         public readonly string ConfigDir;
         public readonly TextureEditRequest Request;
         public Fixture(string root, uint format, bool vanilla = false, bool watch = false, TimeSpan? cleanupInterval = null, bool withMeta = false,
-            byte[]? original = null)
+            byte[]? original = null, HistoryLog? history = null)
         {
             ConfigDir = Path.Combine(root, "config"); Directory.CreateDirectory(ConfigDir);
             var cacheDirectory = Path.Combine(root, "cache");
@@ -1161,7 +1656,7 @@ internal static partial class TextureEditScenarios
             Backend = new FakeBackend(root, format, Backups, vanilla, withMeta, original);
             Request = new TextureEditRequest("chara/test.tex", vanilla ? "chara/test.tex" : Backend.Target,
                 vanilla ? "" : "Mod", Backend.ModRoot, "Files/chara/test.tex", null, 0, vanilla ? "Mod" : "");
-            Service = new TextureEditService(Backend, Config, ConfigDir, Backups, (_, _) => { }, watch, cleanupInterval);
+            Service = new TextureEditService(Backend, Config, ConfigDir, Backups, (_, _) => { }, watch, cleanupInterval, history);
         }
         public void Dispose() => Service.Dispose();
     }
@@ -1177,9 +1672,11 @@ internal static partial class TextureEditScenarios
         public int Commits, VariantCommits, Encodes, Conversions, Checks;
         public Guid? LastShown;
         public TextureType LastFormat;
-        public bool FailConversion, RefreshWarning;
+        public bool FailConversion, FailCommit, RefreshWarning;
+        /// <summary>Block-compressed encodes decode with other colours, so the compression check fails.</summary>
+        public bool Lossy;
         public Action? OnEncode;
-        /// <summary>Set to make saves wait, as when Penumbra is unavailable or the character shows another file.</summary>
+        /// <summary>Set to make saves wait, as when Penumbra is unavailable or doesn't list the mod.</summary>
         public string? Wait;
         /// <summary>The wait is for Penumbra to list the mod again.</summary>
         public bool ModUnlisted;
@@ -1253,21 +1750,30 @@ internal static partial class TextureEditScenarios
             }
             else
             {
-                var tga = File.ReadAllBytes(input);
+                var source = File.ReadAllBytes(input);
                 var code = format switch
                 {
                     TextureType.Bc1Tex => TexFile.TextureFormat.BC1, TextureType.Bc3Tex => TexFile.TextureFormat.BC3,
                     TextureType.Bc4Tex => TexFile.TextureFormat.BC4, TextureType.Bc5Tex => TexFile.TextureFormat.BC5,
                     TextureType.Bc7Tex => TexFile.TextureFormat.BC7, _ => TexFile.TextureFormat.B8G8R8A8,
                 };
-                var (width, height) = TextureFiles.ValidateTga(tga);
-                File.WriteAllBytes(output, Tex((uint)code, width, height, mipMaps ? TextureFiles.FullMipCount(width, height) : 1, tga[18]));
-                if (mipMaps) { LastFormat = format; Encodes++; OnEncode?.Invoke(); }
+                // The compression check converts TEX files; their first data byte stands for every pixel, as a TGA's does.
+                var tex = BinaryPrimitives.ReadUInt32LittleEndian(source) == 0x00800000;
+                var (width, height) = tex
+                    ? (BinaryPrimitives.ReadUInt16LittleEndian(source.AsSpan(8)), BinaryPrimitives.ReadUInt16LittleEndian(source.AsSpan(10)))
+                    : TextureFiles.ValidateTga(source);
+                var value = source[tex ? 80 : 18];
+                if (Lossy && tex && format == TextureType.RgbaTex && TextureFiles.IsBlockCompressed(BinaryPrimitives.ReadUInt32LittleEndian(source.AsSpan(4))))
+                    value += 60;
+                File.WriteAllBytes(output, Tex((uint)code, width, height, mipMaps ? TextureFiles.FullMipCount(width, height) : 1, value));
+                // Decoding the check's encode isn't a save's encode.
+                if (mipMaps && !(tex && format == TextureType.RgbaTex)) { LastFormat = format; Encodes++; OnEncode?.Invoke(); }
             }
             return Task.CompletedTask;
         }
         public Task<TextureCommit> CommitAsync(TextureEditSession s, byte[] tex, Func<bool> current, CancellationToken token)
         {
+            if (FailCommit) throw new IOException("Simulated commit failure");
             var h = TextureFiles.ReadTex(tex);
             if (!TextureFiles.IsSessionFormat(h.Format, s)) throw new IOException("Incorrect format");
             if (!current()) throw new OperationCanceledException();

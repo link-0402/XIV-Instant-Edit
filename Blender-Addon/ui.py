@@ -2,11 +2,15 @@ import ntpath
 from pathlib import Path, PurePosixPath
 import re
 import textwrap
+import time
 from collections import Counter, defaultdict
 from typing import NamedTuple
 
+import bpy
+from bpy.app.handlers import persistent
 from bpy.types import Context, Menu, Panel
 
+from .instant_edit.cache import cache_base_directory
 from .instant_edit.character import is_game_hidden
 from .instant_edit.context import (
     ContextValidationError,
@@ -24,16 +28,20 @@ from .instant_edit.props import DEFAULT_STATUS, IN_PLACE_TARGET, get_instant_edi
 from .instant_edit.racial_scaling import race_model_path
 from .instant_edit.server import server_status
 from .instant_edit.sizes import NO_SIZES, export_names, magic_fit_api, picked_issue, picked_names
+from .instant_edit.stash import stash_folders
 from .materials import (
     attribute_display_name,
     material_mismatch_parts,
-    material_paths,
+    material_sources,
     mesh_display_name,
     mesh_part_attributes,
+    shared_base_contexts,
 )
+from .io.model.exp.constructor import export_vertex_count
+from .io.model.exp.validators import USHORT_LIMIT
 from .keymaps import draw_shortcut
 from .mesh_list import layout_rows, lod_zero_objects, placement_plan, scene_parts, untangled_placement
-from .operators import active_mesh_drag_plan, active_mesh_drag_state
+from .operators import active_mesh_drag_plan, active_mesh_drag_state, automatic_stash_folder
 from .pose import pose_actions, pose_armature, shown_action
 from .properties import get_settings
 from .backups import list_backups, target_folder
@@ -47,7 +55,7 @@ CATEGORY = "IE - Instant Edit"
 # circle. STATUS_WARNING only exists from Blender 5.0 on.
 _SEVERITY_ICONS = {"ERROR": "CANCEL", "WARNING": "ERROR"}
 _MAX_SHOWN_ISSUES = 4
-_VERTEX_LIMIT = 65536
+_VERTEX_LIMIT = USHORT_LIMIT
 _VERTEX_WARNING = 58982
 
 # Model file suffixes and the equipment slots they belong to.
@@ -491,11 +499,11 @@ class XIVIE_PT_connection_popover(Panel):
             row.alert = True
             row.label(text=f"Not listening on port {port}", icon="CANCEL")
             units = self.bl_ui_units_x
-            _draw_wrapped_label(layout, context, error or "The listener could not start.", "BLANK1", units=units)
+            _draw_wrapped_label(layout, context, error or "Could not start the plugin connection.", "BLANK1", units=units)
             _draw_wrapped_label(
                 layout, context,
-                "Blender keeps trying and connects once the port is free, such as when the other "
-                "Blender closes. Or choose another port in the preferences.",
+                "Blender connects automatically once the port is free, such as when another "
+                "Blender window closes. You can also choose another port in Preferences.",
                 "BLANK1", units=units,
             )
         layout.separator()
@@ -598,7 +606,7 @@ def _draw_empty_session(layout, context: Context, props) -> None:
     box.label(text="No model loaded", icon="INFO")
     _draw_wrapped_label(
         box, context,
-        "In XIV Instant Edit, press the pen icon next to a model to edit it here.",
+        "In XIV Instant Edit, click the pen icon next to a model to edit it here.",
         "BLANK1",
         indent=6,
     )
@@ -775,12 +783,21 @@ def _draw_scope_summary(layout, props, ref, size_names: list[str] | None = None,
     if props.create_attribute_groups:
         notes.append(("Creates an attribute toggle group", "OUTLINER_COLLECTION"))
     hair_skeleton = cached_hair_skeleton()
-    if hair_skeleton:
+    if hair_skeleton and hair_skeleton != "custom":
         notes.append((f"Sets hair EST entry {hair_skeleton}", "BONE_DATA"))
     column = layout.column(align=True)
     column.active = False
     for text, icon in notes:
         column.label(text=text, icon=icon)
+    # Off keeps what the mod has, so hand-made physics survives a mesh re-export. A mashup or new mod
+    # has nothing to keep, so it always builds both.
+    if hair_skeleton == "custom" and getattr(props, "variant_target", "") not in {MASHUP_TARGET, SAVE_NEW_MOD_TARGET}:
+        toggles = layout.column(align=True)
+        toggles.prop(props, "build_hair_skeleton", icon="BONE_DATA")
+        physics = toggles.row(align=True)
+        physics.enabled = props.build_hair_skeleton
+        physics.separator(factor=2.0)
+        physics.prop(props, "build_hair_physics", icon="PHYSICS")
 
 
 # Luci_xiv's pages: (label, icon, URL).
@@ -873,6 +890,84 @@ def _triangle_count(obj) -> int:
     return len(obj.data.loop_triangles)
 
 
+# Export vertex counts of the mesh groups, by the session ids of their parts. Counting a large
+# mesh takes a moment, so draw only reads them, and a timer counts new and changed groups once
+# edits settle. Until then, a group shows its last count, or its Blender vertex count. A count
+# keeps the shape key vertices apart, which only an export with Keep Shape Keys writes, and
+# whether they are estimated (a modifier changes the vertex count; see export_vertex_count).
+_vertex_counts: dict[tuple[int, ...], tuple[int, int, bool]] = {}
+_vertex_parts: dict[tuple[int, ...], tuple[str, ...]] = {}
+_stale_vertex_counts: set[tuple[int, ...]] = set()
+
+
+def _vertex_count(objects) -> int:
+    key = tuple(obj.session_uid for obj in objects)
+    _vertex_parts[key] = tuple(obj.name for obj in objects)
+    if key not in _vertex_counts and key not in _stale_vertex_counts:
+        _stale_vertex_counts.add(key)
+        _schedule_vertex_count()
+    if key not in _vertex_counts:
+        return sum(len(obj.data.vertices) for obj in objects)
+    vertices, shape_vertices, _estimated = _vertex_counts[key]
+    return vertices + shape_vertices if get_settings().keep_shapekeys else vertices
+
+
+def _vertex_count_estimated(objects) -> bool:
+    # Only the shape key vertices can be estimated, and only Keep Shape Keys adds them.
+    counted = _vertex_counts.get(tuple(obj.session_uid for obj in objects))
+    return bool(counted and counted[2] and get_settings().keep_shapekeys)
+
+
+def _schedule_vertex_count() -> None:
+    if bpy.app.timers.is_registered(count_stale_vertices):
+        bpy.app.timers.unregister(count_stale_vertices)
+    bpy.app.timers.register(count_stale_vertices, first_interval=0.3)
+
+
+def count_stale_vertices() -> None:
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for key in list(_stale_vertex_counts):
+        objects = [bpy.data.objects.get(name) for name in _vertex_parts.get(key, ())]
+        if not objects or None in objects or tuple(obj.session_uid for obj in objects) != key:
+            _stale_vertex_counts.discard(key)
+            continue
+        # Edit Mode holds the edits outside the mesh; leaving it updates the geometry again.
+        if any(obj.mode == "EDIT" for obj in objects):
+            continue
+        _stale_vertex_counts.discard(key)
+        # The exporter reads the evaluated meshes, modifiers applied.
+        evaluated = [obj.evaluated_get(depsgraph) for obj in objects]
+        try:
+            _vertex_counts[key] = export_vertex_count(evaluated)
+        except Exception:
+            # The export refuses these parts (no UV map, n-gons) and says why.
+            _vertex_counts[key] = (sum(len(obj.data.vertices) for obj in evaluated), 0, False)
+        finally:
+            for obj in evaluated:
+                obj.data.free_tangents()
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
+@persistent
+def forget_vertex_counts(_scene, depsgraph) -> None:
+    updated = [update.id.original for update in depsgraph.updates
+               if update.is_updated_geometry and isinstance(update.id, bpy.types.Object)]
+    # A pose change re-deforms the meshes its armature moves, which leaves their export vertices as they were.
+    posed = {obj for obj in updated if obj.type == "ARMATURE"}
+    changed = {
+        obj.session_uid
+        for obj in updated
+        if not any(modifier.type == "ARMATURE" and modifier.object in posed for modifier in getattr(obj, "modifiers", ()))
+    }
+    stale = {key for key in _vertex_parts if changed.intersection(key)}
+    if stale:
+        _stale_vertex_counts.update(stale)
+        _schedule_vertex_count()
+
+
 def _aligned_control(layout, label: str):
     row = layout.row(align=True).split(factor=0.25, align=True)
     label_row = row.row(align=True)
@@ -889,7 +984,7 @@ def _draw_empty_mesh_group(box, group: int) -> None:
     empty_label.label(text="Empty", icon="MESH_DATA")
 
 
-def _draw_mesh_group_header(mesh_box, group: int, vertices: int, dragged: bool) -> None:
+def _draw_mesh_group_header(mesh_box, group: int, vertices: int, dragged: bool, estimated: bool = False) -> None:
     mesh_header = mesh_box.row(align=True).split(factor=0.4, align=True)
     mesh_id_row = mesh_header.row(align=True)
     mesh_id_row.label(text=f"Mesh #{group}", icon="MOUSE_LMB_DRAG" if dragged else "BLANK1")
@@ -908,7 +1003,7 @@ def _draw_mesh_group_header(mesh_box, group: int, vertices: int, dragged: bool) 
         vertex_row.label(text="", icon="ERROR")
     elif vertices > _VERTEX_WARNING:
         vertex_row.label(text="", icon="INFO")
-    vertex_row.label(text=f"Vertices: {vertices:,}")
+    vertex_row.label(text=f"Vertices: {'~' if estimated else ''}{vertices:,}")
 
 
 def _draw_empty_part_slot(mesh_column, part_index: int) -> None:
@@ -995,25 +1090,17 @@ def draw_mesh_part_context_menu(self, context: Context) -> None:
     remove.mesh_group = button.mesh_group
     remove.mesh_part = button.mesh_part
     remove.mesh_part_instance = button.mesh_part_instance
+    bake = layout.operator("xiv_ie.bake_mesh_copy", icon="DUPLICATE")
+    bake.mesh_group = button.mesh_group
+    bake.mesh_part = button.mesh_part
+    bake.mesh_part_instance = button.mesh_part_instance
 
 
-# The Material tab's slot list, in Cycles and EEVEE alike.
-_MATERIAL_SLOT_LIST = "MATERIAL_UL_matslots"
-
-
-def draw_material_specials_menu(self, _context: Context) -> None:
-    """Add Bake to Copy to the menu beside the Material tab's slots."""
+def draw_material_context_menu(self, context: Context) -> None:
+    """Add Split by Material to Blender's Material Properties specials menu."""
     layout = self.layout
     layout.separator()
-    layout.operator("xiv_ie.bake_mesh_copy", icon="DUPLICATE")
-
-
-def draw_material_slot_context_menu(self, context: Context) -> None:
-    """Add Bake to Copy to Blender's right-click menu of a Material tab slot."""
-    ui_list = getattr(context, "ui_list", None)
-    if ui_list is None or ui_list.bl_idname != _MATERIAL_SLOT_LIST:
-        return
-    draw_material_specials_menu(self, context)
+    layout.operator("xiv_ie.split_by_material", icon="MOD_EXPLODE")
 
 
 def _draw_mesh_groups(layout, context: Context) -> None:
@@ -1032,6 +1119,8 @@ def _draw_mesh_groups(layout, context: Context) -> None:
     for part in parts:
         objects[part.group].extend(part.objects)
     selected = set(context.selected_objects)
+    # Contexts imported from the same base model name the mod each material comes from.
+    shared = shared_base_contexts([obj for part in parts for obj in part.objects])
 
     columns = box.row(align=True).split(factor=0.4, align=True)
     for title in ("OBJECT", "PART", "ATTR"):
@@ -1058,8 +1147,9 @@ def _draw_mesh_groups(layout, context: Context) -> None:
             _draw_mesh_group_header(
                 mesh_box,
                 row.group,
-                sum(len(obj.data.vertices) for obj in lod_zero),
+                _vertex_count(lod_zero),
                 drag_state[0] == "GROUP" and drag_state[1] == row.group,
+                _vertex_count_estimated(lod_zero),
             )
             mesh_box.separator(type="LINE", factor=0.2)
             mesh_column = mesh_box.column(align=True)
@@ -1078,15 +1168,19 @@ def _draw_mesh_groups(layout, context: Context) -> None:
             )
         else:
             mesh_box.separator(type="LINE", factor=0.5)
-            paths = material_paths(objects[row.group])
-            if not paths:
-                text = "Add Mesh Properties"
-            elif len(paths) > 1:
+            sources = material_sources(objects[row.group], (), shared)
+            if not sources:
+                text = "Set Material"
+            elif len(sources) > 1:
                 text = "Multiple Materials"
             else:
-                text = paths[0]
-            material_row = _aligned_control(mesh_box.column(align=True), "Material:")
+                text = sources[0][0]
+            material_column = mesh_box.column(align=True)
+            material_row = _aligned_control(material_column, "Material:")
             material_row.operator("xiv_ie.mesh_material", text=text).mesh_group = row.group
+            mods = list(dict.fromkeys(mod for _path, mod in sources if mod))
+            if mods:
+                _aligned_control(material_column, "Source:").label(text=", ".join(mods))
 
     selected_triangles = sum(
         _triangle_count(obj)
@@ -1126,7 +1220,7 @@ class XIVIE_MT_pose_actions(Menu):
         layout = self.layout
         armature = pose_armature(context)
         if armature is None:
-            layout.label(text="There is no armature to pose.", icon="INFO")
+            layout.label(text="No armature to pose.", icon="INFO")
             return
         shown = shown_action(armature)
         layout.operator(
@@ -1135,7 +1229,7 @@ class XIVIE_MT_pose_actions(Menu):
         ).action = ""
         actions = pose_actions(armature)
         if not actions:
-            layout.label(text=f"No action keys the bones of {armature.name}.", icon="INFO")
+            layout.label(text=f"No actions affect {armature.name}.", icon="INFO")
             return
         layout.separator()
         for action in actions:
@@ -1197,6 +1291,51 @@ class XIVIE_PT_pose(Panel):
 # ---- Simple Export / Import, Options, Backups, Tools ------------------------------
 
 
+# A menu draws again on every redraw while it's open: the stash's folders are listed again only
+# once the last list is this old.
+_STASH_FOLDERS_SECONDS = 2.0
+# (cache base, when listed, folder names).
+_stash_folder_names: tuple = (None, 0.0, ())
+
+
+def _listed_stash_folders() -> tuple[str, ...]:
+    """The names of the stash's folders, the most recently changed first."""
+    global _stash_folder_names
+    base, listed_at, names = _stash_folder_names
+    now = time.monotonic()
+    if base != cache_base_directory() or now - listed_at > _STASH_FOLDERS_SECONDS:
+        names = tuple(folder.name for folder in stash_folders())
+        _stash_folder_names = (cache_base_directory(), now, names)
+    return names
+
+
+def _from_the_model(context: Context) -> str:
+    """The Stash choice that picks the folder from the model, with the folder it picks."""
+    folder = automatic_stash_folder(context)
+    return f"From Model ({folder})" if folder else "From Model"
+
+
+class XIVIE_MT_stash_folders(Menu):
+    bl_idname = "XIVIE_MT_stash_folders"
+    bl_label = "Stash Folder"
+
+    def draw(self, context: Context) -> None:
+        layout = self.layout
+        chosen = get_settings().export_stash_folder.casefold()
+        layout.operator(
+            "xiv_ie.select_stash_folder", text=_from_the_model(context),
+            icon="RADIOBUT_OFF" if chosen else "RADIOBUT_ON",
+        ).folder = ""
+        names = _listed_stash_folders()
+        if names:
+            layout.separator()
+        for name in names:
+            layout.operator(
+                "xiv_ie.select_stash_folder", text=name,
+                icon="RADIOBUT_ON" if name.casefold() == chosen else "RADIOBUT_OFF",
+            ).folder = name
+
+
 class XIVIE_PT_file_io(Panel):
     bl_idname = "XIVIE_PT_file_io"
     bl_label = "Simple Export / Import"
@@ -1218,18 +1357,30 @@ class XIVIE_PT_file_io(Panel):
             column.row(align=True).prop(settings, "simple_import_armature", expand=True)
             if settings.simple_import_use_existing_skeleton:
                 column.prop(settings, "simple_import_skeleton", text="Skeleton")
-            layout.operator("xiv_ie.simple_import", text="Import MDL, FBX or glTF...", icon="IMPORT")
+            layout.operator("xiv_ie.simple_import", text="Import MDL, FBX, glTF or DAE...", icon="IMPORT")
             return
-        column.prop(settings, "export_directory", text="Folder")
-        column.prop(settings, "export_name", text="File Name")
-        column.row(align=True).prop(settings, "model_format", expand=True)
+        column.row(align=True).prop(settings, "export_destination", text="Save to", expand=True)
+        to_stash = settings.export_destination == "STASH"
+        if to_stash:
+            # The stash takes MDLs only, so there is no Format row.
+            _split_row(column, "Stash").menu(
+                "XIVIE_MT_stash_folders", text=settings.export_stash_folder or _from_the_model(context),
+                icon="FILE_FOLDER")
+            column.prop(settings, "export_name", text="File Name")
+        else:
+            column.prop(settings, "export_directory", text="Folder")
+            column.prop(settings, "export_name", text="File Name")
+            column.row(align=True).prop(settings, "model_format", expand=True)
         column.prop(props, "export_scope", text="Parts")
         if props.export_scope == "VISIBLE_NO_MANNEQUIN":
             column.prop(props, "export_excluded_mesh", text="Except")
         if magic_fit_api() is not None:
             column.prop(props, "export_sizes", text="Magic Fit Sizes")
         size_names = export_names(props)
-        text = f"Export {len(size_names)} Sizes" if size_names else "Export Model File"
+        if to_stash:
+            text = "Save to Stash"
+        else:
+            text = f"Export {len(size_names)} Sizes" if size_names else "Export Model File"
         layout.operator("xiv_ie.simple_export", text=text, icon="EXPORT")
         if size_names is not None:
             hint = layout.row()
@@ -1280,60 +1431,9 @@ class XIVIE_PT_options_export(Panel):
         column = layout.column(align=True)
         column.prop(settings, "keep_shapekeys")
         column.prop(settings, "reset_scaling_on_export")
+        column.prop(settings, "auto_triangulate")
         column.prop(settings, "calculate_heels_offset")
         _draw_hint(layout, context, "Every export requires triangulated meshes with bone weights.")
-
-
-# ---- Vertex Data popover ------------------------------------------------------------
-
-# (title, icon, what the data does, actions): the sections of TexTools' Modify
-# Model Vertices dialog that the add-on offers.
-_VERTEX_DATA_SECTIONS = (
-    ("UV2", "GROUP_UVS",
-     "Places decals such as crests and is usually empty. Hair checks opacity through it, "
-     "so there it should match UV1.",
-     (("CLEAR_UV2", "Clear UV2"), ("COPY_UV1_TO_UV2", "Copy UV1 to UV2"))),
-    ("Vertex Color 1", "GROUP_VCOL",
-     "Mask data whose use depends on the shader; white and opaque unless authored. "
-     "Clearing it on skin or hair can cause seams or odd shadows.",
-     (("CLEAR_COLOR1", "Clear Color"), ("CLEAR_ALPHA1", "Clear Alpha"))),
-    ("Vertex Color 2", "GROUP_VCOL",
-     "Fake wind; black unless the model should sway.",
-     (("CLEAR_COLOR2", "Clear Color"),)),
-    ("Hair Flow", "STRANDS",
-     "The direction of the hair strands, which shapes highlights. Clearing it gives a "
-     "generic, sharper highlight.",
-     (("CLEAR_FLOW", "Clear Flow Data"),)),
-)
-_VERTEX_DATA_WRAP = 52
-
-
-class XIVIE_PT_vertex_data_popover(Panel):
-    bl_idname = "XIVIE_PT_vertex_data_popover"
-    bl_label = "Vertex Data"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "HEADER"
-    bl_ui_units_x = 18
-
-    def draw(self, context: Context) -> None:
-        layout = self.layout
-        count = sum(obj.type == "MESH" for obj in context.selected_objects)
-        if context.mode != "OBJECT":
-            layout.label(text="Switch to Object Mode to change vertex data.", icon="INFO")
-        elif not count:
-            layout.label(text="Select the meshes to change.", icon="INFO")
-        else:
-            layout.label(text=f"Changes the {count} selected mesh{'es' if count != 1 else ''}.", icon="RESTRICT_SELECT_OFF")
-        for title, icon, description, actions in _VERTEX_DATA_SECTIONS:
-            layout.separator()
-            layout.label(text=title, icon=icon)
-            text = layout.column(align=True)
-            text.active = False
-            for line in textwrap.wrap(description, _VERTEX_DATA_WRAP):
-                text.label(text=line)
-            row = layout.row(align=True)
-            for action, label in actions:
-                row.operator("xiv_ie.vertex_data", text=label).action = action
 
 
 def _grouped_backups(entries) -> list:
@@ -1353,9 +1453,6 @@ class XIVIE_PT_backups(Panel):
     bl_options = {"DEFAULT_CLOSED"}
     bl_order = 5
 
-    def draw_header(self, context: Context) -> None:
-        self.layout.prop(get_settings(), "backup_models_on_export", text="")
-
     def draw(self, context: Context) -> None:
         layout = self.layout
         settings = get_settings()
@@ -1364,12 +1461,8 @@ class XIVIE_PT_backups(Panel):
         except ContextValidationError:
             ref = None
         if ref is not None and ref.destination_state == "new_mod_required":
-            _draw_wrapped_label(layout, context, "Backups start once Quick Export has created the mod.", "INFO")
+            _draw_wrapped_label(layout, context, "Backups are saved once Quick Export creates the mod.", "INFO")
             return
-        if not settings.backup_models_on_export:
-            hint = layout.row()
-            hint.active = False
-            hint.label(text="New backups are off (checkbox above).", icon="INFO")
         folder, source = target_folder(settings, context, persist=False)
         if folder is None:
             _draw_wrapped_label(
@@ -1405,7 +1498,6 @@ class XIVIE_PT_tools(Panel):
 
     def draw(self, context: Context) -> None:
         layout = self.layout
-        layout.popover("XIVIE_PT_vertex_data_popover", text="Vertex Data", icon="GROUP_VCOL")
         layout.operator("xiv_ie.remove_hidden_vertices", text="Remove Hidden Vertices", icon="HIDE_ON")
         layout.operator("xiv_ie.apply_racial_scaling", text="Apply Racial Scaling...", icon="COMMUNITY")
         layout.operator("xiv_ie.combine_armatures", text="Combine Armatures...", icon="ARMATURE_DATA")

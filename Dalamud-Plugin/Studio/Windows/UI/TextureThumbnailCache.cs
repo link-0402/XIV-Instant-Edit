@@ -9,6 +9,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Textures.TextureWraps;
 using Lumina.Data.Files;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats.Png;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
 using InstantEdit.Studio.Models;
@@ -35,6 +36,7 @@ internal sealed class TextureThumbnailCache : IDisposable
 
     private const string GamePrefix   = "game://";
     private const string MemoryPrefix = "mem://";
+    private const string AlphaPrefix  = "alpha://";
 
     private sealed class Entry
     {
@@ -77,21 +79,41 @@ internal sealed class TextureThumbnailCache : IDisposable
     /// <summary>
     /// Draws the thumbnail for a texture slot in whichever mode it is in: a white swatch for
     /// a generated dummy, the first image (with a count) for a variant folder, or the file
-    /// itself. Hovering shows a larger preview.
+    /// itself. Hovering shows a larger preview. <paramref name="hair"/>: the slot is a hair material's,
+    /// whose normal made from a diffuse has the hair layout.
     /// </summary>
-    public void Draw(TextureSlot tex, float side)
+    public void Draw(TextureSlot tex, float side, bool hair = false)
     {
         if (tex.UseWhiteDummy)
         {
             var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
             Swatch(side, new Vector4(option.R, option.G, option.B, option.A) / 255f);
-            Gui.Tooltip($"Generated {option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}×{DummyTextureLibrary.Size} texture");
+            Lu.Tooltip($"Generated {option.Label.ToLowerInvariant()} {DummyTextureLibrary.Size}×{DummyTextureLibrary.Size} texture");
             return;
+        }
+
+        // Picked variant files: the first one, with how many there are.
+        if (tex.UseVariants && tex.VariantPaths.Count > 0)
+        {
+            DrawImageSet(tex.VariantPaths[0], tex.VariantPaths.Count, side);
+            return;
+        }
+
+        if (tex.UseMadeMask && tex.Type == TextureType.Mask)
+        {
+            var maps = GameMask.Maps(tex);
+            if (maps.Count > 0 && maps.All(m => File.Exists(m.Path)))
+            {
+                var slot = tex.Clone();
+                var key = $"{AlphaPrefix}mask|{string.Join("|", maps.Select(m => $"{m.Role}={TextureCache.KeyFor(m.Path)}"))}";
+                DrawLoaded(Get(key, () => MadeMaskPng(slot), checkStamp: false), side, $"Mask made from {GameMask.Describe(tex)}");
+                return;
+            }
         }
 
         if (string.IsNullOrWhiteSpace(tex.SourcePath))
         {
-            Placeholder(side, FontAwesomeIcon.Image, Theme.Faint, "No source set");
+            Placeholder(side, FontAwesomeIcon.Image, Theme.Faint, tex.UseVariants ? "No variant files yet" : "No source set");
             return;
         }
 
@@ -101,7 +123,65 @@ internal sealed class TextureThumbnailCache : IDisposable
             return;
         }
 
+        // In the order the build makes them (AlphaNormal.SourceOf): a made mask or normal before an alpha overlay.
+        if (tex.UseHairDiffuseMask && tex.Type == TextureType.Mask && File.Exists(tex.SourcePath))
+        {
+            var diffusePath = tex.SourcePath;
+            var basePath = File.Exists(tex.NormalSourcePath) ? tex.NormalSourcePath : null;
+            var key = $"{AlphaPrefix}hairmask|{TextureCache.KeyFor(diffusePath)}|{(basePath == null ? string.Empty : TextureCache.KeyFor(basePath))}";
+            DrawLoaded(Get(key, () => HairMaskPng(diffusePath, basePath), checkStamp: false), side, $"Mask made at the size of {Path.GetFileName(diffusePath)}");
+            return;
+        }
+
+        if (tex.UseDiffuseNormal && File.Exists(tex.SourcePath))
+        {
+            var diffusePath = tex.SourcePath;
+            var strength = tex.DiffuseNormalStrength;
+            // A hair's opacity comes from its alpha map when it has one (DiffuseNormal.SourceOf), so the key has both.
+            var alphaPath = hair && File.Exists(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
+            var key = $"{AlphaPrefix}diffuse|{TextureCache.KeyFor(diffusePath)}|{strength:0.00}"
+                    + (hair ? $"|hair|{(alphaPath == null ? string.Empty : TextureCache.KeyFor(alphaPath))}" : string.Empty);
+            DrawLoaded(Get(key, () => DiffuseNormalPng(diffusePath, strength, hair, alphaPath), checkStamp: false), side,
+                $"Normal made from {Path.GetFileName(diffusePath)} (strength {strength:0.00})");
+            return;
+        }
+
+        if (tex.UseAlphaOverlay && File.Exists(tex.SourcePath) && File.Exists(tex.AlphaSourcePath))
+        {
+            // Keyed by both files as they are now, so editing either one makes a new preview.
+            var basePath = tex.SourcePath;
+            var alphaPath = tex.AlphaSourcePath;
+            var key = $"{AlphaPrefix}{TextureCache.KeyFor(basePath)}|{TextureCache.KeyFor(alphaPath)}";
+            DrawLoaded(Get(key, () => AlphaNormalPng(basePath, alphaPath), checkStamp: false), side,
+                $"{Path.GetFileName(basePath)} with alpha from {Path.GetFileName(alphaPath)}");
+            return;
+        }
+
         DrawFile(tex.SourcePath, side, null);
+    }
+
+    private static byte[] DiffuseNormalPng(string diffusePath, float strength, bool hair, string? alphaPath)
+    {
+        using var image = DiffuseNormal.Make(diffusePath, strength, hair, alphaPath);
+        return ToPng(image);
+    }
+
+    private static byte[] HairMaskPng(string diffusePath, string? basePath)
+    {
+        using var image = HairMask.Make(diffusePath, basePath);
+        return ToPng(image);
+    }
+
+    private static byte[] MadeMaskPng(TextureSlot slot)
+    {
+        using var image = GameMask.Make(slot);
+        return ToPng(image);
+    }
+
+    private static byte[] AlphaNormalPng(string basePath, string alphaPath)
+    {
+        using var image = AlphaNormal.Combine(basePath, alphaPath);
+        return ToPng(image);
     }
 
     /// <summary>The first image of a variant folder, with the folder's image count over it.</summary>
@@ -114,9 +194,15 @@ internal sealed class TextureThumbnailCache : IDisposable
             return;
         }
 
-        DrawFile(listing.FirstImage, side, $"{listing.Count} variant image(s) — first shown");
+        DrawImageSet(listing.FirstImage, listing.Count, side);
+    }
+
+    /// <summary>The first of a set of variant images, with the set's image count over it.</summary>
+    private void DrawImageSet(string first, int count, float side)
+    {
+        DrawFile(first, side, $"{count} variant image(s) — first shown");
         var min = ImGui.GetItemRectMin();
-        var countText = listing.Count.ToString();
+        var countText = count.ToString();
         var size = ImGui.CalcTextSize(countText) + new Vector2(Theme.S(6), Theme.S(2));
         var draw = ImGui.GetWindowDrawList();
         draw.AddRectFilled(min, min + size, ImGui.GetColorU32(new Vector4(0, 0, 0, 0.75f)), Theme.S(3));
@@ -239,7 +325,7 @@ internal sealed class TextureThumbnailCache : IDisposable
         draw.AddRect(pos, pos + new Vector2(side), ImGui.GetColorU32(Theme.Faint), Theme.S(3));
         Tile.DrawIcon(draw, icon, pos, new Vector2(side), color, side >= Theme.S(30) ? side * 0.4f : null);
         ImGui.Dummy(new Vector2(side));
-        Gui.Tooltip(tooltip);
+        Lu.Tooltip(tooltip);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -313,8 +399,10 @@ internal sealed class TextureThumbnailCache : IDisposable
     {
         if (image.Width > MaxSide || image.Height > MaxSide)
             image.Mutate(x => x.Resize(new ResizeOptions { Size = new Size(MaxSide, MaxSide), Mode = ResizeMode.Max }));
+        // Always RGBA: by default a greyscale source (e.g. a VRChat AO map) is written back as a
+        // greyscale PNG, which Dalamud uploads as a one-channel texture that draws red.
         using var ms = new MemoryStream();
-        image.SaveAsPng(ms);
+        image.SaveAsPng(ms, new PngEncoder { ColorType = PngColorType.RgbWithAlpha });
         return ms.ToArray();
     }
 

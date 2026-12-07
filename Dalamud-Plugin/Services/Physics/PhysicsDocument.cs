@@ -38,12 +38,15 @@ internal sealed class PhysicsDocument
     private int outputRevision = -1;
     private byte[] output = [];
 
-    public PhysicsDocument(PhybFile file, PhysicsSource source, ushort race)
+    /// <param name="gamePath"> The game path the file is for; empty for the race's body physics. </param>
+    public PhysicsDocument(PhybFile file, PhysicsSource source, ushort race, PhysicsSlot slot = PhysicsSlot.Body, string gamePath = "")
     {
         File = file;
         Start = file.Clone();
         Source = source;
         Race = race;
+        Slot = slot;
+        GamePath = gamePath.Length > 0 ? gamePath : PhysicsPaths.BodyPhysics(race);
         layout = Layout(file);
         baseline = OutputBytes();
     }
@@ -54,6 +57,12 @@ internal sealed class PhysicsDocument
     public PhybFile Start { get; }
     public PhysicsSource Source { get; private set; }
     public ushort Race { get; }
+
+    /// <summary> Which of the character's physics files this is. </summary>
+    public PhysicsSlot Slot { get; }
+
+    /// <summary> The game path previews and saves replace. </summary>
+    public string GamePath { get; }
 
     /// <summary> Counts every change, for views that cache what they show. </summary>
     public int Revision { get; private set; }
@@ -143,6 +152,9 @@ internal sealed class PhysicsDocument
         Source = source;
         baseline = saved;
     }
+
+    /// <summary> The file as last loaded or saved, which <see cref="Dirty"/> compares with; <see cref="MarkSaved"/> with it puts that state back. </summary>
+    public byte[] SavedBytes => baseline;
 
     /// <summary> The file to write: the working copy without the simulators left out. </summary>
     public PhybFile Output()

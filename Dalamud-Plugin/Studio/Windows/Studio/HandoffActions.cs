@@ -57,14 +57,14 @@ internal sealed class HandoffActions
         {
             0 => (FontAwesomeIcon.Pen, "Edit this model in Blender"),
             1 => (FontAwesomeIcon.PaintBrush, "Edit this texture in your image editor"),
-            3 => (FontAwesomeIcon.Palette, "Open in the Material editor"),
+            3 => (FontAwesomeIcon.Palette, "Open in Material editor"),
             _ => (FontAwesomeIcon.Pen, "Send this animation to Blender"),
         };
 
         if (node.Replacement != null)
-            return new HandoffAction(icon, label, "It comes from a file of your own, which the mod follows. Edit that file, or undo the replacement first.", () => { });
+            return new HandoffAction(icon, label, "Changed here. Undo that change first.", () => { });
         if (node.EditedElsewhere)
-            return new HandoffAction(icon, label, "It was changed elsewhere since it was written here. Choose which to keep first.", () => { });
+            return new HandoffAction(icon, label, "Changed elsewhere. Choose which version to keep first.", () => { });
 
         var row = RowFor(node);
         if (row == null || _mod == null)
@@ -77,6 +77,23 @@ internal sealed class HandoffActions
             3 => new HandoffAction(icon, label, handoff.MaterialBlock(row), () => Start(() => handoff.EditMaterial(row, mod, new ModEditorCopies(_editor)))),
             _ => new HandoffAction(icon, label, handoff.AnimationBlock(row), () => Start(() => handoff.SendAnimation(row, _owner))),
         };
+    }
+
+    /// <summary>The Item effects hand-off of a gear model of the mod, or null for any other file.</summary>
+    public HandoffAction? EffectFor(ResourceNode node)
+    {
+        if (_editor.Host.Handoff is not { } handoff || node.Origin != OriginKind.ModFile || node.Kind != ResourceKind.Model ||
+            global::InstantEdit.Services.ItemEffects.ItemEffectTarget.FromModel(node.GamePath) == null)
+            return null;
+        const string label = "Edit the item's effect and sound";
+        if (node.Replacement != null || node.EditedElsewhere)
+            return null;
+        var row = RowFor(node);
+        if (row == null || _mod == null)
+            return null;
+        var mod = _mod;
+        return new HandoffAction(FontAwesomeIcon.Magic, label, handoff.ItemEffectsBlock(row),
+            () => Start(() => handoff.EditItemEffects(row, mod, new ModEditorCopies(_editor))));
     }
 
     private void Start(Action run)
@@ -114,7 +131,8 @@ internal sealed class HandoffActions
         var mod = new ModHandoffMod(_editor.Name, project.FolderName, project.FolderPath,
             global::InstantEdit.Services.PenumbraMods.ModMetadata.ReadModStableIdentifier(project.FolderPath));
 
-        var nodes = graph.Nodes.Values.Where(n => n.Origin == OriginKind.ModFile && n.DiskPath.Length > 0).ToList();
+        // A file whose path leads outside the mod is never handed off.
+        var nodes = graph.Nodes.Values.Where(n => n.Origin == OriginKind.ModFile && n.DiskPath.Length > 0 && PathNormalizer.IsSafeRel(n.RelPath)).ToList();
         var files = nodes.Select(node => ModHandoffBridge.File(meta, node.GamePath, node.DiskPath, node.RelPath, node.Option)).ToList();
         _mod = ModHandoffBridge.Mod(mod, files, ImportObjectIndex);
         for (var i = 0; i < nodes.Count; i++)
@@ -135,9 +153,10 @@ internal sealed class ModEditorCopies : IModFileCopies
     public string ModName => _editor.Name;
 
     public string? Block
-        => !_editor.IsOpen    ? "Its mod window was closed. Open the material from the mod window again."
-         : _editor.Sync.Busy  ? "Wait a moment, until every change is written into the mod."
-         : _editor.Check.Busy ? "Wait until the repair or clean-up is done."
+        => !_editor.IsOpen     ? "The mod window was closed. Open the material from the mod window again."
+         : _editor.Sync.Busy   ? "Wait until your changes finish saving to the mod."
+         : _editor.Check.Busy  ? "Wait for the repair or clean-up to finish."
+         : _editor.IsReplacing ? ModEditor.ReplacingReason
          : null;
 
     public IReadOnlyList<ModHandoffOption> Options(IReadOnlyList<string> gamePaths, string sourceRelPath)
@@ -157,5 +176,30 @@ internal sealed class ModEditorCopies : IModFileCopies
             return ModHandoffCopy.Failed(no);
         var written = _editor.Session.AddFileCopies(option, files, out var error);
         return written == null ? ModHandoffCopy.Failed(error) : new ModHandoffCopy(null, chosen.Label, written);
+    }
+
+    public ModHandoffCopy SaveItemEffect(string optionKey, global::InstantEdit.Services.ItemEffects.ItemEffectSave save)
+    {
+        if (Block is { } blocked)
+            return ModHandoffCopy.Failed(blocked);
+        var option = OptionRef.Parse(optionKey);
+        var chosen = Options(save.Paths, string.Empty).FirstOrDefault(o => OptionRef.Parse(o.Key) == option);
+        if (chosen == null || _editor.Session.Project is not { } project)
+            return ModHandoffCopy.Failed("That option is no longer in the mod.");
+        if (chosen.Block is { } no)
+            return ModHandoffCopy.Failed(no);
+        var written = _editor.SaveItemEffect(option, save, out var error);
+        return written == null ? ModHandoffCopy.Failed(error) : new ModHandoffCopy(null, chosen.Label, written);
+    }
+
+    public global::InstantEdit.Services.Materials.MaterialVariants.Written? SaveVariant(string name, IReadOnlyList<(string GamePath, byte[] Bytes)> files,
+        out string error)
+    {
+        if (Block is { } blocked)
+        {
+            error = blocked;
+            return null;
+        }
+        return _editor.Session.AddVariant(name, files, out error);
     }
 }

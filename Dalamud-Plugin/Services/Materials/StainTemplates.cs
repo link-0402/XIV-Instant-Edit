@@ -139,7 +139,7 @@ public sealed class StainTemplates
         var widths = Enumerable.Repeat(3, colours).Concat(Enumerable.Repeat(1, scalars)).ToArray();
         var dataStart = 8 + count * 8;
         if (dataStart > file.Length)
-            throw new InvalidDataException("The dye template file is cut short.");
+            throw new InvalidDataException("The dye template file is incomplete.");
         var templates = new Dictionary<int, float[][]>();
         for (var t = 0; t < count; t++)
         {
@@ -147,7 +147,7 @@ public sealed class StainTemplates
             var start = dataStart + (int)BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(8 + count * 4 + t * 4)) * 2;
             var columnsStart = start + widths.Length * 2;
             if (columnsStart > file.Length)
-                throw new InvalidDataException($"Dye template {key} is cut short.");
+                throw new InvalidDataException($"Dye template {key} is incomplete.");
             var columns = new float[widths.Length][];
             var previous = 0;
             for (var c = 0; c < widths.Length; c++)

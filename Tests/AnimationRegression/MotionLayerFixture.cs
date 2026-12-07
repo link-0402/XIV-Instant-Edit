@@ -21,6 +21,7 @@ internal static class MotionLayerFixture
         Offsets(check);
         Keys(check);
         Loops(check);
+        NearKeys(check, reject);
         Ends(check);
         Eases(check, reject);
         Amplitudes(check);
@@ -202,6 +203,52 @@ internal static class MotionLayerFixture
         var stepped = layer with { Interpolation = MotionInterpolation.Step };
         check(Math.Abs(Degrees(MotionEvaluator.KeyValue(stepped, Hand, 2, 30)!.Value.Rotation, Quaternion.Identity) - 30) < .01f,
             "a stepped last key holds round the loop until the first key");
+    }
+
+    /// <summary>
+    /// A Near keys offset: each key acts only within its reach, easing out on a smoothstep (half way out at half the reach), keys
+    /// closer than twice the reach dip between them, a loop the layer covers wraps the reach round the seam, and the panels, the
+    /// single-frame path and the bake agree off a key.
+    /// </summary>
+    private static void NearKeys(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var hand = Index(Hand);
+        MotionKey Turn(int frame) => Key(frame, (Hand, T(Vector3.Zero, Q(Vector3.UnitY, 40))));
+        float Turned(MotionClip clip, int sample) => Degrees(clip.Get(sample, hand).Rotation, Quaternion.Identity);
+        var whole = Layer(MotionLayerKind.Offset, keys: Turn(15));
+        var near = whole with { Reach = 6 };
+        var applied = Applied(near);
+        check(Math.Abs(Turned(applied, 15) - 40) < .01f && Math.Abs(Turned(applied, 18) - 20) < .01f && Math.Abs(Turned(applied, 12) - 20) < .01f &&
+              Turned(applied, 21) < .01f && Turned(applied, 9) < .01f && Turned(applied, 0) < .01f && Turned(applied, 30) < .01f,
+            "a Near keys offset turns fully on its key, half at half the reach and not at all past it");
+        check(Math.Abs(Turned(Applied(whole), 0) - 40) < .01f, "a whole-layer offset still holds its key to the layer's ends");
+        check(Degrees(MotionEvaluator.KeyValue(near, Hand, 18)!.Value.Rotation, applied.Get(18, hand).Rotation) < .01f &&
+              Degrees(MotionEvaluator.ApplyAt(Rig(), Pose(Clip(), 18), [near], 18, 0)[hand].Rotation, applied.Get(18, hand).Rotation) < .01f,
+            "the panels and the single-frame path show the Near keys falloff the bake applies");
+        var pair = Layer(MotionLayerKind.Offset, keys: [Turn(10), Turn(16)]) with { Reach = 6 };
+        check(Math.Abs(Turned(Applied(pair), 13) - 20) < .01f && Math.Abs(Turned(Applied(pair with { Reach = 0 }), 13) - 40) < .01f,
+            "keys closer than twice the reach dip between them");
+        var looping = new MotionClip(Rig(), 1, 31) { Loops = true };
+        looping.CopyFrom(Clip());
+        var seam = Layer(MotionLayerKind.Offset, keys: Turn(2)) with { Reach = 6 };
+        MotionEvaluator.Apply(looping, [seam]);
+        check(Math.Abs(Turned(looping, 29) - 20) < .01f && Turned(looping, 15) < .01f &&
+              Degrees(MotionEvaluator.KeyValue(seam, Hand, 29, 30)!.Value.Rotation, looping.Get(29, hand).Rotation) < .01f,
+            "on a loop the layer covers, a key's reach wraps round the seam");
+        bool Banded(MotionLayer layer, float frame, float loop) =>
+            MotionEvaluator.NearSpans(layer, 2, loop).Any(span => span.From < frame && frame < span.To);
+        var frames = Enumerable.Range(0, 61).Select(f => f / 2f).ToArray();
+        check(frames.All(f => Banded(seam, f, 30) == MotionEvaluator.NearKeys(seam, [2], f, 30) > 0) && Banded(seam, 28, 30) &&
+              frames.All(f => Banded(seam, f, 0) == MotionEvaluator.NearKeys(seam, [2], f) > 0) && !Banded(seam, 28, 0) &&
+              frames.All(f => Banded(seam with { Reach = 20 }, f, 30) == MotionEvaluator.NearKeys(seam with { Reach = 20 }, [2], f, 30) > 0),
+            "the timeline's band over a key's reach covers the frames it acts on, round a loop's seam too");
+        check(!InstantEdit.Ui.Timeline.MotionEdits.Same(near, near with { Reach = 7 }) && InstantEdit.Ui.Timeline.MotionEdits.Same(near, near with { }),
+            "a new reach is an edit of its own");
+        MotionEvaluator.Validate(near with { Reach = MotionEvaluator.MaxReach });
+        reject(() => MotionEvaluator.Validate(near with { Reach = MotionEvaluator.MaxReach + 1 }), "a reach past the longest is refused");
+        reject(() => MotionEvaluator.Validate(near with { Reach = -1 }), "a negative reach is refused");
+        reject(() => MotionEvaluator.Validate(Layer(MotionLayerKind.Pose, keys: Turn(15)) with { Reach = 6 }), "only an offset layer has a reach");
+        reject(() => MotionEvaluator.Validate(near with { Timing = new MotionKeyTiming() }), "the Motion keys layer has no reach");
     }
 
     /// <summary>
@@ -458,13 +505,12 @@ internal static class MotionLayerFixture
             var resource = new AnimationResource("chara/human/c0101/animation/a0001/bt_common/emote/dance.pap", "dance.pap", "hash");
             var clip = new AnimationClip(resource.GamePath, "loop", 0, 0, 42, "chara/test.sklb");
             // Captured from the posed copy of the player in GPose.
-            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Dance", clip, null, [resource.GamePath], [resource],
-                new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true, ActorIndex: 201);
+            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Dance", clip, null, [resource.GamePath], [resource], DateTime.UtcNow, true, ActorIndex: 201);
             var layer = new MotionLayer("m3", MotionLayerKind.Pose, "Wave", 5, 25, 3, 4, .75f, PoseComponents.Rotation | PoseComponents.Position,
                 MotionInterpolation.Smooth, [Hand], [Key(5, (Hand, new BoneTransform(new Vector3(1, 2, 3), Q(Vector3.UnitX, 20), new Vector3(1, 1.1f, 1))))
                     with { Moved = [Hand], Ease = MotionInterpolation.Custom, Curve = new MotionCurve(.2f, -.1f, .8f, 1.2f) }]);
             var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "Motion", false,
-                ImmutableHashSet<PoseBoneId>.Empty, PoseComponents.None, AnimationOperation.EditTimeline,
+                AnimationOperation.EditTimeline,
                 Timeline: new AnimationTimelineEdit(false, 0, null, [layer]));
             var store = new AnimationJournalStore(temp);
             store.Save(new AnimationEditJournal { Id = request.Id, Request = AnimationCommitService.RecoveryRequest(request) });
@@ -494,6 +540,12 @@ internal static class MotionLayerFixture
             var legacyRequest = new AnimationJournalStore(temp).Load().Single().Request;
             check(legacyRequest.Timeline!.Motion is { IsDefault: false, IsEmpty: true }, "an older timeline journal loads with no bone layers");
             check(legacyRequest.Capture.ActorIndex == 0, "an older journal's capture is your own character's");
+
+            var near = Layer(MotionLayerKind.Offset, keys: Key(5, (Hand, T(Vector3.Zero, Q(Vector3.UnitY, 30))))) with { Reach = 15 };
+            var nearRequest = request with { Id = Guid.NewGuid(), Timeline = new AnimationTimelineEdit(false, 0, null, [near]) };
+            store.Save(new AnimationEditJournal { Id = nearRequest.Id, Request = AnimationCommitService.RecoveryRequest(nearRequest) });
+            check(new AnimationJournalStore(temp).Load().Single(journal => journal.Request.Id == nearRequest.Id).Request.Timeline!.Motion.Single().Reach == 15,
+                "a journal keeps an offset's Near keys reach");
         }
         finally { Directory.Delete(temp, true); }
     }

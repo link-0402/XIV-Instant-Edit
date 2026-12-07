@@ -395,7 +395,7 @@ class DragSession:
         self.metrics = metrics
         self.scope = scope
         if not self.parts:
-            raise LookupError("There are no visible mesh parts.")
+            raise LookupError("No visible mesh parts.")
         self.maximum_group = max(item.group for item in self.parts) + 1
         original = _placement(self.parts)
         if scope == "GROUP":

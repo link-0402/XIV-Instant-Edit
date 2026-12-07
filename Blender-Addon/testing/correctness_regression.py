@@ -15,7 +15,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_fixtures import addon_session, temporary_scene_data
-from armature_regression import assert_combination_failures, assert_linked_mesh_rejected, mesh, rig
+from mathutils import Matrix
+from armature_regression import (assert_combination_failures, assert_export_preparation, assert_linked_mesh_rejected,
+                                 mesh, require_matrix, rig)
 
 
 def export_failure_restores_scene(addon, stage):
@@ -234,6 +236,107 @@ def export_copies_keep_their_rig(addon):
     print("[PASS] export copies keep the armature of modifier-rigged and non-armature-parented meshes")
 
 
+def _scaled_child(obj, parent, parent_type="OBJECT"):
+    """Parent obj as Ctrl+P does: its parent inverse cancels the parent's (scaled) transform."""
+    obj.parent = parent
+    obj.parent_type = parent_type
+    bpy.context.view_layer.update()
+    obj.matrix_parent_inverse = parent.matrix_world.inverted()
+    obj.matrix_basis = Matrix.Translation((0.3, -0.2, 1.1))
+    bpy.context.view_layer.update()
+    return obj.matrix_world.copy()
+
+
+def bake_to_copy_keeps_parent_inverse(addon):
+    objects = importlib.import_module(f"{addon.__name__}.mesh.objects")
+    with temporary_scene_data():
+        skeleton = rig("Bake Rig")
+        skeleton.matrix_world = Matrix.Scale(0.01, 4)
+        source = mesh("Bake Source", modifier_rigs=(skeleton,))
+        before = _scaled_child(source, skeleton, "ARMATURE")
+        copy = objects.baked_copy(source)
+        try:
+            bpy.context.view_layer.update()
+            require_matrix(source.matrix_world, before, "Bake to Copy moved the original")
+            require_matrix(copy.matrix_world, before, "the baked copy is not where the original is")
+            assert source.parent_type == "ARMATURE" and copy.parent_type == "ARMATURE", (
+                source.parent_type, copy.parent_type)
+        finally:
+            objects.safe_object_delete(copy)
+    print("[PASS] Bake to Copy keeps the parent inverse of an Armature Deform child")
+
+
+def shared_armature_merge_keeps_children(addon):
+    armatures = importlib.import_module(f"{addon.__name__}.mesh.armatures")
+    with temporary_scene_data():
+        base = rig("Shared Base")
+        additional = rig("Shared Extra", [
+            ("root", (0, 0, 0), (0, 0, 1), None, False),
+            ("extra", (0, 0, 1), (0, 0, 2), "root", True),
+        ])
+        for armature in (base, additional):
+            armature.matrix_world = Matrix.Scale(0.01, 4)
+        part = mesh("Shared Part", modifier_rigs=(additional,))
+        part_before = _scaled_child(part, additional, "ARMATURE")
+        empty = bpy.data.objects.new("Shared Empty", None)
+        bpy.context.scene.collection.objects.link(empty)
+        empty_before = _scaled_child(empty, additional)
+        assert armatures.matching_layout(base, additional)
+        armatures.merge_into(bpy.context, base, additional, [part])
+        bpy.context.view_layer.update()
+        assert "Shared Extra" not in bpy.data.objects, "the merged armature was kept"
+        assert part.parent == base and empty.parent == base, (part.parent, empty.parent)
+        assert [modifier.object for modifier in part.modifiers if modifier.type == "ARMATURE"] == [base]
+        require_matrix(part.matrix_world, part_before, "the merged part moved")
+        require_matrix(empty.matrix_world, empty_before, "the merged armature's other child moved")
+
+    def refuse_remove(*_args, **_kwargs):
+        raise RuntimeError("injected remove failure")
+
+    with temporary_scene_data():
+        base = rig("Failed Base")
+        additional = rig("Failed Extra")
+        part = mesh("Failed Part", modifier_rigs=(additional,))
+        part_before = _scaled_child(part, additional, "ARMATURE")
+        empty = bpy.data.objects.new("Failed Empty", None)
+        bpy.context.scene.collection.objects.link(empty)
+        empty_before = _scaled_child(empty, additional)
+        failure = patch.object(armatures, "bpy", SimpleNamespace(
+            data=SimpleNamespace(objects=SimpleNamespace(remove=refuse_remove))))
+        try:
+            with failure:
+                armatures.merge_into(bpy.context, base, additional, [part])
+        except RuntimeError as error:
+            assert "injected remove failure" in str(error), error
+        else:
+            raise AssertionError("the remove failure was not injected")
+        bpy.context.view_layer.update()
+        assert part.parent == additional and empty.parent == additional, (part.parent, empty.parent)
+        assert [modifier.object for modifier in part.modifiers if modifier.type == "ARMATURE"] == [additional]
+        require_matrix(part.matrix_world, part_before, "a failed merge moved the part")
+        require_matrix(empty.matrix_world, empty_before, "a failed merge moved the other child")
+    print("[PASS] shared armatures keep every child of the merged armature in place, and a failed merge puts them back")
+
+
+def inline_runs_clear_a_stopped_wait(addon):
+    steps = importlib.import_module(f"{addon.__name__}.instant_edit.steps")
+
+    def run_steps():
+        return steps.stop_waiting.is_set()
+        yield
+
+    results = []
+    steps.stop_waiting.set()
+    try:
+        steps.start(SimpleNamespace(window=None), run_steps(),
+                    lambda _report, result: results.append(result),
+                    lambda _report, error: results.append(error), lambda *_args: None)
+    finally:
+        steps.stop_waiting.clear()
+    assert results == [False], f"an earlier Esc still stopped this run's waits: {results}"
+    print("[PASS] an inline export run starts with its waits not stopped")
+
+
 def bounding_boxes_merge_to_their_union(addon):
     bbox = importlib.import_module(f"{addon.__name__}.xivpy.model.bbox")
 
@@ -392,15 +495,251 @@ def quick_export_format_override_is_restored(addon):
     print("[PASS] Quick Export and mashups leave the Simple Export format as the user set it")
 
 
+# A plugin-created mashup output context, as /mashup/export returns it for a new mod.
+MASHUP_OUTPUT_CONTEXT = {
+    "schema": "instant-edit.context", "version": 3, "pluginInstanceId": "plugin", "contextId": "mashup-output",
+    "importId": "mashup-output-import", "capability": "capability",
+    "sourceGamePath": "chara/equipment/e0001/model/c0101e0001_top.mdl", "sourceKind": "mod",
+    "resolvedGamePath": "chara/equipment/e0001/model/c0101e0001_top.mdl", "destinationState": "ready",
+    "objectIndex": 0, "managedDestination": "C:/Penumbra/New Mod/Files/mashup",
+    "targetFilePath": "C:/Penumbra/New Mod/Files/mashup/model.mdl", "sourceModDirectory": "New Mod",
+    "sourceModName": "New Mod", "sourceModRootPath": "C:/Penumbra/New Mod",
+    "targetRelativePath": "Files/mashup/model.mdl", "resourceManifestVersion": 0,
+    "resourceManifestStatus": "capture_failed", "backupTargetId": "c" * 64,
+    "backupDirectory": "C:/Cache/Backups/" + "c" * 64, "callbackPort": 42428,
+}
+
+
+def mashup_output_context_keeps_meshes_in_place(addon):
+    ops = importlib.import_module(f"{addon.__name__}.instant_edit.ops")
+    context_module = importlib.import_module(f"{addon.__name__}.instant_edit.context")
+    with temporary_scene_data():
+        source = mesh("0.0 Imported")
+        before = [{item.as_pointer() for item in data} for data in (bpy.data.objects, bpy.data.meshes)]
+        collections_before = {item.as_pointer() for item in bpy.data.collections}
+
+        source_part = ("mesh-original-context", "/mt_c0101e0001_top_a.mtrl")
+        aliases = ops._mashup_output_alias_map(
+            [source], {source.as_pointer(): source_part}, {source_part: "/mt_c0101e0001_top_b.mtrl"})
+        broken = {**MASHUP_OUTPUT_CONTEXT, "contextId": "broken-output", "sourceKind": "unknown"}
+        try:
+            ops._create_mashup_output_context(bpy.context, broken, "", aliases)
+        except ops.ContextValidationError:
+            pass
+        else:
+            raise AssertionError("an invalid mashup output context was accepted")
+        assert {item.as_pointer() for item in bpy.data.collections} == collections_before, \
+            "a failed mashup output context left its collection behind"
+
+        ref = ops._create_mashup_output_context(bpy.context, MASHUP_OUTPUT_CONTEXT, "", aliases)
+        assert ref.context_id == "mashup-output" and not ref.mesh_objects, ref.mesh_objects
+        after = [{item.as_pointer() for item in data} for data in (bpy.data.objects, bpy.data.meshes)]
+        assert after == before, "the mashup output context copied meshes"
+        assert ref.collection not in source.users_collection
+        assert source["xiv_material"] == "/mt_c0101e0001_top_a.mtrl", "the mashup context changed a source mesh"
+        saved = ops._use_mashup_source_materials([source], "mashup-output")
+        assert source["xiv_material"] == "/mt_c0101e0001_top_b.mtrl", "an export to the mashup context missed its alias"
+        ops._restore_object_materials(saved)
+        assert source["xiv_material"] == "/mt_c0101e0001_top_a.mtrl"
+
+        # A part renamed to another mesh group or LOD keeps its alias; one given a material the mashup
+        # didn't have is still refused.
+        source.name = "1.2 Imported"
+        saved = ops._use_mashup_source_materials([source], "mashup-output")
+        assert source["xiv_material"] == "/mt_c0101e0001_top_b.mtrl", "a renamed part lost its mashup alias"
+        ops._restore_object_materials(saved)
+        source["xiv_material"] = "/mt_c0101e0001_top_z.mtrl"
+        try:
+            ops._use_mashup_source_materials([source], "mashup-output")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a part with a material the mashup didn't have took an alias")
+        source["xiv_material"] = "/mt_c0101e0001_top_a.mtrl"
+        source.name = "0.0 Imported"
+
+        # Two parts of one Context and material that took different aliases leave no fallback to guess from.
+        other = mesh("0.1 Imported")
+        other_part = ("other-context", "/mt_c0101e0001_top_a.mtrl")
+        shared = ops._mashup_output_alias_map(
+            [source, other], {source.as_pointer(): source_part, other.as_pointer(): other_part},
+            {source_part: "/mt_c0101e0001_top_b.mtrl", other_part: "/mt_c0101e0001_top_c.mtrl"})
+        assert shared == {ops._mashup_alias_key(source): "/mt_c0101e0001_top_b.mtrl",
+                          ops._mashup_alias_key(other): "/mt_c0101e0001_top_c.mtrl"}, shared
+        bpy.data.objects.remove(other)
+
+        # Deleting the mashup Context deletes its aliases; an ordinary Context still needs meshes.
+        bpy.data.collections.remove(ref.collection)
+        assert not ops._use_mashup_source_materials([source], "mashup-output")
+        ordinary = {**MASHUP_OUTPUT_CONTEXT, "contextId": "ordinary-empty"}
+        collection = context_module.create_collection(
+            bpy.context.scene, ops._mashup_context_metadata(ordinary, ""))
+        try:
+            context_module.validate_context("ordinary-empty", bpy.context.scene)
+        except context_module.ContextSceneError:
+            pass
+        else:
+            raise AssertionError("a Context without meshes validated without the mashup marker")
+        bpy.data.collections.remove(collection)
+    print("[PASS] a new mod's mashup context leaves the meshes where they are and keeps its aliases itself")
+
+
+def export_refuses_empty_meshes_as_empty(addon):
+    ops = importlib.import_module(f"{addon.__name__}.instant_edit.ops")
+    with temporary_scene_data():
+        good = mesh("0.0 Good")
+        empty = bpy.data.objects.new("0.1 Empty", bpy.data.meshes.new("Empty Data"))
+        bad = mesh("Badly Named")
+        for objects, expected, wrong in (([good, empty], "Empty meshes (1): 0.1 Empty", "Visible mesh names"),
+                                         ([good, bad], "Visible mesh names must use", "Empty meshes")):
+            try:
+                ops._export_groups(objects)
+            except ValueError as error:
+                assert expected in str(error) and wrong not in str(error), str(error)
+            else:
+                raise AssertionError(f"exporting {[obj.name for obj in objects]} was not refused")
+        assert [group.mesh_index for group in ops._export_groups([good])] == [0]
+    print("[PASS] Quick Export calls a well-named mesh without geometry empty, not badly named")
+
+
+def half_precision_fits_the_vertex_limit(addon):
+    exporter = importlib.import_module(f"{addon.__name__}.io.model.exporter")
+    importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+    model_module = importlib.import_module(f"{addon.__name__}.xivpy.model")
+    XIVModel, VertexType, VertexUsage = model_module.XIVModel, model_module.VertexType, model_module.VertexUsage
+
+    def flow_mesh(name):
+        obj = mesh(name)
+        obj.data.uv_layers.new(name="uv1").uv.foreach_set("vector", [0.25, 0.5, 0.75, 0.5, 0.5, 1])
+        flow = obj.data.color_attributes.new("xiv_flow", "FLOAT_COLOR", "CORNER")
+        flow.data.foreach_set("color", [1, 0.5, 0.5, 1] * 3)
+        return obj
+
+    def export(name, limit, path):
+        # Full precision is 20 + 40 bytes a vertex here (flow, two UV sets), half precision 16 + 24.
+        with temporary_scene_data(), patch.object(XIVModel, "VERTEX_BUFFER_LIMIT", limit):
+            stats = exporter.ModelExport.export_scene([flow_mesh(name)], str(path), False, [])
+        return XIVModel.from_file(str(path)), stats
+
+    def types(model):
+        return {element.usage: element.type for element in model.vertex_declarations[0].vertex_elements}
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-half-") as temp:
+        full, stats = export("0.0 Full", XIVModel.VERTEX_BUFFER_LIMIT, Path(temp) / "full.mdl")
+        assert types(full)[VertexUsage.POSITION] == VertexType.SINGLE3 and VertexUsage.FLOW in types(full), types(full)
+        assert not any("half precision" in message for messages in stats.values() for message in messages), stats
+
+        half, stats = export("0.0 Half", 150, Path(temp) / "half.mdl")
+        half_types = types(half)
+        assert half_types[VertexUsage.POSITION] == half_types[VertexUsage.NORMAL] == VertexType.HALF4, half_types
+        assert VertexUsage.FLOW not in half_types, half_types
+        assert list(half.meshes[0].vertex_buffer_stride[:2]) == [16, 24], half.meshes[0].vertex_buffer_stride
+        assert half.header.vert_buffer_size[0] == 3 * 40, half.header.vert_buffer_size
+        assert any("half precision" in message for messages in stats.values() for message in messages), stats
+
+        streams = {}
+        for model, key in ((full, "full"), (half, "half")):
+            with temporary_scene_data():
+                objects = importer.ModelImport.from_file(str(Path(temp) / f"{key}.mdl"), key, select_objects=False)
+                data = objects[0].data
+                positions = np.empty(len(data.vertices) * 3, dtype=np.float32)
+                data.vertices.foreach_get("co", positions)
+                uvs = [np.empty(len(data.loops) * 2, dtype=np.float32) for _layer in data.uv_layers]
+                for layer, values in zip(data.uv_layers, uvs):
+                    layer.uv.foreach_get("vector", values)
+                streams[key] = (positions, uvs)
+        assert np.allclose(streams["full"][0], streams["half"][0], atol=1e-3), streams
+        assert all(np.allclose(a, b, atol=1e-3) for a, b in zip(streams["full"][1], streams["half"][1])), streams
+
+        try:
+            export("0.0 Too Large", 100, Path(temp) / "too_large.mdl")
+        except ValueError as error:
+            assert "Vertex buffer too large" in str(error), str(error)
+        else:
+            raise AssertionError("a model over the limit even at half precision was written")
+    print("[PASS] a LOD over the vertex buffer limit is written at half precision without flow; under it, unchanged")
+
+
+def uv_seams_keep_smooth_normals(addon):
+    import bmesh
+    exporter = importlib.import_module(f"{addon.__name__}.io.model.exporter")
+    importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+
+    def corner_rows(data):
+        positions = np.empty(len(data.vertices) * 3, dtype=np.float32)
+        data.vertices.foreach_get("co", positions)
+        corners = np.empty(len(data.loops), dtype=np.int32)
+        data.loops.foreach_get("vertex_index", corners)
+        normals = np.empty(len(data.loops) * 3, dtype=np.float32)
+        data.corner_normals.foreach_get("vector", normals)
+        uvs = np.empty(len(data.loops) * 2, dtype=np.float32)
+        data.uv_layers[0].uv.foreach_get("vector", uvs)
+        return positions.reshape(-1, 3)[corners], normals.reshape(-1, 3), uvs.reshape(-1, 2), corners
+
+    with tempfile.TemporaryDirectory(prefix="xiv-ie-seams-") as temp, temporary_scene_data():
+        # A smooth sphere without custom normals; its UV map has a seam along one meridian.
+        data = bpy.data.meshes.new("Seam Sphere Data")
+        bm = bmesh.new()
+        bm.loops.layers.uv.new("uv0")
+        bmesh.ops.create_uvsphere(bm, u_segments=16, v_segments=8, radius=1.0, calc_uvs=True)
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+        bm.to_mesh(data)
+        bm.free()
+        data.shade_smooth()
+        obj = bpy.data.objects.new("0.0 Seam Sphere", data)
+        bpy.context.scene.collection.objects.link(obj)
+        obj.vertex_groups.new(name="root").add(list(range(len(data.vertices))), 1.0, "REPLACE")
+        obj["xiv_material"] = "/mt_c0101e0001_top_a.mtrl"
+        assert not data.has_custom_normals
+        positions, normals, uvs, corners = corner_rows(data)
+        smooth = {tuple(np.round(p, 4)): n for p, n in zip(positions, normals)}
+        split_vertices = len(np.unique(np.c_[corners, uvs], axis=0))
+
+        path = Path(temp) / "seams.mdl"
+        exporter.ModelExport.export_scene([obj], str(path), False, [])
+        objects = importer.ModelImport.from_file(str(path), "seams", select_objects=False)
+        back = objects[0].data
+        assert len(back.vertices) == split_vertices, (len(back.vertices), split_vertices)
+        worst = 0.0
+        for position, normal in zip(*corner_rows(back)[:2]):
+            expected = smooth[tuple(np.round(position, 4))]
+            worst = max(worst, float(np.degrees(np.arccos(np.clip(np.dot(normal, expected), -1, 1)))))
+        assert worst < 0.5, f"a normal along the UV seam moved by {worst:.2f} degrees"
+    print("[PASS] a smooth mesh without custom normals exports its smooth normals across UV seams, split only there")
+
+
+def faceless_meshes_keep_one_triangle(addon):
+    validators = importlib.import_module(f"{addon.__name__}.io.model.exp.validators")
+    with temporary_scene_data():
+        for count in (1, 3):
+            data = bpy.data.meshes.new(f"Faceless {count}")
+            data.from_pydata([(0.5 * i, 0, 0) for i in range(count)], [], [])
+            obj = bpy.data.objects.new(f"0.0 Faceless {count}", data)
+            bpy.context.collection.objects.link(obj)
+            validators.remove_loose_verts(obj)
+            assert (len(obj.data.vertices), len(obj.data.polygons)) == (3, 1), (count, len(obj.data.vertices), len(obj.data.polygons))
+            assert all(v.co == obj.data.vertices[0].co for v in obj.data.vertices), [tuple(v.co) for v in obj.data.vertices]
+    print("[PASS] a faceless mesh of one vertex or more exports as one zero-area triangle on its first vertex")
+
+
 def run():
     with addon_session("_xiv_ie_correctness_regression") as addon:
+        faceless_meshes_keep_one_triangle(addon)
+        uv_seams_keep_smooth_normals(addon)
+        half_precision_fits_the_vertex_limit(addon)
+        mashup_output_context_keeps_meshes_in_place(addon)
+        export_refuses_empty_meshes_as_empty(addon)
         duplicate_face_keeps_corner_layers_aligned(addon)
         assert_combination_failures(addon)
         assert_linked_mesh_rejected(addon)
+        assert_export_preparation(addon)
         for stage in ("transparency", "shape_mismatch"):
             export_failure_restores_scene(addon, stage)
         vertex_group_cleanup_removes_every_matching_group(addon)
         export_copies_keep_their_rig(addon)
+        bake_to_copy_keeps_parent_inverse(addon)
+        shared_armature_merge_keeps_children(addon)
+        inline_runs_clear_a_stopped_wait(addon)
         bounding_boxes_merge_to_their_union(addon)
         import_accessors_leave_shared_streams_alone(addon)
         clear_quick_backups_uses_the_plugin_transport(addon)

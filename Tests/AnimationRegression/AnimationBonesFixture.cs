@@ -42,12 +42,6 @@ internal static class AnimationBonesFixture
         check(AnimationBones.Problem(clip with { Resolution = null }, ["j_kami_a"]) != null,
             "unticked bones are refused while the animation's bones are still unknown");
 
-        check(AnimationBones.OffsetConflict(["j_kami_a"], ["j_te_l", "j_kami_a"]) is { } conflict &&
-              conflict.Contains("j_kami_a") && !conflict.Contains("j_te_l"),
-            "a LivePose offset on an unticked bone blocks the bake instead of being cleared without being baked");
-        check(AnimationBones.OffsetConflict(["j_kami_a"], ["j_te_l"]) == null && AnimationBones.OffsetConflict([], ["j_te_l"]) == null,
-            "offsets on bones that stay animated do not conflict");
-
         check(AnimationBones.Indices(skeleton, ["j_kami_b", "not_in_this_rig"]).SetEquals([3]),
             "unticked names resolve on the output skeleton, skipping names it does not have");
 
@@ -69,16 +63,52 @@ internal static class AnimationBonesFixture
         check(untouched.SequenceEqual(new short[] { 3, 0, 2 }) && AnimationSkeleton.Transform(frames[0][3]) == T(13),
             "a rebake with nothing unticked changes no track and no expected sample");
 
+        // A character's save writes no n_root track, lifted or not, as the game's own files have none: with one, another race plays the
+        // hips at standing height. Validation then expects the root at rest, which is what plays.
+        List<hkQsTransformf[]> lifted = [[Q(0), Q(11), Q(12), Q(13)], [Q(0.05f), Q(21), Q(22), Q(23)]];
+        List<short> withRoot = [3, 0, 2];
+        AnimationBones.Exclude(withRoot, lifted, reference, AnimationBones.LeftOut(skeleton, [], character: true));
+        check(withRoot.SequenceEqual(new short[] { 3, 2 }) && lifted.All(frame => AnimationSkeleton.Transform(frame[0]) == T(0)) &&
+              AnimationSkeleton.Transform(lifted[1][2]) == T(22),
+            "a character's save drops its n_root track, even a moving one, and the other tracks keep their order and samples");
+        check(AnimationBones.LeftOut(skeleton, []).Count == 0 && AnimationBones.LeftOut(skeleton, ["j_kami_a"], character: true).SetEquals([0, 2]),
+            "only a character's clip leaves n_root out; a prop or weapon keeps its root track");
+        // A save that changes no motion still bakes a character's clip that tracks n_root, so the track goes.
+        const string Emote = "chara/human/c0801/animation/a0001/bt_common/emote/j_pose01_loop.pap";
+        const string Body = "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb";
+        const string Face = "chara/human/c0801/skeleton/face/f0001/skl_c0801f0001.sklb";
+        check(AnimationBones.RebakeNeeded(Emote, Body, skeleton, [2, 0, 3]) && AnimationBones.RebakeNeeded(Emote, Body, skeleton, [0, 2, 3]) &&
+              !AnimationBones.RebakeNeeded(Emote, Body, skeleton, [3, 2]) &&
+              !AnimationBones.RebakeNeeded("chara/weapon/w0101/animation/a0001/wp_common/resident/weapon.pap", "chara/weapon/w0101/skeleton/base/b0001/skl_w0101b0001.sklb", skeleton, [3, 0, 2]),
+            "a character's clip with an n_root track is baked on save, in any order; one without, or a weapon's, is written as it is");
+        check(!AnimationBones.RebakeNeeded(Emote, Body, skeleton, []),
+            "no tracks track no n_root (an implicit map is refused when the binding is read)");
+
+        // Converting a clip for another race, the game holds some ear nodes at rest, finding their tracks by the bone's rank among the
+        // tracked bones: out of bone order it holds another bone (a hand, measured in game 2026-12-04/05). Saves keep the jaw and ears
+        // and write tracks in bone order; a body clip with them out of order is baked on save to sort it.
+        var head = Rigs.Head;
+        check(AnimationBones.LeftOut(head, [], character: true).SetEquals([0, 14]),
+            "a character's save keeps its jaw, ear and ear-node tracks");
+        check(AnimationBones.InBoneOrder(new short[] { 1, 2, 7, 13 }) && AnimationBones.InBoneOrder(new short[] { 4 }) && AnimationBones.InBoneOrder(new short[0]) &&
+              !AnimationBones.InBoneOrder(new short[] { 13, 7, 1 }) && !AnimationBones.InBoneOrder(new short[] { 1, 7, 7 }),
+            "tracks are in bone order only when each names a higher bone than the one before");
+        check(AnimationBones.RebakeNeeded(Emote, Body, head, [13, 7, 1]) && AnimationBones.RebakeNeeded(Emote, Body, head, [13, 10]) &&
+              !AnimationBones.RebakeNeeded(Emote, Body, head, [1, 7, 10, 13]) &&
+              !AnimationBones.RebakeNeeded(Emote, Body, head, [13, 1, 2]),
+            "a body clip tracking the jaw or ears out of bone order is baked on save; in order, or without them, it is written as it is");
+        check(!AnimationBones.RebakeNeeded("chara/human/c0801/animation/f0001/nonresident/smile.pap", Face, head, [7, 6, 1]),
+            "a face clip tracking the jaw and ears out of order is written as it is");
+
         Standards(check);
 
         var temp = Path.Combine(Path.GetTempPath(), "ie-animated-bones-regression-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(temp);
         try
         {
-            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Emote", clip, null, [resource.GamePath], [resource],
-                new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true);
+            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Emote", clip, null, [resource.GamePath], [resource], DateTime.UtcNow, true);
             var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "Animated bones", false,
-                ImmutableHashSet<PoseBoneId>.Empty, PoseComponents.None, AnimationOperation.ExcludeBones, ExcludedBones: ["j_kami_a"]);
+                AnimationOperation.ExcludeBones, ExcludedBones: ["j_kami_a"]);
             var store = new AnimationJournalStore(temp);
             store.Save(new AnimationEditJournal { Id = request.Id, Request = AnimationCommitService.RecoveryRequest(request) });
             var loaded = new AnimationJournalStore(temp).Load().Single().Request;
@@ -117,6 +147,8 @@ internal static class AnimationBonesFixture
         public static readonly SkeletonDescription Yas = S("yas", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "iv_kyokin_phys_l", "ya_shiri_phys_l"]);
         public static readonly SkeletonDescription AllInOne = S("nflb", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "nf_ear_a", "nf_ear_b",
             "iv_kyokin_phys_l", "nf_tail", "ya_shiri_phys_l", "n_hara_noanim_trans"]);
+        public static readonly SkeletonDescription Head = S("head", [.. Legacy, "j_ago", "j_mimi_l", "j_mimi_r", "n_ear_a_l", "n_ear_a_r",
+            "n_ear_b_l", "n_ear_b_r", "j_te_l", "n_hara_noanim_trans"]);
     }
 
     private static void Standards(Action<bool, string> check)
@@ -135,6 +167,12 @@ internal static class AnimationBonesFixture
         var shuffled = Rigs.Ivcs with { Fingerprint = "shuffled", Bones = [Rigs.Ivcs.Bones[0], Rigs.Ivcs.Bones[6], .. Rigs.Ivcs.Bones.RemoveAt(6).Skip(1)] };
         check(!AnimationBones.IsStandardLayout(shuffled, game, SkeletonStandard.Ivcs),
             "iv_ bones placed among the game's bones move them off the game's indices, so the layout is refused");
+        // The game's n_hara_noanim_trans index is IVCS's first iv_ bone, a finger: a track on it bends that finger there.
+        check(AnimationBones.LeftOut(game, ["j_kao"]).SetEquals([5, 6]) && AnimationBones.LeftOut(Rigs.Ivcs, []).SetEquals([9]) &&
+              AnimationBones.LeftOut(Rigs.Yas, []).Count == 0 && Rigs.Ivcs.Bones[6].Name == "iv_ko_c_l",
+            "a save writes no track for n_hara_noanim_trans on any skeleton that has it, besides the unticked bones");
+        check(AnimationBones.LeftOut(Rigs.Ivcs, [], character: true).SetEquals([0, 9]) && AnimationBones.LeftOut(Rigs.Yas, [], character: true).SetEquals([0]),
+            "a character's save leaves n_root out on every skeleton too");
 
         var resource = new AnimationResource("chara/human/c0801/animation/a0001/bt_common/emote/pose05_loop.pap", "idle.pap", "hash");
         var source = new SkeletonCandidate(new(SkeletonSourceKind.Mod, resource), Rigs.AllInOne, 0, "");
@@ -154,8 +192,8 @@ internal static class AnimationBonesFixture
             "presets are unavailable until the game's own skeleton names the vanilla bones");
 
         var vanillaOnly = AnimationBones.Outside(clip, SkeletonStandard.Vanilla)!.Value;
-        check(AnimationBones.HighestIndex(clip, []) == 13 && AnimationBones.HighestIndex(clip, vanillaOnly) == 13,
-            "trimming in the source's own layout keeps the game's late bone at the all-in-one rig's high index");
+        check(AnimationBones.HighestIndex(clip, []) == 12 && AnimationBones.HighestIndex(clip, vanillaOnly) == 5,
+            "the highest index never counts the game's late bone, which a save writes no track for");
         check(AnimationBones.HighestIndex(clip, vanillaOnly.Add("n_hara_noanim_trans")) == 5 &&
               AnimationBones.HighestIndex(clip, [.. AnimationBones.Animated(clip)]) == -1,
             "the highest index follows the kept bones, and is -1 when none is kept");
@@ -169,8 +207,8 @@ internal static class AnimationBonesFixture
             "without standard skeletons there is no repair target");
 
         var onVanilla = AnimationBones.Plan(clip, SkeletonStandard.Vanilla, [])!;
-        check(onVanilla.Kept.SequenceEqual([.. Rigs.Legacy, "n_hara_noanim_trans"]) && onVanilla.Dropped.Length == 7 && onVanilla.HighestIndex == 6,
-            "a repair onto the game's skeleton keeps its bones at the game's indices and leaves the rest out");
+        check(onVanilla.Kept.SequenceEqual([.. Rigs.Legacy, "n_hara_noanim_trans"]) && onVanilla.Dropped.Length == 7 && onVanilla.HighestIndex == 5,
+            "a repair onto the game's skeleton keeps its bones at the game's indices and leaves the rest out; its highest index skips the late bone");
         var onYas = AnimationBones.Plan(clip, SkeletonStandard.IvcsYas, ["iv_shiri_l"])!;
         check(onYas.Kept.Length == 9 && !onYas.Kept.Contains("iv_shiri_l") && onYas.Dropped.SequenceEqual(["nf_ear_a", "nf_ear_b", "nf_tail", "n_hara_noanim_trans"]) &&
               onYas.HighestIndex == 9,

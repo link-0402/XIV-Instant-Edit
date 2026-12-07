@@ -9,8 +9,8 @@ using static InstantEdit.Services.PenumbraMods.ModPaths;
 namespace InstantEdit.Services.PenumbraMods;
 
 /// <summary>
-/// The managed backups of a source model: restoring one over the model, with the EST entries and race
-/// export changes it carries, and clearing them.
+/// The managed backups of a source model: restoring one over the model, with the EST entries, hair
+/// skeleton and race export changes it carries, and clearing them.
 /// </summary>
 internal sealed class ModelBackupService
 {
@@ -23,9 +23,11 @@ internal sealed class ModelBackupService
     private readonly ModelFileWriter _writer;
     private readonly EstEntryService _est;
     private readonly RaceExportService _race;
+    private readonly HairSkeletonService _hair;
 
     public ModelBackupService(IFramework framework, IPluginLog log, SemaphoreSlim exportGate, ModelBackupStore backups,
-        SourceMods sources, ModActivation activation, ModelFileWriter writer, EstEntryService est, RaceExportService race)
+        SourceMods sources, ModActivation activation, ModelFileWriter writer, EstEntryService est, RaceExportService race,
+        HairSkeletonService hair)
     {
         _framework = framework;
         _log = log;
@@ -36,6 +38,7 @@ internal sealed class ModelBackupService
         _writer = writer;
         _est = est;
         _race = race;
+        _hair = hair;
     }
 
     /// <summary>Restore a timestamped MDL backup beside an authorized source model.</summary>
@@ -57,24 +60,22 @@ internal sealed class ModelBackupService
         string? committedTarget = null;
         try
         {
-            var resolved = await _framework.RunOnFrameworkThread(
-                () => _sources.ResolveSourceModTargetOnFramework(
-                    sourceModDirectory,
-                    sourceFilePath,
-                    sourceModRootPath,
-                    targetRelativePath,
-                    sourceModStableId)).ConfigureAwait(false);
+            var resolved = await _sources.ResolveSourceModTargetAsync(
+                sourceModDirectory,
+                sourceFilePath,
+                sourceModRootPath,
+                targetRelativePath,
+                sourceModStableId).ConfigureAwait(false);
             if (resolved.Target is null)
                 return new ExportResult(
                     false,
                     resolved.Code,
                     resolved.Error ?? "The original Penumbra mod is no longer available.");
 
-            await LeaveFrameworkThread();
             if (!string.Equals(Path.GetExtension(originalName), ".mdl", StringComparison.OrdinalIgnoreCase))
                 return new ExportResult(false, ResultCode.InvalidRestore, "The backup target is invalid.");
             if (targetRelativePath is null)
-                return new ExportResult(false, ResultCode.BackupUnavailable, "Managed backup storage is unavailable.");
+                return new ExportResult(false, ResultCode.BackupUnavailable, "Backup storage is unavailable.");
             var effectiveRelativePath = targetRelativePath;
             var targetPath = resolved.Target.FilePath;
             var expectedTarget = _backups.Describe(sourceModDirectory, effectiveRelativePath);
@@ -85,7 +86,7 @@ internal sealed class ModelBackupService
                     // Options that share one model file share its backups, so any of them will do.
                     .FirstOrDefault(candidate => string.Equals(candidate.BackupTargetId, backupTargetId, StringComparison.Ordinal));
                 if (option is null)
-                    return new ExportResult(false, ResultCode.InvalidBackupTarget, "The backup does not belong to this export context.");
+                    return new ExportResult(false, ResultCode.InvalidBackupTarget, "This backup doesn't belong to this import.");
                 effectiveRelativePath = option.ModelPath;
                 targetPath = Path.GetFullPath(Path.Combine(resolved.Target.Folder,
                     effectiveRelativePath.Replace('/', Path.DirectorySeparatorChar)));
@@ -95,11 +96,11 @@ internal sealed class ModelBackupService
             var backupPath = _backups.Resolve(backupTargetId, backupName);
             if (!string.Equals(Path.GetFileName(targetPath), originalName, StringComparison.OrdinalIgnoreCase) ||
                 new FileInfo(backupPath).Length == 0)
-                return new ExportResult(false, ResultCode.BackupMissing, "The managed backup does not match the authorized model.");
+                return new ExportResult(false, ResultCode.BackupMissing, "The backup doesn't match this model.");
             if (HasReparsePointInPath(resolved.Target.Folder, parent) ||
                 (File.Exists(backupPath) && (File.GetAttributes(backupPath) & FileAttributes.ReparsePoint) != 0) ||
                 (File.Exists(targetPath) && (File.GetAttributes(targetPath) & FileAttributes.ReparsePoint) != 0))
-                return new ExportResult(false, ResultCode.DestinationUnsafe, "The backup target contains an unsupported reparse point.");
+                return new ExportResult(false, ResultCode.DestinationUnsafe, "The backup path contains an unsupported link.");
 
             // The hair's EST entries go with the model both ways: the backup taken of the
             // current file keeps today's, and the restored backup's own are put back.
@@ -113,9 +114,13 @@ internal sealed class ModelBackupService
                 _log.Warning(e, "Could not read the EST entries to keep with the pre-restore backup.");
             }
             var restoredEst = _backups.ReadEstState(backupPath);
+            // The hair skeleton goes with the model the same way.
+            var currentHairSkeleton = _hair.TryCaptureState(resolved.Target.Folder, resolved.Target.Directory, effectiveRelativePath);
+            var restoredHairSkeleton = _backups.ReadHairSkeletonState(backupPath);
             // A race export's restore point also undoes what the export changed in the mod's options.
             var raceState = _backups.ReadRaceState(backupPath);
-            var writeError = _writer.RestoreModelBackup(targetPath, backupPath, sourceModDirectory, effectiveRelativePath, currentEst);
+            var writeError = _writer.RestoreModelBackup(targetPath, backupPath, sourceModDirectory, effectiveRelativePath, currentEst,
+                currentHairSkeleton);
             if (writeError is not null)
                 return new ExportResult(false, ResultCode.RestoreWriteFailed, writeError);
             committedTarget = targetPath;
@@ -133,6 +138,9 @@ internal sealed class ModelBackupService
                     warnings.Add($"The backup's EST entries could not be restored: {e.Message}");
                 }
             }
+            if (restoredHairSkeleton is not null)
+                warnings.AddRange(_hair.TryRestoreState(
+                    resolved.Target.Folder, resolved.Target.Directory, effectiveRelativePath, restoredHairSkeleton));
             if (raceState is not null)
             {
                 try
@@ -161,7 +169,7 @@ internal sealed class ModelBackupService
             var code = warnings.Count == 0 ? ResultCode.BackupRestored : ResultCode.BackupRestoredWithWarnings;
             var message = warnings.Count == 0
                 ? $"Restored {originalName} and reloaded {resolved.Target.Directory}."
-                : $"Restored {originalName}; {warnings.Count} follow-up warning(s).";
+                : $"Restored {originalName} with {warnings.Count} warning(s).";
             return new ExportResult(true, code, message, warnings, targetPath);
         }
         catch (Exception e)
@@ -171,8 +179,8 @@ internal sealed class ModelBackupService
                 return new ExportResult(
                     true,
                     ResultCode.BackupRestoredWithWarnings,
-                    $"Restored {originalName}; follow-up processing failed.",
-                    [$"Follow-up processing failed: {e.Message}"],
+                    $"Restored {originalName}, but follow-up steps failed.",
+                    [$"Follow-up steps failed: {e.Message}"],
                     committedTarget);
             return new ExportResult(false, ResultCode.RestoreFailed, $"Failed to restore the model backup: {e.Message}");
         }
@@ -188,24 +196,23 @@ internal sealed class ModelBackupService
         Guid? sourceModStableId = null)
     {
         if (targetRelativePath is null)
-            return new ExportResult(false, ResultCode.BackupUnavailable, "Managed backup storage is unavailable.");
+            return new ExportResult(false, ResultCode.BackupUnavailable, "Backup storage is unavailable.");
         await _exportGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var resolved = await _framework.RunOnFrameworkThread(() => _sources.ResolveSourceModTargetOnFramework(
-                sourceModDirectory, sourceFilePath, sourceModRootPath, targetRelativePath, sourceModStableId)).ConfigureAwait(false);
+            var resolved = await _sources.ResolveSourceModTargetAsync(
+                sourceModDirectory, sourceFilePath, sourceModRootPath, targetRelativePath, sourceModStableId).ConfigureAwait(false);
             if (resolved.Target is null)
                 return new ExportResult(false, resolved.Code, resolved.Error ?? "The source mod is unavailable.");
-            await LeaveFrameworkThread();
             var validIds = ReadVariantTargets(resolved.Target.Folder, sourceGamePath, sourceModDirectory, _backups)
                 .SelectMany(group => group.Options)
                 .Select(option => option.BackupTargetId)
                 .Where(id => id is not null)
                 .Append(_backups.Describe(sourceModDirectory, targetRelativePath).Id);
             if (!validIds.Contains(backupTargetId, StringComparer.Ordinal))
-                return new ExportResult(false, ResultCode.InvalidBackupTarget, "The backup target does not belong to this context.");
+                return new ExportResult(false, ResultCode.InvalidBackupTarget, "This backup doesn't belong to this import.");
             _backups.Clear(backupTargetId);
-            return new ExportResult(true, ResultCode.BackupsCleared, "Managed backups cleared.");
+            return new ExportResult(true, ResultCode.BackupsCleared, "Backups cleared.");
         }
         catch (Exception error)
         {

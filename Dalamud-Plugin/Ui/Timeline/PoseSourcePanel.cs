@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
+using Dalamud.Interface.Windowing;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
@@ -16,9 +17,10 @@ namespace InstantEdit.Ui.Timeline;
 /// the game shows it now, and a frame of an animation (a startup's loop among them). A source is read on
 /// a task and waits in the panel, where it is keyed at the playhead for the whole body or the selected
 /// bones: rotations always, positions for the bones it moves when it was made on a body of the same
-/// proportions. Shared by the properties panel and the Bones window.
+/// proportions. Shared by the properties panel and the Bones window, with the button that opens the pose browser.
 /// </summary>
-internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode decode, BonePosing posing, AnimationRecorder recorder)
+internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode decode, BonePosing posing, AnimationRecorder recorder,
+    PoseKeyOptions options, Window poseBrowser)
 {
     private enum PoseSourceKind : byte { File, Character, Clip }
 
@@ -39,20 +41,13 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         public bool AtEnd { get; init; }
     }
 
-    // A whole-body pose leaves these groups out unless they are ticked: physics and gear move them on their own.
-    private static readonly string[] PoseGroupsLeftOut = ["Hair", "Skirt", "Armor and weapons"];
-
     private PoseSource? poseSource;
     private CancellationTokenSource? poseCancel;
-    private bool poseSelectedOnly;
-    // Left-out groups ticked back in.
-    private readonly HashSet<string> poseGroupsKept = new(StringComparer.Ordinal);
-    // Whether positions are keyed; null until chosen for the waiting pose, which then decides.
-    private bool? posePositions;
     private string? poseKeyed;
+    private string? poseLayer;
     private string? lastPoseFolder;
     // The waiting pose made local on one skeleton, for a key frame and a frame of its clip.
-    private (PoseSource Source, string Skeleton, int Frame, int ClipFrame, PoseImport Import)? poseImport;
+    private (PoseSource Source, string Skeleton, int Frame, int ClipFrame, MotionTransform[]? Under, PoseImport Import)? poseImport;
 
     /// <summary>
     /// "Key a pose": the menu of pose sources, then the pose waiting to be keyed into <paramref name="layer"/>,
@@ -62,6 +57,13 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         bool readOnly)
     {
         PollPoseSource();
+        // The waiting pose and its note belong to the layer it was picked on.
+        if (poseLayer != layer.Key)
+        {
+            Drop();
+            poseKeyed = null;
+            poseLayer = layer.Key;
+        }
         using (ImRaii.Disabled(readOnly))
         {
             if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.FileImport, "Key a pose", null, null, null, null))
@@ -69,6 +71,11 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip("Key a whole pose at the playhead: from a pose file, the character as posed now, or a frame of an animation.");
+        ImGui.SameLine();
+        if (ImGuiComponents.IconButtonWithText(FontAwesomeIcon.FolderOpen, "Pose browser", null, null, null, null))
+            TimelineUi.Toggle(poseBrowser);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Browse your pose folders. Click a pose to key it at the playhead; clicking another replaces it.");
         DrawPoseSourceMenu(loaded);
         if (poseSource is { } staged)
             DrawWaitingPose(current, layer, skeleton, loaded, staged, readOnly);
@@ -86,7 +93,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         if (ImGui.MenuItem("Character pose"))
             CapturePose();
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("The pose your character shows now. In GPose, the GPose character's, posing tools included.");
+            ImGui.SetTooltip("Key your character's current pose, including GPose posing.");
         using (var menu = ImRaii.Menu("Frame of an animation"))
         {
             if (menu.Success)
@@ -107,18 +114,21 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
             }
         }
         if (loaded.Startup && ImGui.MenuItem("Loop's first frame, at the end"))
-            ReadClipPose(loaded.Capture, false, true);
+            ReadClipPose(session.WithLoopMatch(loaded), false, true);
         if (loaded.Startup && ImGui.IsItemHovered())
-            ImGui.SetTooltip("Key the loop's first pose at this startup's end, so the startup ends where the loop begins.");
+            ImGui.SetTooltip("Key the loop's first pose at the end of the startup.");
     }
 
     /// <summary>The animations the listener has seen, loops and startups, without expressions: a frame of any of them can be keyed.</summary>
-    private IEnumerable<(AnimationCapture Capture, bool Startup)> PoseClips()
+    private IEnumerable<(AnimationCapture Capture, bool Startup)> PoseClips() => SeenClips(session);
+
+    /// <summary>The animations the listener has seen, loops and startups, without expressions, each once.</summary>
+    public static IEnumerable<(AnimationCapture Capture, bool Startup)> SeenClips(TimelineSession session)
     {
         if (session.Animations is not { } service)
             yield break;
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var capture in service.Observer.History)
+        foreach (var capture in session.History)
         {
             if (capture.ExpressionTimeline != null)
                 continue;
@@ -188,7 +198,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         Drop();
         poseCancel = new CancellationTokenSource();
         poseSource = staged;
-        posePositions = null;
+        options.NewPose();
         poseKeyed = null;
         if (read != null)
             staged.Reading = read(poseCancel.Token);
@@ -211,7 +221,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         staged.Reading = null;
         if (task.IsCanceled)
         {
-            staged.Error = "The reading was stopped.";
+            staged.Error = "Cancelled reading the pose.";
             return;
         }
         if (task.IsFaulted)
@@ -245,7 +255,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         PoseSource staged, bool readOnly)
     {
         ImGui.Spacing();
-        Widgets.Icon(staged.Kind switch
+        Lu.Icon(staged.Kind switch
         {
             PoseSourceKind.File => FontAwesomeIcon.FileAlt,
             PoseSourceKind.Character => FontAwesomeIcon.User,
@@ -255,14 +265,14 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, staged.Name);
         ImGui.SameLine(0, Theme.Gap);
-        if (Widgets.GhostIconButton("##pose-drop", FontAwesomeIcon.Times, "Put the pose away"))
+        if (Lu.GhostIconButton("##pose-drop", FontAwesomeIcon.Times, "Dismiss pose"))
         {
             Drop();
             return;
         }
         if (staged.Reading != null)
         {
-            Widgets.Spinner();
+            Lu.Spinner();
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, staged.Status);
@@ -294,7 +304,9 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         // A startup's end is its last frame, where its loop takes over.
         var frame = staged.AtEnd ? current.Document.Length : current.Playhead;
         PoseImport? import;
-        try { import = PoseImportFor(staged, skeleton, loaded, frame); }
+        // The pose the layers before this one leave: a file's missing bones, the bones' scale and the ground start from it.
+        var under = posing.FramesAt(loaded, current.Document, layer, frame)?.Before;
+        try { import = PoseImportFor(staged, skeleton, under, frame); }
         catch (InvalidDataException e)
         {
             using var wrap = ImRaii.TextWrapPos(0f);
@@ -307,73 +319,22 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
             return;
         }
 
-        // Which bones: the whole body (but the left-out groups), or the selected ones.
-        List<string> available = [.. skeleton.Bones.Select(bone => bone.Name).Where(import.Local.ContainsKey)];
-        if (ImGui.RadioButton("Whole body###pose-whole", !poseSelectedOnly))
-            poseSelectedOnly = false;
-        ImGui.SameLine();
-        using (ImRaii.Disabled(posing.Selection.Count == 0))
-        {
-            if (ImGui.RadioButton($"Selected bones ({posing.Selection.Count})###pose-selected", poseSelectedOnly && posing.Selection.Count > 0))
-                poseSelectedOnly = true;
-        }
-        var selectedOnly = poseSelectedOnly && posing.Selection.Count > 0;
-        if (!selectedOnly)
-        {
-            var groups = PoseMap.Groups.Where(group => PoseGroupsLeftOut.Contains(group.Name) && available.Any(group.Contains)).ToList();
-            if (groups.Count > 0)
-            {
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextColored(Theme.Muted, "Also");
-                foreach (var group in groups)
-                {
-                    ImGui.SameLine(0, Theme.Gap);
-                    var kept = poseGroupsKept.Contains(group.Name);
-                    if (ImGui.Checkbox($"{group.Name}##pose-also", ref kept))
-                    {
-                        if (kept)
-                            poseGroupsKept.Add(group.Name);
-                        else
-                            poseGroupsKept.Remove(group.Name);
-                    }
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip("Physics and gear move these on their own. Tick to key them too.");
-                }
-            }
-        }
-        var leftOut = PoseMap.Groups.Where(group => PoseGroupsLeftOut.Contains(group.Name) && !poseGroupsKept.Contains(group.Name));
-        var bones = PoseEdits.PoseBones(available, selectedOnly ? posing.Selection.Bones : null, leftOut);
-
-        // Positions: off for a pose made on a body of other proportions, unless asked for.
-        var moving = bones.Count(import.Moved.Contains);
-        var positions = posePositions ?? !import.OtherProportions;
-        using (ImRaii.Disabled(moving == 0))
-        {
-            if (ImGui.Checkbox((moving == 1 ? "Move 1 bone" : $"Move {moving} bones") + "###pose-positions", ref positions))
-                posePositions = positions;
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(moving == 0
-                ? "The pose moves none of these bones; it only turns them."
-                : "Key the positions of the bones the pose moves, like where the body is. The others only turn.");
-        if (import.OtherProportions)
-            Widgets.HintWrapped("The pose was made on a body with other proportions. Moving bones would reshape this one.");
+        options.Draw(import, skeleton, current.Document, false);
+        var choice = options.For(import, skeleton, current.Document);
+        var bones = choice.Bones;
 
         var inside = frame >= layer.Start && frame <= layer.End;
-        var own = posing.MotionPose(loaded, frame);
         var blocked = readOnly ? "Wait for the save to finish."
-            : !inside ? staged.AtEnd ? "The layer must reach the clip's end." : "Move the playhead into the layer."
-            : bones.Count == 0 ? selectedOnly ? "The pose has none of the selected bones." : "The pose has none of this skeleton's bones."
-            : own == null ? decode.Status
+            : !inside ? staged.AtEnd ? "The layer must reach the end of the clip." : "Move the playhead into the layer."
+            : bones.Count == 0 ? choice.SelectedOnly ? "This pose doesn't include any of the selected bones." : "This pose doesn't match any bones on this skeleton."
+            : under == null ? decode.Status
             : null;
         using (ImRaii.Disabled(blocked != null))
         {
             if (ImGui.Button((staged.AtEnd ? $"Key at the end ({TimelineWindowViews.FrameText(frame)})" : $"Key at {TimelineWindowViews.FrameText(frame)}") + "###pose-key") &&
-                own is { } clipPose)
+                under != null)
             {
-                var index = posing.BoneTree(skeleton).Index;
-                current.Commit(PoseEdits.KeyPose(current.Document, layer.Key, frame, import, bones, positions,
-                    bone => index.TryGetValue(bone, out var at) ? clipPose.Local[at] : null));
+                current.Commit(current.WithMotionKeys(options.Key(current.Document, layer.Key, frame, import, choice, skeleton, under)));
                 current.SelectLayer(layer.Key, frame);
                 if (staged.AtEnd)
                     current.Playhead = frame;
@@ -383,24 +344,24 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(blocked ?? (bones.Count == 1 ? "Key 1 bone of the pose in this layer." : $"Key {bones.Count} bones of the pose in this layer."));
         if (poseKeyed is { } keyed)
-            Widgets.MutedWrapped(keyed);
+            Lu.HintWrapped(keyed);
     }
 
     /// <summary>
-    /// The waiting pose on the clip's skeleton, kept while the pose, the skeleton and the frames stay. A pose
-    /// file's missing bones take the clip's own pose at <paramref name="frame"/>, so null while that is read.
+    /// The waiting pose on the clip's skeleton, kept while the pose, the skeleton, the frames and <paramref name="under"/> stay.
+    /// A pose file's missing bones take <paramref name="under"/>, the pose the layers before leave at the frame, so null while that is read.
     /// </summary>
-    private PoseImport? PoseImportFor(PoseSource staged, SkeletonDescription skeleton, AnimationTimelineSource loaded, int frame)
+    private PoseImport? PoseImportFor(PoseSource staged, SkeletonDescription skeleton, MotionTransform[]? under, int frame)
     {
         if (poseImport is { } cached && ReferenceEquals(cached.Source, staged) && cached.Skeleton == skeleton.Fingerprint &&
-            cached.Frame == frame && cached.ClipFrame == staged.ClipFrame)
+            cached.Frame == frame && cached.ClipFrame == staged.ClipFrame && ReferenceEquals(cached.Under, under))
             return cached.Import;
         PoseImport import;
         if (staged.File is { } file)
         {
-            if (posing.MotionPose(loaded, frame) is not { } own)
+            if (under == null)
                 return null;
-            import = PoseImports.FromModel(skeleton, file.Bones, own.Local);
+            import = PoseImports.FromModel(skeleton, file.Bones, under);
         }
         else if (staged.Take is { } take)
             import = PoseImports.FromLocal(skeleton, TakeBones(take));
@@ -411,7 +372,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
         }
         else
             return null;
-        poseImport = (staged, skeleton.Fingerprint, frame, staged.ClipFrame, import);
+        poseImport = (staged, skeleton.Fingerprint, frame, staged.ClipFrame, under, import);
         return import;
     }
 

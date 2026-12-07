@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
+using InstantEdit.Services.Skeletons;
 using Lumina.Data;
 using static InstantEdit.Services.PenumbraMods.AttributeGroupService;
 using static InstantEdit.Services.PenumbraMods.FrameworkThread;
@@ -29,10 +30,14 @@ internal sealed class MashupService
     private readonly ModActivation _activation;
     private readonly AttributeGroupService _attributes;
     private readonly EstEntryService _est;
+    private readonly HairSkeletonService _hair;
+    private readonly Func<string?> _author;
 
     public MashupService(PenumbraIpc ipc, IFramework framework, IPluginLog log, SemaphoreSlim exportGate, IDataManager data,
-        SourceMods sources, ModActivation activation, AttributeGroupService attributes, EstEntryService est)
+        SourceMods sources, ModActivation activation, AttributeGroupService attributes, EstEntryService est,
+        HairSkeletonService hair, Func<string?>? author = null)
     {
+        _author = author ?? (() => null);
         _ipc = ipc;
         _framework = framework;
         _log = log;
@@ -42,6 +47,7 @@ internal sealed class MashupService
         _activation = activation;
         _attributes = attributes;
         _est = est;
+        _hair = hair;
     }
 
     public async Task<ExportResult> ApplyMashupAsync(
@@ -56,7 +62,8 @@ internal sealed class MashupService
         bool createAttributeGroups = false,
         IReadOnlyList<string>? attributeTags = null,
         IReadOnlyDictionary<string, int>? attributeMasks = null,
-        IReadOnlyList<EstEntryRequest>? estEntries = null)
+        IReadOnlyList<EstEntryRequest>? estEntries = null,
+        HairSkeletonRequest? hairSkeleton = null)
     {
         if (!plan.Success || string.IsNullOrWhiteSpace(plan.Fingerprint) ||
             !IsSafeVariantGroupName(name) || exportId.Length is < 8 or > 128 ||
@@ -64,21 +71,27 @@ internal sealed class MashupService
             !IsValidMashupContributorCount(destination, contributors.Count))
             return new ExportResult(false, ResultCode.InvalidMashup, "The mashup request is invalid.");
         if (contributors.All(item => item.Context.ContextId != activeContext.ContextId))
-            return new ExportResult(false, ResultCode.InvalidMashup, "The active Context must contribute.");
+            return new ExportResult(false, ResultCode.InvalidMashup, "The active model must be included in the mashup.");
         if (contributors.Any(item => item.Context.ResourceManifest?.Version != ResourceDependencyManifest.CurrentVersion))
-            return new ExportResult(false, ResultCode.MashupReimportRequired, "Re-import every contributing Context before creating a mashup.");
+            return new ExportResult(false, ResultCode.MashupReimportRequired, "Re-import every contributing model before creating a mashup.");
         if (destination == "active_mod" &&
             (activeContext.DestinationState != InstantEditImportContext.ReadyDestination ||
              string.IsNullOrWhiteSpace(activeContext.SourceModDirectory) ||
              string.IsNullOrWhiteSpace(activeContext.TargetFilePath)))
-            return new ExportResult(false, ResultCode.DestinationNotReady, "The active Context has no Penumbra mod destination.");
+            return new ExportResult(false, ResultCode.DestinationNotReady, "The active model has no Penumbra mod destination.");
         if (destination == "new_mod" &&
             activeContext.DestinationState is not (InstantEditImportContext.ReadyDestination or
                 InstantEditImportContext.NewModRequiredDestination))
-            return new ExportResult(false, ResultCode.DestinationNotReady, "The active Context cannot create a Penumbra mashup mod.");
+            return new ExportResult(false, ResultCode.DestinationNotReady, "The active model cannot create a Penumbra mashup mod.");
         if (contributors.Any(item => item.Context.DestinationState is not (
                 InstantEditImportContext.ReadyDestination or InstantEditImportContext.NewModRequiredDestination)))
-            return new ExportResult(false, ResultCode.DestinationNotReady, "A contributing Context is not ready for mashup export.");
+            return new ExportResult(false, ResultCode.DestinationNotReady, "A contributing model is not ready for mashup export.");
+        // The mashup's model is new to its mod, so it has no hair skeleton or physics to keep.
+        if (hairSkeleton?.KeepSkeleton == true)
+            return new ExportResult(false, ResultCode.HairSkeletonFailed,
+                destination == "active_mod" ? HairSkeletonFiles.NewOptionNeedsSkeleton : HairSkeletonFiles.NoSkeletonYet);
+        if (hairSkeleton?.KeepPhysics == true)
+            return new ExportResult(false, ResultCode.HairSkeletonFailed, HairSkeletonFiles.NoPhysicsYet);
 
         await _exportGate.WaitAsync().ConfigureAwait(false);
         try
@@ -86,17 +99,16 @@ internal sealed class MashupService
             SourceModTarget? activeTarget = null;
             if (destination == "active_mod")
             {
-                var resolution = await _framework.RunOnFrameworkThread(() => _sources.ResolveSourceModTargetOnFramework(
+                var resolution = await _sources.ResolveSourceModTargetAsync(
                     activeContext.SourceModDirectory!,
                     activeContext.TargetFilePath!,
                     activeContext.SourceModRootPath,
                     activeContext.TargetRelativePath,
-                    activeContext.SourceModStableId)).ConfigureAwait(false);
+                    activeContext.SourceModStableId).ConfigureAwait(false);
                 if (resolution.Target is null)
                     return new ExportResult(false, resolution.Code,
                         resolution.Error ?? "The active Penumbra mod is no longer available.");
                 activeTarget = resolution.Target;
-                await LeaveFrameworkThread();
             }
 
             var modelBytes = await File.ReadAllBytesAsync(exportedFile).ConfigureAwait(false);
@@ -123,10 +135,10 @@ internal sealed class MashupService
 
             return destination == "active_mod"
                 ? await CommitMashupToActiveModAsync(activeTarget!, activeContext, prepared, exportId, name, description,
-                    createAttributeGroups, attributeTags, attributeMasks, estEntries)
+                    createAttributeGroups, attributeTags, attributeMasks, estEntries, hairSkeleton)
                     .ConfigureAwait(false)
                 : await CommitMashupToNewModAsync(activeContext, prepared, exportId, name, description,
-                    createAttributeGroups, attributeTags, attributeMasks, estEntries)
+                    createAttributeGroups, attributeTags, attributeMasks, estEntries, hairSkeleton)
                     .ConfigureAwait(false);
         }
         catch (Exception e)
@@ -323,30 +335,32 @@ internal sealed class MashupService
 
         foreach (var assignment in plan.Assignments)
         {
+            if (assignment.PassThrough)
+                continue;   // a shared body material the wearer's body mod provides
             var contributor = contributors.FirstOrDefault(item =>
                 string.Equals(item.Context.ContextId, assignment.ContextId, StringComparison.Ordinal));
             if (contributor is null)
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupPlanMismatch,
-                    "The material plan references an unknown Context.");
+                    "The material plan references an unknown model.");
             var manifest = contributor.Context.ResourceManifest!;
             var dependency = manifest.Materials.FirstOrDefault(material =>
                 string.Equals(NormalizeModelMaterial(material.ModelMaterial), assignment.ModelMaterial,
                     StringComparison.OrdinalIgnoreCase));
             if (dependency is null)
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupReimportRequired,
-                    $"Material {assignment.ModelMaterial} is absent from the captured dependency manifest; re-import that Context.");
+                    $"Material {assignment.ModelMaterial} is missing from the saved dependencies. Re-import that model.");
             if (!IsValidMashupLocator(dependency.Resource, ".mtrl") ||
                 !string.Equals(NormalizeGamePath(dependency.GamePath),
                     NormalizeGamePath(dependency.Resource.GamePath), StringComparison.OrdinalIgnoreCase))
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupReimportRequired,
-                    $"Material {assignment.ModelMaterial} has invalid captured source metadata; re-import that Context.");
+                    $"Material {assignment.ModelMaterial} has invalid source data. Re-import that model.");
             var bundleMaterialExternalDependencies = CanBundleExternalMashupDependencies(
                 dependency, bundleExternalDependencies);
             foreach (var texture in dependency.Textures)
             {
                 if (!IsValidMashupLocator(texture.Resource, ".tex"))
                     return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupReimportRequired,
-                        $"Texture {texture.EffectiveGamePath} has invalid captured source metadata; re-import that Context.");
+                        $"Texture {texture.EffectiveGamePath} has invalid source data. Re-import that model.");
                 if (!ShouldBundleMashupDependency(
                         participantDirectories, texture.Resource, bundleMaterialExternalDependencies))
                     AddExternalMashupDirectory(texture.Resource, participantDirectories, externalDirectories);
@@ -362,7 +376,7 @@ internal sealed class MashupService
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (!expectedAliases.SetEquals(actualAliases))
             return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupModelMismatch,
-                "The exported MDL material aliases do not match the authenticated mashup plan.");
+                "The exported .mdl material aliases do not match the mashup plan.");
 
         var texturePhysicalByHash = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var textureHashByGamePath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -379,7 +393,7 @@ internal sealed class MashupService
         {
             var textureBytes = await ReadManifestResourceAsync(texture.Resource).ConfigureAwait(false);
             if (textureBytes is null)
-                return $"Texture source changed or disappeared: {texture.Resource.GamePath}. Re-import the Context.";
+                return $"Texture source changed or is missing: {texture.Resource.GamePath}. Re-import the model.";
             var hash = texture.Resource.Sha256.ToLowerInvariant();
             if (!texturePhysicalByHash.TryGetValue(hash, out var relativeTexture))
             {
@@ -392,7 +406,7 @@ internal sealed class MashupService
                 !string.Equals(existingHash, hash, StringComparison.OrdinalIgnoreCase))
                 return $"Different bundled textures target {gamePath}.";
             if (fileSwaps.ContainsKey(gamePath))
-                return $"A bundled texture conflicts with a pass-through resource at {gamePath}.";
+                return $"A bundled texture conflicts with a file swap at {gamePath}.";
             textureHashByGamePath[gamePath] = hash;
             mappings[gamePath] = relativeTexture;
             return null;
@@ -412,7 +426,7 @@ internal sealed class MashupService
                         (fileSwaps.TryGetValue(target, out var existingSwap) &&
                          !string.Equals(existingSwap, source, StringComparison.OrdinalIgnoreCase)))
                         return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [],
-                            ResultCode.MashupMaterialPathConflict, $"A pass-through material conflicts at {target}.");
+                            ResultCode.MashupMaterialPathConflict, $"An unbundled material conflicts at {target}.");
                     fileSwaps[target] = source;
                 }
 
@@ -438,7 +452,7 @@ internal sealed class MashupService
             var materialBytes = await ReadManifestResourceAsync(entry.Material.Resource).ConfigureAwait(false);
             if (materialBytes is null)
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupSourceChanged,
-                    $"Material source changed or disappeared: {entry.Material.GamePath}. Re-import the Context.");
+                    $"Material source changed or is missing: {entry.Material.GamePath}. Re-import the model.");
 
             var rewrites = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var usages = MaterialPreviewBundleBuilder.ReadTextureUsages(materialBytes);
@@ -469,7 +483,7 @@ internal sealed class MashupService
                     var textureBytes = await ReadManifestResourceAsync(item.Texture.Resource).ConfigureAwait(false);
                     if (textureBytes is null)
                         return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupSourceChanged,
-                            $"Texture source changed or disappeared: {item.Texture.EffectiveGamePath}. Re-import the Context.");
+                            $"Texture source changed or is missing: {item.Texture.EffectiveGamePath}. Re-import the model.");
                     var hash = item.Texture.Resource.Sha256.ToLowerInvariant();
                     if (!texturePhysicalByHash.TryGetValue(hash, out var relativeTexture))
                     {
@@ -510,7 +524,7 @@ internal sealed class MashupService
                     if (textureHashByGamePath.TryGetValue(effective, out var existingHash) &&
                         !string.Equals(existingHash, item.Hash, StringComparison.OrdinalIgnoreCase))
                         return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupTextureConflict,
-                            $"Generated texture path still conflicts: {effective}.");
+                            $"The generated texture path still conflicts: {effective}.");
                     textureHashByGamePath[effective] = item.Hash;
                     mappings[effective] = item.Relative;
                 }
@@ -530,7 +544,7 @@ internal sealed class MashupService
             if (files.TryGetValue(relativeMaterial, out var existingMaterial) &&
                 !existingMaterial.AsSpan().SequenceEqual(rewritten))
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupMaterialHashConflict,
-                    "Two rewritten materials produced the same content address with different bytes.");
+                    "Two rewritten materials produced the same file hash with different contents.");
             files[relativeMaterial] = rewritten;
             if (mappings.TryGetValue(entry.Assignment.GamePath, out var existingMapping) &&
                 !string.Equals(existingMapping, relativeMaterial, StringComparison.Ordinal))
@@ -551,7 +565,7 @@ internal sealed class MashupService
         mappings[NormalizeGamePath(activeContext.GamePath)] = relativeModel;
         if (mappings.Keys.Any(fileSwaps.ContainsKey))
             return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupMappingConflict,
-                "A generated file mapping conflicts with a pass-through FileSwap.");
+                "A generated file mapping conflicts with a file swap.");
         var requiredExternalMods = await ResolveExternalMashupModNamesAsync(externalDirectories).ConfigureAwait(false);
         return new PreparedMashup(modelBytes, files, mappings, fileSwaps, requiredExternalMods,
             Entries: preparedEntries);
@@ -563,6 +577,8 @@ internal sealed class MashupService
         if (directories.Count == 0)
             return Array.Empty<string>();
         var mods = await _framework.RunOnFrameworkThread(_ipc.GetMods).ConfigureAwait(false);
+        // The caller commits the mashup (writes, hashing) right after this returns.
+        await LeaveFrameworkThread();
         var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var directory in directories)
         {
@@ -607,7 +623,7 @@ internal sealed class MashupService
     internal static string ContentAddressedMashupMaterialPath(string exportId, byte[] materialBytes)
     {
         if (exportId.Length < 12 || materialBytes.Length == 0)
-            throw new InvalidDataException("The mashup material content address is invalid.");
+            throw new InvalidDataException("The mashup material path is invalid.");
         var hash = Convert.ToHexString(SHA256.HashData(materialBytes)).ToLowerInvariant();
         return $"Files/xiv-instant-edit/mashups/{exportId[..12]}/materials/{hash}.mtrl";
     }
@@ -630,11 +646,10 @@ internal sealed class MashupService
         else if (locator.Kind == "mod" && IsSafeModName(locator.SourceModDirectory) &&
                  IsSafeRelativeResourcePath(locator.SourceRelativePath))
         {
-            var roots = await _framework.RunOnFrameworkThread(
-                () => _sources.GetRegisteredManifestRoots(locator.SourceModDirectory!, locator.SourceModStableId)).ConfigureAwait(false);
+            var roots = await _sources.GetRegisteredManifestRootsAsync(
+                locator.SourceModDirectory!, locator.SourceModStableId).ConfigureAwait(false);
             if (roots.Length == 0)
                 return null;
-            await LeaveFrameworkThread();
             return await ReadVerifiedModManifestResourceAsync(locator, roots).ConfigureAwait(false);
         }
 
@@ -686,7 +701,8 @@ internal sealed class MashupService
         bool createAttributeGroups,
         IReadOnlyList<string>? attributeTags,
         IReadOnlyDictionary<string, int>? attributeMasks,
-        IReadOnlyList<EstEntryRequest>? estEntries)
+        IReadOnlyList<EstEntryRequest>? estEntries,
+        HairSkeletonRequest? hairSkeleton)
     {
         _ = LoadV4ModMetadata(target.Folder);
         var outputManipulations = createAttributeGroups && attributeTags is { Count: > 0 }
@@ -698,7 +714,7 @@ internal sealed class MashupService
         var namespaceRelative = $"Files/xiv-instant-edit/mashups/{exportId[..12]}";
         var namespaceFolder = Path.Combine(target.Folder, namespaceRelative.Replace('/', Path.DirectorySeparatorChar));
         if (Directory.Exists(namespaceFolder))
-            return new ExportResult(false, ResultCode.MashupDestinationExists, "The mashup namespace already exists.");
+            return new ExportResult(false, ResultCode.MashupDestinationExists, "The mashup folder already exists.");
         var committed = false;
         var actualName = requestedName;
         try
@@ -717,7 +733,8 @@ internal sealed class MashupService
                 throw new InvalidDataException(groupError);
             committed = true;
 
-            var attributeWarnings = createAttributeGroups && attributeTags is { Count: > 0 }
+            // Without tags, this only takes the model's share out of the item's groups.
+            var attributeWarnings = createAttributeGroups && attributeTags is not null
                 ? _attributes.WriteAttributeGroups(target.Folder, activeContext.ResolvedGamePath, attributeTags,
                     attributeMasks, KnownManipulations(activeContext))
                 : null;
@@ -725,11 +742,22 @@ internal sealed class MashupService
             var warnings = ExternalMashupWarnings(prepared.RequiredExternalMods).ToList();
             if (attributeWarnings is not null)
                 warnings.Add($"Penumbra attribute group setup failed: {AttributeGroupErrorMessage(attributeWarnings)}");
-            var cleanup = NormalizeAndDeduplicateMod(target.Folder, target.Directory);
+            // Only the group just written is laid out: the user's own mappings and files stay where they are.
+            var cleanup = NormalizeAndDeduplicateMod(target.Folder, target.Directory, actualName);
             warnings.AddRange(cleanup.Warnings);
             var mashupModel = prepared.Mappings[NormalizeGamePath(activeContext.GamePath)];
             if (cleanup.PathRemap?.RelativePaths.TryGetValue(mashupModel, out var remappedMashupModel) == true)
                 mashupModel = remappedMashupModel;
+            // The new group maps the model only now, so its hair skeleton can only be built after the write.
+            if (hairSkeleton is not null)
+            {
+                var hair = await _hair.PrepareAsync(hairSkeleton, target.Folder, target.Directory, mashupModel)
+                    .ConfigureAwait(false);
+                if (hair.Error is not null)
+                    warnings.Add(hair.Error);
+                else
+                    warnings.AddRange(_hair.TryApply(hair.Plan!, target.Folder, target.Directory, mashupModel));
+            }
             warnings.AddRange(_est.TryUpdateEstEntries(target.Folder, target.Directory, mashupModel, estEntries));
             try
             {
@@ -747,8 +775,10 @@ internal sealed class MashupService
             }
             catch (Exception e)
             {
-                warnings.Add($"The mashup was committed, but Penumbra refresh failed: {e.Message}");
+                warnings.Add($"The mashup was saved, but the Penumbra refresh failed: {e.Message}");
             }
+            // The manifest below reads meta.json files.
+            await LeaveFrameworkThread();
             var modelRelative = prepared.Mappings[NormalizeGamePath(activeContext.GamePath)];
             if (cleanup.PathRemap?.RelativePaths.TryGetValue(modelRelative, out var remappedModel) == true)
                 modelRelative = remappedModel;
@@ -774,7 +804,7 @@ internal sealed class MashupService
             var modelRelative = prepared.Mappings[NormalizeGamePath(activeContext.GamePath)];
             var modelPath = Path.Combine(target.Folder, modelRelative.Replace('/', Path.DirectorySeparatorChar));
             var warnings = ExternalMashupWarnings(prepared.RequiredExternalMods)
-                .Append($"The mashup was committed, but Penumbra refresh failed: {e.Message}")
+                .Append($"The mashup was saved, but the Penumbra refresh failed: {e.Message}")
                 .ToArray();
             return new ExportResult(true, ResultCode.MashupAppliedWithWarnings,
                 $"Created mashup group {actualName} in {target.Directory}.",
@@ -797,13 +827,15 @@ internal sealed class MashupService
         bool createAttributeGroups,
         IReadOnlyList<string>? attributeTags,
         IReadOnlyDictionary<string, int>? attributeMasks,
-        IReadOnlyList<EstEntryRequest>? estEntries)
+        IReadOnlyList<EstEntryRequest>? estEntries,
+        HairSkeletonRequest? hairSkeleton)
     {
         if (!IsSafeNewModName(modName))
             return new ExportResult(false, ResultCode.InvalidModName, "The Penumbra mod name is invalid.");
         var root = await _framework.RunOnFrameworkThread(_ipc.GetModDirectory).ConfigureAwait(false);
+        await LeaveFrameworkThread();
         if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
-            return new ExportResult(false, ResultCode.PenumbraRootMissing, "The Penumbra mod root is unavailable.");
+            return new ExportResult(false, ResultCode.PenumbraRootMissing, "The Penumbra mod folder is unavailable.");
         var modList = await _framework.RunOnFrameworkThread(() =>
             _ipc.TryGetModList(out var mods) ? mods : null).ConfigureAwait(false);
         if (modList is null)
@@ -830,12 +862,15 @@ internal sealed class MashupService
                 WriteBytesAtomic(staging, file.Key, file.Value);
             WriteJsonAtomic(Path.Combine(staging, "meta.json"), CreateV4ModMetadata(
                 modName,
-                "XIV Instant Edit",
+                AuthorOrDefault(_author()),
                 description,
                 "",
+                // The manipulations the staged mod is checked against below, not the source's raw ones: a source
+                // exported before 2.0.0 keeps its hair/face toggles on the invalid Unknown slot, and staging those
+                // as they are would never match the converted list this mashup reports.
                 CreateMashupDefaultData(
                     prepared.Mappings,
-                    activeContext.ResourceManifest?.Manipulations,
+                    outputManipulations,
                     prepared.FileSwaps)));
             if (createAttributeGroups && attributeTags is { Count: > 0 })
             {
@@ -851,6 +886,20 @@ internal sealed class MashupService
                 prepared.Mappings,
                 outputManipulations,
                 prepared.FileSwaps);
+            // Built in the staged mod, whose meta.json already has the identifier that keys the record,
+            // so a rig that can't be built leaves no mod behind. Written once the mod is in place.
+            HairSkeletonPlan? hairPlan = null;
+            if (hairSkeleton is not null)
+            {
+                var hair = await _hair.PrepareAsync(hairSkeleton, staging, modName,
+                    prepared.Mappings[NormalizeGamePath(activeContext.GamePath)]).ConfigureAwait(false);
+                if (hair.Error is not null)
+                {
+                    TryDeleteMashupNamespace(root, staging);
+                    return new ExportResult(false, ResultCode.HairSkeletonFailed, hair.Error);
+                }
+                hairPlan = hair.Plan;
+            }
             Directory.Move(staging, finalFolder);
             committed = true;
 
@@ -860,6 +909,10 @@ internal sealed class MashupService
             var mashupModel = prepared.Mappings[NormalizeGamePath(activeContext.GamePath)];
             if (cleanup.PathRemap?.RelativePaths.TryGetValue(mashupModel, out var remappedMashupModel) == true)
                 mashupModel = remappedMashupModel;
+            // Cleanup may have moved the model. The plan's files are game paths, so only its model follows.
+            if (hairPlan is not null)
+                warnings.AddRange(_hair.TryApply(hairPlan with { Model = PathRules.NormalizeGamePath(mashupModel) },
+                    finalFolder, modName, mashupModel));
             warnings.AddRange(_est.TryUpdateEstEntries(finalFolder, modName, mashupModel, estEntries));
             try
             {
@@ -871,18 +924,11 @@ internal sealed class MashupService
                     // Enable it in the collection captured with the Context, like a new-mod export:
                     // the object index may belong to another actor, or none, by now.
                     var configure = activeContext.TargetCollectionId is { } collectionId && collectionId != Guid.Empty
-                        ? await _framework.RunOnFrameworkThread(() => _activation.ConfigureModForCollectionOnFramework(
+                        ? await _activation.ConfigureModForCollectionAsync(
                             modName,
                             collectionId,
-                            activeContext.TargetCollectionName ?? "captured collection",
-                            setPriority: true,
-                            priority: 0)).ConfigureAwait(false)
-                        : await _framework.RunOnFrameworkThread(
-                            () => _activation.ConfigureModOnFramework(
-                                modName,
-                                activeContext.ObjectIndex,
-                                setPriority: true,
-                                priority: 0)).ConfigureAwait(false);
+                            activeContext.TargetCollectionName ?? "the saved collection").ConfigureAwait(false)
+                        : await _activation.ConfigureModAsync(modName, activeContext.ObjectIndex).ConfigureAwait(false);
                     if (!configure.Success)
                         warnings.Add(configure.Message);
                     else
@@ -891,8 +937,10 @@ internal sealed class MashupService
             }
             catch (Exception e)
             {
-                warnings.Add($"The mashup mod was committed, but Penumbra setup failed: {e.Message}");
+                warnings.Add($"The mashup mod was saved, but Penumbra setup failed: {e.Message}");
             }
+            // The manifest below reads meta.json files.
+            await LeaveFrameworkThread();
             var modelRelative = prepared.Mappings[NormalizeGamePath(activeContext.GamePath)];
             if (cleanup.PathRemap?.RelativePaths.TryGetValue(modelRelative, out var remappedModel) == true)
                 modelRelative = remappedModel;
@@ -920,7 +968,7 @@ internal sealed class MashupService
                 var modelPath = Path.Combine(finalFolder, modelRelative.Replace('/', Path.DirectorySeparatorChar));
                 var stableId = ReadModStableIdentifier(finalFolder);
                 var warnings = ExternalMashupWarnings(prepared.RequiredExternalMods)
-                    .Append($"The mashup mod was committed, but Penumbra setup failed: {e.Message}")
+                    .Append($"The mashup mod was saved, but Penumbra setup failed: {e.Message}")
                     .ToArray();
                 return new ExportResult(true, ResultCode.MashupModCreatedWithWarnings,
                     $"Created Penumbra mashup mod {modName}.",

@@ -19,7 +19,7 @@ internal sealed record TimelineEffectInfo(ImmutableArray<(int Start, int End)> L
 /// <summary>
 /// Reads and edits the parts of effect (AVFX) and sound (SCD) files that decide how long an effect
 /// keeps going. Layouts follow VFXEditor: a scheduler (Schd) starts timelines (TmLn) at frames,
-/// and a timeline item that plays a KILL clip ends the effect. Red Carpet's effects schedule their
+/// and a timeline item that plays a KILL clip ends the effect. One dance mod's effects schedule their
 /// own kill at frame 908, so they stop there even when the timeline keeps them looping; its music
 /// is marked to loop but has no loop points, so it plays once.
 /// </summary>
@@ -57,8 +57,292 @@ internal static class TimelineEffectFiles
                     output.AsSpan(enabled.At, enabled.Size).Clear();
             }
         }
-        if (EndsAt(output) != null) throw new InvalidDataException("The effect still ends itself.");
+        if (EndsAt(output) != null) throw new InvalidDataException("The effect still stops on its own.");
         return output;
+    }
+
+    public const string StopBeforeStart = "Stops at is before the effect starts";
+    public const string NothingScheduled = "This effect has nothing scheduled to stop";
+    public const string NoRoomForKill = "This effect can't be stopped early";
+    public const string LoopsUntil = "This effect loops: Stops at must be at or before frame ";
+
+    /// <summary>The first frame the effect's schedule kills it at, whether or not it would end anyway; null when it never does.</summary>
+    internal static int? KillsAt(byte[] avfx) => ReadSchedule(avfx).Kills is { Count: > 0 } kills ? kills.Min(k => k.At) : null;
+
+    /// <summary>
+    /// The effect with its schedule killing it at <paramref name="stop"/> frames after it starts, by a KILL
+    /// at a local frame its timeline plays (see <see cref="Reaches"/>). Moving a KILL beats adding one:
+    /// a KILL on a timeline of its own (all it plays are kills, as one dance mod's at 908) moves by its
+    /// scheduler item's start, in every Item and Trgr copy; another moves by its own start, in every Item
+    /// container, when its scheduler item starts by the stop. Without a KILL the schedule reaches, one
+    /// reached only while its item or scheduler entry is off is turned on in every copy and moved the
+    /// same way; without that either, the first timeline scheduled by the stop that plays the frame gets
+    /// a KILL clip and an Item container holding its items and one playing it. A kill that can't be
+    /// moved there is past the stop already and stays, so no start goes below 0. Throws
+    /// <see cref="InvalidDataException"/> with <see cref="StopBeforeStart"/> when nothing scheduled
+    /// (besides timelines of kills) starts by the stop, <see cref="NothingScheduled"/>, <see cref="NoRoomForKill"/> when every
+    /// timeline that could take a KILL has an item naming the clip it would be, or <see cref="LoopsUntil"/>
+    /// and the last frame that works when those timelines loop before the stop.
+    /// </summary>
+    public static byte[] WithKill(byte[] avfx, int stop)
+    {
+        var (timelines, schedulers) = ReadBlocks(avfx);
+        // The effect starts with its first scheduled timeline that plays more than kills; a stop before that is refused, whatever moves.
+        var starts = schedulers.SelectMany(s => s.Items.Take(s.Count))
+            .Where(e => e.Get("bEna", 1) != 0 && e.Get("TlNo", -1) is var number && number >= 0 && number < timelines.Count && !KillsOnly(timelines[number]))
+            .Select(e => e.Get("StTm", 0)).ToList();
+        if (starts.Count > 0 && stop < starts.Min()) throw new InvalidDataException(StopBeforeStart);
+        var output = (byte[])avfx.Clone();
+        var on = new List<ScheduledKill>();
+        var off = new List<ScheduledKill>();
+        foreach (var scheduler in schedulers)
+            for (var index = 0; index < Math.Min(scheduler.Count, scheduler.Items.Count); index++)
+            {
+                var entry = scheduler.Items[index];
+                var number = entry.Get("TlNo", -1);
+                if (number < 0 || number >= timelines.Count)
+                    continue;
+                var timeline = timelines[number];
+                var kills = Enumerable.Range(0, timeline.Items.Count).Where(i => Kills(timeline, timeline.Items[i])).ToList();
+                // A timeline of kills moves by its scheduler item, so one of them (the first to play) does.
+                if (KillsOnly(timeline) && kills.Count > 0)
+                    kills = [kills.OrderBy(i => timeline.Items[i].Get("bEna", 1) == 0).ThenBy(i => timeline.Items[i].Get("StTm", 0)).First()];
+                foreach (var item in kills)
+                {
+                    var kill = new ScheduledKill(scheduler, index, entry.Get("StTm", 0), timeline, item);
+                    if (Movable(kill, stop))
+                        (entry.Get("bEna", 1) != 0 && timeline.Items[item].Get("bEna", 1) != 0 ? on : off).Add(kill);
+                }
+            }
+        if (on.Count > 0)
+            foreach (var kill in on.Where(k => ReferenceEquals(k, FirstToStart(k, on))))
+                Move(avfx, output, kill, stop, turnOn: false);
+        else if (off.Count > 0)
+            Move(avfx, output, FirstToStart(off[0], off), stop, turnOn: true);
+        else
+            output = AddKill(avfx, output, timelines, schedulers, stop);
+        if (KillsAt(output) != stop) throw new InvalidDataException("Stops at could not be set.");
+        return output;
+    }
+
+    /// <summary>
+    /// Whether a timeline plays its local frame <paramref name="frame"/>: one that doesn't loop plays
+    /// every frame, a looping one only those before its loop end (LpEd), since it goes back to its loop
+    /// start there. The mod library has no KILL on a looping timeline at all (124 of 124 sampled are on
+    /// timelines that don't loop), so nothing says a later one fires.
+    /// </summary>
+    private static bool Reaches(TimelineBlock timeline, int frame) =>
+        frame >= 0 && (!Loops(timeline) || frame < timeline.Fields.Get("LpEd", 0));
+
+    private static bool Loops(TimelineBlock timeline) =>
+        timeline.Fields.Get("LpEd", 0) > timeline.Fields.Get("LpSt", 0) && timeline.Fields.Get("LpSt", 0) >= 0;
+
+    /// <summary>Whether every item a timeline plays is a kill, so moving its scheduler item moves nothing else.</summary>
+    private static bool KillsOnly(TimelineBlock timeline) => timeline.Items.All(i => i.Get("bEna", 1) == 0 || Kills(timeline, i));
+
+    /// <summary>
+    /// Whether a scheduled kill can be put at <paramref name="stop"/>: on a timeline of kills, by a
+    /// scheduler start of 0 or later; else by a local start its timeline plays, with its scheduler item
+    /// starting by the stop.
+    /// </summary>
+    private static bool Movable(ScheduledKill kill, int stop)
+    {
+        var local = kill.Timeline.Items[kill.Item].Get("StTm", 0);
+        return KillsOnly(kill.Timeline)
+            ? stop - local >= 0 && Reaches(kill.Timeline, local)
+            : kill.Start <= stop && Reaches(kill.Timeline, stop - kill.Start);
+    }
+
+    /// <summary>
+    /// A kill item is shared by every scheduler item that plays its timeline, so it kills at the stop only for the one that
+    /// starts first, and the others kill after it. Of the kills in <paramref name="kills"/> that share <paramref name="kill"/>'s
+    /// item and are on or off as it is, the one whose scheduler item starts first; a timeline of kills moves by each scheduler
+    /// item, so its kill is its own.
+    /// </summary>
+    private static ScheduledKill FirstToStart(ScheduledKill kill, IEnumerable<ScheduledKill> kills)
+    {
+        if (KillsOnly(kill.Timeline))
+            return kill;
+        bool EntryOn(ScheduledKill k) => k.Scheduler.Items[k.Index].Get("bEna", 1) != 0;
+        return kills.Where(k => k.Timeline.Start == kill.Timeline.Start && k.Item == kill.Item && EntryOn(k) == EntryOn(kill)).MinBy(k => k.Start)!;
+    }
+
+    /// <summary>A scheduled kill put at <paramref name="stop"/> (see <see cref="Movable"/>), its scheduler item and KILL item turned on too when asked.</summary>
+    private static void Move(byte[] avfx, byte[] output, ScheduledKill kill, int stop, bool turnOn)
+    {
+        if (KillsOnly(kill.Timeline))
+        {
+            WriteScheduled(avfx, output, kill.Scheduler, kill.Index, stop - kill.Timeline.Items[kill.Item].Get("StTm", 0), turnOn);
+            if (turnOn)
+                MoveKill(avfx, output, kill, null, turnOn: true);
+        }
+        else
+        {
+            if (turnOn)
+                WriteScheduled(avfx, output, kill.Scheduler, kill.Index, null, turnOn: true);
+            MoveKill(avfx, output, kill, stop - kill.Start, turnOn);
+        }
+    }
+
+    /// <summary>A scheduler item (by its index) that starts a timeline at <paramref name="Start"/>, and that timeline's KILL item.</summary>
+    private sealed record ScheduledKill(SchedulerBlock Scheduler, int Index, int Start, TimelineBlock Timeline, int Item);
+
+    /// <summary>A scheduler chunk: how many items it has, the items of its last Item chunk, and every chunk that repeats them (Item and Trgr).</summary>
+    private sealed record SchedulerBlock(int Count, List<Entry> Items, List<(int Start, int Size)> Copies);
+
+    /// <summary>
+    /// A timeline chunk's payload: its Item containers, the items of the last, its clips' types, where its
+    /// first Clip chunk starts (null without one), and its own fields (TICn, CpCn).
+    /// </summary>
+    private sealed record TimelineBlock(int Start, int Size, List<(int Start, int Size)> Containers, List<Entry> Items, List<int> Clips,
+        int? FirstClip, Entry Fields);
+
+    private static (List<TimelineBlock> Timelines, List<SchedulerBlock> Schedulers) ReadBlocks(byte[] avfx)
+    {
+        var length = RootLength(avfx);
+        var timelines = new List<TimelineBlock>();
+        var schedulers = new List<SchedulerBlock>();
+        foreach (var (name, start, size) in AnimationDependencies.Chunks(avfx, 8, 8 + length))
+            if (name == "TmLn")
+            {
+                var containers = new List<(int Start, int Size)>();
+                var clips = new List<int>();
+                int? firstClip = null;
+                var fields = new Entry();
+                foreach (var (field, at, count) in AnimationDependencies.Chunks(avfx, start, start + size))
+                    if (field == "Item") containers.Add((at, count));
+                    else if (field == "Clip")
+                    {
+                        firstClip ??= at - 8;
+                        clips.Add(count >= 4 ? BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(at)) : 0);
+                    }
+                    else if (count >= 4) fields.Fields[field] = (BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(at)), at, 4);
+                var items = containers.Count > 0 ? Entries(avfx, containers[^1].Start, containers[^1].Size) : [];
+                timelines.Add(new TimelineBlock(start, size, containers, items, clips, firstClip, fields));
+            }
+            else if (name == "Schd")
+            {
+                var count = 0;
+                List<Entry> items = [];
+                var copies = new List<(int Start, int Size)>();
+                foreach (var (field, at, bytes) in AnimationDependencies.Chunks(avfx, start, start + size))
+                    if (field == "ItCn" && bytes >= 4) count = BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(at));
+                    else if (field is "Item" or "Trgr")
+                    {
+                        copies.Add((at, bytes));
+                        if (field == "Item") items = Entries(avfx, at, bytes);
+                    }
+                schedulers.Add(new SchedulerBlock(count, items, copies));
+            }
+        return (timelines, schedulers);
+    }
+
+    private static bool Kills(TimelineBlock timeline, Entry item) =>
+        item.Get("ClNo", -1) is var clip && clip >= 0 && clip < timeline.Clips.Count && timeline.Clips[clip] == KillClip;
+
+    /// <summary>A KILL item's local start set to <paramref name="local"/> (null keeps it), in every Item container that holds it; turned on too when asked.</summary>
+    private static void MoveKill(byte[] avfx, byte[] output, ScheduledKill kill, int? local, bool turnOn)
+    {
+        var last = kill.Timeline.Items[kill.Item];
+        foreach (var (start, size) in kill.Timeline.Containers)
+        {
+            var entries = Entries(avfx, start, size);
+            if (kill.Item >= entries.Count)
+                continue;
+            var copy = entries[kill.Item];
+            if (copy.Get("ClNo", -1) != last.Get("ClNo", -1) || copy.Get("StTm", 0) != last.Get("StTm", 0))
+                continue;
+            if (local is { } frame)
+                WriteStart(output, copy, frame);
+            if (turnOn && copy.Fields.TryGetValue("bEna", out var enabled))
+                TurnOn(output, enabled);
+        }
+    }
+
+    /// <summary>A scheduler item's start set to <paramref name="start"/> (null keeps it) in every Item and Trgr chunk that repeats it; turned on too when asked.</summary>
+    private static void WriteScheduled(byte[] avfx, byte[] output, SchedulerBlock scheduler, int index, int? start, bool turnOn)
+    {
+        var item = scheduler.Items[index];
+        foreach (var (at, size) in scheduler.Copies)
+        {
+            var entries = Entries(avfx, at, size);
+            if (index >= Math.Min(entries.Count, scheduler.Count) || entries[index] is not { } entry ||
+                entry.Get("StTm", 0) != item.Get("StTm", 0) || entry.Get("TlNo", -1) != item.Get("TlNo", -1))
+                continue;
+            if (start is { } frame)
+                WriteStart(output, entry, frame);
+            if (turnOn && entry.Fields.TryGetValue("bEna", out var enabled))
+                TurnOn(output, enabled);
+        }
+    }
+
+    private static void WriteStart(byte[] output, Entry entry, int frame)
+    {
+        if (!entry.Fields.TryGetValue("StTm", out var time) || time.Size < 4)
+            throw new InvalidDataException("Stops at could not be set.");
+        BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(time.At), frame);
+    }
+
+    private static void TurnOn(byte[] output, (int Value, int At, int Size) field)
+    {
+        output.AsSpan(field.At, field.Size).Clear();
+        output[field.At] = 1;
+    }
+
+    /// <summary>
+    /// The effect with a KILL clip added to the timeline scheduled first (the first of those starting
+    /// together) that plays the stop's local frame and has no playing item naming the new clip's index, and an Item container after its
+    /// last one holding its items and one that plays the clip at <paramref name="stop"/>; its item and
+    /// clip counts and the sizes around them grow.
+    /// </summary>
+    private static byte[] AddKill(byte[] avfx, byte[] output, List<TimelineBlock> timelines, List<SchedulerBlock> schedulers, int stop)
+    {
+        var scheduled = schedulers.SelectMany(s => s.Items.Take(s.Count))
+            .Where(e => e.Get("bEna", 1) != 0 && e.Get("TlNo", -1) is var number && number >= 0 && number < timelines.Count)
+            .OrderBy(e => e.Get("StTm", 0)).ToList();
+        if (scheduled.Count == 0) throw new InvalidDataException(NothingScheduled);
+        if (stop < scheduled[0].Get("StTm", 0)) throw new InvalidDataException(StopBeforeStart);
+        // An item may name a clip its timeline lacks; the new clip must not be the one an item that plays names, or that item would kill the effect.
+        var roomy = scheduled.Where(e => e.Get("StTm", 0) <= stop && timelines[e.Get("TlNo", -1)] is var candidate &&
+                                         candidate.Items.All(i => i.Get("bEna", 1) == 0 || i.Get("ClNo", -1) != candidate.Clips.Count)).ToList();
+        if (roomy.Count == 0) throw new InvalidDataException(NoRoomForKill);
+        // A looping timeline goes back before its loop end, so the kill must come before it.
+        var first = roomy.FirstOrDefault(e => Reaches(timelines[e.Get("TlNo", -1)], stop - e.Get("StTm", 0)))
+                    ?? throw new InvalidDataException(LoopsUntil + roomy.Max(e => e.Get("StTm", 0) + timelines[e.Get("TlNo", -1)].Fields.Get("LpEd", 0) - 1));
+        var start = first.Get("StTm", 0);
+        var timeline = timelines[first.Get("TlNo", -1)];
+        if (!timeline.Fields.Fields.TryGetValue("TICn", out var itemCount) || !timeline.Fields.Fields.TryGetValue("CpCn", out var clipCount))
+            throw new InvalidDataException("The effect's timeline has no item or clip count.");
+        BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(itemCount.At), timeline.Items.Count + 1);
+        BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(clipCount.At), timeline.Clips.Count + 1);
+        // The new item's fields as library items that name a clip have them (bEna is 4 bytes; a KILL ends a frame after it starts),
+        // after the items before it in a new container.
+        var at = stop - start;
+        byte[] item =
+        [
+            .. TimelineEffectLooks.Leaf("bEna", 1), .. TimelineEffectLooks.Leaf("StTm", at), .. TimelineEffectLooks.Leaf("EdTm", at + 1),
+            .. TimelineEffectLooks.Leaf("BdNo", -1), .. TimelineEffectLooks.Leaf("EfNo", -1), .. TimelineEffectLooks.Leaf("EmNo", -1),
+            .. TimelineEffectLooks.Leaf("Plfm", 0), .. TimelineEffectLooks.Leaf("ClNo", timeline.Clips.Count),
+        ];
+        var last = timeline.Containers.Count > 0 ? timeline.Containers[^1] : ((int Start, int Size)?)null;
+        byte[] items = last is { } found ? [.. avfx.AsSpan(found.Start, found.Size), .. item] : item;
+        var itemAt = last is { } previous ? previous.Start + previous.Size + (-previous.Size & 3) : timeline.FirstClip ?? timeline.Start + timeline.Size;
+        int[] sizes = [4, timeline.Start - 4];
+        return TimelineEffectLooks.Grown(output,
+        [
+            new TimelineEffectLooks.Addition(itemAt, TimelineEffectLooks.Block("Item", items), sizes),
+            new TimelineEffectLooks.Addition(timeline.Start + timeline.Size, TimelineEffectLooks.Block("Clip", KillPayload()), sizes),
+        ]);
+    }
+
+    /// <summary>A KILL clip: its type, then ints (0, 0, 0, 1) (no fade, hide), floats (-1, 0, 0, 0) as most library KILLs have, and 128 zero bytes.</summary>
+    private static byte[] KillPayload()
+    {
+        var payload = new byte[164];
+        BinaryPrimitives.WriteInt32LittleEndian(payload, KillClip);
+        BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(16), 1);
+        BinaryPrimitives.WriteSingleLittleEndian(payload.AsSpan(20), -1);
+        return payload;
     }
 
     /// <summary>The effect with every emitter sound named <paramref name="from"/> renamed to <paramref name="to"/>.</summary>
@@ -115,7 +399,7 @@ internal static class TimelineEffectFiles
             BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(audio.Offset + 16), 0);
             BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(audio.Offset + 20), end);
         }
-        if (UnloopedSeconds(output, minSeconds) != null) throw new InvalidDataException("The sound still plays once.");
+        if (UnloopedSeconds(output, minSeconds) != null) throw new InvalidDataException("The sound still doesn't loop.");
         return output;
     }
 
@@ -252,7 +536,7 @@ internal static class TimelineEffectFiles
         return length;
     }
 
-    private static void WriteChunk(Stream stream, ReadOnlySpan<byte> name, ReadOnlySpan<byte> payload)
+    internal static void WriteChunk(Stream stream, ReadOnlySpan<byte> name, ReadOnlySpan<byte> payload)
     {
         Span<byte> header = stackalloc byte[8];
         name.CopyTo(header);

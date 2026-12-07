@@ -190,7 +190,7 @@ class Plugin:
             painter_job.store(state)
         except Exception as error:
             logging.error("XIV Instant Edit: " + traceback.format_exc())
-            self._report_setup(job, False, f"Setting up the project failed: {error}")
+            self._report_setup(job, False, f"Could not set up the project: {error}")
             return
         try:
             warning = painter_job.apply_display(job)
@@ -301,8 +301,8 @@ class Plugin:
         missing = painter_job.missing_base_layers(state)
         if missing and not self.panel.confirm(
                 "XIV Instant Edit",
-                "The \"XIV original\" layer was deleted in: " + ", ".join(missing) + ".\n\n"
-                "Those textures will be replaced by only what is painted now. Send anyway?"):
+                "The \"XIV original\" layer was deleted in: " + ", ".join(missing) + ".\n\nThose textures will be replaced with only what is currently painted. "
+                "Send anyway?"):
             self._stop_sending("")
             return
         self.panel.set_status("Exporting textures…")

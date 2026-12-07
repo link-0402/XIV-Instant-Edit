@@ -2,6 +2,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Materials;
+using InstantEdit.Services.Materials.Presets;
 using InstantEdit.Studio.Models;
 
 namespace InstantEdit.Ui.Material;
@@ -14,7 +15,7 @@ internal sealed partial class MaterialWindow
 
     private void DrawShader(MaterialSession current, MaterialDocument doc)
     {
-        Widgets.SectionHeader("Shader");
+        Lu.SectionHeader("Shader");
         var facts = ShaderPackages.Get(doc.ShaderPackage);
         using var disabled = ImRaii.Disabled(!doc.Editable || working != null);
 
@@ -28,11 +29,11 @@ internal sealed partial class MaterialWindow
                     if (ImGui.Selectable($"{def.DisplayName}##{def.ShaderPackName}", ReferenceEquals(def, known)) && !ReferenceEquals(def, known))
                         SwitchShader(current, def);
             }
-            else if (ComboWheel.Steps() is var steps and not 0 && ComboWheel.Pick(ShaderInfo.All, def => ReferenceEquals(def, known), steps) is var picked
+            else if (LinkUi.ComboWheel.Steps() is var steps and not 0 && LinkUi.ComboWheel.Pick(ShaderInfo.All, def => ReferenceEquals(def, known), steps) is var picked
                      && !ReferenceEquals(picked, known))
                 SwitchShader(current, picked);
         }
-        Tip("Which shader the game draws it with. Switching keeps what the new shader can use.");
+        Tip("Shader used by the game for this material. Switching keeps compatible settings.");
 
         var flags = doc.ShaderFlags;
         var backfaces = (flags & HideBackfaces) != 0;
@@ -54,8 +55,10 @@ internal sealed partial class MaterialWindow
             ImGui.SameLine(0, Theme.Gap * 3);
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Hint, $"Other flags 0x{other:X}");
-            Tip("Flags the editor does not know. They are kept.");
+            Tip("Unrecognised flags; kept as is.");
         }
+        if (translucent && Services.Materials.Presets.PresetChecks.NoPixelAlpha(doc.ShaderPackage))
+            NoPixelAlphaWarning();
 
         if (facts == null)
         {
@@ -76,7 +79,7 @@ internal sealed partial class MaterialWindow
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, $"{KeyName(id)}: {ShaderLabels.KeyValue(id, value)}");
             ImGui.SameLine();
-            if (Widgets.GhostIconButton("##remove-key", FontAwesomeIcon.Trash, "Remove it. The game ignores it on this shader."))
+            if (Lu.GhostIconButton("##remove-key", FontAwesomeIcon.Trash, "Remove this key. This shader ignores it."))
                 _ = current.Apply(d => d.WithoutKey(id), "Remove key");
         }
     }
@@ -95,7 +98,7 @@ internal sealed partial class MaterialWindow
         using var combo = ImRaii.Combo("##value", preview);
         if (!combo.Success)
         {
-            if (ComboWheel.Scroll(key.Values, value, out var picked))
+            if (LinkUi.ComboWheel.Scroll(key.Values, value, out var picked))
                 _ = current.Apply(d => d.WithKey(key.Id, picked), label.Label);
             return;
         }
@@ -118,13 +121,15 @@ internal sealed partial class MaterialWindow
     {
         if (ShaderPackages.Get(def.ShaderPackName) is not { } facts)
             return;
-        IReadOnlyList<string> notes = [];
-        _ = current.Apply(doc =>
-        {
-            var (switched, changed) = MaterialSession.Reconcile(doc.WithShaderPackage(def.ShaderPackName), facts);
-            notes = changed;
-            return switched;
-        }, "Shader");
+        var doc = current.Current;
+        var source = current.Source;
+        var context = new PresetContext(doc, facts, usage, selectedPair, mask, source.GamePath) { PathTaken = path => TextureTaken(current, source, path) };
+        var notes = new List<string>();
+        var textures = new List<PresetTexture>();
+        var switched = PresetChecks.SwitchShader(context, doc, facts, notes, textures);
+        foreach (var texture in textures)
+            current.AddNewFile(texture.GamePath, texture.Bytes);
+        _ = current.Apply(_ => switched, "Shader");
         Say(notes.Count == 0 ? FeedbackSeverity.Info : FeedbackSeverity.Warning,
             $"Shader is now {def.DisplayName}." + (notes.Count == 0 ? string.Empty : " " + string.Join(" ", notes)));
     }

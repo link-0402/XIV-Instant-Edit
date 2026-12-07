@@ -18,10 +18,37 @@ internal static class MotionCutFixture
 
     private static void Seams(Action<bool, string> check)
     {
+        // The seam tests hold the root still: a root sliding on through the loop jumps back at its seam.
+        static MotionClip Spin(int samples, Func<float, float> degrees) => MotionCutFixture.Spin(samples, degrees, 0);
         var clean = LoopSeam.Analyze(Spin(101, f => 3.6f * f), 0, 100);   // ends at 360 = start
         check(clean is { State: SeamState.Clean, StallFrom: null } && clean.Gap.MeanAngle < .01f, "a loop that meets itself is clean");
+        check(LoopSeam.Analyze(MotionCutFixture.Spin(101, f => 3.6f * f), 0, 100) is { State: SeamState.Pops, Gap: { WorstMoveBone: "n_root", WorstMove: > .99f and < 1.01f } },
+            "a root that slides on through the loop pops back at the seam");
+        // An idle's hips drifting 12 mm over the loop and snapping back, every bone's turn meeting itself (a mod's idle the
+        // badge once called clean): the move alone pops it, well past the most the hips move in a frame.
+        var drift = LoopSeam.Analyze(MotionCutFixture.Spin(101, f => 3.6f * f, .00012f), 0, 100);
+        check(drift is { State: SeamState.Pops, Gap: { WorstMoveBone: "n_root", WorstMove: > .0119f and < .0121f, MeanAngle: < .01f } },
+            $"a 12 mm drift on an idle pops ({drift.State}, {drift.Gap.WorstMove * 1000:0.0} mm)");
+        // A slow bone ending 1.8 degrees off: under the mean and worst lines, but a hundred times its own step.
+        var creep = LoopSeam.Analyze(Spin(101, f => .018f * f), 0, 100);
+        check(creep is { State: SeamState.Pops } && creep.Gap.MeanAngle < LoopSeam.PopDegrees && creep.Gap.WorstAngle < LoopSeam.WorstPopDegrees,
+            $"a bone that barely moves pops on a small gap of its own ({creep.State}, worst {creep.Gap.WorstAngle:0.##} deg)");
+        // The same gap on a bone swinging 30 degrees each way is no bigger than a frame of its own motion.
+        var swingGap = LoopSeam.Analyze(Spin(101, f => 30 * MathF.Sin(2 * MathF.PI * f / 100) + .018f * f), 0, 100);
+        check(swingGap.State == SeamState.Clean, $"the same gap on a fast bone stays clean ({swingGap.State})");
+        // Close loop's length: enough that no bone closes its gap faster than it usually moves, 15/8 for the quintic's peak.
+        check(LoopSeam.CloseFrames(Spin(101, f => .018f * f), 0, 100, 8) == 68 &&
+              LoopSeam.CloseFrames(MotionCutFixture.Spin(101, f => 3.6f * f, .00012f), 0, 100, 8) == 100 &&
+              LoopSeam.CloseFrames(Spin(101, f => 3.6f * f), 0, 100, 8) == 8 &&
+              LoopSeam.CloseFrames(Spin(101, f => 30 * MathF.Sin(2 * MathF.PI * f / 100) + .018f * f), 0, 100, 8) == 8,
+            $"close frames fit the gap to each bone's own speed ({LoopSeam.CloseFrames(Spin(101, f => .018f * f), 0, 100, 8)}, " +
+            $"{LoopSeam.CloseFrames(MotionCutFixture.Spin(101, f => 3.6f * f, .00012f), 0, 100, 8)}, {LoopSeam.CloseFrames(Spin(101, f => 3.6f * f), 0, 100, 8)}, " +
+            $"{LoopSeam.CloseFrames(Spin(101, f => 30 * MathF.Sin(2 * MathF.PI * f / 100) + .018f * f), 0, 100, 8)})");
         var pops = LoopSeam.Analyze(Spin(101, f => 3f * f), 0, 100);       // ends at 300
         check(pops.State == SeamState.Pops && Math.Abs(pops.Gap.MeanAngle - 30) < .5f, "a pose gap pops");   // mean over 2 bones: 60 and 0
+        // One arm a layer turns 25 degrees among a hundred tracks: a 0.26 degree mean.
+        check(LoopSeam.Pops(new JoinGap(.26f, 25, "j_ude_a_r", 1, 1)) && !LoopSeam.Pops(new JoinGap(.5f, 5, "j_ude_a_r", 1, 1)),
+            "one bone's big gap pops though the mean is low; small gaps don't");
         // A swing that, from its turn at frame 88, eases into frame 0's pose and slows to a stop there, then
         // leaves at full speed: the stop is the motion arriving, so there is nothing to trim (the TikTok dance).
         var stall = LoopSeam.Analyze(EaseIntoStart(101), 0, 100);
@@ -42,7 +69,7 @@ internal static class MotionCutFixture
 
     /// <summary>The 60-degree swing that eases into frame 0's pose from frame 88, <paramref name="samples"/> samples over 100 frames.</summary>
     private static MotionClip EaseIntoStart(int samples) =>
-        SpinAt(samples, 100, f => 60 * MathF.Sin(2 * MathF.PI * f / 50) * (1 - Smooth(Math.Clamp((f - 88) / 12f, 0, 1))));
+        SpinAt(samples, 100, f => 60 * MathF.Sin(2 * MathF.PI * f / 50) * (1 - Smooth(Math.Clamp((f - 88) / 12f, 0, 1))), 0);
 
     private static void Cutter(Action<bool, string> check)
     {
@@ -81,11 +108,181 @@ internal static class MotionCutFixture
         check(MotionCutter.Rise(1) == 1 && MotionCutter.RiseSpeed(1) == 0 && MotionCutter.Fall(0) == 1 && MotionCutter.FallSpeed(1) == 0,
             "the quintic bases end where they should");
         Ease(check);
+        Blend(check);
+        Stretch(check);
         // Edit again of a cut edit: the game plays the saved, shorter file while Live decoded the motion from before.
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.LengthFits(100 / 30f, 100 / 30f, null) &&
               InstantEdit.Services.Animations.Preview.MotionLiveDisplay.LengthFits(80 / 30f, 100 / 30f, 80 / 30f) &&
               !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.LengthFits(80 / 30f, 100 / 30f, null),
             "Live takes a playing file of the decoded motion's length, or of the saved edit's");
+        // A drag's copies: back to back while the replaced ones fit the budget, else after the interval.
+        const long copy = 6_600_000, budget = InstantEdit.Services.Animations.Preview.MotionLiveDisplay.ReplacedBudget;
+        static bool May(long held, long next, long since) => InstantEdit.Services.Animations.Preview.MotionLiveDisplay.MayBuild(held, next, since);
+        check(May(0, copy, 0), "Live builds at once with no replaced copy held");
+        check(May(budget - copy, copy, 0), "Live builds at once while the replaced copies fit the budget");
+        check(!May(budget - copy + 1, copy, 65), "Live waits over the budget until the interval has passed");
+        check(May(budget, copy, 66), "Live builds over the budget once the interval has passed");
+        check(May(0, budget * 2, 0) && !May(1, budget * 2, 99) && May(1, budget * 2, 100), "a copy larger than the budget builds at its interval");
+        // Live's rebuilds reuse one clip: a fitting buffer is written over, anything else gives a new clone.
+        {
+            var reuse = source.Clone();
+            reuse.Set(3, 1, MotionTransform.Identity with { Position = new Vector3(9, 9, 9) });
+            var got = source.CloneInto(reuse);
+            check(ReferenceEquals(got, reuse) && got.Values.SequenceEqual(source.Values), "a fitting buffer is reused and holds the source's transforms");
+            var looping = new MotionClip(source.Skeleton, source.Duration, source.Samples, source.TrackFloats, source.FloatTracks)
+                { SourceTracks = source.SourceTracks, ReferenceFollowers = source.ReferenceFollowers, BlendHint = source.BlendHint, Loops = !source.Loops };
+            var shorter = new MotionClip(source.Skeleton, source.Duration, source.Samples - 1);
+            check(source.CloneInto(looping) is var a && !ReferenceEquals(a, looping) && a.Values.SequenceEqual(source.Values) && a.Loops == source.Loops &&
+                  source.CloneInto(shorter) is var b && !ReferenceEquals(b, shorter) && b.Samples == source.Samples &&
+                  source.CloneInto(null) is var c && !ReferenceEquals(c, source) && c.Values.SequenceEqual(source.Values),
+                "a buffer of another shape, loop or none gives a new clone");
+        }
+    }
+
+    private static void Blend(Action<bool, string> check)
+    {
+        // Speeding up from 0 (0.1 degrees per frame more each frame), with a 30-degree bump over frames 40 to 60
+        // to blend away, at 10 samples per frame.
+        var source = SpinAt(1001, 100, f => .05f * f * f + (f is > 40 and < 60 ? 30 * MathF.Pow(MathF.Sin(MathF.PI * (f - 40) / 20), 2) : 0));
+        var cuts = new MotionCuts(100, [new(0, 40), new(40, 60, Blend: true), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]);
+        var blended = MotionCutter.Apply(source, cuts, 100);
+        check(blended.Samples == 1001 && Near(AngleS(blended, 399), AngleS(source, 399)) && Near(AngleS(blended, 600), AngleS(source, 600)) &&
+              Near(AngleS(blended, 395), AngleS(source, 395)) && Near(AngleS(blended, 605), AngleS(source, 605)),
+            "a blend part keeps the length, and the parts on both sides play as they are");
+        check(Near(AngleS(blended, 400), 80) && Math.Abs(AngleS(blended, 500) - AngleS(source, 500)) > 20 &&
+              AngleS(blended, 500) is > 80 and < 180, "the blend leaves the part before's end pose and drops the bump in between");
+        float Step(int sample) => AngleS(blended, sample + 1) - AngleS(blended, sample);
+        check(Math.Abs(Step(399) - Step(400)) < .02f && Math.Abs(Step(598) - Step(600)) < .02f,
+            "the blend leaves and arrives at the speeds of the parts on both sides");
+        check(MotionCutter.Apply(source, cuts with { Parts = [new(0, 40), new(40, 60), new(60, 100)] }, 100) is var plain &&
+              Near(AngleS(plain, 500), AngleS(source, 500)), "without the blend the part plays its own motion");
+        // A 40-frame blend over the 20 frames it replaced: longer, and the part after plays from frame 60 still.
+        var longer = MotionCutter.Apply(source, cuts with { Parts = [new(0, 40), new(40, 80, Blend: true), new(60, 100)] }, 120);
+        check(longer.Samples == 1201 && Near(AngleS(longer, 400), 80) && Near(AngleS(longer, 800), AngleS(source, 600)) &&
+              Math.Abs(AngleS(longer, 802) - AngleS(longer, 801) - (AngleS(longer, 799) - AngleS(longer, 798))) < .02f,
+            "a blend longer than the frames it replaced plays over its own length and arrives on the part after");
+        Bounded(check);
+    }
+
+    /// <summary>
+    /// Blends stay near the poses they join however long they are: an edge's speed carries a bone a few frames on,
+    /// never the blend's length times that speed.
+    /// </summary>
+    private static void Bounded(Action<bool, string> check)
+    {
+        // A steady 5 degrees per frame, the blend standing in for 4 frames (20 degrees): it leaves and arrives at that speed.
+        var steady = SpinAt(1001, 100, f => 5f * f);
+        var past = new List<float>();
+        foreach (var frames in new[] { 30, 120, 300 })
+        {
+            var blended = Angles(MotionCutter.Apply(steady, new MotionCuts(100, [new(0, 40), new(40, 40 + frames, Blend: true), new(44, 100)],
+                [MotionJoin.ForCut, MotionJoin.ForCut]), 96 + frames));
+            past.Add(Enumerable.Range(400, frames * 10 + 1).Max(k => Math.Max(0, Math.Max(200 - blended[k], blended[k] - 220))));
+        }
+        check(past.All(p => p < 20) && past.Max() - past.Min() < 2,
+            $"a blend part goes no further past the poses it joins when it is longer ({string.Join(" / ", past.Select(p => p.ToString("0.0")))} deg at 30 / 120 / 300 frames)");
+
+        // About Z into the blend, about Y out of it, the two poses a quarter turn about X apart.
+        var quarter = Quaternion.CreateFromAxisAngle(Vector3.UnitX, MathF.PI / 2);
+        var turning = Turning(1001, 100, f => f < 50
+            ? Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 3 * f * MathF.PI / 180)
+            : Quaternion.CreateFromAxisAngle(Vector3.UnitY, 4 * (f - 60) * MathF.PI / 180) * quarter * Quaternion.CreateFromAxisAngle(Vector3.UnitZ, 2));
+        foreach (var frames in new[] { 20, 150 })
+        {
+            var blended = MotionCutter.Apply(turning, new MotionCuts(100, [new(0, 40), new(40, 40 + frames, Blend: true), new(60, 100)],
+                [MotionJoin.ForCut, MotionJoin.ForCut]), 80 + frames);
+            Vector3 Step(int sample) => TurnOf(blended.Get(sample, 1).Rotation, blended.Get(sample + 1, 1).Rotation);
+            var end = (40 + frames) * 10;
+            float leave = (Step(400) - Step(398)).Length(), arrive = (Step(end) - Step(end - 2)).Length();
+            check(leave < .03f && arrive < .03f && Degrees(blended.Get(end, 1).Rotation, turning.Get(600, 1).Rotation) < .01f,
+                $"a {frames}-frame blend across a quarter turn keeps the speed at both edges (changes {leave:0.000} and {arrive:0.000} deg a sample)");
+            var a = turning.Get(400, 1).Rotation;
+            var b = turning.Get(600, 1).Rotation;
+            var off = Enumerable.Range(400, end - 400 + 1).Max(k => Enumerable.Range(0, 101).Min(u => Degrees(blended.Get(k, 1).Rotation, Quaternion.Slerp(a, b, u / 100f))));
+            check(off < 16, $"a {frames}-frame blend across a quarter turn stays near the turn between its poses ({off:0.0} deg off)");
+        }
+
+        // Arriving at 6 degrees per frame and holding after the join, 80 degrees apart: the left side's 40 frames close the gap.
+        var halting = SpinAt(1001, 100, f => f < 50 ? 6 * f : 320);
+        foreach (var (placement, share) in new[] { (JoinPlacement.Before, 1f), (JoinPlacement.Centered, .5f) })
+        {
+            var cuts = new MotionCuts(100, [new(0, 40), new(60, 100)], [new MotionJoin(60, placement)]);
+            var joined = Angles(MotionCutter.Apply(halting, cuts, 80));
+            var plain = Angles(MotionCutter.Apply(halting, cuts with { Joins = [new MotionJoin(0, placement)] }, 80));
+            var most = Enumerable.Range(0, 400).Max(k => joined[k] - plain[k]);
+            var least = Enumerable.Range(0, 400).Min(k => joined[k] - plain[k]);
+            check(most < 80 * share + 18 && least > -18, $"a 60-frame blend {placement} turns its side by its share of the gap, not past it ({least:0.0} to {most:0.0} deg of {80 * share:0})");
+        }
+
+        // A float track holding its frame, 20 frames cut out: every kind of blend closes the step, and frames outside stay.
+        var ramp = WithFloats(SpinAt(1001, 100, f => 3f * f), f => f);
+        foreach (var placement in new[] { JoinPlacement.Before, JoinPlacement.Centered, JoinPlacement.After })
+        {
+            var values = MotionCutter.Apply(ramp, new MotionCuts(100, [new(0, 40), new(60, 100)], [new MotionJoin(12, placement)]), 80).TrackFloats!;
+            var step = Enumerable.Range(0, 800).Max(k => Math.Abs(values[k + 1] - values[k]));
+            check(step < .5f && Near(values[270], 27) && Near(values[530], 73), $"a blend {placement} closes a float track's step too (largest step {step:0.00} a sample)");
+        }
+        var filled = MotionCutter.Apply(ramp, new MotionCuts(100, [new(0, 40), new(40, 60, Blend: true), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]), 100).TrackFloats!;
+        check(Enumerable.Range(0, 1000).All(k => Near(filled[k + 1] - filled[k], .1f, .005f)) && Near(filled[500], 50, .05f),
+            "a blend part carries a float track from one side to the other at their speed");
+
+        // An older edit's seam blend, half each side: the loop closes, turns through the seam at one speed and keeps the rest.
+        var open = SpinAt(1001, 100, f => 3f * f);
+        var closed = MotionCutter.Apply(open, new MotionCuts(100, [new(0, 100)], [], new MotionJoin(12, JoinPlacement.Centered)), 100);
+        var turned = Angles(closed);
+        check(Degrees(closed.Get(1000, 1).Rotation, closed.Get(0, 1).Rotation) < 1e-3f && Near(turned[500], 150) && Near(turned[100], 30) && Near(turned[900], 270) &&
+              Math.Abs(turned[1000] - turned[999] - (turned[1] - turned[0])) < .02f &&
+              Enumerable.Range(0, 1000).All(k => turned[k + 1] - turned[k] is > .25f and < 1.4f),
+            "a seam blend half each side closes the loop without a pop and leaves the frames outside it");
+    }
+
+    /// <summary>The arm's angle about Z at every sample, each within 180 of the one before.</summary>
+    private static float[] Angles(MotionClip clip)
+    {
+        var angles = new float[clip.Samples];
+        for (var i = 0; i < angles.Length; i++)
+        {
+            var next = AboutZ(clip.Get(i, 1).Rotation);
+            angles[i] = i == 0 ? next : next + 360 * MathF.Round((angles[i - 1] - next) / 360);
+        }
+        return angles;
+    }
+
+    /// <summary>The turn from <paramref name="a"/> to <paramref name="b"/> as a vector in degrees.</summary>
+    private static Vector3 TurnOf(Quaternion a, Quaternion b) => MotionCutter.Log(b * Quaternion.Conjugate(Quaternion.Normalize(a))) * (180 / MathF.PI);
+
+    /// <summary><see cref="SpinAt"/> with the arm's whole rotation given per frame.</summary>
+    private static MotionClip Turning(int samples, int frames, Func<float, Quaternion> rotation)
+    {
+        var poses = Enumerable.Range(0, samples).Select(i =>
+        {
+            var f = (float)((double)i * frames / (samples - 1));
+            return new[]
+            {
+                new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One),
+                new BoneTransform(Vector3.UnitX, Quaternion.Normalize(rotation(f)), Vector3.One),
+            };
+        }).ToArray();
+        return CopyOf(MotionClip.FromPoses(Rig(), frames / 30f, poses), null, 0);
+    }
+
+    private static void Stretch(Action<bool, string> check)
+    {
+        // 3 degrees per frame at 10 samples per frame; the middle part plays at a third of the speed.
+        var source = SpinAt(1001, 100, f => 3f * f);
+        var slow = new MotionCuts(100, [new(0, 40), new(40, 60, Stretch: 3), new(60, 100)], [new MotionJoin(0, JoinPlacement.Centered), new MotionJoin(0, JoinPlacement.Centered)]);
+        var played = MotionCutter.Apply(source, slow, 140);
+        check(played.Samples == 1401 && Near(AngleS(played, 300), AngleS(source, 300)) && Near(AngleS(played, 1100), AngleS(source, 700)),
+            "parts around a slowed part play as before, the later one shifted by 40 frames");
+        check(Near(AngleS(played, 701) - AngleS(played, 700), .1f, .005f), "the slowed part turns a third as fast");
+        var blended = MotionCutter.Apply(source, slow with { Joins = [MotionJoin.ForCut, MotionJoin.ForCut] }, 140);
+        float Step(int s) => AngleS(blended, s + 1) - AngleS(blended, s);
+        check(Near(Step(339), .3f, .01f) && Near(Step(459), .1f, .01f), "a centred blend into a slowed part leaves at full speed and arrives at its speed");
+        check(Math.Abs(Step(399) - Step(400)) < .01f && Near(Step(400), .2f, .01f), "both sides meet the join at one speed, between the two parts'");
+        var tiny = new MotionCuts(100, [new(0, 40), new(40, 42, Stretch: 3), new(42, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]);
+        var tight = MotionCutter.Apply(source, tiny, 104);
+        check(MotionCutter.Window(tiny, 0, 104).After <= 6 && Math.Abs(AngleS(tight, 401) - 2 * AngleS(tight, 400) + AngleS(tight, 399)) < .1f,
+            "a blend into a 2-frame slowed part stays inside it and doesn't pop");
     }
 
     private static void Ease(Action<bool, string> check)
@@ -137,20 +334,20 @@ internal static class MotionCutFixture
         [], [], []);
 
     /// <summary><paramref name="samples"/> samples over that many frames less one, at 30 fps.</summary>
-    internal static MotionClip Spin(int samples, Func<float, float> degrees) => SpinAt(samples, samples - 1, degrees);
+    internal static MotionClip Spin(int samples, Func<float, float> degrees, float slide = .01f) => SpinAt(samples, samples - 1, degrees, slide);
 
     /// <summary>
-    /// <paramref name="samples"/> samples over <paramref name="frames"/> timeline frames: the root slides 0.01
+    /// <paramref name="samples"/> samples over <paramref name="frames"/> timeline frames: the root slides <paramref name="slide"/>
     /// along X per frame and the arm turns about Z by <paramref name="degrees"/> of the frame. Both bones are tracked.
     /// </summary>
-    internal static MotionClip SpinAt(int samples, int frames, Func<float, float> degrees)
+    internal static MotionClip SpinAt(int samples, int frames, Func<float, float> degrees, float slide = .01f)
     {
         var poses = Enumerable.Range(0, samples).Select(i =>
         {
             var f = (float)((double)i * frames / (samples - 1));
             return new[]
             {
-                new BoneTransform(new Vector3(.01f * f, 0, 0), Quaternion.Identity, Vector3.One),
+                new BoneTransform(new Vector3(slide * f, 0, 0), Quaternion.Identity, Vector3.One),
                 new BoneTransform(Vector3.UnitX, Quaternion.CreateFromAxisAngle(Vector3.UnitZ, degrees(f) * MathF.PI / 180), Vector3.One),
             };
         }).ToArray();
@@ -199,15 +396,51 @@ internal static class MotionCutFixture
             "output frames map through the parts; a boundary is the right part's start");
         check(cuts.SourceAt(80, 160) == 60 && cuts.PartAt(80, 160) == 1 && cuts.PartStart(1, 160) == 80, "a stretch scales the map");
         check(cuts.PartAt(40, 80) == 1 && cuts.PartEnd(0, 80) == 40 && cuts.PartAt(80, 80) == 1, "parts by output frame");
-        reject(() => new MotionCuts(100, [new(0, 50), new(40, 100)], [MotionJoin.ForCut]).Validate(), "overlapping parts are refused");
+        var again = new MotionCuts(100, [new(0, 50), new(40, 100)], [MotionJoin.ForCut]);
+        again.Validate();
+        check(again.Repeats(1) && !again.Repeats(0) && again.HasRepeats, "a part may play source frames again");
+        var appended = new MotionCuts(100, [new(0, 100), new(0, 40)], [MotionJoin.ForCut]);
+        appended.Validate();
+        check(appended.Kept == 140 && appended.Repeats(1), "an appended copy of the start validates and keeps more than the source");
+        check(!new MotionCuts(100, [new(0, 40), new(60, 100)], [MotionJoin.ForCut]).HasRepeats, "a cut without a jump back repeats nothing");
+        var appendedBack = JsonSerializer.Deserialize<MotionCuts>(JsonSerializer.Serialize(appended))!;
+        check(appendedBack.Parts.SequenceEqual(appended.Parts) && appendedBack.HasRepeats, "repeated parts round-trip through JSON");
+        check(Math.Abs(appended.SourceAt(110, 140) - 10) < 1e-9 && appended.PartAt(110, 140) == 1, "the maps play the copy after the end");
         reject(() => new MotionCuts(100, [new(0, 50)], [MotionJoin.ForCut]).Validate(), "a join count that doesn't match is refused");
         reject(() => new MotionCuts(100, [new(0, 100)], [], new MotionJoin(61, JoinPlacement.Before)).Validate(), "a blend over 60 frames is refused");
         reject(() => new MotionCuts(100, [new(0, 100)], [], null, 61).Validate(), "an ease over 60 frames is refused");
-        check(!new MotionCuts(100, [new(0, 100)], [], null, MotionCuts.DefaultEase).Whole && MotionCuts.DefaultEase == 30, "an eased start alone changes the motion");
+        check(!new MotionCuts(100, [new(0, 100)], [], null, 30).Whole, "an eased start alone changes the motion");
+        reject(() => new MotionCuts(100, [new(0, 40, Blend: true), new(40, 100)], [MotionJoin.ForCut]).Validate(), "a first blend part is refused");
+        reject(() => new MotionCuts(100, [new(0, 40), new(40, 100, Blend: true)], [MotionJoin.ForCut]).Validate(), "a last blend part is refused");
+        reject(() => new MotionCuts(100, [new(0, 40), new(40, 50, Blend: true), new(50, 60, Blend: true), new(60, 100)],
+            [MotionJoin.ForCut, MotionJoin.ForCut, MotionJoin.ForCut]).Validate(), "blend parts next to each other are refused");
+        new MotionCuts(100, [new(0, 40), new(40, 130, Blend: true), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]).Validate();
+        reject(() => new MotionCuts(100, [new(0, 40), new(40, 130), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]).Validate(),
+            "a part past the source is refused");
+        reject(() => new MotionCuts(100, [new(0, 50), new(-1, 20)], [MotionJoin.ForCut]).Validate(), "a part before the source is refused");
+        var blendJson = JsonSerializer.Serialize(new MotionCuts(100, [new(0, 40), new(40, 60, Blend: true), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]));
+        check(JsonSerializer.Deserialize<MotionCuts>(blendJson) is { Parts: [{ Blend: false }, { Blend: true }, { Blend: false }] }, "blend parts survive a journal's JSON");
         var json = JsonSerializer.Serialize(cuts with { Seam = MotionJoin.ForSeam, Ease = 30, EaseEnd = true }, new JsonSerializerOptions { IncludeFields = true });
         check(JsonSerializer.Deserialize<MotionCuts>(json, new JsonSerializerOptions { IncludeFields = true }) is
               { Source: 100, Parts.Length: 2, Seam.Placement: JoinPlacement.Before, Ease: 30, EaseEnd: true } back && back.Parts[1] == new MotionPart(60, 100) &&
               JsonSerializer.Deserialize<MotionCuts>("""{"Source":100,"Parts":[{"From":0,"To":100}],"Joins":[]}""") is { Ease: 0, Seam: null },
             "cuts survive a journal's JSON, and older ones load without an ease");
+        var slow = new MotionCuts(100, [new(0, 40), new(40, 60, Stretch: 3), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]);
+        check(slow.Span == 140 && slow.PartStart(1, 140) == 40 && slow.PartEnd(1, 140) == 100 && slow.PartStart(2, 140) == 100 &&
+              slow.SourceAt(70, 140) == 50 && slow.SourceAt(100, 140) == 60 && slow.PartAt(99.9, 140) == 1 && slow.PartAt(100, 140) == 2,
+            "a part at a third of the speed plays its 20 frames over 60");
+        check(Math.Abs(slow.Rate(1, 140) - 1 / 3.0) < 1e-9 && slow.Rate(0, 140) == 1 && slow.Rate(1, 280) == 1 / 6.0,
+            "each part's rate, with the clip's even stretch on top");
+        check(slow.OutputOf(50, 140) == 70 && slow.CutOf(70, 140) == 50 && slow.CutOf(slow.OutputOf(63.5, 280), 280) == 63.5,
+            "cut and output frames map both ways through the stretch");
+        check(cuts.OutputOf(40, 80) == 40 && cuts.CutOf(20, 160) == 10 && cuts.Span == 80, "with no stretch the map is today's");
+        check(!new MotionCuts(100, [new(0, 100, Stretch: 2)], []).Whole, "a stretched part is a cut");
+        reject(() => new MotionCuts(100, [new(0, 50, Stretch: .2), new(50, 100)], [MotionJoin.ForCut]).Validate(), "a stretch under 0.25 is refused");
+        reject(() => new MotionCuts(100, [new(0, 50, Stretch: 11), new(50, 100)], [MotionJoin.ForCut]).Validate(), "a stretch over 10 is refused");
+        reject(() => new MotionCuts(100, [new(0, 40), new(40, 60, true, 2), new(60, 100)], [MotionJoin.ForCut, MotionJoin.ForCut]).Validate(),
+            "a stretched blend part is refused");
+        check(JsonSerializer.Deserialize<MotionCuts>(JsonSerializer.Serialize(slow))!.Parts[1].Stretch == 3 &&
+              JsonSerializer.Deserialize<MotionCuts>("""{"Source":100,"Parts":[{"From":0,"To":100}],"Joins":[]}""")!.Parts[0].Stretch == 1,
+            "the stretch survives a journal, and older ones load at 1");
     }
 }

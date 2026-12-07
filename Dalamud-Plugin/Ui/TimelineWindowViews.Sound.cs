@@ -29,10 +29,13 @@ internal static partial class TimelineWindowViews
     public static string WhichText(string? pin, ImmutableArray<string> ids) =>
         pin == null ? $"Random, any of {ids.Length}"
         : ids.IndexOf(pin) is >= 0 and var index ? $"Only #{index + 1}"
-        : "A removed sound";
+        : "Removed sound";
 
-    /// <summary>The Sound file section's first line: what kind of sound, how many alternatives, how long they last and where the file comes from.</summary>
-    public static string SoundSummary(int type, int count, double shortest, double longest, string origin)
+    /// <summary>
+    /// The Sound file section's first line: what kind of sound, how many alternatives, how long they last (of how long the longest
+    /// was before a cut, <paramref name="uncut"/>, when it was cut) and where the file comes from.
+    /// </summary>
+    public static string SoundSummary(int type, int count, double shortest, double longest, string origin, double? uncut = null)
     {
         var kind = type switch
         {
@@ -43,18 +46,89 @@ internal static partial class TimelineWindowViews
         };
         var low = shortest.ToString("0.0", CultureInfo.InvariantCulture);
         var high = longest.ToString("0.0", CultureInfo.InvariantCulture);
-        return $"{kind} · {count} {(count == 1 ? "sound" : "sounds")} · {(low == high ? low : $"{low} to {high}")} s · {origin}";
+        var full = uncut?.ToString("0.0", CultureInfo.InvariantCulture);
+        var of = full != null && full != high ? $" of {full}" : "";
+        return $"{kind} · {count} {(count == 1 ? "sound" : "sounds")} · {(low == high ? low : $"{low} to {high}")}{of} s · {origin}";
     }
 
-    /// <summary>Under the chances: whether they add up to 100%, how much plays nothing, or that they add up to too much.</summary>
-    public static string ChanceFooter(int sum) =>
-        sum == 100 ? "Adds up to 100%."
-        : sum < 100 ? $"{100 - sum}% plays nothing."
-        : $"Adds up to {sum}%. Lower some chances.";
+    /// <summary>An alternative's length in the Sound file table, with its length before a cut when that differs.</summary>
+    public static string SoundLengthText(double seconds, double uncut)
+    {
+        var length = seconds.ToString("0.00", CultureInfo.InvariantCulture);
+        var full = uncut.ToString("0.00", CultureInfo.InvariantCulture);
+        return length == full ? $"{length} s" : $"{length} s of {full}";
+    }
+
+    /// <summary>While a sound's cut is dragged: where it now starts or ends in the file.</summary>
+    public static string SoundCutDragText(bool start, TimelineSoundEdit? edit, ImmutableArray<double> full)
+    {
+        var seconds = start ? edit?.PlayFrom ?? 0 : edit?.PlayTo ?? (full.IsDefaultOrEmpty ? 0 : full.Max());
+        return string.Create(CultureInfo.InvariantCulture, $"{(start ? "Plays from" : "Ends at")} {seconds:0.00} s");
+    }
+
+    /// <summary>
+    /// Under the chances: whether they add up to 100%, how much plays nothing, or that they add up to too much.
+    /// <paramref name="sum"/> is the first 16 sounds' chances; <paramref name="pastShare"/> is the rest's, which never play
+    /// but still count toward the 100% the file can hold.
+    /// </summary>
+    public static string ChanceFooter(int sum, int pastShare = 0) =>
+        sum + pastShare > 100 ? $"Adds up to {sum + pastShare}%. Lower some chances."
+        : sum == 100 ? "Adds up to 100%."
+        : ChanceFooterWarns(sum, pastShare) ? $"{100 - sum}% chance of silence: only the first 16 sounds play."
+        : $"{100 - sum}% chance of silence.";
+
+    /// <summary>Whether <see cref="ChanceFooter"/> says that sounds past 16 leave part of the set silent.</summary>
+    public static bool ChanceFooterWarns(int sum, int pastShare) => pastShare > 0 && sum + pastShare <= 100;
+
+    /// <summary>Whether <paramref name="clips"/> more sounds fit <paramref name="edit"/>'s set: the game plays at most 16.</summary>
+    public static bool SoundsFit(TimelineSoundEdit edit, int clips) =>
+        (edit.Alternatives.IsDefault ? 0 : edit.Alternatives.Length) + clips <= ScdEdits.MaxPlayedSounds;
+
+    /// <summary>The tip of Add sound and Add from link on a full set.</summary>
+    public const string SetFullTip = "The game plays at most 16 sounds in a set.";
+
+    /// <summary>The Chance cell of a sound past the 16th, and its tip.</summary>
+    public const string NeverPlaysText = "Never plays";
+    public const string NeverPlaysTip = "The game plays only the first 16 sounds.";
+
+    /// <summary>
+    /// The save row's warning for sound files whose sets roll onto sounds past 16 (<paramref name="silentShares"/>, one percent
+    /// per set); null when none does.
+    /// </summary>
+    public static string? PastPlayedWarning(IReadOnlyList<int> silentShares)
+    {
+        var silent = silentShares.Where(s => s > 0).ToArray();
+        return silent.Length switch
+        {
+            0 => null,
+            1 => $"A random set has more than 16 sounds, so {silent[0]}% of plays will be silent.",
+            _ => $"{silent.Length} random sets have more than 16 sounds, so some plays will be silent.",
+        };
+    }
+
+    /// <summary>
+    /// The line after several files were added to a set at once: how many went in, and the one that didn't with
+    /// why, or the names of those that didn't. An error when any file wasn't added because it failed, or because
+    /// the set was full (<paramref name="full"/>: those names, listed first).
+    /// </summary>
+    public static (string Text, bool Error) SoundBatchNote(int total, int added, IReadOnlyList<(string Name, string Error)> failed, IReadOnlyList<string> full)
+    {
+        if (added == total)
+            return ($"Added {total} sounds.", false);
+        var text = $"Added {added} of {total} sounds.";
+        if (full.Count > 0)
+            return ($"{text} The game plays at most 16. Not added: {string.Join(", ", full.Concat(failed.Select(f => f.Name)))}.", true);
+        return failed.Count switch
+        {
+            0 => (text, false),
+            1 => ($"{text} {failed[0].Error}", true),
+            _ => ($"{text} Not added: {string.Join(", ", failed.Select(f => f.Name))}.", true),
+        };
+    }
 
     /// <summary>The ends-early mark's tooltip: the track's wait is shorter than its audio.</summary>
     public static string EndsEarlyTip(int waitMs, int audioMs) =>
-        $"The track ends {((audioMs - waitMs) / 1000.0).ToString("0.00", CultureInfo.InvariantCulture)} s before the audio. The end may be cut off.";
+        $"The track ends {((audioMs - waitMs) / 1000.0).ToString("0.00", CultureInfo.InvariantCulture)} s before the audio finishes, so it may cut off early.";
 
     /// <summary>The channels (buses) the SCD editing guide names; others by number.</summary>
     public static string ChannelName(int bus) => bus switch
@@ -70,20 +144,27 @@ internal static partial class TimelineWindowViews
     /// <summary>The channels offered in the Channel menu, besides the sound's own.</summary>
     public static readonly ImmutableArray<int> KnownChannels = [1, 2, 5, 16, 17];
 
-    /// <summary>Equal chances for <paramref name="count"/> sounds: 100/n each, the remainder on the last.</summary>
+    /// <summary>
+    /// Equal chances for <paramref name="count"/> sounds: 100/n each over the first 16 (the most the game plays), the
+    /// remainder on the last of them; sounds past 16 get 0.
+    /// </summary>
     public static ImmutableArray<int> EvenShares(int count)
     {
         if (count <= 0)
             return [];
-        var shares = Enumerable.Repeat(100 / count, count).ToArray();
-        shares[^1] += 100 - shares.Sum();
+        var played = Math.Min(count, ScdEdits.MaxPlayedSounds);
+        var shares = new int[count];
+        Array.Fill(shares, 100 / played, 0, played);
+        shares[played - 1] += 100 - shares.Sum();
         return [.. shares];
     }
 
     /// <summary>
-    /// The chances after adding <paramref name="count"/> sounds: each new one gets 100/(n+count), the
-    /// others shrink to fit what is left (keeping the share that plays nothing), rounded down, and the
-    /// remainder goes to the last one. For one sound this is <see cref="ScdEdits.Add"/>'s rule.
+    /// The chances after adding <paramref name="count"/> sounds: each new one gets 100/(n+count) and the
+    /// others shrink to fit what is left (keeping the share that plays nothing), rounded to the nearest
+    /// whole percent so they still fill it (largest remainder first, earlier ones on a tie). Sounds
+    /// added one at a time to an even set stay even. When the others have no chance at all, the
+    /// remainder goes to the last one.
     /// </summary>
     public static ImmutableArray<int> AddedShares(ImmutableArray<int> shares, int nothing, int count)
     {
@@ -91,7 +172,12 @@ internal static partial class TimelineWindowViews
         var rest = Math.Max(0, 100 - Math.Max(0, nothing) - each * count);
         var sum = shares.Sum();
         int[] result = [.. shares.Select(s => sum <= 0 ? 0 : (int)((long)s * rest / sum)), .. Enumerable.Repeat(each, count)];
-        result[^1] += rest - result.Take(shares.Length).Sum();
+        var left = rest - result.Take(shares.Length).Sum();
+        if (sum <= 0)
+            result[^1] += left;
+        else
+            foreach (var i in Enumerable.Range(0, shares.Length).OrderByDescending(i => (long)shares[i] * rest % sum).Take(left))
+                result[i]++;
         return [.. result];
     }
 
@@ -140,19 +226,46 @@ internal static partial class TimelineWindowViews
     /// </summary>
     public static string SoundAsk(string file, int users, bool several, bool game = false) =>
         (users > 0
-            ? $"{file} is also played by {users} other {(users == 1 ? "animation" : "animations")} in this mod" + (game ? " and by the game's own." : ".")
-            : $"{file} replaces a game sound, so the game's own animations play it too.") +
-        (several ? " Only the file your collection uses changes." : "");
+            ? $"{file} is also played by {users} other {(users == 1 ? "animation" : "animations")} in this mod" + (game ? " and by game animations." : ".")
+            : $"{file} replaces a game sound, so game animations play it too.") +
+        (several ? " Only the file used by your collection will change." : "");
+
+    /// <summary>What the save question says about a sound of one of your libraries: any animation may play it.</summary>
+    public static string LibrarySoundAsk(string file, string library) => $"{file} is in {library}, so other animations may play it too.";
 
     /// <summary>Why an event's pin can't be used: it names a sound the file doesn't have (any more); null when it can.</summary>
     public static string? PinGone(string? pin, ImmutableArray<string> ids, string file) =>
-        pin != null && (ids.IsDefault || !ids.Contains(pin)) ? $"{file}: an event always plays a sound that is gone. Pick another in Which sound." : null;
+        pin != null && (ids.IsDefault || !ids.Contains(pin)) ? $"{file}: an event is set to a removed sound. Pick another in Which sound." : null;
 
     /// <summary>Why an imported sound can't take the place of <paramref name="replaceId"/>: it was removed meanwhile. Null when it can, or when it is added.</summary>
     public static string? ReplaceGone(TimelineSoundEdit edit, string? replaceId, string name) =>
         replaceId != null && (edit.Alternatives.IsDefault || !edit.Alternatives.Any(a => a.Id == replaceId))
-            ? $"{name} was imported, but the sound it was to replace is gone. Add it again."
+            ? $"{name} was imported, but the sound it was replacing is gone. Add it again."
             : null;
+
+    /// <summary>
+    /// <paramref name="edit"/> with an imported file of <paramref name="clips"/> sounds placed into sound <paramref name="sound"/> of
+    /// <paramref name="model"/> (see <see cref="Placed"/>), or why it can't be: only a random set or a one-shot takes more sounds, a set
+    /// already holds the 16 the game plays, or the sound it was to replace is gone. <paramref name="name"/> is the imported file's name.
+    /// </summary>
+    public static (TimelineSoundEdit? Placed, string? Error) PlaceImport(TimelineSoundEdit edit, ScdModel model, int sound, string? replaceId,
+        string importPath, int clips, string name)
+    {
+        var target = model.Sounds[sound];
+        var oneShot = target.Type == ScdSound.Normal && target.Entries.Count == 1;
+        if (replaceId == null && !oneShot && target.Type != ScdSound.GroupRandom)
+            return (null, $"{name} can't be added: you can only add sounds to a random set or a single sound.");
+        // The edit, not the shown file: while a volume change is written the file shows the set as it was.
+        if (replaceId == null && !SoundsFit(edit, clips))
+            return (null, SetFullError(name));
+        // The sound may have been removed (or undone) while the file was converted.
+        if (ReplaceGone(edit, replaceId, name) is { } gone)
+            return (null, gone);
+        return (Placed(edit, replaceId, importPath, clips, replaceId == null && oneShot), null);
+    }
+
+    /// <summary><see cref="PlaceImport"/>'s refusal for a set that already holds the 16 sounds the game plays.</summary>
+    public static string SetFullError(string name) => $"{name} can't be added. {SetFullTip}";
 
     /// <summary><see cref="FileLoops(byte[], int)"/> for a file already read.</summary>
     public static bool FileLoops(ScdModel model, int sound) =>

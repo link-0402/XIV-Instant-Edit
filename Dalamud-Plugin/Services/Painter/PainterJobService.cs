@@ -83,7 +83,7 @@ internal sealed class PainterJobService : IDisposable
         }
         request = request with { Live = live };
         if (request is { Scope: PainterScope.Skin, Skin: null })
-            request = await (_skin ?? throw new InvalidOperationException("Your character's smallclothes can't be looked up."))
+            request = await (_skin ?? throw new InvalidOperationException("Couldn't look up your character's smallclothes."))
                 .ResolveAsync(request, token).ConfigureAwait(false);
         return await _builder.PrepareAsync(request, token).ConfigureAwait(false);
     }
@@ -97,7 +97,7 @@ internal sealed class PainterJobService : IDisposable
         if (selected.Count == 0)
             return new PainterCreateResult(null, "Select at least one texture to send back.", warnings);
         if (draft.NeedsModName && !ModPaths.IsSafeNewModName(draft.NewModName))
-            return new PainterCreateResult(null, "Enter a valid name for the new mod that holds the edited vanilla textures.", warnings);
+            return new PainterCreateResult(null, "Enter a valid name for the new mod.", warnings);
         if (_store.LoadError.Length > 0)
             return new PainterCreateResult(null, _store.LoadError, warnings);
 
@@ -157,7 +157,7 @@ internal sealed class PainterJobService : IDisposable
             if (files.Targets.Count == 0)
             {
                 DeleteQuietly(jobDir);
-                return new PainterCreateResult(null, "No texture could be prepared for Painter. " + string.Join(" ", warnings), warnings);
+                return new PainterCreateResult(null, "No textures could be prepared for Painter. " + string.Join(" ", warnings), warnings);
             }
 
             job = new PainterJob
@@ -235,11 +235,11 @@ internal sealed class PainterJobService : IDisposable
     {
         var exe = string.IsNullOrWhiteSpace(_config.PainterExecutablePath) ? PainterInstallation.DetectExecutable() : _config.PainterExecutablePath;
         if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
-            return "Substance Painter isn't running. Start it (with the XIV Instant Edit plugin enabled) or set its executable in Settings.";
+            return "Substance Painter isn't running. Start it with the XIV Instant Edit plugin enabled, or set its executable in Settings.";
         try { Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false })?.Dispose(); }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
         {
-            return "Substance Painter could not be started: " + error.Message;
+            return "Couldn't start Substance Painter: " + error.Message;
         }
         var deadline = DateTime.UtcNow + LaunchTimeout;
         while (DateTime.UtcNow < deadline)
@@ -248,7 +248,7 @@ internal sealed class PainterJobService : IDisposable
             if ((await _client.GetStatusAsync(_config.PainterPort, TimeSpan.FromSeconds(1), token).ConfigureAwait(false)).Reachable)
                 return "";
         }
-        return "Substance Painter started, but the XIV Instant Edit plugin didn't answer. Enable it under Python in Painter.";
+        return "Substance Painter started, but the XIV Instant Edit plugin didn't respond. Enable it under Python in Painter.";
     }
 
     public Task<PainterStatus> GetStatusAsync(CancellationToken token = default)
@@ -417,6 +417,7 @@ internal sealed class PainterJobService : IDisposable
             var saves = new List<ExternalTextureSave>();
             var targets = new Dictionary<Guid, PainterTarget>();
             var meshCache = new Dictionary<string, ModelMesh>(StringComparer.OrdinalIgnoreCase);
+            var refused = 0;
             foreach (var (key, path) in files)
             {
                 var target = job.Targets.First(t => string.Equals(t.Key, key, StringComparison.OrdinalIgnoreCase));
@@ -429,8 +430,20 @@ internal sealed class PainterJobService : IDisposable
                     saves.Add(new ExternalTextureSave(target.SessionId, null));
                     continue;
                 }
-                if (target.Protect)
-                    image = await MergeWithCoverageAsync(target, image, meshCache, state).ConfigureAwait(false);
+                if (SendRefusal(target) is { } refusal)
+                {
+                    state.Results.Add((target.Key, Path.GetFileName(target.GamePath), "failed", refusal));
+                    refused++;
+                    continue;
+                }
+                var (merged, problem) = await MergeWithCoverageAsync(target, image, meshCache).ConfigureAwait(false);
+                if (merged is null)
+                {
+                    state.Results.Add((target.Key, Path.GetFileName(target.GamePath), "failed", problem));
+                    refused++;
+                    continue;
+                }
+                image = merged;
                 saves.Add(new ExternalTextureSave(target.SessionId, TgaImage.WriteBgra32(image)));
             }
             var results = await _textures.ApplyExternalAsync(saves, _life.Token).ConfigureAwait(false);
@@ -446,7 +459,7 @@ internal sealed class PainterJobService : IDisposable
                 }, result.Outcome == ExternalTextureOutcome.Failed ? result.Message : ""));
             }
             var applied = results.Count(r => r.Outcome is ExternalTextureOutcome.Applied or ExternalTextureOutcome.Restored);
-            var failed = results.Count(r => r.Outcome == ExternalTextureOutcome.Failed);
+            var failed = results.Count(r => r.Outcome == ExternalTextureOutcome.Failed) + refused;
             state.Message = failed > 0
                 ? $"{applied} applied, {failed} failed."
                 : applied == 0 ? "Nothing changed since the last send." : $"{applied} texture{(applied == 1 ? "" : "s")} applied in game.";
@@ -471,21 +484,29 @@ internal sealed class PainterJobService : IDisposable
         }
     }
 
+    /// <summary> Why a target can't take Painter's export; null when it can. </summary>
+    internal const string OldProjectRefusal = "Made by an older version. Start the Painter project again.";
+
     /// <summary>
-    /// For a texture other meshes also use: Painter's pixels inside this project's UV islands (plus a
-    /// seam margin), and the texture's current pixels everywhere else.
+    /// Projects made before every texture kept its texels outside the project's UV islands have targets without
+    /// <see cref="PainterTarget.Protect"/> and no coverage: their send would replace the whole texture, wiping parts other
+    /// models draw (a face texture's teeth), so they are refused.
     /// </summary>
-    private async Task<RgbaImage> MergeWithCoverageAsync(PainterTarget target, RgbaImage painter, Dictionary<string, ModelMesh> meshCache, SendState state)
+    internal static string? SendRefusal(PainterTarget target) => target.Protect ? null : OldProjectRefusal;
+
+    /// <summary>
+    /// Painter's pixels inside this project's UV islands (plus a seam margin), and the texture's current pixels
+    /// everywhere else, which other faces, races or meshes may draw. Null, with why, when the current pixels or
+    /// the islands can't be read: taking Painter's whole image would wipe what they draw.
+    /// </summary>
+    private async Task<(RgbaImage? Image, string Problem)> MergeWithCoverageAsync(PainterTarget target, RgbaImage painter, Dictionary<string, ModelMesh> meshCache)
     {
         var session = _textures.Sessions.FirstOrDefault(s => s.Id == target.SessionId);
         if (session is null || !File.Exists(session.WorkingFile))
-            return painter;
+            return (null, "Its texture session is gone.");
         var current = TgaImage.Read(TextureFiles.Read(session.WorkingFile));
         if (current.Width != painter.Width || current.Height != painter.Height)
-        {
-            state.Results.Add((target.Key, Path.GetFileName(target.GamePath), "note", "Its size changed, so the whole texture was taken from Painter."));
-            return painter;
-        }
+            return (null, "Its size changed since the project started.");
         var triangles = new List<(Vector2, Vector2, Vector2)>();
         foreach (var model in target.Coverage)
         {
@@ -504,9 +525,9 @@ internal sealed class PainterJobService : IDisposable
                         triangles.Add((part.Uvs[submesh.Indices[i]], part.Uvs[submesh.Indices[i + 1]], part.Uvs[submesh.Indices[i + 2]]));
         }
         if (triangles.Count == 0)
-            return painter;
+            return (null, "Its model couldn't be read.");
         var coverage = UvCoverage.Rasterize(painter.Width, painter.Height, triangles, UvCoverage.MarginFor(painter.Width, painter.Height));
-        return coverage.Merge(painter, current);
+        return (coverage.Merge(painter, current), "");
     }
 
     /// <summary>
@@ -567,8 +588,9 @@ internal sealed class PainterJobService : IDisposable
 
     private static string Json(object value) => JsonSerializer.Serialize(value);
 
-    private static (int, string) Error(int status, ResultCode code, string message)
-        => (status, Json(new { ok = false, code, message }));
+    // "error" is the field ExportServer passes on as the reason; it rewrites every error body.
+    internal static (int, string) Error(int status, ResultCode code, string message)
+        => (status, Json(new { ok = false, code, error = message }));
 
     public void Dispose()
     {

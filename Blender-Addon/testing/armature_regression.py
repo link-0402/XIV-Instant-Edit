@@ -7,7 +7,7 @@ import tempfile
 from unittest.mock import patch
 
 import bpy
-from mathutils import Euler, Matrix
+from mathutils import Euler, Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blender_fixtures import addon_session, temporary_scene_data
@@ -218,6 +218,129 @@ def assert_combination_export(addon):
         print("[PASS] Manually weighted added bone survives combined-armature MDL export/round trip")
 
 
+def assert_export_preparation(addon):
+    """Export gives a mesh without an armature the Context's and applies every mesh's own transforms."""
+    exporter = importlib.import_module(f"{addon.__name__}.mesh.export")
+    with temporary_scene_data(), tempfile.TemporaryDirectory() as temporary:
+        skeleton = rig("Prepare Skeleton")
+        other = rig("Prepare Other Rig")
+        context = bpy.data.collections.new("Prepare Context")
+        bpy.context.scene.collection.children.link(context)
+        bound = mesh("0.0 Prepare Bound", skeleton, (skeleton,))
+        bpy.context.scene.collection.objects.unlink(bound)
+        context.objects.link(bound)
+        added = mesh("0.1 Prepare Added")
+        added.matrix_basis = Matrix.LocRotScale((0.3, -0.2, 0.1), Euler((0.2, 0.1, 0.4)), (1.5, 0.5, 2.0))
+        added.shape_key_add(name="Basis")
+        added.shape_key_add(name="shp_prepare").data[1].co.z += 0.25
+        child = bpy.data.objects.new("Prepare Child", None)
+        bpy.context.scene.collection.objects.link(child)
+        child.parent = added
+        child.location = (0.1, 0.2, 0.3)
+        empty_modifier = mesh("0.2 Prepare Empty Modifier")
+        empty_modifier.modifiers.new("Armature", "ARMATURE")
+        kept = mesh("0.3 Prepare Other Rig Mesh", other, (other,))
+        mirrored = mesh("0.4 Prepare Mirrored", skeleton, (skeleton,))
+        mirrored.scale = (-1.0, 1.0, 1.0)
+        flat = mesh("0.5 Prepare Zero Scale", skeleton, (skeleton,))
+        flat.scale = (0.0, 1.0, 1.0)
+        shared = mesh("0.6 Prepare Shared", skeleton, (skeleton,))
+        twin = bpy.data.objects.new("0.7 Prepare Shared Twin", shared.data)
+        bpy.context.scene.collection.objects.link(twin)
+        shared.location = (0.5, 0.0, 0.0)
+        keyed = mesh("0.8 Prepare Keyed", skeleton, (skeleton,))
+        keyed.location = (0.0, 0.4, 0.0)
+        keyed.keyframe_insert("location", frame=1)
+        modified = mesh("0.10 Prepare Mirror Modifier", skeleton, (skeleton,))
+        modified.location = (0.1, 0.0, 0.0)
+        modified.modifiers.new("Mirror", "MIRROR")
+        moved = mesh("0.9 Prepare Moved", skeleton, (skeleton,))
+        moved.data.normals_split_custom_set([(0.2, 0.3, 0.9), (0.0, 0.6, 0.8), (-0.3, 0.1, 0.95)])
+        moved.shape_key_add(name="Basis")
+        moved_key = moved.shape_key_add(name="shp_moved")
+        moved_key.data[1].co.z += 0.25
+        moved_key.value = 0.0
+        moved.matrix_basis = Matrix.LocRotScale((0.1, 0.2, -0.3), Euler((0.3, -0.2, 0.1)), (1.2, 0.8, 1.1))
+        bpy.context.view_layer.update()
+
+        # Readiness: the mesh without an armature gets the Context's, so neither check refuses it.
+        assert exporter.export_armature([added], context) == skeleton
+        assert exporter.export_armature([added]) is None, "guessed an armature from nothing"
+        assert exporter.export_armature([added, kept]) == other, "the other mesh's armature was not used"
+        assert exporter.export_armature([added, kept, bound]) is None, "guessed between two armatures"
+        # The armature the import bound the Context to counts though its meshes are gone and it lies elsewhere.
+        emptied = bpy.data.collections.new("Prepare Emptied Context")
+        bpy.context.scene.collection.children.link(emptied)
+        context_module = importlib.import_module(f"{addon.__name__}.instant_edit.context")
+        emptied[context_module.CONTEXT_ARMATURE_PROPERTY] = other
+        assert exporter.export_armature([added, bound], emptied) == other, "the Context's own armature was not used"
+        assert exporter.check_armatures([added]) == [added.name]
+        assert exporter.check_armatures([added], skeleton) == []
+        assert exporter.check_weights([added], fallback=skeleton) == []
+
+        def world_points(obj):
+            matrix = obj.matrix_world
+            return ([matrix @ vertex.co for vertex in obj.data.vertices],
+                    [matrix @ point.co for block in obj.data.shape_keys.key_blocks for point in block.data]
+                    if obj.data.shape_keys else [])
+
+        def require_points(obj, before, message):
+            for left, right in zip(world_points(obj), before):
+                assert len(left) == len(right) and all((a - b).length < 2e-5 for a, b in zip(left, right)), message
+
+        before = {obj: world_points(obj) for obj in (added, moved)}
+        child_world = child.matrix_world.copy()
+        left_alone = {obj: obj.matrix_basis.copy() for obj in (mirrored, flat, shared, twin, keyed, modified)}
+        settings = bpy.context.scene.xiv_ie_settings
+        keep_shapekeys = settings.keep_shapekeys
+        settings.keep_shapekeys = True
+        moved_path = Path(temporary) / "moved before"
+        exporter.export_result(moved_path, "MDL", export_objects=[moved])
+
+        exporter.prepare_for_export([added, empty_modifier, kept, mirrored, flat, shared, keyed, modified, moved], context)
+
+        assert [(m.type, m.object) for m in added.modifiers] == [("ARMATURE", skeleton)] and added.parent is None
+        assert [(m.type, m.object) for m in empty_modifier.modifiers] == [("ARMATURE", skeleton)]
+        assert [m.object for m in kept.modifiers] == [other], "a mesh on another rig was moved to the Context's"
+        for obj in (added, moved):
+            require_matrix(obj.matrix_basis, Matrix.Identity(4), f"{obj.name}: transforms not applied")
+            require_points(obj, before[obj], f"{obj.name}: applying its transforms moved it")
+        require_matrix(child.matrix_world, child_world, "a child moved with its parent's applied transforms")
+        for obj, basis in left_alone.items():
+            require_matrix(obj.matrix_basis, basis, f"{obj.name}: transforms applied though they should not be")
+        moved_after = Path(temporary) / "moved after"
+        try:
+            exporter.export_result(moved_after, "MDL", export_objects=[moved])
+        finally:
+            settings.keep_shapekeys = keep_shapekeys
+        importer = importlib.import_module(f"{addon.__name__}.io.model.importer")
+
+        def exported(path):
+            """Positions, corner normals and shape key points of the model at ``path``, in file order."""
+            created = []
+            importer.ModelImport.from_file(str(path.with_suffix(".mdl")), "prepare-roundtrip",
+                                           select_objects=False, created_objects=created)
+            values = []
+            for obj in created:
+                if obj.type != "MESH":
+                    continue
+                data = obj.data
+                values += [obj.matrix_world @ vertex.co for vertex in data.vertices]
+                values += [Vector(corner.vector) for corner in data.corner_normals]
+                keys = data.shape_keys.key_blocks if data.shape_keys else ()
+                values += [point.co.copy() for block in keys for point in block.data]
+            for obj in created:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            return values
+
+        # The two files differ only in float rounding (about 1e-7, measured 2026-11-29).
+        exported_before, exported_after = exported(moved_path), exported(moved_after)
+        assert len(exported_before) == len(exported_after) > 6 and all(
+            (left - right).length < 1e-5 for left, right in zip(exported_before, exported_after)), \
+            "applying the transforms changed the exported model"
+        print("[PASS] Export gives meshes without an armature the Context's and applies their transforms in place")
+
+
 def assert_combination_failures(addon):
     helper = importlib.import_module(f"{addon.__name__}.mesh.armatures")
     with temporary_scene_data():
@@ -351,6 +474,7 @@ def run():
     with addon_session("_xiv_ie_armature_regression") as addon:
         assert_combination(addon)
         assert_combination_export(addon)
+        assert_export_preparation(addon)
         assert_combination_failures(addon)
         assert_linked_mesh_rejected(addon)
 

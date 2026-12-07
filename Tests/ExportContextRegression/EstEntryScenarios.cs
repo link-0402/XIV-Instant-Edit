@@ -22,6 +22,30 @@ internal static class EstEntryScenarios
         MismatchesOnlyWarn(Path.Combine(testRoot, "EstWarnings"));
         BackupsCarryTheEntries(Path.Combine(testRoot, "EstBackups"));
         NewVanillaModGetsTheEntry(Path.Combine(testRoot, "EstVanilla"));
+        TwoRacesGetTheirOwnEntries(Path.Combine(testRoot, "EstTwoRaces"));
+        CopiedFolderKeepsTheOriginalsRecords(Path.Combine(testRoot, "EstCopiedFolder"));
+        OldRecordsLoadAndAreOwned(Path.Combine(testRoot, "EstOldRecords"));
+        RenamedFolderKeepsItsRecords(Path.Combine(testRoot, "EstRenamedFolder"));
+        UnreadableRecords(Path.Combine(testRoot, "EstUnreadableRecords"));
+    }
+
+    private static void UnreadableRecords(string root)
+    {
+        Directory.CreateDirectory(root);
+        var store = new EstEntryStore(root);
+        store.Save([new ManagedEstEntry("id:m", "default", "Hair", 108, 801, 4321, null)]);
+        var path = Path.Combine(root, "est-entries.json");
+        var threw = false;
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try { store.Load(); }
+            catch (IOException) { threw = true; }
+        }
+        Require(threw && store.Load() is [{ Entry: 4321 }],
+            "EST store: a file another program holds throws instead of reading as no records");
+        File.WriteAllText(path, "[{");
+        Require(store.Load() is [] && !File.Exists(path) && Directory.EnumerateFiles(root, "est-entries.json.unreadable-*").Any(),
+            "EST store: a damaged file reads as no records and is kept aside");
     }
 
     private static EstEntryRequest Hair(int entry, string race = "c0801") => new() { Slot = "Hair", Entry = entry, Race = race };
@@ -213,13 +237,13 @@ internal static class EstEntryScenarios
         Container(body, null)["Files"] = new JsonObject { ["chara/equipment/e0001/model/c0801e0001_top.mdl"] = "Files/top.mdl" };
         WriteMod(bodyFolder, body);
         var notHair = EstEntryService.UpdateEstEntriesForRegression(bodyFolder, "Body mod", "Files/top.mdl", [Hair(160)], store);
-        Require(notHair.Count == 1 && notHair[0].Contains("not used as a hair model", StringComparison.Ordinal) &&
+        Require(notHair.Count == 1 && notHair[0].Contains("isn't used as a hair model", StringComparison.Ordinal) &&
                 Entries(ReadMod(bodyFolder), null).Length == 0,
             "EST: a hair tag on a model that is not hair is refused with a warning");
         Require(EstEntryService.UpdateEstEntriesForRegression(bodyFolder, "Body mod", "Files/top.mdl", [], store).Count == 0,
             "EST: untagged non-hair exports stay silent");
         Require(EstEntryService.UpdateEstEntriesForRegression(bodyFolder, "Body mod", "Files/top.mdl", [Hair(160)], null)
-                    .Single().Contains("by hand", StringComparison.Ordinal),
+                    .Single().Contains("manually", StringComparison.Ordinal),
             "EST: without the record store the entry is not written and the modder is told to set it");
     }
 
@@ -236,6 +260,104 @@ internal static class EstEntryScenarios
                 store.Load().Single() is { Previous: null, Container: "default" } record &&
                 record.Mod == $"id:{meta["Identifier"]!.GetValue<string>()}",
             "EST: a new mod from a vanilla hair gets the entry, recorded under the mod's identifier");
+    }
+
+    private static void TwoRacesGetTheirOwnEntries(string root)
+    {
+        var store = new EstEntryStore(Path.Combine(root, "config"));
+        var modFolder = Path.Combine(root, "Hair mod");
+        WriteMod(modFolder, HairMod());
+        var warnings = EstEntryService.UpdateEstEntriesForRegression(
+            modFolder, "Hair mod", HairFile, [Hair(4821, "c0801"), Hair(4821, "c1401")], store);
+        var meta = ReadMod(modFolder);
+        Require(Entries(meta, OptionA).Order(StringComparer.Ordinal)
+                    .SequenceEqual(["Female AuRa 108 Hair=4821", "Female Miqote 108 Hair=4821"]),
+            "EST: an option mapping the hair for two races gets each race's own entry");
+        Require(Entries(meta, null).SequenceEqual(["Female Miqote 108 Hair=4821"]),
+            "EST: Default, which maps only Miqo'te, gets only Miqo'te's entry");
+        Require(warnings.Count == 0, "EST: a request for every race the model is used for warns about none");
+        Require(store.Load().Count == 3, "EST: the plugin records every entry it wrote for each race");
+    }
+
+    private static string ModKey(string modFolder) => $"id:{ReadMod(modFolder)["Identifier"]!.GetValue<string>()}";
+
+    private static void CopiedFolderKeepsTheOriginalsRecords(string root)
+    {
+        var store = new EstEntryStore(Path.Combine(root, "config"));
+        var original = Path.Combine(root, "Hair mod");
+        var copy = Path.Combine(root, "Hair mod copy");
+        WriteMod(original, HairMod(new JsonArray(Est("Female", "Miqote", 108, 150))));
+        EstEntryService.UpdateEstEntriesForRegression(original, "Hair mod", HairFile, [Hair(1050)], store);
+        // A copied folder keeps the mod's identifier, so it shares the original's EST key.
+        Directory.CreateDirectory(copy);
+        File.Copy(Path.Combine(original, "meta.json"), Path.Combine(copy, "meta.json"));
+        EstEntryService.UpdateEstEntriesForRegression(copy, "Hair mod copy", HairFile, [Hair(1051)], store);
+        var records = store.Load();
+        Require(records.Count == 4 &&
+                records.Where(record => record.Folder == "Hair mod").All(record => record.Entry == 1050) &&
+                records.Single(record => record is { Folder: "Hair mod", Container: not "default" }).Previous == 150 &&
+                records.Where(record => record.Folder == "Hair mod copy").All(record => record is { Entry: 1051, Previous: 1050 }),
+            "EST copies: a copied folder's export records its own entries and leaves the original's");
+        Require(Entries(ReadMod(original), OptionA).SequenceEqual(["Female Miqote 108 Hair=1050"]),
+            "EST copies: the copy's export leaves the original's meta.json alone");
+
+        var copyMeta = ReadMod(copy);
+        var copyRecords = store.Load().ToList();
+        Require(!EstEntryService.ReleaseEstEntries(copyMeta, copy, ModKey(copy), HairFile, 1050, [], copyRecords) &&
+                copyRecords.Count == 4,
+            "EST copies: the copy never releases the original's entries");
+
+        EstEntryService.UpdateEstEntriesForRegression(original, "Hair mod", HairFile, [], store);
+        var meta = ReadMod(original);
+        Require(Entries(meta, null).Length == 0 && Entries(meta, OptionA).SequenceEqual(["Female Miqote 108 Hair=150"]),
+            "EST copies: the original takes back its entries after the copy exported");
+        Require(store.Load().Count == 2 && store.Load().All(record => record.Folder == "Hair mod copy") &&
+                Entries(ReadMod(copy), OptionA).SequenceEqual(["Female Miqote 108 Hair=1051"]),
+            "EST copies: the original's take-back leaves the copy's records and entries");
+
+        copyRecords = store.Load().ToList();
+        Require(EstEntryService.ReleaseEstEntries(copyMeta, copy, ModKey(copy), HairFile, 1051, [], copyRecords) &&
+                copyRecords.Count == 0 && Entries(copyMeta, OptionA).SequenceEqual(["Female Miqote 108 Hair=1050"]),
+            "EST copies: the copy releases its own entries");
+    }
+
+    private static void OldRecordsLoadAndAreOwned(string root)
+    {
+        var store = new EstEntryStore(Path.Combine(root, "config"));
+        var modFolder = Path.Combine(root, "Hair mod");
+        var meta = HairMod();
+        Container(meta, null)["Manipulations"] = new JsonArray(Est("Female", "Miqote", 108, 1050));
+        WriteMod(modFolder, meta);
+        // A store file from before records kept their folder.
+        Directory.CreateDirectory(Path.Combine(root, "config"));
+        File.WriteAllText(Path.Combine(root, "config", "est-entries.json"), new JsonArray(new JsonObject
+        {
+            ["mod"] = ModKey(modFolder), ["container"] = "default", ["slot"] = "Hair", ["setId"] = 108,
+            ["genderRace"] = 801, ["entry"] = 1050, ["previous"] = 90,
+        }).ToJsonString());
+        Require(store.Load().Single() is { Folder: null, Entry: 1050, Previous: 90 }, "EST old records: a record without a folder loads");
+
+        EstEntryService.UpdateEstEntriesForRegression(modFolder, "Hair mod", HairFile, [Hair(1060)], store);
+        Require(store.Load().Single(record => record.Container == "default") is { Folder: "Hair mod", Entry: 1060, Previous: 90 },
+            "EST old records: the folder that rewrites an old record owns it and keeps the modder's value");
+        EstEntryService.UpdateEstEntriesForRegression(modFolder, "Hair mod", HairFile, [], store);
+        Require(Entries(ReadMod(modFolder), null).SequenceEqual(["Female Miqote 108 Hair=90"]) && store.Load().Count == 0,
+            "EST old records: taking back an old record's entry puts back the modder's value");
+    }
+
+    private static void RenamedFolderKeepsItsRecords(string root)
+    {
+        var store = new EstEntryStore(Path.Combine(root, "config"));
+        var modFolder = Path.Combine(root, "Hair mod");
+        var renamed = Path.Combine(root, "Hair mod renamed");
+        WriteMod(modFolder, HairMod(new JsonArray(Est("Female", "Miqote", 108, 150))));
+        EstEntryService.UpdateEstEntriesForRegression(modFolder, "Hair mod", HairFile, [Hair(1050)], store);
+        Directory.Move(modFolder, renamed);
+        EstEntryService.UpdateEstEntriesForRegression(renamed, "Hair mod renamed", HairFile, [], store);
+        var meta = ReadMod(renamed);
+        Require(Entries(meta, null).Length == 0 && Entries(meta, OptionA).SequenceEqual(["Female Miqote 108 Hair=150"]) &&
+                store.Load().Count == 0,
+            "EST renamed folder: a renamed mod folder still takes back its entries");
     }
 
     private static void BackupsCarryTheEntries(string root)

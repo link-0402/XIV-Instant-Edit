@@ -16,6 +16,7 @@ from contextlib import contextmanager, nullcontext
 import bpy
 
 from . import steps
+from .context import stepped_aside_names
 from .props import get_instant_edit_props
 
 # The api.VERSION of Magic Fit this module was written for.
@@ -26,7 +27,7 @@ SUBSTITUTE_VERSION = 3
 NO_SIZES = "Pick sizes in Magic Fit's Resize panel."
 # The most sizes Instant Edit takes in one export (its ExportServer.Sizes MaxSizes).
 MAX_SIZES = 64
-TOO_MANY = f"Pick at most {MAX_SIZES} sizes."
+TOO_MANY = f"Pick up to {MAX_SIZES} sizes."
 _INVALID_FILE_CHARACTERS = frozenset('<>:"/\\|?*')
 
 
@@ -52,7 +53,7 @@ def _picked(api, scene=None) -> list:
     """Magic Fit's picked sizes. Magic Fit refuses picks that make more sizes than it lists (64, as many as an
     export takes): that raises ValueError(TOO_MANY)."""
     try:
-        return list(api.picked_sizes(scene))
+        return ordered(api.picked_sizes(scene))
     except getattr(api, "ResizeError", ()) as error:
         raise ValueError(TOO_MANY) from error
 
@@ -89,19 +90,59 @@ _CHEST = ("Large", "Medium", "Small", "Masc")
 _LAVA_CHEST = ("Omoi", "Teardrop", "Cupcake", "Masc")
 _LEGS = ("Melon", "Skull", "Yanilla", "Masc Legs", "Lava Legs", "Mini")
 _YAB_SETTINGS = ("chest_size", "leg_size", "lavabod", "rue")
+# The YAB bodies in the order their sizes are listed.
+_BODIES = ("Rue", "YAB", "Lava", "LaRue")
 
 
 def _word(words, value) -> str:
     return words[min(max(int(value), 0), len(words) - 1)]
 
 
+def _values(size) -> dict:
+    return getattr(size, "values", None) or {}
+
+
+def _is_yab(values) -> bool:
+    return any(name in values for name in _YAB_SETTINGS)
+
+
+def _body(values) -> str:
+    lava, rue = bool(values.get("lavabod")), bool(values.get("rue"))
+    return "LaRue" if lava and rue else "Lava" if lava else "Rue" if rue else "YAB"
+
+
+def ordered(picked) -> list:
+    """Magic Fit's sizes ``picked`` in the order their options are listed: for the YAB devkit, a body at a
+    time (Rue, YAB, Lava, LaRue), the sizes without Buff before those with it, each from the biggest chest
+    and legs to the smallest; sizes of other bodies as picked."""
+    picked = list(picked)
+    values = [_values(size) for size in picked]
+    if not picked or not all(_is_yab(size) for size in values):
+        return picked
+
+    def rank(value):
+        return -1.0 if value is None else float(value)
+
+    def key(index):
+        size = values[index]
+        return (_BODIES.index(_body(size)), bool(size.get("buff")), rank(size.get("chest_size")),
+                rank(size.get("leg_size")))
+
+    return [picked[index] for index in sorted(range(len(picked)), key=key)]
+
+
+def section(size) -> str | None:
+    """The body of a YAB devkit size, which the plugin puts a separator option between; None for other sizes."""
+    values = _values(size)
+    return _body(values) if _is_yab(values) else None
+
+
 def _yab_name(values, chest: bool, legs: bool) -> str:
     """A YAB size's option name: the body, then the chest and legs sizes asked for, like 'Lava Omoi - Skull'."""
-    lava, rue = bool(values.get("lavabod")), bool(values.get("rue"))
-    body = "LaRue" if lava and rue else "Lava" if lava else "Rue" if rue else "YAB"
+    body = _body(values)
     parts = []
     if chest and values.get("chest_size") is not None:
-        parts.append(_word(_LAVA_CHEST if lava else _CHEST, values["chest_size"]))
+        parts.append(_word(_LAVA_CHEST if body in ("Lava", "LaRue") else _CHEST, values["chest_size"]))
     if legs and values.get("leg_size") is not None:
         parts.append(_word(_LEGS, values["leg_size"]))
     return f"{body} {' - '.join(parts)}" if parts else body
@@ -113,7 +154,7 @@ def option_names(picked) -> list[str]:
     names for other bodies, and for sizes that would still share a name."""
     picked = list(picked)
     values = [getattr(size, "values", None) or {} for size in picked]
-    if not picked or not all(any(name in size for name in _YAB_SETTINGS) for size in values):
+    if not picked or not all(_is_yab(size) for size in values):
         return [size.name for size in picked]
     legs = len({size.get("leg_size") for size in values}) > 1
     chest = not legs or len({size.get("chest_size") for size in values}) > 1
@@ -143,7 +184,7 @@ def batch_count(props=None) -> int:
 
 def batch_warning(count: int) -> list[str]:
     """The lines warning before an export at ``count`` sizes."""
-    return [f"This exports {count} sizes one after another.", "It can take a while. Esc cancels."]
+    return [f"This exports {count} sizes one after another.", "It may take a while. Press Esc to cancel."]
 
 
 def file_part(name: str) -> str:
@@ -161,7 +202,7 @@ def option_name_issue(names) -> str:
     for name in names:
         if not name or name != name.strip() or len(name) > 120 or any(ord(char) < 32 for char in name) \
                 or not file_part(name):
-            return f"The Magic Fit size {name!r} can't be an option name."
+            return f"Magic Fit size {name!r} can't be used as an option name."
         if name.casefold() in seen:
             return f"Two Magic Fit sizes are named {name}."
         seen.add(name.casefold())
@@ -327,6 +368,9 @@ def _standing_in(stand_ins):
             # The writer reads the mesh's group and part (and LOD) from its name, so the part takes
             # the mesh's name; the mesh steps aside meanwhile.
             mesh_name, part_name = obj.name, part.name
+            pointer = obj.as_pointer()
+            stepped_aside_names[pointer] = mesh_name
+            undo.append(lambda pointer=pointer: stepped_aside_names.pop(pointer, None))
             obj.name = _STEPPED_ASIDE
             undo.append(lambda obj=obj, mesh_name=mesh_name: setattr(obj, "name", mesh_name))
             part.name = mesh_name

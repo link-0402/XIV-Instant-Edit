@@ -10,7 +10,7 @@ internal sealed class AnimationIntegration
     public string? Error { get; private set; }
 
     /// <summary> What to show while the services are missing. </summary>
-    public string Unavailable => Error ?? "Animation integration is unavailable.";
+    public string Unavailable => Error ?? "Animation features are unavailable.";
 
     public void Attach(AnimationEditService? service, string? error)
     {

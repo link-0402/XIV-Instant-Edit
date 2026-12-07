@@ -7,14 +7,15 @@ using InstantEdit.Services.Animations.Timeline;
 namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The properties panel for the clip band: a part (its frames, removing frames, removing it), a join
-/// (its blend's length and place, the jump it blends away) and the loop seam (its state, the jump,
-/// a stall, its blend, its ease and Fix loop).
+/// The properties panel for the clip band: a part (its frames, removing frames or playing them again, removing it, a blend in its place), a join
+/// (its blend's length and place, the jump it blends away) and the loop seam (its state, the jump, a stall, and the
+/// blend or ease an older edit gave it).
 /// </summary>
 internal sealed class CutPanel(TimelineSession session, MotionDecode decode, TimelineClipBand clipBand)
 {
-    // The Remove frames fields of the selected part, and which part and range they were filled for.
-    private int removeFrom, removeTo;
+    // The Remove frames and Repeat frames fields of the selected part, Copy events and keys, and which part and range they were filled for.
+    private int removeFrom, removeTo, repeatFrom, repeatTo;
+    private bool repeatCopy;
     private string? removeFor;
 
     public void Draw(TimelineEditor current)
@@ -36,7 +37,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 DrawSeamPanel(current, cuts, decoded);
                 break;
             default:
-                Widgets.EmptyState(FontAwesomeIcon.MousePointer, "Select an event",
+                Lu.EmptyState(FontAwesomeIcon.MousePointer, "Select an event",
                     "Click an event or a bone layer to edit it. Double-click a lane to add one.");
                 break;
         }
@@ -49,14 +50,19 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         var part = cuts.Parts[index];
         var start = cuts.PartStart(index, doc.Length);
         var end = cuts.PartEnd(index, doc.Length);
-        Title(FontAwesomeIcon.Film, cuts.Parts.Length == 1 ? "The clip's motion" : $"Part {index + 1} of {cuts.Parts.Length}");
-        Widgets.HintWrapped(TimelineWindowViews.PartRange(part, start, end));
+        Title(FontAwesomeIcon.Film, cuts.Parts.Length == 1 ? "Clip motion" : $"Part {index + 1} of {cuts.Parts.Length}");
+        Lu.HintWrapped(part.Blend ? TimelineWindowViews.BlendRange(start, end) : TimelineWindowViews.PartRange(part, start, end, cuts.Repeats(index)));
         ImGui.Spacing();
+        if (part.Blend)
+            DrawBlendLength(current, index, start, end, readOnly);
+        else
+            DrawPlaysOver(current, part, index, start, end, readOnly);
         var key = $"{index}|{TimelineSnap.Round(start)}|{TimelineSnap.Round(end)}";
         if (removeFor != key)
         {
             removeFor = key;
             (removeFrom, removeTo) = (TimelineSnap.Round(start), TimelineSnap.Round(end));
+            (repeatFrom, repeatTo, repeatCopy) = (removeFrom, removeTo, false);
         }
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Remove frames");
@@ -77,7 +83,31 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 current.RemoveRange(removeFrom, removeTo);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("Removes these frames. What plays after them moves up.");
+            ImGui.SetTooltip("Remove these frames and shift what follows earlier.");
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Muted, "Repeat frames");
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.SetNextItemWidth(Theme.Scaled(70));
+        ImGui.InputInt("##repeat-from", ref repeatFrom, 0, 0);
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Muted, "to");
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.SetNextItemWidth(Theme.Scaled(70));
+        ImGui.InputInt("##repeat-to", ref repeatTo, 0, 0);
+        (repeatFrom, repeatTo) = (Math.Clamp(repeatFrom, 0, doc.Length), Math.Clamp(repeatTo, 0, doc.Length));
+        ImGui.SameLine(0, Theme.Gap);
+        using (ImRaii.Disabled(readOnly || repeatTo <= repeatFrom))
+        {
+            if (ImGui.Button("Repeat"))
+                current.Repeat(repeatFrom, repeatTo, repeatCopy);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Play these frames again right after and shift what follows later.");
+        using (ImRaii.Disabled(readOnly))
+            ImGui.Checkbox("Copy events and keys##repeat-copy", ref repeatCopy);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Also repeat events and bone layer keys in these frames.");
         ImGui.Spacing();
         using (ImRaii.Disabled(readOnly || cuts.Parts.Length < 2))
         {
@@ -85,19 +115,90 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 current.RemoveSelectedPart();
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(cuts.Parts.Length < 2 ? "Cut the motion first (C at the playhead)." : "Removes this part. What plays after it moves up.");
+            ImGui.SetTooltip(cuts.Parts.Length < 2 ? "Cut the motion first: right-click the clip row and choose Cut here." : "Remove this part and shift what follows earlier.");
+        ImGui.SameLine(0, Theme.Gap);
+        var can = part.Blend || CutEdits.CanBlend(cuts, index);
+        using (ImRaii.Disabled(readOnly || !can))
+        {
+            if (ImGui.Button(part.Blend ? TimelineWindowViews.PlayItsMotion : TimelineWindowViews.ReplaceWithBlend))
+                current.ToggleSelectedBlend();
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(TimelineWindowViews.BlendTip(part.Blend, can));
+    }
+
+    /// <summary>A blend part's length in frames; a change moves what follows, and each is one undo step.</summary>
+    private static void DrawBlendLength(TimelineEditor current, int index, double start, double end, bool readOnly)
+    {
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Muted, TimelineWindowViews.BlendFrames);
+        ImGui.SameLine(0, Theme.Gap);
+        var frames = TimelineSnap.Round(end - start);
+        ImGui.SetNextItemWidth(Theme.Scaled(90));
+        using (ImRaii.Disabled(readOnly || current.Gesture != TimelineGesture.None))
+        {
+            var changed = ImGui.InputInt("##blend-frames", ref frames, 1, 6);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(TimelineWindowViews.BlendFramesTip);
+            if (ImGui.IsItemActivated())
+                current.BeginFieldEdit();
+            if (changed)
+                current.SetBlendLength(index, Math.Max(1, frames));
+            if (ImGui.IsItemDeactivated())
+                current.EndFieldEdit();
+        }
+        ImGui.Spacing();
+    }
+
+    /// <summary>
+    /// How many output frames a part that plays its own motion plays over, which slows or speeds it (live during the edit,
+    /// one undo step), its speed, and a button back to normal speed.
+    /// </summary>
+    private static void DrawPlaysOver(TimelineEditor current, MotionPart part, int index, double start, double end, bool readOnly)
+    {
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Muted, TimelineWindowViews.PlaysOver);
+        ImGui.SameLine(0, Theme.Gap);
+        var frames = TimelineSnap.Round(end - start);
+        ImGui.SetNextItemWidth(Theme.Scaled(90));
+        using (ImRaii.Disabled(readOnly || current.Gesture != TimelineGesture.None))
+        {
+            var changed = ImGui.InputInt("##plays-over", ref frames, 1, 6);
+            if (ImGui.IsItemActivated())
+                current.BeginFieldEdit();
+            if (changed)
+                current.SetPartLength(index, Math.Max(1, frames));
+            if (ImGui.IsItemDeactivated())
+                current.EndFieldEdit();
+        }
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.TextColored(Theme.Muted, "frames");
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.TextColored(part.Stretch == 1 ? Theme.Muted : Theme.Label, TimelineWindowViews.SpeedPercent(part.Stretch));
+        ImGui.SameLine(0, Theme.Gap);
+        using (ImRaii.Disabled(readOnly || current.Gesture != TimelineGesture.None || part.Stretch == 1))
+        {
+            if (ImGui.Button(TimelineWindowViews.NormalSpeed))
+                current.ResetPartSpeed(index);
+        }
+        ImGui.Spacing();
     }
 
     private void DrawJoinPanel(TimelineEditor current, MotionCuts cuts, int index, MotionClip? decoded)
     {
         var doc = current.Document;
         Title(FontAwesomeIcon.Link, $"Join {index + 1}");
-        Widgets.HintWrapped("The blend where two parts meet, so the motion doesn't jump there.");
+        Lu.HintWrapped("Smooths the transition where two parts meet so the motion doesn't jump.");
         ImGui.Spacing();
         var join = cuts.Joins[index];
-        DrawBlend(current, join, MotionCutter.Window(cuts, index, doc.Length), value => current.SetJoin(index, value));
+        if (cuts.BesideBlend(index))
+        {
+            Lu.HintWrapped(TimelineWindowViews.JoinBesideBlend);
+            return;
+        }
+        DrawBlend(current, join, MotionCutter.Window(cuts, index, doc.Length), value => current.SetJoin(index, value), session.ReadOnly);
         if (decoded != null)
-            Widgets.HintWrapped(TimelineWindowViews.GapText(LoopSeam.Gap(decoded, cuts.Parts[index].To, cuts.Parts[index + 1].From)));
+            Lu.HintWrapped(TimelineWindowViews.GapText(LoopSeam.Gap(decoded, cuts.Parts[index].To, cuts.Parts[index + 1].From)));
         else
             decode.DrawNote();
     }
@@ -106,42 +207,39 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
     {
         var readOnly = session.ReadOnly;
         Title(FontAwesomeIcon.SyncAlt, "Loop seam");
-        Widgets.HintWrapped("Where the loop's end runs back into its start.");
+        Lu.HintWrapped("Where the end of the loop connects back to the start.");
         ImGui.Spacing();
         if (decoded == null)
         {
             decode.DrawNote();
             return;
         }
-        var (raw, shown) = clipBand.SeamOf(current, decoded);
-        ImGui.TextColored(shown.State == SeamState.Clean ? Theme.Success : Theme.Warning, TimelineWindowViews.SeamBadge(shown.State));
-        Widgets.HintWrapped(TimelineWindowViews.GapText(shown.Gap));
-        // The hold is the source's, in its frames; what still jumps is the output's.
-        if (shown.State != SeamState.Clean && raw.StallFrom is { } stall && stall < cuts.Parts[^1].To)
-            Widgets.HintWrapped(TimelineWindowViews.StallText(cuts.Parts[^1].To - stall));
-        else if (shown.State == SeamState.Stalls)
-            Widgets.HintWrapped(TimelineWindowViews.JumpText(shown.Gap.SpeedIn, shown.Gap.SpeedOut));
+        var (raw, cut, edited) = clipBand.SeamOf(current, decoded, out var measured);
+        ImGui.TextColored(edited.State == SeamState.Clean ? Theme.Success : Theme.Warning, TimelineWindowViews.SeamBadge(edited.State));
+        Lu.HintWrapped(TimelineWindowViews.GapText(edited.Gap));
+        if (cut.State == SeamState.Clean && edited.State != SeamState.Clean)
+            Lu.HintWrapped(TimelineWindowViews.LayersJumpText);
+        // The hold is the source's, in its frames; what still jumps is the cut output's. Ending on a repeat, the seam is the output's, with no source hold.
+        if (cut.State != SeamState.Clean && !cuts.Repeats(cuts.Parts.Length - 1) && raw.StallFrom is { } stall && stall < cuts.Parts[^1].To)
+            Lu.HintWrapped(TimelineWindowViews.StallText(cuts.Parts[^1].To - stall));
+        else if (cut.State == SeamState.Stalls)
+            Lu.HintWrapped(TimelineWindowViews.JumpText(cut.Gap.SpeedIn, cut.Gap.SpeedOut));
         if (cuts.Seam is { } seam)
         {
             ImGui.Spacing();
-            DrawBlend(current, seam, MotionCutter.Window(cuts, -1, current.Document.Length), value => current.SetSeam(value));
+            DrawBlend(current, seam, MotionCutter.Window(cuts, -1, current.Document.Length), value => current.SetSeam(value), readOnly);
             if (seam.Placement != JoinPlacement.Before)
-                Widgets.HintWrapped(TimelineWindowViews.SeamPlacementNote);
+                Lu.HintWrapped(TimelineWindowViews.SeamPlacementNote);
         }
-        ImGui.Spacing();
-        DrawEase(current, cuts);
-        ImGui.Spacing();
-        var clean = shown.State == SeamState.Clean;
-        using (ImRaii.Disabled(readOnly || !current.Loops || clean))
+        // Close loop fixes a seam now. A blend or an ease an older edit gave the seam still plays and can be changed or removed.
+        if (cuts.Ease > 0)
         {
-            if (ImGui.Button("Fix loop"))
-                current.FixLoop(raw);
+            ImGui.Spacing();
+            DrawEase(current, cuts, readOnly);
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(clean ? TimelineWindowViews.LoopCleanTip : TimelineWindowViews.FixLoopTip);
         if (cuts.Seam != null)
         {
-            ImGui.SameLine(0, Theme.Gap);
+            ImGui.Spacing();
             using (ImRaii.Disabled(readOnly))
             {
                 if (ImGui.Button("Remove blend"))
@@ -151,9 +249,9 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
     }
 
     /// <summary>A blend's length and place, each change one undo step, and the frames it really uses when the parts are too short.</summary>
-    private static void DrawBlend(TimelineEditor current, MotionJoin blend, (double Before, double After) used, Func<MotionJoin, bool> set)
+    private static void DrawBlend(TimelineEditor current, MotionJoin blend, (double Before, double After) used, Func<MotionJoin, bool> set, bool readOnly)
     {
-        var readOnly = current.Gesture != TimelineGesture.None;
+        readOnly |= current.Gesture != TimelineGesture.None;
         using (var facts = ImRaii.Table("##cut-blend", 2, ImGuiTableFlags.SizingFixedFit))
         {
             if (facts.Success)
@@ -175,7 +273,7 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                 }
                 ImGui.SameLine(0, Theme.Gap);
                 ImGui.TextColored(Theme.Muted, "frames");
-                TimelineUi.Fact("Place");
+                TimelineUi.Fact("Placement");
                 ImGui.SetNextItemWidth(Theme.Scaled(120));
                 using var combo = ImRaii.Combo("##place", TimelineWindowViews.PlacementName(blend.Placement));
                 if (combo.Success)
@@ -184,19 +282,19 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
                         if (ImGui.Selectable(TimelineWindowViews.PlacementName(place), place == blend.Placement) && place != blend.Placement && !readOnly)
                             set(blend with { Placement = place });
                 }
-                else if (!readOnly && ComboWheel.Scroll(Enum.GetValues<JoinPlacement>(), blend.Placement, out var picked))
+                else if (!readOnly && LinkUi.ComboWheel.Scroll(Enum.GetValues<JoinPlacement>(), blend.Placement, out var picked))
                     set(blend with { Placement = picked });
             }
         }
         var total = used.Before + used.After;
         if (blend.Frames > 0 && total < blend.Frames - .5)
-            Widgets.HintWrapped(TimelineWindowViews.ShortenedText(total));
+            Lu.HintWrapped(TimelineWindowViews.ShortenedText(total));
     }
 
     /// <summary>The loop seam's ease: over how many frames (0 for none) and on which side, each change one undo step.</summary>
-    private static void DrawEase(TimelineEditor current, MotionCuts cuts)
+    private static void DrawEase(TimelineEditor current, MotionCuts cuts, bool readOnly)
     {
-        var readOnly = current.Gesture != TimelineGesture.None;
+        readOnly |= current.Gesture != TimelineGesture.None;
         using var facts = ImRaii.Table("##seam-ease", 2, ImGuiTableFlags.SizingFixedFit);
         if (!facts.Success)
             return;
@@ -234,14 +332,14 @@ internal sealed class CutPanel(TimelineSession session, MotionDecode decode, Tim
         else
         {
             var side = cuts.EaseEnd ? 1 : 0;
-            if (!readOnly && ComboWheel.Scroll(ref side, sides.Length))
+            if (!readOnly && LinkUi.ComboWheel.Scroll(ref side, sides.Length))
                 current.SetEase(cuts.Ease, atEnd: side == 1);
         }
     }
 
     private static void Title(FontAwesomeIcon icon, string text)
     {
-        Widgets.Icon(icon, TimelineWindowViews.LaneColour(TimelineLane.Motion));
+        Lu.Icon(icon, TimelineWindowViews.LaneColour(TimelineLane.Motion));
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Label, text);

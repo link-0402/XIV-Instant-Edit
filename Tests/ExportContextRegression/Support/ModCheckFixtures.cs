@@ -274,12 +274,13 @@ internal static class ModCheckFixtures
         return bytes;
     }
 
-    /// <summary>A B8G8R8A8 texture of the given size.</summary>
-    public static byte[] Tex(int width = 4, int height = 4)
+    /// <summary>A texture of the given size, B8G8R8A8 unless another format is given (block formats at one byte per pixel).</summary>
+    public static byte[] Tex(int width = 4, int height = 4, uint format = 0x1450)
     {
-        var bytes = new byte[80 + width * height * 4];
+        var bytesPerPixel = (format & 0xF000) is 0x3000 or 0x6000 ? 1 : 4;
+        var bytes = new byte[80 + width * height * bytesPerPixel];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 0x00800000);
-        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), 0x1450);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(4), format);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(8), (ushort)width);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(10), (ushort)height);
         BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(12), 1);

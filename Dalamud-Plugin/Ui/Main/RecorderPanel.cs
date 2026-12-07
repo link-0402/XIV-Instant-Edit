@@ -7,8 +7,9 @@ using InstantEdit.Services.Animations;
 namespace InstantEdit.Ui.Main;
 
 /// <summary>
-/// Record live pose: records a character's live skeleton and sends it to Blender. Drawn in the Timeline
-/// window's Record page, and on the Animations tab while the animation services are missing.
+/// Record live pose: records a character's live skeleton and sends it to Blender, with its last result under
+/// its controls. Drawn in the Timeline dock's Blender tab, and in the Timeline window while the animation
+/// services are missing.
 /// </summary>
 internal sealed class RecorderPanel
 {
@@ -21,6 +22,12 @@ internal sealed class RecorderPanel
     private readonly AnimationDelivery _delivery;
     private readonly CancellationToken _lifetime;
     private RecordingSubject recordingSubject = RecordingSubject.Self;
+
+    /// <summary>
+    /// A partner's name while the Timeline shows that partner's workspace: the recording is of the GPose target, the partner,
+    /// in place of the You and Target choice. Null for the choice.
+    /// </summary>
+    internal string? RecordsTarget { get; set; }
     private CancellationTokenSource? recordingCancellation;
     private volatile AnimationTake? lastRecording;
     private volatile RecorderMessage? recorderMessage;
@@ -45,23 +52,30 @@ internal sealed class RecorderPanel
         var active = Recorder;
         if (active == null)
             return;
-        Widgets.HintWrapped($"Records a character's live skeleton, including the game's bone physics and LivePose, " +
-                            $"and keys it onto \"{_delivery.AnimationArmature}\" in Blender to test clothing against it. " +
-                            "Customize+ is paused on the character while it records; MagicFit adds it in Blender.");
+        Lu.HintWrapped($"Records a character's live skeleton (including bone physics and LivePose) onto \"{_delivery.AnimationArmature}\" " +
+                            "in Blender to test clothing. Customize+ pauses while recording; Magic Fit can apply it in Blender.");
         ImGui.Spacing();
         var progress = active.Progress;
         var sending = Volatile.Read(ref recorderSending) != 0;
         using (ImRaii.Disabled(progress != null || sending))
         {
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted("Character");
-            ImGui.SameLine();
-            if (ImGui.RadioButton("You", recordingSubject == RecordingSubject.Self)) recordingSubject = RecordingSubject.Self;
-            ImGui.SameLine();
-            if (ImGui.RadioButton("Target", recordingSubject == RecordingSubject.Target)) recordingSubject = RecordingSubject.Target;
-            ImGui.SameLine();
-            Widgets.HelpTip("In GPose, You is your posed copy and Target is the GPose target, " +
-                            "such as an actor that Brio plays a walk on.");
+            if (RecordsTarget is { } partner)
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted($"Records {partner}.");
+            }
+            else
+            {
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextUnformatted("Character");
+                ImGui.SameLine();
+                if (ImGui.RadioButton("You", recordingSubject == RecordingSubject.Self)) recordingSubject = RecordingSubject.Self;
+                ImGui.SameLine();
+                if (ImGui.RadioButton("Target", recordingSubject == RecordingSubject.Target)) recordingSubject = RecordingSubject.Target;
+                ImGui.SameLine();
+                Lu.HelpTip("In GPose, You is your posed copy and Target is the GPose target, " +
+                                "such as an actor playing a walk in Brio.");
+            }
 
             var seconds = _config.RecordingSeconds;
             ImGui.SetNextItemWidth(Theme.Scaled(150));
@@ -77,7 +91,7 @@ internal sealed class RecorderPanel
                 _config.RecordingDelaySeconds = Math.Clamp(delay, 0, AnimationRecorder.MaximumDelaySeconds);
             if (ImGui.IsItemDeactivatedAfterEdit()) _saveConfig();
             ImGui.SameLine();
-            Widgets.HelpTip("Time to start walking before the recording begins, so it captures steady motion.");
+            Lu.HelpTip("Time to get walking before recording starts.");
         }
 
         if (progress is { } running)
@@ -91,7 +105,7 @@ internal sealed class RecorderPanel
                     $"Recording {running.Character}: {running.Elapsed:0.0} / {running.Duration:0.0} s");
             ImGui.SameLine();
             if (ImGui.Button("Stop")) active.Stop();
-            if (ImGui.IsItemHovered()) ImGui.SetTooltip("End the recording now and send what it has.");
+            if (ImGui.IsItemHovered()) ImGui.SetTooltip("Stop recording now and send what was recorded.");
             ImGui.SameLine();
             if (ImGui.Button("Cancel##recording")) recordingCancellation?.Cancel();
         }
@@ -130,7 +144,7 @@ internal sealed class RecorderPanel
         recordingCancellation?.Dispose();
         recordingCancellation = CancellationTokenSource.CreateLinkedTokenSource(_lifetime);
         var token = recordingCancellation.Token;
-        var subject = recordingSubject;
+        var subject = RecordsTarget != null ? RecordingSubject.Target : recordingSubject;
         var seconds = _config.RecordingSeconds;
         var delay = _config.RecordingDelaySeconds;
         recorderMessage = null;

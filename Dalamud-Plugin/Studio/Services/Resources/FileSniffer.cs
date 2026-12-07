@@ -56,7 +56,7 @@ internal static class FileSniffer
         FileKind.Png   => "a PNG image",
         FileKind.Dds   => "a DDS image",
         FileKind.Jpeg  => "a JPEG image",
-        _              => "a file it can't tell",
+        _              => "an unrecognised file",
     };
 
     /// <summary>The kind a game path's extension asks for, or null when the extension is not checked.</summary>

@@ -8,10 +8,13 @@ using InstantEdit.Services.Animations;
 namespace InstantEdit.Services.Physics;
 
 /// <summary>
-/// The local player as the physics builder needs it: name, race, body skeleton with rest poses, every
-/// bone name of its other skeletons, and the body skeleton and physics files the game loaded. The
-/// object index is your own character's, for its collection and redraws (in GPose Penumbra redraws
-/// your posed copy in its place); everything else is read from the character drawn for you.
+/// The local player as the physics builder needs it: name, race, body skeleton with rest poses, the
+/// bones of its other skeletons and the body skeleton file the game loaded. <paramref name="PhysicsFiles"/>
+/// are the physics files of its body, face, hair, headgear and top skeletons by <see cref="PhysicsSlot"/>
+/// (a mod's file by its path on disk, the game's by its game path, empty for none), and
+/// <paramref name="PartialBones"/> the bone names of the skeleton each belongs to. The object index is
+/// your own character's, for its collection and redraws (in GPose Penumbra redraws your posed copy in
+/// its place); everything else is read from the character drawn for you, at <paramref name="ShownObjectIndex"/>.
 /// </summary>
 internal sealed record PhysicsCharacter(
     int ObjectIndex,
@@ -19,7 +22,9 @@ internal sealed record PhysicsCharacter(
     ushort Race,
     PhysicsSkeleton Skeleton,
     string SkeletonFile,
-    string LoadedPhysicsFile);
+    IReadOnlyList<string> PhysicsFiles,
+    IReadOnlyList<IReadOnlySet<string>> PartialBones,
+    int ShownObjectIndex);
 
 /// <summary> A body model the character draws: its model slot, its loaded file, and the parts and shapes it turns on. </summary>
 internal sealed record PhysicsDrawnModel(int Slot, string File, uint Attributes, uint Shapes);
@@ -28,18 +33,22 @@ internal sealed record PhysicsDrawnModel(int Slot, string File, uint Attributes,
 internal readonly record struct PhysicsCustomize(int Clan, bool Female, int BodyType, int BustSize);
 
 /// <summary>
-/// The local player's body as the game drew it last frame: the models of its body, hands, legs and
-/// feet slots, and every body bone's place in model space after physics, pose plugins, Customize+ and
+/// The local player's body as the game drew it last frame: the models of its body, hands, legs, feet
+/// and accessory slots, and every body bone's place in model space after physics, pose plugins, Customize+ and
 /// the bust slider, which all change the pose before the next frame starts. The object index and
-/// address are the drawn character's: in GPose, your posed copy.
+/// address are the drawn character's: in GPose, your posed copy. <paramref name="Heads"/> are the models
+/// past the gear slots (hair, face, tail or ears), where a measure finds the face by its game path.
 /// </summary>
 internal sealed record PhysicsBodyCapture(int ObjectIndex, nint Address, PhysicsCharacter Character, IReadOnlyList<PhysicsDrawnModel> Models,
-    IReadOnlyDictionary<string, PhysicsFrame> Pose, PhysicsCustomize Customize);
+    IReadOnlyDictionary<string, PhysicsFrame> Pose, PhysicsCustomize Customize, IReadOnlyList<PhysicsDrawnModel> Heads);
 
 /// <summary> Reads the local player's skeleton and loaded physics; must run on the framework thread. </summary>
 internal static unsafe class PhysicsLiveReader
 {
     private const int MaximumPartials = 16;
+
+    /// <summary> The most model slots read past the gear slots, against a draw object with a wild count. </summary>
+    private const int MaximumSlots = 32;
 
     /// <summary> GPose copies the player into this slot, and other posed characters follow it. </summary>
     public const int FirstPosed = 201;
@@ -47,20 +56,31 @@ internal static unsafe class PhysicsLiveReader
     /// <summary> How many GPose slots Penumbra looks through for a posed copy. </summary>
     private const int PosedSlots = 42;
 
-    /// <summary> The model slots that draw the body: body, hands, legs and feet. </summary>
-    private static readonly int[] BodySlots = [1, 2, 3, 4];
+    /// <summary>
+    /// The model slots that can draw the body: body, hands, legs and feet, and the accessories (ears, neck, wrists and rings),
+    /// where a body mod may put a part such as a member.
+    /// </summary>
+    private static readonly int[] ModelSlots = [1, 2, 3, 4, 5, 6, 7, 8, 9];
 
-    /// <summary> The local player's drawn body and live pose, or why they can't be read. </summary>
-    public static (PhysicsBodyCapture? Capture, string? Problem) ReadBody(IObjectTable objects, bool posing)
+    /// <summary>
+    /// The local player's drawn body and live pose, or why they can't be read. In GPose <paramref name="actor"/>, a GPose
+    /// character such as a partner, is read in its place: its skeleton and drawn models (the character facts stay yours).
+    /// </summary>
+    public static (PhysicsBodyCapture? Capture, string? Problem) ReadBody(IObjectTable objects, bool posing, ushort? actor = null)
     {
         var (character, problem) = ReadLocalPlayer(objects, posing);
         if (character is null || objects.LocalPlayer is not ICharacter local)
             return (null, problem ?? "Your character isn't loaded.");
-        var player = Shown(objects, local, posing);
+        var player = posing && actor is >= 200 and var index && objects[index] is ICharacter { Address: not 0 } posed
+            ? posed
+            : Shown(objects, local, posing);
         var drawObject = ((Character*)player.Address)->GetCharacterBase();
         if (drawObject == null)
-            return (null, "Your character isn't drawn.");
+            return (null, "Your character isn't visible.");
+        // A posed partner is read without ReadLocalPlayer's checks: its skeleton may be mid-redraw.
         var skeleton = drawObject->Skeleton;
+        if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount is 0 or > MaximumPartials)
+            return (null, "The character's skeleton isn't loaded.");
         var pose = skeleton->PartialSkeletons[0].GetHavokPose(0);
         if (pose == null || pose->Skeleton == null)
             return (null, "Your character's pose isn't loaded.");
@@ -82,7 +102,7 @@ internal static unsafe class PhysicsLiveReader
 
         var models = new List<PhysicsDrawnModel>();
         if (drawObject->Models != null)
-            foreach (var slot in BodySlots)
+            foreach (var slot in ModelSlots)
             {
                 if (slot >= drawObject->SlotCount)
                     continue;
@@ -95,12 +115,25 @@ internal static unsafe class PhysicsLiveReader
                     models.Add(new PhysicsDrawnModel(slot, Painter.PainterVisibility.NormalizePath(file), drawn->EnabledAttributeIndexMask,
                         drawn->EnabledShapeKeyIndexMask));
             }
+        // The slots past the gear: hair, face, tail or ears. Which one is the face only its game path says.
+        var heads = new List<PhysicsDrawnModel>();
+        if (drawObject->Models != null)
+            for (var slot = ModelVisibility.GearSlots; slot < Math.Min(drawObject->SlotCount, MaximumSlots); slot++)
+            {
+                var drawn = drawObject->Models[slot];
+                if (drawn == null || drawn->ModelResourceHandle == null)
+                    continue;
+                var file = drawn->ModelResourceHandle->FileName.Utf8();
+                if (file.Length > 0)
+                    heads.Add(new PhysicsDrawnModel(slot, Painter.PainterVisibility.NormalizePath(file), drawn->EnabledAttributeIndexMask,
+                        drawn->EnabledShapeKeyIndexMask));
+            }
         // The drawn model's appearance: Glamourer changes the bust size there and leaves the character's own as it was.
         ref var customize = ref drawObject->GetModelType() == CharacterBase.ModelType.Human
             ? ref ((Human*)drawObject)->Customize
             : ref ((Character*)player.Address)->DrawData.CustomizeData;
         var look = new PhysicsCustomize(customize.Tribe, customize.Sex == 1, customize.BodyType, customize.BustSize);
-        return (new PhysicsBodyCapture(player.ObjectIndex, player.Address, character, models, frames, look), null);
+        return (new PhysicsBodyCapture(player.ObjectIndex, player.Address, character, models, frames, look, heads), null);
     }
 
     /// <summary>
@@ -140,16 +173,20 @@ internal static unsafe class PhysicsLiveReader
         var player = Shown(objects, local, posing);
         var drawObject = ((Character*)player.Address)->GetCharacterBase();
         if (drawObject == null || drawObject->GetModelType() != CharacterBase.ModelType.Human)
-            return (null, "Your character has no human body right now.");
+            return (null, "Your character isn't using a human body right now.");
         var race = ((Human*)drawObject)->RaceSexId;
         if (GameFiles.GameRaces.Find(race) is null)
-            return (null, $"Race c{race:D4} isn't one the builder knows.");
+            return (null, $"Race c{race:D4} isn't supported.");
         var skeleton = drawObject->Skeleton;
         if (skeleton == null || skeleton->PartialSkeletons == null || skeleton->PartialSkeletonCount is 0 or > MaximumPartials)
             return (null, "Your character's skeleton isn't loaded.");
 
         SkeletonDescriptionResult body = default;
-        var others = new List<string>();
+        // The other skeletons' bones, so the builder can draw their swing cones and measure chains on them; the first skeleton naming a bone wins.
+        var others = new List<PhysicsBone>();
+        // Partial skeleton p is the one physics slot p's file is for.
+        var partialBones = new IReadOnlySet<string>[PhysicsSlots.Count];
+        Array.Fill(partialBones, new HashSet<string>(StringComparer.Ordinal));
         for (var p = 0; p < skeleton->PartialSkeletonCount; p++)
         {
             var partial = &skeleton->PartialSkeletons[p];
@@ -166,30 +203,33 @@ internal static unsafe class PhysicsLiveReader
             try
             {
                 var description = AnimationSkeleton.Describe(havok);
+                var bones = PhysicsSkeleton.Bones(description);
+                if (p < PhysicsSlots.Count)
+                    partialBones[p] = bones.Select(bone => bone.Name).ToHashSet(StringComparer.Ordinal);
                 if (p == 0)
                     body = new SkeletonDescriptionResult(description,
                         partial->SkeletonResourceHandle != null ? partial->SkeletonResourceHandle->FileName.Utf8() : string.Empty);
                 else
-                    others.AddRange(description.Bones.Select(bone => bone.Name));
+                    others.AddRange(bones);
             }
             catch (InvalidDataException e)
             {
                 if (p == 0)
-                    return (null, $"Your character's body skeleton can't be read: {e.Message}");
+                    return (null, $"Couldn't read your character's body skeleton: {e.Message}");
             }
         }
 
-        // The body's physics file is the first of the module's five (body, then the face, hair, headgear and top skeletons').
-        var physics = string.Empty;
+        // The module's five physics files: the body's, then the face, hair, headgear and top skeletons'.
+        // A mod's file by its path on disk, the game's by its game path.
+        var physics = new string[PhysicsSlots.Count];
+        Array.Fill(physics, string.Empty);
         var module = drawObject->BonePhysicsModule;
         if (module != null)
-        {
-            var handle = module->BonePhysicsResourceHandles[0].Value;
-            if (handle != null)
-                physics = handle->FileName.Utf8();
-        }
-        return (new PhysicsCharacter(local.ObjectIndex, local.Name.TextValue, race, PhysicsSkeleton.From(body.Description!, others),
-            body.File, physics), null);
+            for (var slot = 0; slot < PhysicsSlots.Count; slot++)
+                if (module->BonePhysicsResourceHandles[slot].Value is var handle && handle != null)
+                    physics[slot] = handle->FileName.Utf8();
+        return (new PhysicsCharacter(local.ObjectIndex, local.Name.TextValue, race, PhysicsSkeleton.From(body.Description!, others: others),
+            body.File, physics, partialBones, player.ObjectIndex), null);
     }
 
     private readonly record struct SkeletonDescriptionResult(Models.SkeletonDescription? Description, string File);

@@ -28,7 +28,7 @@ internal sealed record PainterTarget
     public int ExportHeight { get; init; }
     /// <summary> Pixel hash of Painter's first, untouched export; a send that matches it means "the original". </summary>
     public string BaselineHash { get; set; } = "";
-    /// <summary> Other meshes use this texture too, so only this project's UV area is taken from Painter. </summary>
+    /// <summary> Only this project's UV area is taken from Painter. Always set now; false only in older projects, whose sends are refused. </summary>
     public bool Protect { get; init; }
     /// <summary>
     /// The texture was already open in a session when the project started, and the project uses that
@@ -99,7 +99,7 @@ internal sealed class PainterJobStore
             }
             catch (Exception error) when (error is IOException or JsonException or InvalidDataException or UnauthorizedAccessException)
             {
-                LoadError = "Painter projects could not be loaded; the file was kept. " + error.Message;
+                LoadError = "Couldn't load Painter projects; the file was kept. " + error.Message;
                 _jobs = [];
             }
         }

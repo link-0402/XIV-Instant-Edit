@@ -14,15 +14,15 @@ internal static partial class AnimationMetadata
         return bytes[0] switch
         {
             0 => JsonNode.Parse(bytes.AsSpan(1)) as JsonArray
-                ?? throw new InvalidDataException("Unsupported Penumbra metadata shape."),
+                ?? throw new InvalidDataException("Unsupported Penumbra metadata format."),
             1 => DecodeV1(bytes.AsSpan(1)),
-            _ => throw new InvalidDataException($"Unsupported Penumbra metadata serialization version {bytes[0]}.")
+            _ => throw new InvalidDataException($"Unsupported Penumbra metadata version {bytes[0]}.")
         };
     }
 
     private static byte[] Decompress(string encoded)
     {
-        if (encoded.Length > 8 * 1024 * 1024) throw new InvalidDataException("The collection metadata snapshot is too large.");
+        if (encoded.Length > 8 * 1024 * 1024) throw new InvalidDataException("The collection metadata is too large.");
         using var compressed = new MemoryStream(Convert.FromBase64String(encoded));
         using var gzip = new GZipStream(compressed, CompressionMode.Decompress);
         using var output = new MemoryStream();
@@ -30,11 +30,11 @@ internal static partial class AnimationMetadata
         int read;
         while ((read = gzip.Read(buffer)) > 0)
         {
-            if (output.Length + read > 8 * 1024 * 1024) throw new InvalidDataException("The collection metadata expands beyond 8 MiB.");
+            if (output.Length + read > 8 * 1024 * 1024) throw new InvalidDataException("The collection metadata unpacks to more than 8 MiB.");
             output.Write(buffer, 0, read);
         }
         var bytes = output.ToArray();
-        if (bytes.Length < 2) throw new InvalidDataException("Unsupported Penumbra metadata serialization version.");
+        if (bytes.Length < 2) throw new InvalidDataException("Unsupported Penumbra metadata version.");
         return bytes;
     }
 
@@ -52,7 +52,7 @@ internal static partial class AnimationMetadata
         switch (bytes[0])
         {
             case 0:
-                var items = JsonNode.Parse(bytes.AsSpan(1)) as JsonArray ?? throw new InvalidDataException("Unsupported Penumbra metadata shape.");
+                var items = JsonNode.Parse(bytes.AsSpan(1)) as JsonArray ?? throw new InvalidDataException("Unsupported Penumbra metadata format.");
                 foreach (var item in items)
                 {
                     if (item?["Type"]?.GetValue<string>() != "Eqdp" || item["Manipulation"] is not JsonObject manipulation)
@@ -69,7 +69,7 @@ internal static partial class AnimationMetadata
                 break;
             case 1:
                 if (!bytes.AsSpan(1).StartsWith("META0001"u8))
-                    throw new InvalidDataException("Unsupported Penumbra metadata serialization shape.");
+                    throw new InvalidDataException("Unsupported Penumbra metadata format.");
                 var reader = new MetadataReader(bytes.AsSpan(9));
                 reader.SkipRecords(reader.ReadCount("IMC"), 14, "IMC");
                 reader.SkipRecords(reader.ReadCount("EQP"), 12, "EQP");
@@ -84,7 +84,7 @@ internal static partial class AnimationMetadata
                 }
                 break;
             default:
-                throw new InvalidDataException($"Unsupported Penumbra metadata serialization version {bytes[0]}.");
+                throw new InvalidDataException($"Unsupported Penumbra metadata version {bytes[0]}.");
         }
         return result;
     }
@@ -96,7 +96,7 @@ internal static partial class AnimationMetadata
     private static JsonArray DecodeV1(ReadOnlySpan<byte> data)
     {
         if (!data.StartsWith("META0001"u8))
-            throw new InvalidDataException("Unsupported Penumbra metadata serialization shape.");
+            throw new InvalidDataException("Unsupported Penumbra metadata format.");
 
         var reader = new MetadataReader(data[8..]);
         var result = new JsonArray();
@@ -189,7 +189,7 @@ internal static partial class AnimationMetadata
         }
     }
 
-    private static string ObjectTypeName(byte value) => value switch
+    internal static string ObjectTypeName(byte value) => value switch
     {
         2 => "DemiHuman",
         3 => "Accessory",
@@ -296,13 +296,13 @@ internal static partial class AnimationMetadata
 
         private void Skip(long count)
         {
-            if (count < 0 || count > Remaining) throw new InvalidDataException("Truncated Penumbra metadata payload.");
+            if (count < 0 || count > Remaining) throw new InvalidDataException("Penumbra metadata is incomplete.");
             position += checked((int)count);
         }
 
         private ReadOnlySpan<byte> ReadSpan(int count)
         {
-            if (count < 0 || count > Remaining) throw new InvalidDataException("Truncated Penumbra metadata payload.");
+            if (count < 0 || count > Remaining) throw new InvalidDataException("Penumbra metadata is incomplete.");
             var value = data.Slice(position, count);
             position += count;
             return value;
@@ -318,7 +318,7 @@ internal static partial class AnimationMetadata
         foreach (var node in all)
         {
             if (node is not JsonObject item || item["Type"] == null || item["Manipulation"] is not JsonObject payload)
-                throw new InvalidDataException("An effective metadata entry is malformed.");
+                throw new InvalidDataException("A metadata entry is invalid.");
             var type = item["Type"]!.GetValue<string>();
             var applicable = false;
             if (type == "Est")

@@ -11,12 +11,11 @@ using InstantEdit.Services.Physics;
 namespace InstantEdit.Ui;
 
 /// <summary>
-/// The physics builder: body physics for your character's skeleton, started from the game's file,
-/// the one your mods load or any file, tuned per body area with plain sliders, previewed on your
-/// character and saved into a mod named as you like, which loading it again opens. In GPose it works
-/// on your posed character, which can walk or run in place while you watch.
+/// The physics builder: lists the physics files your character loads (body, face, hair, headgear and
+/// top) in a top file strip and edits the open file through a single-selection outline (Areas, Chains,
+/// Points, and Collision shapes) paired with a pinned context header and focused tabbed inspector.
 /// </summary>
-internal sealed partial class PhysicsWindow : Window, IDisposable
+internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
 {
     private const string DiscardPopup = "##physics-discard";
     private const string SavePopup = "##physics-save";
@@ -28,6 +27,7 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     private readonly Configuration config;
     private readonly Action saveConfig;
     private readonly IPluginLog log;
+    private readonly IFramework framework;
     private readonly FileDialogManager fileDialog = new();
     private readonly CancellationTokenSource life = new();
 
@@ -45,7 +45,34 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     private Func<string?, string>? workDone;
     private string message = string.Empty;
     private FeedbackSeverity messageSeverity = FeedbackSeverity.Info;
-    private (PhysicsSourceKind Kind, string? File)? pendingStart;
+    // The file to load once the discard popup says so, and that popup to open at the window's level.
+    private PhysicsSlot? pendingSlot;
+    private bool openDiscard;
+    // The body's file loads by itself once each time the window opens.
+    private bool autoLoaded;
+    // A load that stopped the preview of another file, whose tab still says so until the character is read again.
+    private bool loadStoppedPreview;
+    // The open document is a hair the hair export manages.
+    private bool documentManagedHair;
+    // The file the open document's slot loads, as last read without a preview: the mod a save can go into.
+    private PhysicsLoadedFile? documentFile;
+    // The last save into the mod a file came from, which Undo puts back, that mod's name, and the document's
+    // source and saved file before it, which the document goes back to.
+    private Services.PenumbraMods.PhysicsOwnerEdit? lastOwnerEdit;
+    private string lastOwnerName = string.Empty;
+    private (PhysicsDocument Document, PhysicsSource Source, byte[] Saved)? beforeOwnerEdit;
+    // Changes when the window closes or a load or save starts, so a save finishing after that offers no Undo.
+    // The Undo itself goes only once the load or save succeeds.
+    private int ownerEditGeneration;
+    // The file the save popup offers to save into, read when it opens, and whether that is picked.
+    private PhysicsLoadedFile? intoFile;
+    private bool saveInto;
+    // Where a hair save goes, read when the popup opens: hair saves only into its own mod. The line says why when nowhere.
+    private HairSaveTarget hairSave;
+    private string hairSaveProblem = string.Empty;
+    // Unified single selection in the open physics file.
+    private PhysicsFocus focus = PhysicsFocus.Empty;
+    // Kept in sync with focus for diagnostics and overlay helpers.
     private int selected = -1;
     private long autoPreviewDue;
     private int issuesRevision = -1;
@@ -54,18 +81,20 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     private string lastFolder = string.Empty;
     private string saveName = string.Empty;
 
-    internal PhysicsWindow(PhysicsBuilderService service, AnimationPlayback playback, Configuration config, Action saveConfig, IPluginLog log)
-        : base("Body Physics (Beta)###InstantEditPhysics")
+    internal PhysicsWindow(PhysicsBuilderService service, AnimationPlayback playback, Configuration config, Action saveConfig, IPluginLog log,
+        IFramework framework)
+        : base("Physics###InstantEditPhysics")
     {
         this.service = service;
         this.playback = playback;
         this.config = config;
         this.saveConfig = saveConfig;
         this.log = log;
+        this.framework = framework;
         overlayWindow = new PhysicsOverlay(this);
-        Size = new Vector2(960, 640);
+        Size = new Vector2(1020, 680);
         SizeCondition = ImGuiCond.FirstUseEver;
-        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(720, 420), MaximumSize = new Vector2(float.MaxValue, float.MaxValue) };
+        SizeConstraints = new WindowSizeConstraints { MinimumSize = new Vector2(760, 460), MaximumSize = new Vector2(float.MaxValue, float.MaxValue) };
         AllowPinning = true;
         AllowBackgroundBlur = true;
     }
@@ -73,6 +102,7 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     public void Open()
     {
         IsOpen = true;
+        autoLoaded = false;
         Find();
     }
 
@@ -80,6 +110,8 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
 
     public override void OnClose()
     {
+        ForgetOwnerEdit();
+        moveWaiting = null;
         StopMoving();
         autoPreviewDue = 0;
         // The preview is a look at unsaved settings; closing the builder puts your saved physics back,
@@ -94,11 +126,13 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
 
     public void Dispose()
     {
+        moveWaiting = null;
+        Unhook();
         life.Cancel();
         life.Dispose();
     }
 
-    private bool Busy => finding != null || loading != null || importing != null || working != null || fitting != null || refitting != null ||
+    private bool Busy => finding != null || loading != null || importing != null || working != null || fitting != null ||
                          service.Preview.Busy;
 
     private void Find()
@@ -111,39 +145,86 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         }
         findAgain = false;
         findProblem = null;
-        finding = Task.Run(service.FindAsync);
+        var previous = target;
+        finding = Task.Run(() => service.FindAsync(previous));
     }
 
-    public override void Draw()
+    protected override void DrawContent()
     {
         Poll();
         TakeHover();
         DrawHeader();
+        if (target is { } found)
+            DrawFileStrip(found);
         ImGui.Separator();
-        DrawStart();
         if (document is not { } current)
         {
-            Widgets.EmptyState(FontAwesomeIcon.Feather, loading != null ? "Loading" : "Pick a starting point",
-                "The game's file has your race's own skirt, hair, earring and tail physics. Start there to build body physics from scratch, " +
-                "or from what your mods load now to change it.");
+            var failed = loading == null && finding == null
+                ? messageSeverity == FeedbackSeverity.Error && message.Length > 0 ? message : findProblem
+                : null;
+            Lu.EmptyState(FontAwesomeIcon.Feather, failed ?? "Loading");
             DrawDiscardPopup();
             return;
         }
         if (current.Race != target?.Character.Race && target != null)
-            Widgets.Banner("##physics-race", FeedbackSeverity.Warning,
-                $"This physics is for c{current.Race:D4}, and your character is c{target.Character.Race:D4} now. Start again to edit it for your race.");
-        DrawEditingRow(current);
-        var bottom = ImGui.GetFrameHeightWithSpacing() * 2 + ImGui.GetStyle().ItemSpacing.Y;
+            Lu.Banner("##physics-race", LinkUi.Severity.Warning,
+                $"This physics file is for c{current.Race:D4}, but your character is c{target.Character.Race:D4} now. Pick {PhysicsSlots.Label(current.Slot)} again to edit it for your race.");
+        DrawToolbar(current);
+        ImGui.Separator();
+        var bottom = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y * 2;
+        if (message.Length > 0)
+        {
+            var wrapW = Math.Max(Theme.Scaled(120), ImGui.GetContentRegionAvail().X - Theme.Scaled(24));
+            bottom += Math.Max(ImGui.GetTextLineHeightWithSpacing(), ImGui.CalcTextSize(message, false, wrapW).Y + ImGui.GetStyle().ItemSpacing.Y);
+            if (lastOwnerEdit != null)
+                bottom += ImGui.GetFrameHeightWithSpacing();
+        }
         var height = Math.Max(1, ImGui.GetContentRegionAvail().Y - bottom);
-        DrawAreas(current, height);
+        DrawWorkspace(current, height);
         ImGui.Separator();
         DrawActions(current);
         DrawSavePopup(current);
         DrawDiscardPopup();
+        DrawAddAreaPopup(current);
         DrawImportPopup(current);
+        DrawNewShapePopup(current);
         DrawFitPopup(current);
         HandleShortcuts(current);
         PumpAutoPreview(current);
+    }
+
+    // ---- Unified selection ----
+
+    /// <summary> Selects an area, chain, point or shape, syncing the outline expansion and overlay state. </summary>
+    private void SetFocus(PhysicsFocus next, bool scrollOutline = false, bool scrollInspector = false, bool openLinksTab = false)
+    {
+        focus = next;
+        SyncSelectionFromFocus();
+        if (next.Area >= 0)
+        {
+            if (next.Kind is PhysicsFocusKind.Chain or PhysicsFocusKind.Point)
+                expandedAreas.Add(next.Area);
+            if (next.Kind == PhysicsFocusKind.Point && next.Chain >= 0)
+                expandedChains.Add((next.Area, next.Chain));
+        }
+        if (openLinksTab && next.Kind == PhysicsFocusKind.Point)
+            pointTab = PointTabLinks;
+        if (scrollOutline)
+            scrollOutlineToFocus = true;
+        if (scrollInspector)
+            scrollToSelection = true;
+    }
+
+    private void SyncSelectionFromFocus()
+    {
+        selected = focus.Kind switch
+        {
+            PhysicsFocusKind.Shape => ShapesView,
+            PhysicsFocusKind.Area or PhysicsFocusKind.Chain or PhysicsFocusKind.Point => focus.Area,
+            _ => -1,
+        };
+        selection = PhysicsNavigation.ToSelection(focus);
+        selectionAreas = document?.File.Simulators.Count ?? 0;
     }
 
     // ---- Tasks ----
@@ -157,7 +238,19 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         {
             finding = null;
             if (found.IsCompletedSuccessfully)
+            {
                 target = found.Result;
+                // While the preview is on, the slot's row names the preview, not the mod.
+                if (document != null && target.File(document.Slot) is { Preview: false, Problem: null } file &&
+                    string.Equals(file.GamePath, document.GamePath, StringComparison.OrdinalIgnoreCase))
+                    documentFile = file;
+                // The window opens on the body's file, as it always started from the body.
+                if (document == null && loading == null && !autoLoaded)
+                {
+                    autoLoaded = true;
+                    Load(PhysicsSlot.Body);
+                }
+            }
             else
                 findProblem = Unwrap(found.Exception);
             if (findAgain)
@@ -166,14 +259,30 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         if (loading is { IsCompleted: true } loaded)
         {
             loading = null;
+            var stopped = loadStoppedPreview;
+            loadStoppedPreview = false;
             if (loaded.IsCompletedSuccessfully)
             {
                 document = loaded.Result;
-                selected = document.File.Simulators.Count > 0 ? 0 : -1;
+                // Undo belongs to the document it was saved from.
+                lastOwnerEdit = null;
+                beforeOwnerEdit = null;
+                // Read now: while the preview is on, the hair's row names the preview, not the mod.
+                documentManagedHair = target?.File(document.Slot).ManagedHair == true;
+                documentFile = target?.File(document.Slot);
+                expandedAreas.Clear();
+                expandedChains.Clear();
+                areaTab = 0;
+                chainTab = 0;
+                pointTab = 0;
+                SetFocus(PhysicsNavigation.Default(document.File));
                 Say(FeedbackSeverity.Info, $"Started from {document.Source.Label}.");
             }
             else
                 Say(FeedbackSeverity.Error, Unwrap(loaded.Exception));
+            // A failed load may mean the character changed; a stopped preview changed what its tab says.
+            if (!loaded.IsCompletedSuccessfully || stopped)
+                Find();
         }
         if (importing is { IsCompleted: true } imported)
         {
@@ -236,142 +345,41 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         };
     }
 
-    // ---- Header and starting points ----
+    // ---- Header and toolbar ----
 
     private void DrawHeader()
     {
         if (target is { } found)
         {
             var character = found.Character;
-            Widgets.Icon(FontAwesomeIcon.User, Theme.Accent);
+            ImGui.AlignTextToFramePadding();
+            Lu.Icon(FontAwesomeIcon.User, Theme.Accent);
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(Theme.Text, character.Name);
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(Theme.Muted, $"{Services.GameFiles.GameRaces.Label(character.Race)} (c{character.Race:D4})");
             ImGui.SameLine(0, Theme.Gap * 2);
-            ImGui.TextColored(Theme.Label, $"{character.Skeleton.Family} skeleton");
-            ImGui.SameLine(0, Theme.Gap);
-            ImGui.TextColored(Theme.Muted, $"{character.Skeleton.Count} bones, from {found.Skeleton.Label}");
+            ImGui.TextColored(Theme.Hint, $"{character.Skeleton.Family} · {character.Skeleton.Count} bones");
+            Tip($"Skeleton from {found.Skeleton.Label}");
         }
         else
         {
-            Widgets.Icon(FontAwesomeIcon.User, Theme.Inactive);
+            ImGui.AlignTextToFramePadding();
+            Lu.Icon(FontAwesomeIcon.User, Theme.Inactive);
             ImGui.SameLine(0, Theme.Gap);
-            ImGui.TextColored(Theme.Hint, finding != null ? "Looking for your character" : findProblem ?? "Your character isn't found yet.");
+            ImGui.TextColored(Theme.Hint, finding != null ? "Looking for your character" : findProblem ?? "Couldn't find your character yet.");
         }
         var button = ImGui.GetFrameHeight();
         ImGui.SameLine();
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - button));
-        if (Widgets.IconButton("##physics-refresh", FontAwesomeIcon.Sync, "Read your character and its mods again", finding == null))
+        if (Lu.IconButton("##physics-refresh", FontAwesomeIcon.Sync, "Read your character and its mods again", finding == null))
             Find();
-        if (target is { } loaded)
-        {
-            ImGui.TextColored(Theme.Muted, "Body physics loaded now:");
-            ImGui.SameLine(0, Theme.Gap);
-            ImGui.TextColored(loaded.Physics.Mine ? Theme.Success : loaded.Physics.Preview ? Theme.Info : Theme.Label, loaded.Physics.Label);
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"{loaded.Physics.ResolvedPath}\nCollection: {loaded.CollectionName}");
-        }
     }
 
-    private void DrawStart()
+    private void DrawToolbar(PhysicsDocument current)
     {
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Label, "Start from");
-        ImGui.SameLine(0, Theme.Gap * 2);
-        using (ImRaii.Disabled(target == null || Busy))
-        {
-            if (ImGui.Button("The game's file"))
-                Start(PhysicsSourceKind.Vanilla, null);
-            Tip("Your race's own physics: skirt, hair, earrings, tail and chest. Add body areas to it.");
-            ImGui.SameLine();
-            if (ImGui.Button("Loaded now"))
-                Start(PhysicsSourceKind.Loaded, null);
-            Tip(target is { } found ? $"What your mods load now: {found.Physics.Label}." : "What your mods load now.");
-            ImGui.SameLine();
-            if (ImGui.Button("A file"))
-                OpenFileDialog(import: false);
-            Tip("Any .phyb file, such as a preset from a physics mod.");
-        }
-        if (loading != null)
-        {
-            ImGui.SameLine();
-            Widgets.Spinner();
-        }
-    }
-
-    private void Start(PhysicsSourceKind kind, string? file)
-    {
-        if (document is { Dirty: true })
-        {
-            pendingStart = (kind, file);
-            ImGui.OpenPopup(DiscardPopup);
-            return;
-        }
-        Load(kind, file);
-    }
-
-    private void Load(PhysicsSourceKind kind, string? file)
-    {
-        if (target is not { } found || loading != null)
-            return;
-        loading = Task.Run(() => service.LoadAsync(found, kind, file));
-    }
-
-    private void OpenFileDialog(bool import)
-    {
-        var start = lastFolder.Length > 0 && Directory.Exists(lastFolder) ? lastFolder : null;
-        // The dialog calls back while it draws, outside this window; the pick is handled in Poll.
-        fileDialog.OpenFileDialog(import ? "Import an area from a physics file" : "Open a physics file", "Physics files{.phyb}", (success, files) =>
-        {
-            if (success && files.Count > 0)
-                picked = (files[0], import);
-        }, 1, start, false);
-    }
-
-    private (string File, bool Import)? picked;
-
-    private void HandlePicked()
-    {
-        if (picked is not { } pick)
-            return;
-        picked = null;
-        lastFolder = Path.GetDirectoryName(pick.File) ?? lastFolder;
-        if (pick.Import)
-        {
-            importName = Path.GetFileName(pick.File);
-            importing = Task.Run(() => PhysicsBuilderService.ReadFileAsync(pick.File));
-        }
-        else
-            Start(PhysicsSourceKind.File, pick.File);
-    }
-
-    private void DrawDiscardPopup()
-    {
-        using var popup = ImRaii.Popup(DiscardPopup);
-        if (!popup.Success)
-            return;
-        ImGui.TextColored(Theme.Text, "Discard your unsaved changes?");
-        if (ImGui.Button("Discard##physics-discard-yes") && pendingStart is { } start)
-        {
-            pendingStart = null;
-            Load(start.Kind, start.File);
-            ImGui.CloseCurrentPopup();
-        }
-        ImGui.SameLine();
-        if (ImGui.Button("Keep editing##physics-discard-no"))
-        {
-            pendingStart = null;
-            ImGui.CloseCurrentPopup();
-        }
-    }
-
-    // ---- Editing row, actions ----
-
-    private void DrawEditingRow(PhysicsDocument current)
-    {
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, "Editing");
+        ImGui.TextColored(Theme.Muted, "Source");
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Text, current.Source.Label);
         if (ImGui.IsItemHovered() && current.Source.Path.Length > 0)
@@ -379,26 +387,112 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         if (current.Dirty)
         {
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.Badge("Unsaved", Theme.Warning);
+            Lu.Badge("Unsaved", Theme.Warning);
         }
+        ImGui.SameLine(0, Theme.Gap * 2);
+        DrawFitButton(current);
+
         ImGui.SameLine();
         var history = ImGui.GetFrameHeight() * 2 + ImGui.GetStyle().ItemSpacing.X;
-        var right = ImGui.GetFrameHeight() + Theme.Gap * 3 + FitButtonWidth + Theme.Gap * 3 + MotionsWidth + Theme.Gap * 3 + history;
+        var right = OverlayButtonWidth + Theme.Gap * 2 + MotionsWidth + Theme.Gap * 2 + history;
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - right));
         DrawOverlayToggle();
-        ImGui.SameLine(0, Theme.Gap * 3);
-        DrawFitButton(current);
-        ImGui.SameLine(0, Theme.Gap * 3);
+        ImGui.SameLine(0, Theme.Gap * 2);
         DrawMotions();
-        ImGui.SameLine(0, Theme.Gap * 3);
-        if (Widgets.IconButton("##physics-undo", FontAwesomeIcon.Undo, null, current.CanUndo))
+        ImGui.SameLine(0, Theme.Gap * 2);
+        if (Lu.IconButton("##physics-undo", FontAwesomeIcon.Undo, null, current.CanUndo))
             Undo(current);
         HistoryTip(current, undo: true);
         ImGui.SameLine();
-        if (Widgets.IconButton("##physics-redo", FontAwesomeIcon.Redo, null, current.CanRedo))
+        if (Lu.IconButton("##physics-redo", FontAwesomeIcon.Redo, null, current.CanRedo))
             Redo(current);
         HistoryTip(current, undo: false);
     }
+
+    /// <summary>
+    /// Starts editing a slot's file. One of another slot than the open document's stops the preview
+    /// first, since that shows the file it leaves.
+    /// </summary>
+    internal void Load(PhysicsSlot slot, PhysicsSourceKind kind = PhysicsSourceKind.Loaded)
+    {
+        if (target is not { } found || loading != null)
+            return;
+        var stop = service.Preview.Active && document != null && document.Slot != slot;
+        loadStoppedPreview = stop;
+        autoPreviewDue = 0;
+        // A save still running offers no Undo; the last one's stays until the load succeeds.
+        ownerEditGeneration++;
+        loading = Task.Run(async () =>
+        {
+            if (stop)
+                await service.StopPreviewAsync(found).ConfigureAwait(false);
+            return await service.LoadAsync(found, slot, kind).ConfigureAwait(false);
+        });
+    }
+
+    /// <summary> Drops the last into-mod save's Undo, also for a save still running. </summary>
+    private void ForgetOwnerEdit()
+    {
+        lastOwnerEdit = null;
+        beforeOwnerEdit = null;
+        ownerEditGeneration++;
+    }
+
+    private void OpenFileDialog()
+    {
+        var start = lastFolder.Length > 0 && Directory.Exists(lastFolder) ? lastFolder : null;
+        // The dialog calls back while it draws, outside this window; the pick is handled in Poll.
+        fileDialog.OpenFileDialog("Import an area from a physics file", "Physics files{.phyb}", (success, files) =>
+        {
+            if (success && files.Count > 0)
+                picked = files[0];
+        }, 1, start, false);
+    }
+
+    private string? picked;
+
+    private void HandlePicked()
+    {
+        if (picked is not { } file)
+            return;
+        picked = null;
+        lastFolder = Path.GetDirectoryName(file) ?? lastFolder;
+        importName = Path.GetFileName(file);
+        importing = Task.Run(() => PhysicsBuilderService.ReadFileAsync(file));
+    }
+
+    private void DrawDiscardPopup()
+    {
+        // Asked for from the file strip, opened here where the popup is drawn.
+        if (openDiscard)
+        {
+            openDiscard = false;
+            // A preview due now would land while the next file loads, showing the one left behind.
+            autoPreviewDue = 0;
+            ImGui.OpenPopup(DiscardPopup);
+        }
+        using var popup = ImRaii.Popup(DiscardPopup);
+        if (!popup.Success)
+            return;
+        ImGui.TextColored(Theme.Text, "Discard your unsaved changes?");
+        using (ImRaii.Disabled(Busy))
+        {
+            if (ImGui.Button("Discard##physics-discard-yes") && !Busy && pendingSlot is { } slot)
+            {
+                pendingSlot = null;
+                Load(slot);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Keep editing##physics-discard-no"))
+        {
+            pendingSlot = null;
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    // ---- Undo / Redo & Shortcuts ----
 
     private (PhysicsDocument? Document, int Revision, int History) historyShown;
     private string undoTip = string.Empty;
@@ -454,15 +548,19 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     /// <summary> After a finished change: keep the selection valid and queue the automatic preview. </summary>
     private void Edited(PhysicsDocument current)
     {
-        if (selected >= current.File.Simulators.Count)
-            selected = current.File.Simulators.Count - 1;
+        if (current.File.Simulators.Count != selectionAreas && focus.Kind is PhysicsFocusKind.Area or PhysicsFocusKind.Chain or PhysicsFocusKind.Point)
+            focus = PhysicsNavigation.Validate(current.File, focus);
+        else
+            focus = PhysicsNavigation.Validate(current.File, focus);
+        SyncSelectionFromFocus();
         if (config.PhysicsAutoPreview && target != null)
             autoPreviewDue = Environment.TickCount64 + AutoPreviewDelayMs;
     }
 
     private void PumpAutoPreview(PhysicsDocument current)
     {
-        if (autoPreviewDue == 0 || Environment.TickCount64 < autoPreviewDue || working != null || ImGui.IsAnyItemActive())
+        if (autoPreviewDue == 0 || Environment.TickCount64 < autoPreviewDue || working != null || loading != null || finding != null ||
+            ImGui.IsAnyItemActive())
             return;
         autoPreviewDue = 0;
         if (Issues(current).Any(issue => issue.Level == PhysicsIssueLevel.Error))
@@ -491,7 +589,7 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     {
         if (target is not { } found || Prepare(current, found) is not { } bytes)
             return;
-        Run(() => service.PreviewAsync(found, bytes, life.Token),
+        Run(() => service.PreviewAsync(found, current.GamePath, bytes, life.Token),
             warning => warning ?? (service.Preview.Shared
                 ? $"Previewing on your character. Others using {service.Preview.CollectionName} see it too."
                 : "Previewing on your character. Your mods aren't changed until you save."));
@@ -500,11 +598,8 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     private void DrawActions(PhysicsDocument current)
     {
         var errors = Issues(current).Count(issue => issue.Level == PhysicsIssueLevel.Error);
-        using (ImRaii.Disabled(target == null || Busy || errors > 0))
-        {
-            if (Widgets.TabButton(FontAwesomeIcon.Eye, "Preview", false))
-                StartPreview(current);
-        }
+        if (Lu.IconTextButton(FontAwesomeIcon.Eye, "Preview", enabled: !(target == null || Busy || errors > 0)))
+            StartPreview(current);
         Tip(errors > 0 ? "Fix the problems marked in red first." : "Shows these settings on your character. Your mods aren't changed until you save.");
         ImGui.SameLine();
         var auto = config.PhysicsAutoPreview;
@@ -513,7 +608,7 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
             config.PhysicsAutoPreview = auto;
             saveConfig();
         }
-        Tip("Preview after every change, once you let go of the control.");
+        Tip("Previews after every change once you release the control.");
         ImGui.SameLine();
         using (ImRaii.Disabled(!service.Preview.Active || Busy))
         {
@@ -525,29 +620,40 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
                 }, _ => "Preview off. Your character shows your saved physics again.");
         }
         ImGui.SameLine(0, Theme.Gap * 3);
-        using (ImRaii.Disabled(target == null || Busy || errors > 0))
+        var canSave = !(target == null || Busy || errors > 0);
+        // Filled while there are unsaved changes.
+        var saveClicked = current.Dirty
+            ? Lu.PrimaryButton("Save", FontAwesomeIcon.Save, enabled: canSave)
+            : Lu.IconTextButton(FontAwesomeIcon.Save, "Save", enabled: canSave);
+        if (saveClicked)
         {
-            if (Widgets.TabButton(FontAwesomeIcon.Save, "Save", current.Dirty))
+            saveName = SuggestedName(current);
+            saveOthers = service.ModsMapping(current.GamePath);
+            heldShown = default;
+            // Saving into the mod writes a file other options share, so it's never the one picked.
+            saveInto = false;
+            // Only the file the document came from: another option or mod above it may load something else now.
+            intoFile = documentFile is { } loaded && loaded.GamePath == current.GamePath && PhysicsSlots.IsDocumentSource(loaded, current.Source.Path) &&
+                       service.OwnerMaps(loaded) ? loaded : null;
+            if (current.Slot == PhysicsSlot.Hair)
             {
-                saveName = SuggestedName(current);
-                ImGui.OpenPopup(SavePopup);
+                // Into what loads now; with the preview on, the file as read before it.
+                var hair = target?.File(PhysicsSlot.Hair) is { Preview: false } now ? now : documentFile;
+                var maps = hair is not null && (PhysicsSlots.CanSaveIntoOwner(hair) ? service.OwnerMaps(hair) : service.HairModMaps(hair));
+                hairSave = hair is null || hair.GamePath != current.GamePath ? HairSaveTarget.None : PhysicsSlots.HairSave(hair, maps, current.Source.Path);
+                hairSaveProblem = hair is null || hair.GamePath != current.GamePath ? "Read your character again."
+                    : PhysicsSlots.HairSaveProblem(hair, maps, current.Source.Path);
+                intoFile = hairSave == HairSaveTarget.None ? null : hair;
+                saveInto = true;
             }
+            ImGui.OpenPopup(SavePopup);
         }
-        Tip("Saves into a mod above your other mods. Give each version its own name to keep several.");
-        if (service.HasMod)
-        {
-            ImGui.SameLine();
-            using (ImRaii.Disabled(target == null || Busy))
-            {
-                if (ImGui.Button("Turn mine off"))
-                    TurnOff();
-            }
-            Tip("Stops the preview and turns off the physics mods you saved here. Your other physics mods apply again.");
-        }
+        Tip(current.Slot == PhysicsSlot.Hair ? "Saves into the mod your hair comes from."
+            : "Saves as a mod above your other mods. Use a new name for each version you want to keep.");
         if (working != null || service.Preview.Busy)
         {
             ImGui.SameLine();
-            Widgets.Spinner();
+            Lu.Spinner();
         }
 
         if (message.Length > 0)
@@ -557,6 +663,16 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
             ImGui.SameLine(0, Theme.Gap);
             using var wrap = ImRaii.TextWrapPos(0f);
             ImGui.TextColored(Theme.Text, message);
+            // On its own line, under a message of any length.
+            if (lastOwnerEdit != null)
+            {
+                using (ImRaii.Disabled(Busy))
+                {
+                    if (ImGui.SmallButton("Undo##physics-owner-undo"))
+                        UndoOwner();
+                }
+                Tip($"Restores {lastOwnerName}'s previous physics.");
+            }
         }
     }
 
@@ -565,28 +681,97 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         using var popup = ImRaii.Popup(SavePopup);
         if (!popup.Success)
             return;
-        ImGui.TextColored(Theme.Label, "Mod name");
-        ImGui.SetNextItemWidth(Theme.Scaled(320));
-        if (ImGui.IsWindowAppearing())
-            ImGui.SetKeyboardFocusHere();
-        var enter = ImGui.InputText("##physics-save-name", ref saveName, 100, ImGuiInputTextFlags.EnterReturnsTrue);
-        var name = saveName.Trim();
-        var valid = Services.PenumbraMods.ModPaths.IsSafeNewModName(name);
-        ImGui.TextColored(valid ? Theme.Muted : Theme.Warning, name.Length == 0 ? "Type a name."
-            : !valid ? "Use a name without \\ / : * ? \" < > |."
-            : service.IsMine(name) ? $"Replaces what you saved in {name}."
-            : "Makes a new mod.");
-        if (service.ModDirectories.Any(mod => !string.Equals(mod, name, StringComparison.OrdinalIgnoreCase)))
-            ImGui.TextColored(Theme.Muted, "Your other saved physics mods for this race turn off.");
+        var slot = PhysicsSlots.Label(current.Slot).ToLowerInvariant();
+        ImGui.TextColored(Theme.Text, $"Save {slot} physics");
+        if (current.Slot == PhysicsSlot.Hair)
+        {
+            DrawHairSave(current);
+            return;
+        }
+        var own = !saveInto || intoFile is null;
+        if (ImGui.RadioButton("As its own mod##physics-save-own", own))
+            saveInto = false;
+        var enter = false;
+        var name = string.Empty;
+        var named = true;
+        if (own)
+        {
+            using var indent = ImRaii.PushIndent();
+            ImGui.TextColored(Theme.Label, "Mod name");
+            ImGui.SetNextItemWidth(Theme.Scaled(320));
+            if (ImGui.IsWindowAppearing())
+                ImGui.SetKeyboardFocusHere();
+            enter = ImGui.InputText("##physics-save-name", ref saveName, 100, ImGuiInputTextFlags.EnterReturnsTrue);
+            saveName = Services.PathRules.PlainDashes(saveName);
+            name = saveName.Trim();
+            var valid = Services.PenumbraMods.ModPaths.IsSafeNewModName(name);
+            var held = valid ? HeldSlot(name, current.GamePath) : null;
+            ImGui.TextColored(valid && held is null ? Theme.Muted : Theme.Warning, name.Length == 0 ? "Type a name."
+                : !valid ? "Use a name without \\ / : * ? \" < > |."
+                : held is { } other ? $"{name} already holds your {PhysicsSlots.Label(other).ToLowerInvariant()} physics. Pick another name."
+                : service.IsMine(name) ? $"Replaces what you saved in {name}."
+                : "Creates a new mod.");
+            if (saveOthers.Any(mod => !string.Equals(mod, name, StringComparison.OrdinalIgnoreCase)))
+                ImGui.TextColored(Theme.Muted, $"Your other saved {slot} physics mods will be turned off.");
+            if (current.Slot == PhysicsSlot.Hair && documentManagedHair)
+                ImGui.TextColored(Theme.Muted, "Hair exports don't change the physics while this mod is on.");
+            named = valid && held is null;
+        }
+        if (intoFile is { } owner)
+        {
+            if (ImGui.RadioButton($"Into {owner.Label}##physics-save-into", !own))
+                saveInto = true;
+            using var indent = ImRaii.PushIndent();
+            ImGui.TextColored(Theme.Muted, "Every option using this file will change.");
+            if (current.Slot == PhysicsSlot.Hair && documentManagedHair)
+                ImGui.TextColored(Theme.Muted, "Exporting the hair again will reset springs and shapes.");
+        }
         // A save waits for a running preview, which Run would otherwise drop it for.
         var waiting = working != null;
         if (waiting)
             ImGui.TextColored(Theme.Muted, "Waiting for the preview to finish.");
-        using (ImRaii.Disabled(!valid || waiting))
+        var allowed = named && !waiting;
+        using (ImRaii.Disabled(!allowed))
         {
-            if ((ImGui.Button("Save##physics-save-yes") || enter) && valid && !waiting)
+            if ((ImGui.Button("Save##physics-save-yes") || enter) && allowed)
             {
-                Save(current, name);
+                if (own)
+                    Save(current, name);
+                else if (intoFile is { } into)
+                    SaveIntoOwner(current, into);
+                ImGui.CloseCurrentPopup();
+            }
+        }
+        ImGui.SameLine();
+        if (ImGui.Button("Cancel##physics-save-no"))
+            ImGui.CloseCurrentPopup();
+    }
+
+    /// <summary> The hair's save popup: only into the hair's own mod, or why it can't be saved. </summary>
+    private void DrawHairSave(PhysicsDocument current)
+    {
+        var into = intoFile;
+        if (into is null)
+            ImGui.TextColored(Theme.Warning, hairSaveProblem);
+        else
+        {
+            var name = hairSave == HairSaveTarget.HairMod ? into.HairMod!.Name : into.Label;
+            ImGui.TextColored(Theme.Muted, $"Saves into {name}.");
+            ImGui.TextColored(Theme.Muted, hairSave == HairSaveTarget.HairMod ? "Every option with this hair will use it." : "Every option using this file will change.");
+            if (hairSave == HairSaveTarget.HairMod && saveOthers.Count > 0)
+                ImGui.TextColored(Theme.Muted, "Your saved hair physics mods will be turned off.");
+            if (documentManagedHair)
+                ImGui.TextColored(Theme.Muted, "Exporting the hair again will reset springs and shapes.");
+        }
+        var waiting = working != null;
+        if (waiting)
+            ImGui.TextColored(Theme.Muted, "Waiting for the preview to finish.");
+        var allowed = into != null && !waiting;
+        using (ImRaii.Disabled(!allowed))
+        {
+            if (ImGui.Button("Save##physics-save-yes") && allowed)
+            {
+                SaveIntoOwner(current, into!, hairSave == HairSaveTarget.HairMod);
                 ImGui.CloseCurrentPopup();
             }
         }
@@ -602,23 +787,44 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     private string SuggestedName(PhysicsDocument current)
     {
         if (current.Source is not { Kind: PhysicsSourceKind.Mine, Mod.Length: > 0 } source)
-            return service.FreeModName();
+            return service.FreeModName(current.Slot);
         if (service.IsMine(source.Mod))
             return source.Mod;
-        return target?.Physics is { Mine: true, Mod.Length: > 0 } loaded && service.IsMine(loaded.Mod) ? loaded.Mod : service.FreeModName();
+        return target?.File(current.Slot) is { Mine: true, Mod.Length: > 0 } loaded && service.IsMine(loaded.Mod)
+            ? loaded.Mod
+            : service.FreeModName(current.Slot);
+    }
+
+    // Your mods that map the edited file's game path, read when the save popup opens.
+    private IReadOnlyList<string> saveOthers = [];
+    private (string? Name, string? GamePath, PhysicsSlot? Held) heldShown;
+
+    /// <summary> The other slot your mod <paramref name="name"/> holds physics for, read once per name typed. </summary>
+    private PhysicsSlot? HeldSlot(string name, string gamePath)
+    {
+        if (heldShown.Name != name || heldShown.GamePath != gamePath)
+            heldShown = (name, gamePath, service.HeldSlot(name, gamePath));
+        return heldShown.Held;
     }
 
     private void Save(PhysicsDocument current, string name)
     {
-        if (target is not { } found || Prepare(current, found) is not { } bytes)
+        if (target is not { } found || Prepare(current, found) is not { } bytes || working != null)
             return;
+        // The last into-mod save's Undo stays should this save be refused.
+        ownerEditGeneration++;
         PhysicsSaveResult? result = null;
         Run(async () =>
         {
-            result = await service.SaveAsync(found, bytes, name, life.Token).ConfigureAwait(false);
+            result = await service.SaveAsync(found, current, bytes, name, life.Token).ConfigureAwait(false);
             return result.Warnings.Count == 0 ? null : string.Join(" ", result.Warnings);
         }, warning =>
         {
+            lastOwnerEdit = null;
+            beforeOwnerEdit = null;
+            // The character as the save read it; the read after the save's redraw follows.
+            if (result?.Target is { } fresh)
+                target = fresh;
             var into = result?.Directory ?? name;
             current.MarkSaved(new PhysicsSource(PhysicsSourceKind.Mine, into, into, into), bytes);
             var off = result is { TurnedOff.Count: > 0 } ? $" {string.Join(", ", result.TurnedOff)} {(result.TurnedOff.Count == 1 ? "is" : "are")} off." : "";
@@ -626,19 +832,64 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
         });
     }
 
-    private void TurnOff()
+    /// <summary>
+    /// Saves into the mod <paramref name="owner"/> comes from, in place of that file, or with <paramref name="hairMod"/> into the mod its
+    /// hair model comes from; Undo puts it back until the next save.
+    /// </summary>
+    private void SaveIntoOwner(PhysicsDocument current, PhysicsLoadedFile owner, bool hairMod = false)
     {
-        if (target is not { } found)
+        if (target is not { } found || Prepare(current, found) is not { } bytes || working != null)
             return;
-        var previewing = service.Preview.Active;
-        IReadOnlyList<string> turnedOff = [];
+        // The last into-mod save's Undo stays should this save be refused.
+        var generation = ++ownerEditGeneration;
+        var name = hairMod ? owner.HairMod!.Name : owner.Label;
+        (PhysicsSaveResult Result, Services.PenumbraMods.PhysicsOwnerEdit Edit)? saved = null;
         Run(async () =>
         {
-            (turnedOff, var warning) = await service.TurnOffModsAsync(found).ConfigureAwait(false);
-            return warning;
-        }, warning => warning ?? (turnedOff.Count == 0
-            ? previewing ? "Preview off. None of your saved physics mods was on." : "None of your saved physics mods was on."
-            : $"{(previewing ? "Preview off. " : "")}{string.Join(", ", turnedOff)} {(turnedOff.Count == 1 ? "is" : "are")} off. Your other physics mods apply again."));
+            saved = hairMod
+                ? await service.SaveIntoHairModAsync(found, current, bytes, owner, life.Token).ConfigureAwait(false)
+                : await service.SaveIntoOwnerAsync(found, current, bytes, owner, life.Token).ConfigureAwait(false);
+            return saved.Value.Result.Warnings.Count == 0 ? null : string.Join(" ", saved.Value.Result.Warnings);
+        }, warning =>
+        {
+            if (saved is not { } done)
+                return warning ?? "Done.";
+            if (done.Result.Target is { } fresh)
+                target = fresh;
+            lastOwnerEdit = null;
+            beforeOwnerEdit = null;
+            // Closed or another document loaded meanwhile: Undo belongs to that window and document, so it isn't offered.
+            if (generation == ownerEditGeneration)
+            {
+                lastOwnerEdit = done.Edit;
+                lastOwnerName = name;
+                beforeOwnerEdit = (current, current.Source, current.SavedBytes);
+            }
+            current.MarkSaved(new PhysicsSource(PhysicsSourceKind.Loaded, name, service.OwnerFile(done.Edit), ""), bytes);
+            // The Undo after the line needs to say what it undoes, also beside a warning.
+            var off = done.Result.TurnedOff.Count > 0
+                ? $" {string.Join(", ", done.Result.TurnedOff)} {(done.Result.TurnedOff.Count == 1 ? "is" : "are")} off."
+                : "";
+            return (warning is null ? $"Saved into {name}." : $"Saved into {name}. {warning}") + off;
+        });
+    }
+
+    /// <summary> Points the mod of the last into-mod save back at the file it used before. </summary>
+    private void UndoOwner()
+    {
+        if (lastOwnerEdit is not { } edit || target is not { } found || working != null)
+            return;
+        lastOwnerEdit = null;
+        var name = lastOwnerName;
+        var before = beforeOwnerEdit;
+        beforeOwnerEdit = null;
+        Run(() => service.UndoOwnerAsync(found, edit), warning =>
+        {
+            // The mod has the old file again, so the document's edits are unsaved again.
+            if (before is { } state)
+                state.Document.MarkSaved(state.Source, state.Saved);
+            return warning ?? $"Restored {name}'s previous physics.";
+        });
     }
 
     // ---- Shared helpers ----
@@ -647,12 +898,15 @@ internal sealed partial class PhysicsWindow : Window, IDisposable
     {
         if (!ReferenceEquals(issuesDocument, current) || issuesRevision != current.Revision)
         {
-            issues = PhysicsValidation.Check(current.File, target?.Character.Skeleton);
+            issues = PhysicsValidation.Check(current.File, target?.Character.Skeleton, GameBody(current));
             issuesDocument = current;
             issuesRevision = current.Revision;
         }
         return issues;
     }
+
+    /// <summary> The game's own body physics for the document's race, which a body file's tail is checked against; null for other slots. </summary>
+    private PhybFile? GameBody(PhysicsDocument current) => current.Slot == PhysicsSlot.Body ? service.GameFile(current.Race) : null;
 
     private static void Tip(string text)
     {

@@ -42,15 +42,35 @@ internal static class TmbEntrySchema
     private static readonly ImmutableHashSet<string> PropKinds =
         ["C043", "C198", "C031", "C094", "C187", "C014", "C015", "C100", "C174", "C175", "C199", "C203"];
 
+    /// <summary>
+    /// The prop controls: Movable by <see cref="Classify"/>, but in a prop's group their attach state is edited through
+    /// the group's Place (the properties panel checks the group); their own rows still only read.
+    /// </summary>
+    internal static readonly ImmutableHashSet<string> PropControls = ["C014", "C015", "C174", "C175"];
+
     private static readonly (string Label, double Value)[] BindOrigins = [("Off", -1), ("Default", 0), ("Caster", 1), ("Target", 2)];
     private static readonly (string Label, double Value)[] BindTypes = [("Off", -1), ("Character", 0), ("Weapon", 1), ("Off hand", 2), ("Summon", 3)];
+
+    /// <summary>A summon slot (C198 SummonId): two props at most.</summary>
+    private static readonly (string Label, double Value)[] Slots = [("Prop 1", 0), ("Prop 2", 1)];
+
+    /// <summary>What a C031 animates and a C014/C015/C174/C175 controls (VFXEditor's ObjectControl): 2 and 3 are the summon slots.</summary>
+    private static readonly (string Label, double Value)[] Targets = [("Weapon", 0), ("Off hand", 1), ("Prop 1", 2), ("Prop 2", 3)];
+
+    /// <summary>A C014/C174 ObjectPosition: the attach state, Stowed (state 1) before Drawn (state 0) as the game numbers them.</summary>
+    private static readonly (string Label, double Value)[] Positions =
+        [("Stowed", 0), ("Drawn", 1), ("In use", 2), ("Switch hand", 3), ("Throw", 4), ("Switch reverse", 5)];
+
+    /// <summary>A C198 AtchState: Default, or attach state 0 to 5 as 1 to 6.</summary>
+    private static readonly (string Label, double Value)[] AttachStates =
+        [("Default", 0), ("Drawn", 1), ("Stowed", 2), ("In use", 3), ("Switch hand", 4), ("Throw", 5), ("Switch reverse", 6)];
 
     public static IReadOnlyDictionary<string, TmbEntryKind> Kinds { get; } = Build();
 
     public static TmbEntryKind? Find(string magic) => Kinds.GetValueOrDefault(magic);
 
     public static TmbEntryKind Get(string magic) =>
-        Find(magic) ?? throw new InvalidDataException($"The timeline entry kind {magic} is unknown.");
+        Find(magic) ?? throw new InvalidDataException($"Unknown timeline entry type {magic}.");
 
     /// <summary>
     /// The lane, access and reason of an entry. C009/C010 play a motion: "cfxl_" ones are lip sync,
@@ -120,28 +140,28 @@ internal static class TmbEntrySchema
         // Magic, VFXEditor's name, size, and whether +12 is a length in frames.
         (string Magic, string Name, int Size, bool Duration)[] kinds =
         [
-            ("C002", "TMB", 0x1C, true), ("C006", "Fly Text Settings", 0x18, false), ("C009", "Animation (PAP Only)", 0x18, true),
-            ("C010", "Animation", 0x28, true), ("C011", "Fly Text", 0x14, false), ("C012", "VFX", 0x48, true),
-            ("C013", "Model Animation", 0x1C, true), ("C014", "Weapon Position", 0x1C, false), ("C015", "Weapon Size", 0x1C, true),
-            ("C021", "Unknown", 0x1C, false), ("C031", "Summon Animation", 0x18, true), ("C033", "Crafting Delay", 0x14, false),
-            ("C034", "Gathering Delay", 0x14, false), ("C042", "Footstep", 0x1C, false), ("C043", "Summon Weapon", 0x20, true),
+            ("C002", "TMB", 0x1C, true), ("C006", "Fly text settings", 0x18, false), ("C009", "Animation (PAP only)", 0x18, true),
+            ("C010", "Animation", 0x28, true), ("C011", "Fly text", 0x14, false), ("C012", "VFX", 0x48, true),
+            ("C013", "Model animation", 0x1C, true), ("C014", "Weapon position", 0x1C, false), ("C015", "Weapon size", 0x1C, true),
+            ("C021", "Unknown", 0x1C, false), ("C031", "Summon animation", 0x18, true), ("C033", "Crafting delay", 0x14, false),
+            ("C034", "Gathering delay", 0x14, false), ("C042", "Footstep", 0x1C, false), ("C043", "Summon weapon", 0x20, true),
             ("C053", "Voiceline", 0x1C, false), ("C063", "Sound", 0x20, false), ("C067", "Flinch", 0x14, false),
-            ("C068", "Shade Color", 0x24, true), ("C075", "Terrain VFX", 0x40, false), ("C083", "Unknown", 0x18, false),
-            ("C084", "Unknown", 0x18, false), ("C088", "Animation Blending", 0x14, true), ("C089", "Unknown", 0x18, true),
+            ("C068", "Shade colour", 0x24, true), ("C075", "Terrain VFX", 0x40, false), ("C083", "Unknown", 0x18, false),
+            ("C084", "Unknown", 0x18, false), ("C088", "Animation blending", 0x14, true), ("C089", "Unknown", 0x18, true),
             ("C093", "Color", 0x28, true), ("C094", "Invisibility", 0x20, true), ("C095", "Unknown", 0x20, false),
-            ("C100", "Hide Weapon", 0x20, false), ("C107", "VFX Trigger", 0x1C, false), ("C117", "Forced Forward Movement", 0x18, true),
-            ("C118", "Animation Transition", 0x18, false), ("C120", "Controller Vibration", 0x18, true), ("C124", "Targetable", 0x18, false),
-            ("C125", "Animation Lock", 0x14, true), ("C131", "Animation Cancelled by Movement", 0x14, false), ("C136", "Local Wind Scale", 0x14, false),
-            ("C139", "Forced Movement Cancel", 0x14, false), ("C142", "Freeze Position", 0x1C, true), ("C143", "Fishing Sound", 0x18, false),
-            ("C144", "Camera and Nameplate Control", 0x2C, true), ("C161", "Blink", 0x1C, false), ("C168", "Forced Camera Control", 0x38, true),
-            ("C173", "Async VFX", 0x44, false), ("C174", "Object Control", 0x28, true), ("C175", "Object Scaling", 0x28, true),
-            ("C176", "Forced Vertical Movement", 0x28, true), ("C177", "Forced Backwards Movement", 0x24, true), ("C178", "Unknown", 0x24, true),
-            ("C187", "Remove Part", 0x20, true), ("C188", "Invisibility", 0x14, false), ("C192", "Unknown", 0x38, false),
+            ("C100", "Hide weapon", 0x20, false), ("C107", "VFX trigger", 0x1C, false), ("C117", "Forced forward movement", 0x18, true),
+            ("C118", "Animation transition", 0x18, false), ("C120", "Controller vibration", 0x18, true), ("C124", "Targetable", 0x18, false),
+            ("C125", "Animation lock", 0x14, true), ("C131", "Animation cancelled by movement", 0x14, false), ("C136", "Local wind scale", 0x14, false),
+            ("C139", "Forced movement cancel", 0x14, false), ("C142", "Freeze position", 0x1C, true), ("C143", "Fishing sound", 0x18, false),
+            ("C144", "Camera and nameplate control", 0x2C, true), ("C161", "Blink", 0x1C, false), ("C168", "Forced camera control", 0x38, true),
+            ("C173", "Async VFX", 0x44, false), ("C174", "Object control", 0x28, true), ("C175", "Object scaling", 0x28, true),
+            ("C176", "Forced vertical movement", 0x28, true), ("C177", "Forced backwards movement", 0x24, true), ("C178", "Unknown", 0x24, true),
+            ("C187", "Remove part", 0x20, true), ("C188", "Invisibility", 0x14, false), ("C192", "Unknown", 0x38, false),
             ("C194", "Unknown", 0x1C, false), ("C197", "Voiceline", 0x24, true), ("C198", "Lemure", 0x28, true),
-            ("C199", "Freeze Object", 0x20, false), ("C202", "Unknown", 0x24, false), ("C203", "Summon Weapon Visibility", 0x2C, true),
-            ("C204", "Shroud Transform", 0x1C, true), ("C211", "Lock Facing Direction", 0x1C, true), ("C212", "Unknown", 0x20, false),
+            ("C199", "Freeze object", 0x20, false), ("C202", "Unknown", 0x24, false), ("C203", "Summon weapon visibility", 0x2C, true),
+            ("C204", "Shroud transform", 0x1C, true), ("C211", "Lock facing direction", 0x1C, true), ("C212", "Unknown", 0x20, false),
             ("C215", "Unknown", 0x1C, true), ("C216", "Subtitles", 0x30, false), ("C225", "Unknown", 0x1C, true),
-            ("C230", "BGM Track", 0x28, false), ("C234", "Unknown", 0x20, false),
+            ("C230", "BGM track", 0x28, false), ("C234", "Unknown", 0x20, false),
         ];
         var fields = new Dictionary<string, TmbFieldBinding[]>
         {
@@ -177,6 +197,8 @@ internal static class TmbEntrySchema
                 Number("Model", "Model", 32, TmbStorage.Int16, 0, short.MaxValue),
                 Number("Body", "Body", 34, TmbStorage.Int16, 0, short.MaxValue),
                 Number("Variant", "Variant", 36, TmbStorage.Int32, 0, ushort.MaxValue),
+                Choice("SummonId", "Slot", 28, TmbStorage.Byte, Slots),
+                Choice("AtchState", "Attach", 29, TmbStorage.Byte, AttachStates),
             ],
             ["C043"] =
             [
@@ -184,7 +206,22 @@ internal static class TmbEntrySchema
                 Number("Body", "Body", 26, TmbStorage.Int16, 0, short.MaxValue),
                 Number("Variant", "Variant", 28, TmbStorage.Int32, 0, ushort.MaxValue),
             ],
-            ["C031"] = [Number("WeaponTimeline", "Weapon timeline", 20, TmbStorage.UInt16, 0, ushort.MaxValue)],
+            ["C031"] =
+            [
+                Number("WeaponTimeline", "Weapon timeline", 20, TmbStorage.UInt16, 0, ushort.MaxValue),
+                Choice("TargetType", "Plays on", 22, TmbStorage.Int16, Targets),
+            ],
+            // The prop controls are Movable: their fields read, and are written only on an added C014.
+            ["C014"] =
+            [
+                new(new TimelineField("Enabled", "On", TimelineFieldKind.Bool, 0, 1), 12, TmbStorage.Int32),
+                Choice("ObjectPosition", "Attach", 20, TmbStorage.Int32, Positions),
+                Choice("ObjectControl", "Acts on", 24, TmbStorage.Int32, Targets),
+            ],
+            ["C015"] = [Number("ObjectScale", "Size state", 20, TmbStorage.Int32, 0, 6), Choice("ObjectControl", "Acts on", 24, TmbStorage.Int32, Targets)],
+            ["C174"] = [Choice("ObjectPosition", "Attach", 20, TmbStorage.Int32, Positions), Choice("ObjectControl", "Acts on", 24, TmbStorage.Int32, Targets)],
+            ["C175"] = [Number("ObjectScale", "Size state", 20, TmbStorage.Int32, 0, 6), Choice("ObjectControl", "Acts on", 24, TmbStorage.Int32, Targets)],
+            ["C187"] = [Number("Part", "Part", 20, TmbStorage.Int32, 0, short.MaxValue)],
             ["C094"] =
             [
                 new(new TimelineField("StartVisibility", "Start visibility", TimelineFieldKind.Float, 0, 1), 20, TmbStorage.Single),

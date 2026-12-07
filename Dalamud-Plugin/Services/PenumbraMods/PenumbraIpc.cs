@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc.Exceptions;
 using Dalamud.Plugin.Services;
@@ -46,21 +47,34 @@ internal sealed class PenumbraIpc : IDisposable
         ReloadMod = new ReloadMod(pi);
         _getCollectionForObject = new GetCollectionForObject(pi);
         GetCurrentModSettings = new GetCurrentModSettings(pi);
+        GetCurrentModSettingsWithTemp = new GetCurrentModSettingsWithTemp(pi);
         TrySetMod = new TrySetMod(pi);
         TrySetModPriority = new TrySetModPriority(pi);
         TrySetModSetting = new TrySetModSetting(pi);
+        TrySetModSettings = new TrySetModSettings(pi);
+        TryInheritMod = new TryInheritMod(pi);
         RedrawObject = new RedrawObject(pi);
+        GroupShrink = new PenumbraGroupShrinkAccess(ReloadMod, _getModDirectory, new GetAvailableModSettings(pi), new GetCollections(pi),
+            GetCurrentModSettings, TryInheritMod, TrySetMod, TrySetModPriority, TrySetModSettings);
         SubscribeToResourceChanges(pi);
     }
+
+    /// <summary> Reloads a mod around Penumbra's crash on a reload with fewer groups; see <see cref="GroupShrinkReload"/>. </summary>
+    internal PenumbraGroupShrinkAccess GroupShrink { get; }
 
     internal AddMod AddMod { get; }
     internal ReloadMod ReloadMod { get; }
     internal GetModPath GetModPath => _getModPath;
     internal GetCollectionForObject GetCollectionForObject => _getCollectionForObject;
     internal GetCurrentModSettings GetCurrentModSettings { get; }
+    /// <summary> A mod's settings in a collection with its temporary settings (those not locked by another key) over the stored ones. </summary>
+    internal GetCurrentModSettingsWithTemp GetCurrentModSettingsWithTemp { get; }
     internal TrySetMod TrySetMod { get; }
     internal TrySetModPriority TrySetModPriority { get; }
     internal TrySetModSetting TrySetModSetting { get; }
+    /// <summary> Sets every picked option of one group at once, as a multi-select group needs. </summary>
+    internal TrySetModSettings TrySetModSettings { get; }
+    internal TryInheritMod TryInheritMod { get; }
     internal RedrawObject RedrawObject { get; }
 
     /// <summary> Penumbra's mod directory as Penumbra answers, throwing when it can't; see <see cref="GetModDirectory"/>. </summary>
@@ -71,6 +85,27 @@ internal sealed class PenumbraIpc : IDisposable
 
     internal PenumbraApiEc ResolvePath(Guid collection, string gamePath, out string? resolved)
         => new ResolvePath(_pi).Invoke(collection, gamePath, out resolved);
+
+    // The object GetCollectionTargetAsync last found using each collection, for ResolveThroughObject.
+    private readonly ConcurrentDictionary<Guid, int> _collectionObjects = new();
+
+    private ResolveGameObjectPath? _resolveGameObjectPath;
+
+    /// <summary>
+    /// What <paramref name="collection"/> resolves <paramref name="gamePath"/> to, asked through the object
+    /// <see cref="GetCollectionTargetAsync"/> last found using it, while it still does; null without one. For a temporary
+    /// collection (another plugin's, or a test's), which <see cref="ResolvePath"/> answers CollectionMissing. Framework thread.
+    /// </summary>
+    internal string? ResolveThroughObject(Guid collection, string gamePath)
+    {
+        if (!_collectionObjects.TryGetValue(collection, out var index))
+            return null;
+        var (valid, _, (id, _)) = _getCollectionForObject.Invoke(index);
+        if (!valid || id != collection)
+            return null;
+        var resolved = (_resolveGameObjectPath ??= new ResolveGameObjectPath(_pi)).Invoke(gamePath, index);
+        return string.IsNullOrWhiteSpace(resolved) ? null : resolved;
+    }
 
     internal string GetMetaManipulations(int objectIndex) => new GetMetaManipulations(_pi).Invoke(objectIndex);
 
@@ -147,22 +182,27 @@ internal sealed class PenumbraIpc : IDisposable
         => await _framework.RunOnFrameworkThread(() => GetResourcePaths(gameObjectIndex)).ConfigureAwait(false);
 
     public async Task<PenumbraCollectionTarget?> GetCollectionTargetAsync(int gameObjectIndex)
-        => await _framework.RunOnFrameworkThread(() =>
+        => await _framework.RunOnFrameworkThread(() => GetCollectionTargetOnFramework(gameObjectIndex)).ConfigureAwait(false);
+
+    /// <summary> <see cref="GetCollectionTargetAsync"/> for a caller already on the framework thread. </summary>
+    internal PenumbraCollectionTarget? GetCollectionTargetOnFramework(int gameObjectIndex)
+    {
+        try
         {
-            try
-            {
-                var collection = _getCollectionForObject.Invoke(gameObjectIndex);
-                return collection.ObjectValid && collection.EffectiveCollection.Id != Guid.Empty &&
-                       !string.IsNullOrWhiteSpace(collection.EffectiveCollection.Name)
-                    ? new PenumbraCollectionTarget(collection.EffectiveCollection.Id, collection.EffectiveCollection.Name)
-                    : null;
-            }
-            catch (Exception e)
-            {
-                _log.Debug(e, "Could not capture the Penumbra collection for object {ObjectIndex}.", gameObjectIndex);
+            var collection = _getCollectionForObject.Invoke(gameObjectIndex);
+            if (!collection.ObjectValid || collection.EffectiveCollection.Id == Guid.Empty ||
+                string.IsNullOrWhiteSpace(collection.EffectiveCollection.Name))
                 return null;
-            }
-        }).ConfigureAwait(false);
+            if (_collectionObjects.Count >= 64) _collectionObjects.Clear();
+            _collectionObjects[collection.EffectiveCollection.Id] = gameObjectIndex;
+            return new PenumbraCollectionTarget(collection.EffectiveCollection.Id, collection.EffectiveCollection.Name);
+        }
+        catch (Exception e)
+        {
+            _log.Debug(e, "Could not capture the Penumbra collection for object {ObjectIndex}.", gameObjectIndex);
+            return null;
+        }
+    }
 
     /// <summary>
     /// Get the resolved resource paths for several game objects in one IPC call. Penumbra
@@ -347,9 +387,10 @@ internal sealed class PenumbraIpc : IDisposable
         {
             try
             {
-                return resolve.Invoke(collection, gamePath, out var resolved) == PenumbraApiEc.Success && !string.IsNullOrWhiteSpace(resolved)
-                    ? resolved
-                    : null;
+                var result = resolve.Invoke(collection, gamePath, out var resolved);
+                if (result == PenumbraApiEc.CollectionMissing)
+                    return ResolveThroughObject(collection, gamePath);
+                return result == PenumbraApiEc.Success && !string.IsNullOrWhiteSpace(resolved) ? resolved : null;
             }
             catch (Exception e)
             {
@@ -397,6 +438,12 @@ internal sealed class PenumbraIpc : IDisposable
     public event Action? ResourcesChanged;
 
     /// <summary>
+    /// Raised with <see cref="ResourcesChanged"/>, with the collection id and the mod directory whose
+    /// setting changed. Handlers must be cheap and must not call back into Penumbra.
+    /// </summary>
+    internal event Action<Guid, string>? ModSettingChanged;
+
+    /// <summary>
     /// Raised, on Penumbra's thread, when a mod was added, deleted or moved. Handlers must be
     /// cheap and must not call back into Penumbra.
     /// </summary>
@@ -411,7 +458,11 @@ internal sealed class PenumbraIpc : IDisposable
     private void SubscribeToResourceChanges(IDalamudPluginInterface pi)
     {
         _openMainWindow = new OpenMainWindow(pi);
-        _modSettingChanged = ModSettingChanged.Subscriber(pi, (_, _, _, _) => RaiseResourcesChanged());
+        _modSettingChanged = global::Penumbra.Api.IpcSubscribers.ModSettingChanged.Subscriber(pi, (_, collection, mod, _) =>
+        {
+            RaiseResourcesChanged();
+            RaiseModSettingChanged(collection, mod);
+        });
         _gameObjectRedrawn = GameObjectRedrawn.Subscriber(pi, (_, index) => ObjectRedrawn?.Invoke(index));
         _modAdded = ModAdded.Subscriber(pi, _ => RaiseModsChanged());
         _modDeleted = ModDeleted.Subscriber(pi, _ => RaiseModsChanged());
@@ -427,6 +478,18 @@ internal sealed class PenumbraIpc : IDisposable
         catch (Exception e)
         {
             _log.Debug($"A resource change handler failed: {e.Message}");
+        }
+    }
+
+    private void RaiseModSettingChanged(Guid collection, string mod)
+    {
+        try
+        {
+            ModSettingChanged?.Invoke(collection, mod);
+        }
+        catch (Exception e)
+        {
+            _log.Debug($"A mod setting change handler failed: {e.Message}");
         }
     }
 
@@ -482,15 +545,36 @@ internal sealed class PenumbraIpc : IDisposable
     internal Task<TemporaryModCollection?> TemporaryModCollectionAsync(int objectIndex)
         => _framework.RunOnFrameworkThread(() => TemporaryModCollectionOnFramework(objectIndex));
 
+    private GetCutsceneParentIndex? _getCutsceneParentIndex;
+
+    private SetCollectionForObject? _setCollectionForObject;
+
+    /// <summary> The log the Penumbra callers outside this class warn to. </summary>
+    internal IPluginLog Log => _log;
+
+    /// <summary> The index of the object Penumbra takes this object's identity from, or -1 for none. </summary>
+    internal int CutsceneParentOnFramework(int objectIndex)
+        => (_getCutsceneParentIndex ??= new GetCutsceneParentIndex(_pi)).Invoke(objectIndex);
+
+    /// <summary> Sets the object's individual collection, or removes it when <paramref name="collection"/> is null. Saved by Penumbra. </summary>
+    internal PenumbraApiEc SetCollectionForObjectOnFramework(int objectIndex, Guid? collection, bool allowCreate, bool allowDelete)
+        => (_setCollectionForObject ??= new SetCollectionForObject(_pi)).Invoke(objectIndex, collection, allowCreate, allowDelete).Item1;
+
+    /// <summary> Every collection, by Id, with its name. </summary>
+    internal IReadOnlyDictionary<Guid, string> CollectionsOnFramework()
+        => (_getCollections ??= new GetCollections(_pi)).Invoke();
+
     /// <summary>
     /// Registers, or with the same tag and priority updates in place, a temporary mod in one
-    /// collection. Rooted values are file redirects; no meta manipulations.
+    /// collection. Rooted values are file redirects; <paramref name="manipulations"/> are meta manipulations in
+    /// Penumbra's encoded form (see <see cref="PenumbraMetaEncoder"/>), empty for none.
     /// </summary>
-    internal PenumbraApiEc AddTemporaryModOnFramework(string tag, Guid collection, IReadOnlyDictionary<string, string> paths, int priority)
+    internal PenumbraApiEc AddTemporaryModOnFramework(string tag, Guid collection, IReadOnlyDictionary<string, string> paths, string manipulations, int priority)
     {
         if (collection == Guid.Empty)
             throw new InvalidDataException("The temporary mod is invalid.");
-        return (_addTemporaryMod ??= new AddTemporaryMod(_pi)).Invoke(tag, collection, Redirects(tag, paths), string.Empty, priority);
+        return (_addTemporaryMod ??= new AddTemporaryMod(_pi)).Invoke(tag, collection,
+            Redirects(tag, paths, allowEmpty: !string.IsNullOrEmpty(manipulations)), manipulations, priority);
     }
 
     /// <summary>
@@ -521,9 +605,10 @@ internal sealed class PenumbraIpc : IDisposable
         }
     }
 
-    private static Dictionary<string, string> Redirects(string tag, IReadOnlyDictionary<string, string> paths)
+    /// <summary>The checked file redirects; none is allowed only with <paramref name="allowEmpty"/> (a mod of meta edits alone).</summary>
+    private static Dictionary<string, string> Redirects(string tag, IReadOnlyDictionary<string, string> paths, bool allowEmpty = false)
     {
-        if (string.IsNullOrWhiteSpace(tag) || paths.Count == 0)
+        if (string.IsNullOrWhiteSpace(tag) || (paths.Count == 0 && !allowEmpty))
             throw new InvalidDataException("The temporary mod is invalid.");
         var redirects = new Dictionary<string, string>(paths.Count, StringComparer.Ordinal);
         foreach (var (gamePath, file) in paths)

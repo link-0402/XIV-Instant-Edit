@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Heels;
+using InstantEdit.Services.History;
 
 namespace InstantEdit.Ui.Main;
 
@@ -13,6 +14,12 @@ internal sealed class HeelsOffsetCard
     private readonly Action _saveConfig;
     private readonly StatusFeed _feed;
     private HeelsOffsetService? _heels;
+    // Undo through the save history, and why its last undo didn't run, for the fix it was pressed on.
+    private HistoryButton? _historyUndo;
+    private (HeelsOffsetResult Fix, string Text)? _historyRefused;
+
+    /// <summary>The window that draws Undo's questions when it goes through the save history.</summary>
+    public const string HistoryPromptId = "heels-undo";
 
     public HeelsOffsetCard(Configuration config, Action saveConfig, StatusFeed feed)
     {
@@ -20,8 +27,7 @@ internal sealed class HeelsOffsetCard
         _saveConfig = saveConfig;
         _feed = feed;
         Card = new QuickAction("heels-offset", FontAwesomeIcon.ShoePrints, "Heels offset",
-            "Measures the necessary offset for the gear piece currently determining your height. This is typically your shoes, but can also be on the legs or body model if foot gear is hidden." +
-            "Writes the Simple Heels offset into that model, so you stand on the ground instead of sinking in or floating.",
+            "Measures and fixes the heels offset for your shoes (or whichever gear sets your height) so you don't sink or float.",
             DrawHeelsOffsetAction,
             () => _config.AutoFixHeels = false,
             () => _config.AutoFixHeels);
@@ -34,15 +40,30 @@ internal sealed class HeelsOffsetCard
         _heels = service;
         // The automatic fix also runs with this window closed, so what it writes goes to the status line and notifications.
         service.AutomaticallyFixed += result => _feed.Report(StatusChannel.Models, FeedbackSeverity.Success,
-            $"Heels offset: wrote {result.Plan.Attribute} into the {result.Model.Slot.Name()} model of {result.Source}.");
+            $"Heels offset: wrote {result.Plan.Attribute} to the {result.Model.Slot.Name()} model in {result.Source}.");
         service.AutomaticFixFailed += error => _feed.Report(StatusChannel.Models, FeedbackSeverity.Warning, $"Heels offset: {error}");
+    }
+
+    /// <summary>Undo goes through the save history when <paramref name="log"/> lists the fix.</summary>
+    public void AttachHistory(HistoryLog log, HistoryUndoFlow flow) => _historyUndo = new HistoryButton(log, () => flow, HistoryPromptId, HistoryUndoEnded);
+
+    /// <summary>Every frame, after the main window drew the undo's questions.</summary>
+    public void PollHistory() => _historyUndo?.Poll();
+
+    /// <summary>The run tells the service itself (the Heels undoer); a stop shows here, under the fix it was pressed on.</summary>
+    private void HistoryUndoEnded(HistoryEntry entry, HistoryRunResult? result, string? refused)
+    {
+        if (result is not null)
+            refused = result.Stopped is { } stopped && stopped != "Cancelled" ? stopped : null;
+        if (refused is not null && _heels?.Last is { } fix)
+            _historyRefused = (fix, refused);
     }
 
     private void DrawHeelsOffsetAction()
     {
         if (_heels is not { } service)
         {
-            Widgets.Hint("Unavailable: the heels tools did not start.");
+            Lu.Hint("Unavailable: the heels tools did not start.");
             return;
         }
         var busy = service.Busy;
@@ -61,7 +82,7 @@ internal sealed class HeelsOffsetCard
         if (busy)
         {
             ImGui.SameLine();
-            Widgets.Spinner();
+            Lu.Spinner();
         }
         if (service.LastError is { } error)
             HeelsText(Theme.Error, error);
@@ -76,9 +97,9 @@ internal sealed class HeelsOffsetCard
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Muted, result.Source);
         if (result.Model.Slot == HeelsSlot.Legs)
-            Widgets.HintWrapped("Your legs gear hides your feet, so the legs model holds them and gets the offset.");
+            Lu.HintWrapped("Your legs gear hides your feet, so the legs model carries the offset.");
         else if (result.Model.Slot == HeelsSlot.Top)
-            Widgets.HintWrapped("Your body gear hides your legs and feet, so the body model holds them and gets the offset.");
+            Lu.HintWrapped("Your body gear hides your legs and feet, so the body model carries the offset.");
 
         var measurement = result.Measurement;
         ImGui.TextColored(Theme.Text, "Offset:");
@@ -91,19 +112,22 @@ internal sealed class HeelsOffsetCard
 
         if (result.Written)
         {
-            HeelsText(Theme.Success, $"Wrote {result.Plan.Attribute} into the model{Replacing(measurement)}. The old file is backed up for {_config.CacheRetentionDays} days.");
-            using (ImRaii.Disabled(service.Busy))
+            HeelsText(Theme.Success, $"Wrote {result.Plan.Attribute} to the model{Replacing(measurement)}. The previous file is backed up for {_config.CacheRetentionDays} days.");
+            var otherUndo = _historyUndo?.OtherRunning == true;
+            using (ImRaii.Disabled(service.Busy || _historyUndo?.Pending == true || otherUndo))
             {
-                if (ImGui.SmallButton("Undo##quick-heels-undo"))
+                if (ImGui.SmallButton("Undo##quick-heels-undo") && !UndoThroughHistory(result))
                     service.UndoLast();
             }
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip("Puts the model back as it was before this fix.");
+                ImGui.SetTooltip(otherUndo ? HistoryButton.OtherRunningText : "Restores the model to how it was before this fix.");
+            if (_historyRefused is { } refused && ReferenceEquals(refused.Fix, result))
+                HeelsText(Theme.Error, refused.Text);
         }
         else if (result.Undone)
             HeelsText(Theme.Hint, _config.AutoFixHeels
-                ? "Undone: the model is back as it was. Fix automatically leaves it alone until you press Fix offset while wearing it."
-                : "Undone: the model is back as it was.");
+                ? "Undone: model restored. Fix automatically will skip it until you press Fix offset while wearing it."
+                : "Undone: model restored.");
         else if (result.NotWritten is { } reason)
         {
             HeelsText(Theme.Warning, reason);
@@ -111,8 +135,8 @@ internal sealed class HeelsOffsetCard
             {
                 // Simple Heels doesn't scale its entries by height, so the entry gets the offset at your height.
                 var entry = HeelsModelOffset.Format(measurement.Offset * result.HeightScale);
-                Widgets.HintWrapped($"Simple Heels can still use it: add an Equipment Offsets entry for {result.ItemName} with {entry}, the offset at your height.");
-                if (Widgets.IconButton("##quick-heels-copy", FontAwesomeIcon.Copy, $"Copy {entry}"))
+                Lu.HintWrapped($"To use this in Simple Heels, add an Equipment Offsets entry for {result.ItemName} with {entry} (the offset at your height).");
+                if (Lu.IconButton("##quick-heels-copy", FontAwesomeIcon.Copy, $"Copy {entry}"))
                     ImGui.SetClipboardText(entry);
             }
         }
@@ -120,27 +144,40 @@ internal sealed class HeelsOffsetCard
             HeelsText(result.Plan.Action == HeelsFixAction.Refuse ? Theme.Warning : Theme.Success, result.Plan.Reason);
 
         if (result.Earlier is { } earlier)
-            HeelsText(Theme.Warning, $"Simple Heels reads your {earlier.Slot.Name()} model's offset, {earlier.Offset.Attribute}, before this one's, " +
-                                     "so that one applies. Fix offset doesn't change that model.");
+            HeelsText(Theme.Warning, $"Simple Heels gives priority to your {earlier.Slot.Name()} model's " +
+                                     $"offset ({earlier.Offset.Attribute}). Fix offset does not change that model.");
         else if (result.Hidden is { } hiddenOffset && measurement.ModelOffset is null)
-            Widgets.HintWrapped($"Your hidden {hiddenOffset.Slot.Name()} model sets {hiddenOffset.Offset.Attribute}. Simple Heels uses it while this model sets none.");
+            Lu.HintWrapped($"Your hidden {hiddenOffset.Slot.Name()} model sets {hiddenOffset.Offset.Attribute}, which Simple Heels uses while this model has no offset.");
         if (service.Ipc.Offset is { } now)
         {
             var expected = (result.ModelOffset ?? result.Hidden?.Offset.Value) * result.HeightScale;
             var matches = expected is { } value && MathF.Abs(now - value) < 0.002f;
-            HeelsText(matches ? Theme.Success : Theme.Hint, $"Simple Heels applies {HeelsModelOffset.Format(now)} to this outfit now.");
+            HeelsText(matches ? Theme.Success : Theme.Hint, $"Simple Heels currently applies {HeelsModelOffset.Format(now)} to this outfit.");
             if (!matches && expected is not null && result.Earlier is null)
-                Widgets.MutedWrapped("If that stays different, Simple Heels applies something else first, such as an Equipment Offsets entry " +
-                                     "for this outfit or a temporary or emote offset, or its Use model assigned offsets option is off.");
+                Lu.HintWrapped("If this still differs, Simple Heels is either using another offset first or has Use model assigned offsets turned off.");
         }
         else
-            Widgets.HintWrapped("Simple Heels isn't running, or this version of it isn't supported.");
+            Lu.HintWrapped("Simple Heels isn't running or this version isn't supported.");
 
         foreach (var warning in result.Warnings)
             HeelsText(Theme.Warning, warning);
 
         if (!_config.AutoFixHeels && service.LiveModel is { } live && !live.SameModel(result.Model))
-            Widgets.HintWrapped("Your outfit changed since. Press Fix offset again.");
+            Lu.HintWrapped("Your outfit has changed. Press Fix offset again.");
+    }
+
+    /// <summary>
+    /// Undo through the save history, when it lists this very fix (true): its questions first, then the run, whose Heels undoer tells the
+    /// service as its own Undo does (<see cref="HeelsOffsetService.HistoryUndoStarting"/>).
+    /// </summary>
+    private bool UndoThroughHistory(HeelsOffsetResult result)
+    {
+        if (result.Undo is not { } undo || _historyUndo is not { } history ||
+            history.Find(entries => HistoryViews.ForFix(entries, HistorySource.Heels, undo.Source.ModDirectory, undo.Source.RelativePath, undo.Source.Sha256)) is not { } entry)
+            return false;
+        _historyRefused = null;
+        history.Start(entry);
+        return true;
     }
 
     /// <summary> What writing replaced: ", replacing heels_offset=0.14", or where a new offset went. </summary>

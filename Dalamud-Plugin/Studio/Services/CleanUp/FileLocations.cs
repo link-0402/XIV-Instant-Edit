@@ -93,6 +93,26 @@ internal static class FileLocations
         return new LocationPlan(moves, obsolete);
     }
 
+    /// <summary>
+    /// The files the ledger names, as comparison keys: those this plugin wrote, and those an entry is pointed
+    /// back at once its replacement goes. The ledger on disk counts too (an update may have written a newer one).
+    /// </summary>
+    public static HashSet<string> LedgerKeys(ModProject project)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        var ledgers = new List<WriteLedger> { project.Sidecar.Ledger };
+        if (StudioProjectStore.LoadLedger(project.FolderPath) is { } onDisk)
+            ledgers.Add(onDisk);
+        foreach (var file in ledgers.SelectMany(l => l.Files))
+        {
+            if (!string.IsNullOrWhiteSpace(file.RelPath))
+                keys.Add(PathNormalizer.RelKey(file.RelPath));
+            if (!string.IsNullOrWhiteSpace(file.OriginalRelPath))
+                keys.Add(PathNormalizer.RelKey(file.OriginalRelPath));
+        }
+        return keys;
+    }
+
     /// <summary>Files moving would break: this plugin's own, and anything under instant_edit.</summary>
     private static bool Protected(string relPath, IReadOnlySet<string> ledgerRelKeys)
     {
@@ -149,7 +169,7 @@ internal static class FileLocations
                 if (File.Exists(target))
                 {
                     if (!SameBytes(source, target))
-                        throw new IOException($"{move.ToRel} already holds a different file.");
+                        throw new IOException($"A different file already exists at {move.ToRel}.");
                     continue;
                 }
                 operation.Keep(move.ToRel);
@@ -173,11 +193,18 @@ internal static class FileLocations
                 foreach (var move in plan.Moves)
                 {
                     if (!meta.TryGetFile(move.Option, move.GamePath, out var current) || !PathNormalizer.SameRel(current, move.FromRel))
-                        throw new InvalidOperationException($"{move.GamePath} changed since the files were listed. Look again.");
+                        throw new InvalidOperationException($"{move.GamePath} changed since the files were listed. Scan again.");
                     var key = meta.FilesOf(move.Option).Select(f => f.GamePath).First(k => PathNormalizer.SameGamePath(k, move.GamePath));
                     meta.SetFile(move.Option, key, current.Contains('\\') ? move.ToRel.Replace('/', '\\') : move.ToRel);
                 }
             })).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Stopped part-way through the copies. meta.json is untouched at this point and no backup is
+            // committed, so the copies made so far would be stray duplicates nothing records or restores.
+            DeleteCreated(created);
+            throw;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException)
         {
@@ -196,7 +223,7 @@ internal static class FileLocations
                 DeleteCreated(created);
                 keep = false;   // the mod is as it was
                 penumbra.Reload(name);
-                return new CleanUpResult(0, 0, new[] { "Penumbra didn't take the moved files, so everything was put back." }, 0, 0);
+                return new CleanUpResult(0, 0, new[] { "Penumbra rejected the moved files, so everything was restored." }, 0, 0);
             }
 
             // The list was made earlier: a file an option uses again since (after a restore, say) stays.
@@ -217,7 +244,7 @@ internal static class FileLocations
                     freed += size;
                     continue;
                 }
-                PendingCleanup.Add(settings, folder, relPath, "An old file was locked after its mapping moved.");
+                PendingCleanup.Add(settings, folder, relPath, "An old file was locked after its mapping was updated.");
                 operation.Pending(relPath);
                 pending++;
             }

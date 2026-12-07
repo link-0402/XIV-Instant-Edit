@@ -1,5 +1,6 @@
 using System.Numerics;
 using InstantEdit.Services.Previews;
+using InstantEdit.Studio.Services;
 
 namespace InstantEdit.Services.Materials.Presets;
 
@@ -10,6 +11,10 @@ public static class PresetChecks
     public const uint MaskSampler = 0x8A4E82B6;
     public const uint IndexSampler = 0x565F8FD8;
     public const uint CatchlightSampler = 0xFEA0F3D2;
+    public const uint DiffuseSampler = 0x115306BE;
+    public const uint FlowSampler = 0xA7E197F6;
+    public const uint Normal2Sampler = 0x0261CDCB;
+    public const uint WrinklesSampler = 0xB3F13975;
     public const uint EmissiveColor = 0x38A64362;
     public const uint TileIndex = 0x4255F2F4;
     public const uint TileScale = 0x2E60B071;
@@ -18,6 +23,7 @@ public static class PresetChecks
     public const uint SheenTint = 0x1F264897;
     public const uint SheenAperture = 0xF490F76E;
     public const uint Translucent = 0x10;
+    public const uint HideBackfaces = 0x01;
     public const string TranslucentCrashNote = "Translucent skin and stockings crash the game.";
 
     /// <summary>Whether turning Translucent on for this shader crashes the game (skin and stockings).</summary>
@@ -25,9 +31,60 @@ public static class PresetChecks
         => shaderPackage.Equals("skin.shpk", StringComparison.OrdinalIgnoreCase)
            || shaderPackage.Equals("characterstockings.shpk", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Whether the material has Dawntrail rows its shader reads.</summary>
+    /// <summary>
+    /// Sets the Translucent flag on a copy of <paramref name="template"/> when the material asks for
+    /// it, the template's flags can be read, it is not set yet and the shader takes it. Returns whether it did.
+    /// </summary>
+    public static bool ApplyTranslucent(ref MtrlInfo template, bool translucent)
+    {
+        if (!translucent || !template.ShaderDataParsed || (template.MaterialFlags1 & Translucent) != 0 || TranslucentCrashes(template.ShaderPackageName))
+            return false;
+        template = template.Clone();   // a cloned game material is shared by every slot
+        template.MaterialFlags1 |= (ushort)Translucent;
+        return true;
+    }
+
+    /// <summary>
+    /// Clears the Hide backfaces flag on a copy of <paramref name="template"/> when the material asks to
+    /// show its backfaces, the template's flags can be read and it is set. Returns whether it did.
+    /// </summary>
+    public static bool ApplyBackfaces(ref MtrlInfo template, bool showBackfaces)
+    {
+        if (!showBackfaces || !template.ShaderDataParsed || (template.MaterialFlags1 & HideBackfaces) == 0)
+            return false;
+        template = template.Clone();   // a cloned game material is shared by every slot
+        template.MaterialFlags1 &= unchecked((ushort)~HideBackfaces);
+        return true;
+    }
+
+    /// <summary>
+    /// What an opacity in the normal's blue is multiplied by: a Translucent material divides it by its
+    /// alpha cutoff, so it is written times the cutoff to show as it is; anything else takes it as it is.
+    /// </summary>
+    public static float OpacityScale(bool translucent, MtrlInfo? template)
+    {
+        if (!translucent)
+            return 1f;
+        var threshold = AutoCompression.AlphaThreshold(template);
+        return threshold is > 0f and < 1f ? threshold : 1f;
+    }
+
+    public const string NoPixelAlphaNote = "Matcap has no per-pixel alpha, so textures can't make parts see-through. An alpha cutoff over 100% hides the whole material.";
+
+    /// <summary>
+    /// Whether the shader ignores alpha per pixel: characterreflection's visible passes read only the
+    /// normal's red and green, and only test g_AlphaThreshold against 1 (disassembled 2026-10-21).
+    /// </summary>
+    public static bool NoPixelAlpha(string shaderPackage)
+        => shaderPackage.Equals("characterreflection.shpk", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether the material has Dawntrail rows its shader reads as such. characterlegacy.shpk reads a
+    /// 32-row table its own way (no metalness or roughness, legacy dye fields), so it has none until converted.
+    /// </summary>
     public static bool HasRows(PresetContext context)
-        => context.Facts.SamplesColorTable && context.Doc.Table is { Kind: ColorTableKind.Dawntrail };
+        => context.Facts.SamplesColorTable && context.Doc.Table is { Kind: ColorTableKind.Dawntrail }
+           && !LegacyConversion.IsLegacyShader(context.Doc.ShaderPackage);
 
     /// <summary>Whether the shader reads the constant with the material's keys.</summary>
     public static bool Reads(PresetContext context, uint constant) => context.Facts.Reads(constant, context.Doc.Keys);
@@ -40,9 +97,9 @@ public static class PresetChecks
         {
             case RowTarget.Used when context.Usage is { RowUsed.Length: ColorTable.DtRowCount } usage:
                 var used = all.Where(row => usage.RowUsed[row]).ToArray();
-                return used.Length > 0 ? (used, null) : (all, "The index texture uses no rows, so every row changed.");
+                return used.Length > 0 ? (used, null) : (all, "The index texture uses no rows, so every row was changed.");
             case RowTarget.Used:
-                return (all, "The index texture couldn't be read, so every row changed.");
+                return (all, "The index texture couldn't be read, so every row was changed.");
             case RowTarget.Selected when context.SelectedPair is { } pair and >= 0 and < 16:
                 return ([pair * 2, pair * 2 + 1], null);
             case RowTarget.SelectedTop when context.SelectedPair is { } pair and >= 0 and < 16:
@@ -50,7 +107,7 @@ public static class PresetChecks
             case RowTarget.SelectedBottom when context.SelectedPair is { } pair and >= 0 and < 16:
                 return ([pair * 2 + 1], null);
             case RowTarget.Selected or RowTarget.SelectedTop or RowTarget.SelectedBottom:
-                return (all, "No pair was selected, so every row changed.");
+                return (all, "No pair was selected, so every row was changed.");
             default:
                 return (all, null);
         }
@@ -96,6 +153,103 @@ public static class PresetChecks
             if (doc.Slots[i].SamplerId == sampler)
                 return doc.WithSlot(i, doc.Slots[i] with { Path = path });
         return doc.WithAddedSlot(sampler, path);
+    }
+
+    /// <summary>A free path beside the material for a texture a preset makes, ending in <paramref name="suffix"/>.</summary>
+    public static string NewTexturePath(PresetContext context, string suffix)
+        => MaterialSession.FreeTexturePath(BesideMaterial(context.MaterialGamePath, suffix), context.PathTaken ?? (_ => false));
+
+    /// <summary>
+    /// Gives each of <paramref name="samplers"/> the material has no texture for a plain one beside the
+    /// material: a flat normal (blue, the opacity, full), a neutral mask (full shine, the rows' own
+    /// roughness, full base colour) or an index that shows pair 1's top row everywhere.
+    /// </summary>
+    /// <returns>The document and whether it made the index texture.</returns>
+    public static (MaterialDocument Doc, bool MadeIndex) WithMissingTextures(PresetContext context, MaterialDocument doc, uint[] samplers, List<string> changes,
+        List<PresetTexture> textures)
+    {
+        var missing = samplers.Where(sampler => !doc.Slots.Any(slot => slot.SamplerId == sampler && slot.Path.Length > 0)).ToArray();
+        return (WithPlainTextures(context, doc, missing, changes, textures), missing.Contains(IndexSampler));
+    }
+
+    /// <summary>
+    /// Switches the material to <paramref name="facts"/>' shader and fits it (<see cref="MaterialSession.Reconcile"/>),
+    /// then gives every slot the new shader samples a plain texture when it has none: also the index slot
+    /// the fitting points at a file nothing has. The fitting notes become changes.
+    /// </summary>
+    public static MaterialDocument SwitchShader(PresetContext context, MaterialDocument doc, ShaderPackageFacts facts, List<string> changes, List<PresetTexture> textures)
+    {
+        var (switched, notes) = MaterialSession.Reconcile(doc.WithShaderPackage(facts.Name), facts);
+        var taken = context.PathTaken ?? (_ => false);
+        var missing = facts.Samplers.Select(sampler => sampler.Id)
+            .Where(id => facts.Samples(id, switched.Keys) && !switched.Slots.Any(slot => slot.SamplerId == id && slot.Path.Length > 0
+                && (doc.Slots.Any(old => old.SamplerId == id && old.Path == slot.Path) || taken(slot.Path))))
+            .ToArray();
+        changes.AddRange(missing.Contains(IndexSampler)
+            ? notes.Where(note => !note.Contains("Make that texture", StringComparison.Ordinal) && !note.Contains("needs an Index texture", StringComparison.Ordinal))
+            : notes);
+        return WithPlainTextures(context, switched, missing, changes, textures);
+    }
+
+    /// <summary>
+    /// Adds a slot for <paramref name="sampler"/> (Add a texture slot): at <paramref name="suggested"/> when a file is there,
+    /// else at a plain texture made beside the material, so the material still loads. A sampler with no plain texture
+    /// gets <paramref name="suggested"/> as it is.
+    /// </summary>
+    public static MaterialDocument WithNewSlot(PresetContext context, MaterialDocument doc, uint sampler, string suggested, List<string> changes,
+        List<PresetTexture> textures)
+    {
+        if (!(context.PathTaken ?? (_ => false))(suggested))
+        {
+            var made = WithPlainTextures(context, doc, [sampler], changes, textures);
+            if (!ReferenceEquals(made, doc))
+                return made;
+        }
+        return doc.WithAddedSlot(sampler, suggested);
+    }
+
+    /// <summary>Points each of <paramref name="samplers"/> at a plain texture made beside the material; samplers with none are left as they are.</summary>
+    private static MaterialDocument WithPlainTextures(PresetContext context, MaterialDocument doc, uint[] samplers, List<string> changes, List<PresetTexture> textures)
+    {
+        foreach (var sampler in samplers)
+        {
+            if (sampler == CatchlightSampler && NoPixelAlpha(doc.ShaderPackage))
+            {
+                doc = WithSamplerPath(doc, sampler, MaterialPatcher.MatcapLibraryDefault);
+                changes.Add($"The catchlight texture is {MaterialPatcher.MatcapLibraryDefault}. Pick another from the matcap library in Textures.");
+                continue;
+            }
+            if (PlainTexture(sampler) is not var (label, suffix, bytes, note))
+                continue;
+            var path = NewTexturePath(context, suffix);
+            doc = WithSamplerPath(doc, sampler, path);
+            textures.Add(new PresetTexture(label, path, bytes));
+            changes.Add($"Added {note} ({path}). Replace it with your own later.");
+        }
+        return doc;
+    }
+
+    /// <summary>The plain texture a slot gets when a setup or shader switch leaves it empty; null for slots with none.</summary>
+    private static (string Label, string Suffix, byte[] Bytes, string Note)? PlainTexture(uint sampler) => sampler switch
+    {
+        NormalSampler => ("Flat normal", "_n.tex", Solid(255, 128, 128), "a flat normal map"),
+        MaskSampler => ("Neutral mask", "_m.tex", Solid(255, 128, 255), "a neutral mask"),
+        IndexSampler => ("Pair 1 index", "_id.tex", Solid(0, 255, 0), "an index texture that shows pair 1 everywhere"),
+        DiffuseSampler => ("White diffuse", "_d.tex", Solid(255, 255, 255), "a white diffuse texture"),
+        FlowSampler => ("Still flow", "_f.tex", Solid(0, 128, 128), "a flow map that doesn't move"),
+        Normal2Sampler => ("Flat second normal", "_n2.tex", Solid(255, 128, 128), "a flat second normal map"),
+        WrinklesSampler => ("No wrinkles", "_wm.tex", Solid(0, 0, 0), "an empty wrinkles mask"),
+        CatchlightSampler => ("Black catchlight", "_fx.tex", Solid(0, 0, 0), "a black catchlight texture"),
+        _ => null,
+    };
+
+    /// <summary>A 4 x 4 texture of one colour, BGRA with mipmaps.</summary>
+    private static byte[] Solid(byte blue, byte green, byte red)
+    {
+        var bgra = new byte[4 * 4 * 4];
+        for (var i = 0; i < 16; i++)
+            (bgra[i * 4], bgra[i * 4 + 1], bgra[i * 4 + 2], bgra[i * 4 + 3]) = (blue, green, red, 255);
+        return TextureFiles.BgraTexWithMips(bgra, 4, 4);
     }
 
     /// <summary>

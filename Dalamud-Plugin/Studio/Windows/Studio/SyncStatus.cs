@@ -22,13 +22,16 @@ internal sealed class SyncStatus
     private readonly StudioHost _host;
     private readonly ModSession _session;
     private readonly ModSync _sync;
+    private readonly Func<int> _notSaved;
     private bool _everything;
 
-    public SyncStatus(StudioHost host, ModSession session, ModSync sync)
+    /// <param name="notSaved">How many builder items have parts held back from saving.</param>
+    public SyncStatus(StudioHost host, ModSession session, ModSync sync, Func<int> notSaved)
     {
         _host  = host;
         _session = session;
         _sync    = sync;
+        _notSaved = notSaved;
     }
 
     /// <summary>How wide the status is drawn, for laying out what sits beside it.</summary>
@@ -37,7 +40,7 @@ internal sealed class SyncStatus
     /// <summary>The status, right-aligned in the status bar; a click opens the details.</summary>
     public void Draw()
     {
-        Gui.AlignRight(Width);
+        Lu.AlignRight(Width);
         bool open;
         var state = _sync.State;
         if (state == SyncState.Writing && _sync.Running is { } job)
@@ -45,7 +48,7 @@ internal sealed class SyncStatus
             var progress = job.Progress;
             ImGui.ProgressBar(progress.Fraction, new Vector2(Width, 0), "Updating the mod");
             open = ImGui.IsItemClicked();
-            Gui.Tooltip($"{progress.Current}\n\nChanges are written into the mod as you make them.");
+            Lu.Tooltip($"{progress.Current}\n\nChanges are written into the mod as you make them.");
         }
         else
         {
@@ -54,7 +57,7 @@ internal sealed class SyncStatus
             ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
             open = Dalamud.Interface.Components.ImGuiComponents.IconButtonWithText(icon, text, new Vector2(Width, 0));
             ImGui.PopStyleColor(2);
-            Gui.Tooltip(help);
+            Lu.Tooltip(help);
         }
 
         if (open)
@@ -65,22 +68,24 @@ internal sealed class SyncStatus
     private (FontAwesomeIcon Icon, Vector4 Color, string Text, string Help) Describe(SyncState state)
     {
         var report = _sync.LastReport;
+        int notSaved = _notSaved();
         return state switch
         {
+            SyncState.UpToDate when notSaved > 0
+                                => (FontAwesomeIcon.ExclamationTriangle, Theme.Warn, notSaved == 1 ? "1 item not saved" : $"{notSaved} items not saved",
+                                    "Fix the problems to save."),
             SyncState.Waiting   => (FontAwesomeIcon.Clock, Theme.Muted, "Changes waiting",
-                                    "Written into the mod as soon as you stop editing for a moment."),
+                                    "Saved shortly after you stop editing."),
             SyncState.Writing   => (FontAwesomeIcon.Sync, Theme.Muted, "Updating the mod", "Writing your changes into the mod."),
             SyncState.Conflicts => (FontAwesomeIcon.ExclamationTriangle, Theme.Warn, $"{_sync.Conflicts.Count} changed elsewhere",
-                                    "Files you changed here were also changed elsewhere (in Penumbra, say) since they were written. " +
-                                    "Nothing was written over them — click to choose what to keep."),
+                                    "Some files were also changed elsewhere, such as in Penumbra. Click to choose what to keep."),
             SyncState.Failed    => (FontAwesomeIcon.TimesCircle, Theme.Bad, "Update failed",
                                     $"{report?.Summary()}\n\nClick for details."),
             SyncState.UpToDate when report is { Failed: > 0 } r
                                 => (FontAwesomeIcon.ExclamationTriangle, Theme.Warn, $"Up to date · {r.Failed} failed",
-                                    "Everything else set up here is in the mod. Click to see what could not be written."),
+                                    "Everything else is in the mod. Click to see what could not be written."),
             SyncState.UpToDate  => (FontAwesomeIcon.CheckCircle, Theme.Good, "Mod up to date",
-                                    "Everything set up here is in the mod. Changes are written as you make them, " +
-                                    "and changes made to it elsewhere are kept."),
+                                    "Everything is in the mod."),
             _                   => (FontAwesomeIcon.Hourglass, Theme.Faint, "Reading the mod", "Reading the mod."),
         };
     }
@@ -96,7 +101,7 @@ internal sealed class SyncStatus
             return;
 
         var (icon, color, text, _) = Describe(_sync.State);
-        Gui.Icon(icon, color);
+        Lu.Icon(icon, color);
         ImGui.SameLine();
         ImGui.TextColored(color, _sync.State == SyncState.Writing && _sync.Running is { } job ? $"Updating the mod — {job.Progress.Current}" : text);
         ImGui.Separator();
@@ -106,25 +111,17 @@ internal sealed class SyncStatus
 
         ImGui.Spacing();
         ImGui.Separator();
-        if (Gui.IconTextButton(FontAwesomeIcon.Redo, "Redraw everyone"))
-            _host.PenumbraIpc.RedrawAll();
-        Gui.Tooltip("Characters only show changed files once they are redrawn.");
+        if (Lu.IconTextButton(FontAwesomeIcon.Redo, "Redraw your character"))
+            _host.RedrawPlayer();
+        Lu.Tooltip("Redraws you, your mount, minion and summons.");
         ImGui.SameLine();
         var project = _session.Project;
-        using (Gui.Disabled(project == null || !_host.PenumbraIpc.IsAvailable))
+        using (Lu.Disabled(project == null || !_host.PenumbraIpc.IsAvailable))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.SyncAlt, "Reload in Penumbra") && project != null)
+            if (Lu.IconTextButton(FontAwesomeIcon.SyncAlt, "Reload in Penumbra") && project != null)
                 _host.PenumbraIpc.ReloadMod(project.FolderName);
         }
-        Gui.Tooltip("Penumbra reads the mod from disk again. It does so by itself after every change written here.");
-
-        var cfg = _host.Configuration;
-        bool redraw = cfg.RedrawAfterBuild;
-        if (ImGui.Checkbox("Redraw everyone after each change is written", ref redraw))
-        {
-            cfg.RedrawAfterBuild = redraw;
-            cfg.Save();
-        }
+        Lu.Tooltip("Reloads the mod in Penumbra.");
         ImGui.EndPopup();
     }
 
@@ -135,14 +132,12 @@ internal sealed class SyncStatus
             return;
 
         ImGui.Spacing();
-        Gui.SectionHeader($"Changed elsewhere ({conflicts.Count})",
-            "These files were changed outside XIV Instant Edit after it wrote them, and what is set up for them here changed too. " +
-            "Nothing was written over them; choose which to keep.");
-        Gui.HintWrapped("Keep theirs leaves the file as it was changed elsewhere until you change its set-up here again. " +
-                       "Use mine writes what is set up here over it.");
+        Lu.SectionHeader($"Changed elsewhere ({conflicts.Count})");
+        Lu.Tooltip("These files were changed both here and outside XIV Instant Edit. Choose which to keep.");
+        Lu.HintWrapped("Keep theirs keeps the outside change. Use mine overwrites it with your version.");
 
-        float buttons = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Check, "Use mine")
-                      + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Undo, "Keep theirs")
+        float buttons = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Check, "Use setup here")
+                      + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Undo, "Keep external")
                       + ImGui.GetStyle().ItemSpacing.X;
         float height = Math.Min(conflicts.Count, 6) * (ImGui.GetFrameHeightWithSpacing() + ImGui.GetTextLineHeightWithSpacing()) + Theme.S(4);
         if (ImGui.BeginChild("##conflicts", new Vector2(Math.Max(Theme.S(440), ImGui.GetContentRegionAvail().X), height), false))
@@ -155,17 +150,17 @@ internal sealed class SyncStatus
                 if (ImGui.Selectable($"{conflict.Label}##go", false, ImGuiSelectableFlags.None,
                         new Vector2(ImGui.GetContentRegionAvail().X - buttons - ImGui.GetStyle().ItemSpacing.X, 0)))
                     Go(conflict.Source, conflict.GamePath, conflict.Option.Serialize());
-                Gui.Tooltip($"{conflict.GamePath}\n{conflict.RelPath}\n\nClick to go to it.");
+                Lu.Tooltip($"{conflict.GamePath}\n{conflict.RelPath}\n\nClick to go to it.");
                 ImGui.SameLine();
-                if (Gui.IconTextButton(FontAwesomeIcon.Check, "Use mine"))
+                if (Lu.IconTextButton(FontAwesomeIcon.Check, "Use setup here"))
                     _sync.Resolve(conflict, ConflictChoice.UseMine);
-                Gui.Tooltip("Write what is set up here over the change made elsewhere.");
+                Lu.Tooltip("Overwrite the external change with your setup here.");
                 ImGui.SameLine();
-                if (Gui.IconTextButton(FontAwesomeIcon.Undo, "Keep theirs"))
+                if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep external"))
                     _sync.Resolve(conflict, ConflictChoice.KeepTheirs);
-                Gui.Tooltip("Keep the file as it was changed elsewhere; the set-up here leaves it alone until you change it again.");
+                Lu.Tooltip("Keep the outside change and ignore your version here until you edit it again.");
                 ImGui.TextColored(Theme.Muted, ResourceStyle.Fit(conflict.Reason, ImGui.GetContentRegionAvail().X));
-                Gui.Tooltip(conflict.Reason);
+                Lu.Tooltip(conflict.Reason);
                 ImGui.PopID();
             }
         }
@@ -173,10 +168,10 @@ internal sealed class SyncStatus
 
         if (conflicts.Count > 1)
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.CheckDouble, "Use mine for all"))
+            if (Lu.IconTextButton(FontAwesomeIcon.CheckDouble, "Use mine for all"))
                 _sync.ResolveAll(ConflictChoice.UseMine);
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Undo, "Keep all of theirs"))
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep theirs for all"))
                 _sync.ResolveAll(ConflictChoice.KeepTheirs);
         }
     }
@@ -185,10 +180,10 @@ internal sealed class SyncStatus
     {
         var report = _sync.LastReport;
         ImGui.Spacing();
-        Gui.SectionHeader("Last update");
+        Lu.SectionHeader("Last update");
         if (report == null)
         {
-            Gui.Hint("Nothing written since the mod was opened.");
+            Lu.Hint("Nothing written since the mod was opened.");
             return;
         }
 
@@ -200,25 +195,25 @@ internal sealed class SyncStatus
         ImGui.TextWrapped($"{when}: {report.Summary()}");
         ImGui.PopStyleColor();
         if (report.Unchanged > 0)
-            ImGui.TextColored(Theme.Faint, $"{report.Unchanged} file(s) were already in the mod as set up, and left as they are.");
+            ImGui.TextColored(Theme.Faint, $"{report.Unchanged} file(s) were already up to date.");
         if (report.ReloadResult is { } reload && reload is not (PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
-            ImGui.TextColored(Theme.Warn, $"Penumbra did not read the mod again ({reload}) — reload it in Penumbra.");
+            ImGui.TextColored(Theme.Warn, $"Penumbra did not reload the mod ({reload}). Reload it in Penumbra.");
 
-        if (report.FatalError != null && Gui.IconTextButton(FontAwesomeIcon.Redo, "Try again"))
+        if (report.FatalError != null && Lu.IconTextButton(FontAwesomeIcon.Redo, "Try again"))
             _sync.Retry();
 
         var entries = report.Entries.Where(e => _everything || e.Outcome != WriteOutcome.Ok).ToList();
         ImGui.Checkbox("Show every file written", ref _everything);
         ImGui.SameLine();
-        if (Gui.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
+        if (Lu.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
         {
             ImGui.SetClipboardText(report.ToClipboardText());
-            _session.Notify("Report of the last update copied to the clipboard.", Severity.Info);
+            _session.Notify("Update report copied to clipboard.", Severity.Info);
         }
 
         if (entries.Count == 0)
         {
-            Gui.Hint(_everything ? "Nothing was written." : "Nothing was skipped or failed.");
+            Lu.Hint(_everything ? "Nothing was written." : "No skipped or failed files.");
             return;
         }
 
@@ -237,12 +232,12 @@ internal sealed class SyncStatus
                     _                    => (FontAwesomeIcon.Times, Theme.Bad),
                 };
                 ImGui.PushID(i);
-                Gui.Icon(glyph, tint);
+                Lu.Icon(glyph, tint);
                 ImGui.SameLine();
                 var line = string.IsNullOrEmpty(e.Detail) ? e.Label : $"{e.Label} — {e.Detail}";
                 if (ImGui.Selectable(ResourceStyle.Fit(line, ImGui.GetContentRegionAvail().X), false))
                     Go(e.Source, e.GamePath, string.Empty);
-                Gui.Tooltip($"{e.GamePath ?? e.Label}\n{e.Detail}");
+                Lu.Tooltip($"{e.GamePath ?? e.Label}\n{e.Detail}");
                 ImGui.PopID();
             }
         }

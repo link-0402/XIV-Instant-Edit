@@ -18,6 +18,8 @@ public sealed partial class ModelBackupStore
     public static readonly TimeSpan Retention = TimeSpan.FromDays(7);
     private readonly string _root;
     private readonly Func<TimeSpan>? _retention;
+    // Why backups are refused; null for a store that has a folder.
+    private readonly string? _unavailable;
 
     public ModelBackupStore(string configDirectory, Func<TimeSpan>? retention = null)
     {
@@ -26,6 +28,19 @@ public sealed partial class ModelBackupStore
         Directory.CreateDirectory(_root);
         Cleanup();
     }
+
+    private ModelBackupStore(string reason)
+    {
+        _root = string.Empty;
+        _unavailable = reason;
+    }
+
+    /// <summary>
+    /// A store with no folder, for when the cache folder doesn't open: backups and restores throw
+    /// <see cref="IOException"/> with <paramref name="reason"/>, as does clearing, nothing is listed, and targets are still described
+    /// (with no folder).
+    /// </summary>
+    public static ModelBackupStore Unavailable(string reason) => new(reason);
 
     /// <summary>How long backups are kept: the days set in Settings, or <see cref="Retention"/>.</summary>
     public TimeSpan CurrentRetention => _retention?.Invoke() ?? Retention;
@@ -42,15 +57,17 @@ public sealed partial class ModelBackupStore
             throw new ArgumentException("The backup target is invalid.");
         var key = $"{modDirectory.Trim().ToLowerInvariant()}\n{targetRelativePath.Replace('\\', '/').Trim().ToLowerInvariant()}";
         var id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key))).ToLowerInvariant();
-        return new ManagedBackupTarget(id, Path.Combine(_root, id));
+        return new ManagedBackupTarget(id, _unavailable is null ? Path.Combine(_root, id) : string.Empty);
     }
 
     public string Create(string targetFile, string modDirectory, string targetRelativePath)
     {
+        if (_unavailable is not null)
+            throw new IOException(_unavailable);
         var target = Describe(modDirectory, targetRelativePath);
         targetFile = Path.GetFullPath(targetFile);
         if (!File.Exists(targetFile))
-            throw new FileNotFoundException("The resource to back up no longer exists.", targetFile);
+            throw new FileNotFoundException("The file to back up no longer exists.", targetFile);
         Directory.CreateDirectory(target.Directory);
         var original = Path.GetFileName(targetFile);
         for (var attempt = 0; attempt < 8; attempt++)
@@ -60,15 +77,16 @@ public sealed partial class ModelBackupStore
             try
             {
                 File.Copy(targetFile, path, false);
-                Cleanup();
-                return path;
             }
             catch (IOException) when (File.Exists(path))
             {
                 // Retry if two backups landed on the same timestamp.
+                continue;
             }
+            Cleanup();
+            return path;
         }
-        throw new IOException("Could not allocate a managed backup filename.");
+        throw new IOException("Could not create a unique backup file name.");
     }
 
     /// <summary>
@@ -91,12 +109,35 @@ public sealed partial class ModelBackupStore
     public System.Text.Json.Nodes.JsonObject? ReadRaceState(string backupPath)
         => ReadSidecar(SidecarPath(backupPath, RaceStateSuffix));
 
+    /// <summary>
+    /// The hair skeleton keys and files that belong with a model backup, kept beside it as
+    /// <c>&lt;backup&gt;.hairskel.json</c>. Restoring the backup puts them back.
+    /// </summary>
+    public void WriteHairSkeletonState(string backupPath, System.Text.Json.Nodes.JsonObject state)
+        => WriteSidecar(SidecarPath(backupPath, HairSkeletonStateSuffix), state);
+
+    public System.Text.Json.Nodes.JsonObject? ReadHairSkeletonState(string backupPath)
+        => ReadSidecar(SidecarPath(backupPath, HairSkeletonStateSuffix));
+
+    /// <summary>
+    /// When the backups a restore put back were made, kept beside the backup the restore took of the file it replaced as
+    /// <c>&lt;backup&gt;.restored.json</c>, so the next undo goes on to the save before them.
+    /// </summary>
+    public void WriteRestoredFrom(string backupPath, DateTimeOffset restored)
+        => WriteSidecar(SidecarPath(backupPath, RestoredFromSuffix), new System.Text.Json.Nodes.JsonObject { ["restored"] = restored.ToString("O", CultureInfo.InvariantCulture) });
+
+    public DateTimeOffset? ReadRestoredFrom(string backupPath)
+        => ReadSidecar(SidecarPath(backupPath, RestoredFromSuffix))?["restored"] is System.Text.Json.Nodes.JsonValue value && value.TryGetValue<string>(out var text)
+           && DateTimeOffset.TryParseExact(text, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var restored)
+            ? restored
+            : null;
+
     private static void WriteSidecar(string path, System.Text.Json.Nodes.JsonObject state)
     {
         var temporary = path + ".tmp";
         try
         {
-            File.WriteAllText(temporary, state.ToJsonString());
+            DurableFile.WriteAllText(temporary, state.ToJsonString());
             File.Move(temporary, path, true);
         }
         finally
@@ -122,25 +163,36 @@ public sealed partial class ModelBackupStore
 
     private string SidecarPath(string backupPath, string suffix)
     {
+        if (_unavailable is not null)
+            throw new IOException(_unavailable);
         var full = Path.GetFullPath(backupPath);
         if (!PathRules.IsPathWithin(full, _root) || !BackupNameRegex().IsMatch(Path.GetFileName(full)))
-            throw new ArgumentException("The managed backup path is invalid.");
+            throw new ArgumentException("The backup path is invalid.");
         return full + suffix;
     }
 
     private const string EstStateSuffix = ".est.json";
     private const string RaceStateSuffix = ".race.json";
+    private const string HairSkeletonStateSuffix = ".hairskel.json";
+    private const string RestoredFromSuffix = ".restored.json";
 
-    // A backup's EST and race states go with it: once the .bak is gone (expired, cleared, or removed by the add-on) so are they.
+    // A backup's EST, race, hair skeleton and restore states go with it: once the .bak is gone (expired, cleared, or removed by the add-on) so are they.
     private static void DeleteOrphanedEstStates(string directory)
     {
-        foreach (var suffix in new[] { EstStateSuffix, RaceStateSuffix })
+        foreach (var suffix in new[] { EstStateSuffix, RaceStateSuffix, HairSkeletonStateSuffix, RestoredFromSuffix })
             foreach (var path in Directory.EnumerateFiles(directory, "*" + suffix, SearchOption.TopDirectoryOnly))
             {
                 var backup = path[..^suffix.Length];
                 if (BackupNameRegex().IsMatch(Path.GetFileName(backup)) && !File.Exists(backup))
-                    File.Delete(path);
+                    TryDelete(() => File.Delete(path));
             }
+    }
+
+    // A locked (indexer, antivirus) or read-only file is left for a later cleanup instead of failing the save or the plugin's load.
+    private static void TryDelete(Action delete)
+    {
+        try { delete(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     /// <summary> The backups kept of a mod file, newest first; none when the target isn't one the store backs up. </summary>
@@ -149,7 +201,7 @@ public sealed partial class ModelBackupStore
         ManagedBackupTarget target;
         try { target = Describe(modDirectory, targetRelativePath); }
         catch (ArgumentException) { return []; }
-        if (!Directory.Exists(target.Directory) || (File.GetAttributes(target.Directory) & FileAttributes.ReparsePoint) != 0)
+        if (_unavailable is not null || !Directory.Exists(target.Directory) || (File.GetAttributes(target.Directory) & FileAttributes.ReparsePoint) != 0)
             return [];
         var backups = new List<ManagedBackup>();
         foreach (var path in Directory.EnumerateFiles(target.Directory, "*.bak", SearchOption.TopDirectoryOnly))
@@ -167,18 +219,23 @@ public sealed partial class ModelBackupStore
     {
         if (!TargetIdRegex().IsMatch(targetId) || !BackupNameRegex().IsMatch(backupName) ||
             !string.Equals(Path.GetFileName(backupName), backupName, StringComparison.Ordinal))
-            throw new ArgumentException("The managed backup identity is invalid.");
+            throw new ArgumentException("The backup ID or file name is invalid.");
+        // A FileNotFoundException, as for a backup that is gone, so callers that skip a missing backup skip this too.
+        if (_unavailable is not null)
+            throw new FileNotFoundException(_unavailable, backupName);
         var directory = Path.Combine(_root, targetId);
         var path = Path.GetFullPath(Path.Combine(directory, backupName));
         if (!PathRules.IsPathWithin(path, directory) || !File.Exists(path))
-            throw new FileNotFoundException("The managed backup no longer exists.", backupName);
+            throw new FileNotFoundException("The backup no longer exists.", backupName);
         return path;
     }
 
     public void Clear(string targetId)
     {
         if (!TargetIdRegex().IsMatch(targetId))
-            throw new ArgumentException("The managed backup target is invalid.");
+            throw new ArgumentException("The backup target is invalid.");
+        if (_unavailable is not null)
+            throw new IOException(_unavailable);
         var directory = Path.Combine(_root, targetId);
         if (!Directory.Exists(directory) || (File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
             return;
@@ -192,7 +249,7 @@ public sealed partial class ModelBackupStore
 
     public void Cleanup(DateTimeOffset? now = null)
     {
-        if (!Directory.Exists(_root))
+        if (_unavailable is not null || !Directory.Exists(_root))
             return;
         var cutoff = (now ?? DateTimeOffset.UtcNow) - CurrentRetention;
         foreach (var directory in Directory.EnumerateDirectories(_root))
@@ -206,11 +263,11 @@ public sealed partial class ModelBackupStore
                 if (match.Success && DateTimeOffset.TryParseExact(match.Groups["stamp"].Value,
                         "yyyyMMdd'T'HHmmss.ffffff'Z'", CultureInfo.InvariantCulture,
                         DateTimeStyles.AssumeUniversal, out var created) && created < cutoff)
-                    File.Delete(path);
+                    TryDelete(() => File.Delete(path));
             }
             DeleteOrphanedEstStates(directory);
             if (!Directory.EnumerateFileSystemEntries(directory).Any())
-                Directory.Delete(directory);
+                TryDelete(() => Directory.Delete(directory));
         }
     }
 

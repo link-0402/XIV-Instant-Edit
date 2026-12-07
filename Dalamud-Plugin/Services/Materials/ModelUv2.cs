@@ -17,7 +17,9 @@ internal sealed record Uv2Check(int Meshes, int WithoutUv2, string? Blocked)
 /// shader samples the catchlight texture at TEXCOORD0.zw times the layer's scale plus the time offset. A
 /// mesh whose UV element holds only two values gives 0, 0 there, so the whole part shows one texel and
 /// flashes as the pattern moves past. <see cref="Add"/> widens those meshes' UV element to four values
-/// with the second map a copy of the first, and moves the geometry after it to make room.
+/// with the second map a copy of the first, and moves the geometry after it to make room. Most gear
+/// meshes hold four values whose second map is one point (0, 0, 0, 1 or -1, 2 on every vertex), which
+/// shows the same: those count as missing too, and <see cref="Add"/> copies the first map over it in place.
 /// </summary>
 internal static class ModelUv2
 {
@@ -31,6 +33,8 @@ internal static class ModelUv2
     private const int MeshSize = 36;
     private const byte UsageUv = 4;
     private const byte TypeSingle2 = 1, TypeSingle4 = 3, TypeHalf2 = 13, TypeHalf4 = 14;
+    // How far apart two vertices' second maps may be and still be one point: under a texel of a 1024 texture.
+    private const float Flatness = 1f / 1024;
 
     private sealed record Layout(int LodCount, int LodTable, int MeshTable, int MeshCount, int DeclarationCount, IReadOnlyList<string> Materials,
         int TablesEnd);
@@ -45,19 +49,19 @@ internal static class ModelUv2
         {
             layout = Read(bytes);
             meshes = Targets(bytes, layout, materialFileName).ToList();
-            without = meshes.Count(m => UvElement(bytes, m) is { Type: TypeHalf2 or TypeSingle2 });
+            without = meshes.Count(m => Narrow(bytes, m) || FlatSecond(bytes, layout, m));
         }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException) { return new Uv2Check(0, 0, e.Message); }
         // A damaged table that points past the file.
-        catch (Exception e) when (e is ArgumentException or OverflowException) { return new Uv2Check(0, 0, "The model's tables are damaged."); }
+        catch (Exception e) when (e is ArgumentException or OverflowException) { return new Uv2Check(0, 0, "The model file is damaged."); }
         if (without == 0)
             return new Uv2Check(meshes.Count, 0, null);
-        if (WhyNot(bytes, layout, meshes) is { } blocked)
+        if (WhyNot(bytes, layout, meshes, meshes.Any(m => Narrow(bytes, m))) is { } blocked)
             return new Uv2Check(meshes.Count, without, blocked);
         // Some layouts only show while moving the geometry (shared vertex data), so a trial run decides.
         try { Add(bytes, materialFileName); }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException or OverflowException) { return new Uv2Check(meshes.Count, without, e.Message); }
-        catch (ArgumentException) { return new Uv2Check(meshes.Count, without, "The model's tables are damaged."); }
+        catch (ArgumentException) { return new Uv2Check(meshes.Count, without, "The model file is damaged."); }
         return new Uv2Check(meshes.Count, without, null);
     }
 
@@ -65,12 +69,23 @@ internal static class ModelUv2
     public static byte[] Add(byte[] bytes, string materialFileName)
     {
         var layout = Read(bytes);
-        var targets = Targets(bytes, layout, materialFileName).Where(m => UvElement(bytes, m) is { Type: TypeHalf2 or TypeSingle2 }).ToHashSet();
-        if (targets.Count == 0)
+        var meshes = Targets(bytes, layout, materialFileName).ToList();
+        var narrow = meshes.Where(m => Narrow(bytes, m)).ToHashSet();
+        var flat = meshes.Where(m => FlatSecond(bytes, layout, m)).ToList();
+        if (narrow.Count == 0 && flat.Count == 0)
             throw new InvalidOperationException("Every mesh with this material already has a second UV map.");
-        if (WhyNot(bytes, layout, targets) is { } blocked)
+        if (WhyNot(bytes, layout, narrow.Concat(flat), narrow.Count > 0) is { } blocked)
             throw new NotSupportedException(blocked);
+        // Widening moves the geometry; the tables before it stay where they are, so the flat meshes are filled after.
+        var result = narrow.Count > 0 ? WithWideUvs(bytes, layout, narrow) : (byte[])bytes.Clone();
+        foreach (var mesh in flat)
+            CopyFirstMap(result, layout, mesh);
+        return result;
+    }
 
+    /// <summary>A copy of <paramref name="bytes"/> with the two-value UV elements of <paramref name="targets"/> widened to four.</summary>
+    private static byte[] WithWideUvs(byte[] bytes, Layout layout, HashSet<int> targets)
+    {
         var lodVertex = new byte[layout.LodCount][];
         var newStreamOffsets = new Dictionary<(int Mesh, int Stream), uint>();
         for (var l = 0; l < layout.LodCount; l++)
@@ -89,9 +104,9 @@ internal static class ModelUv2
             : a.Vertex == b.Vertex ? a.Lod.CompareTo(b.Lod) : a.Vertex ? -1 : 1);
         var start = regions[0].Offset;
         if (start < layout.TablesEnd)
-            throw new InvalidDataException("The model's geometry starts inside its tables.");
+            throw new InvalidDataException("The model file layout is damaged.");
         if (start > bytes.Length)
-            throw new InvalidDataException("A buffer runs past the end of the model.");
+            throw new InvalidDataException("The model file is incomplete or damaged.");
         var output = new List<byte>(bytes.Length + targets.Count * 1024);
         output.AddRange(bytes.AsSpan(0, (int)start).ToArray());
         var cursor = start;
@@ -102,12 +117,12 @@ internal static class ModelUv2
             {
                 // Two buffers at one offset only happens for empty ones.
                 if (region.Size != 0 && region.Offset + region.Size > cursor)
-                    throw new InvalidDataException("The model's buffers overlap.");
+                    throw new InvalidDataException("The model's mesh data overlaps.");
                 newOffsets[(region.Lod, region.Vertex)] = checked((uint)(output.Count - (cursor - region.Offset)));
                 continue;
             }
             if (region.Offset + region.Size > bytes.Length)
-                throw new InvalidDataException("A buffer runs past the end of the model.");
+                throw new InvalidDataException("The model file is incomplete or damaged.");
             output.AddRange(bytes.AsSpan((int)cursor, (int)(region.Offset - cursor)).ToArray());
             newOffsets[(region.Lod, region.Vertex)] = checked((uint)output.Count);
             output.AddRange(region.Vertex ? lodVertex[region.Lod] : bytes.AsSpan((int)region.Offset, (int)region.Size).ToArray());
@@ -157,7 +172,7 @@ internal static class ModelUv2
         var bufferStart = U32(bytes, 16 + lod * 4);
         var bufferSize = U32(bytes, 40 + lod * 4);
         if (bufferStart + (long)bufferSize > bytes.Length)
-            throw new InvalidDataException("A vertex buffer runs past the end of the model.");
+            throw new InvalidDataException("The model's vertex data is incomplete.");
         var at = layout.LodTable + lod * LodSize;
         int first = U16(bytes, at), count = U16(bytes, at + 2);
         var chunks = new List<(uint Offset, uint Size, int Mesh, int Stream)>();
@@ -178,17 +193,17 @@ internal static class ModelUv2
         {
             var widen = targets.Contains(chunk.Mesh) && UvElement(bytes, chunk.Mesh)!.Value.Stream == chunk.Stream;
             if (chunk.Offset + (long)chunk.Size > bufferSize)
-                throw new InvalidDataException("A mesh's vertices run past its LOD's vertex buffer.");
+                throw new InvalidDataException("A mesh's vertex data is damaged.");
             if (placed.TryGetValue(chunk.Offset, out var shared))
             {
                 // Two meshes reading the same vertices: fine while neither is widened.
                 if (shared.Size != chunk.Size || shared.Widened || widen)
-                    throw new NotSupportedException("Two meshes share vertex data, so one of them can't get a second UV map alone.");
+                    throw new NotSupportedException("Two meshes share vertex data, so one can't get a second UV map alone.");
                 offsets[(chunk.Mesh, chunk.Stream)] = shared.At;
                 continue;
             }
             if (chunk.Offset < cursor)
-                throw new InvalidDataException("Two meshes' vertices overlap.");
+                throw new InvalidDataException("Two meshes have overlapping vertex data.");
             output.AddRange(bytes.AsSpan((int)(bufferStart + cursor), (int)(chunk.Offset - cursor)).ToArray());
             var newAt = checked((uint)output.Count);
             offsets[(chunk.Mesh, chunk.Stream)] = newAt;
@@ -233,9 +248,9 @@ internal static class ModelUv2
         var width = Width(uv.Type);
         int stride = bytes[layout.MeshTable + mesh * MeshSize + 32 + uv.Stream];
         if (stride + width > byte.MaxValue)
-            throw new NotSupportedException("The mesh's vertices are too wide for a second UV map.");
+            throw new NotSupportedException("The mesh's vertex data has no room for a second UV map.");
         if (uv.Offset + width > stride)
-            throw new InvalidDataException("The mesh's UV values run past its vertex size.");
+            throw new InvalidDataException("The mesh's UV data is damaged.");
         var vertices = stream.Length / stride;
         var output = new byte[vertices * (stride + width)];
         var head = uv.Offset + width;
@@ -250,17 +265,20 @@ internal static class ModelUv2
         return output;
     }
 
-    /// <summary>Why a second UV map can't be added to <paramref name="meshes"/>, or null when it can.</summary>
-    private static string? WhyNot(byte[] bytes, Layout layout, IEnumerable<int> meshes)
+    /// <summary>
+    /// Why a second UV map can't be added to <paramref name="meshes"/>, or null when it can. Only a change that
+    /// <paramref name="moves"/> the geometry (a two-value UV widened) is stopped by what it can't move.
+    /// </summary>
+    private static string? WhyNot(byte[] bytes, Layout layout, IEnumerable<int> meshes, bool moves)
     {
-        for (var l = 0; l < layout.LodCount; l++)
+        for (var l = 0; moves && l < layout.LodCount; l++)
         {
             var lod = layout.LodTable + l * LodSize;
             for (var field = 12; field < 28; field += 4)
                 if (U16(bytes, lod + field + 2) != 0)
-                    return "The model has water, shadow or fog meshes, which this can't move yet.";
+                    return "Models with water, shadow or fog meshes aren't supported.";
             if (U32(bytes, lod + 28) != 0)
-                return "The model has edge geometry, which this can't move yet.";
+                return "Models with edge geometry aren't supported.";
         }
         foreach (var mesh in meshes)
         {
@@ -269,10 +287,78 @@ internal static class ModelUv2
             if (UvElement(bytes, mesh) is not { } uv)
                 return "A mesh with this material has no UV map.";
             if (uv.Type is not (TypeHalf2 or TypeSingle2 or TypeHalf4 or TypeSingle4))
-                return "A mesh with this material stores its UV map in a form this can't widen.";
+                return "A mesh with this material uses an unsupported UV format.";
+            if (FlatSecond(bytes, layout, mesh) && SharesVertices(bytes, layout, mesh))
+                return "Two meshes share vertex data, so one can't get a second UV map alone.";
         }
         return null;
     }
+
+    /// <summary>Whether the mesh's UV element holds two values: no second map at all.</summary>
+    private static bool Narrow(byte[] bytes, int mesh) => UvElement(bytes, mesh) is { Type: TypeHalf2 or TypeSingle2 };
+
+    /// <summary>Whether the mesh's UV element holds four values whose second map is the same point on every vertex (an empty one).</summary>
+    private static bool FlatSecond(byte[] bytes, Layout layout, int mesh)
+    {
+        if (UvElement(bytes, mesh) is not { Type: TypeHalf4 or TypeSingle4 } uv || UvStream(bytes, layout, mesh, uv) is not var (start, stride, vertices))
+            return false;
+        var half = uv.Type == TypeHalf4;
+        var size = half ? 2 : 4;
+        if (vertices == 0 || stride < uv.Offset + 4 * size || start + (long)vertices * stride > bytes.Length)
+            return false;
+        float firstZ = 0, firstW = 0;
+        for (var v = 0; v < vertices; v++)
+        {
+            var at = (int)(start + (long)v * stride + uv.Offset);
+            var z = Value(bytes, at + 2 * size, half);
+            var w = Value(bytes, at + 3 * size, half);
+            if (v == 0)
+                (firstZ, firstW) = (z, w);
+            else if (MathF.Abs(z - firstZ) > Flatness || MathF.Abs(w - firstW) > Flatness)
+                return false;
+        }
+        return true;
+    }
+
+    /// <summary>Where the mesh's UV stream starts in the file, its stride and vertex count; null outside the LODs.</summary>
+    private static (long Start, int Stride, int Vertices)? UvStream(byte[] bytes, Layout layout, int mesh, UvInfo uv)
+    {
+        var lod = LodOf(bytes, layout, mesh);
+        if (lod < 0)
+            return null;
+        var table = layout.MeshTable + mesh * MeshSize;
+        return (U32(bytes, 16 + lod * 4) + (long)U32(bytes, table + 20 + uv.Stream * 4), bytes[table + 32 + uv.Stream], U16(bytes, table));
+    }
+
+    /// <summary>Whether another mesh of the LOD reads the vertices of the mesh's UV stream.</summary>
+    private static bool SharesVertices(byte[] bytes, Layout layout, int mesh)
+    {
+        var uv = UvElement(bytes, mesh)!.Value;
+        var lod = layout.LodTable + LodOf(bytes, layout, mesh) * LodSize;
+        var offset = U32(bytes, layout.MeshTable + mesh * MeshSize + 20 + uv.Stream * 4);
+        int first = U16(bytes, lod), count = U16(bytes, lod + 2);
+        for (var m = first; m < first + count; m++)
+            if (m != mesh && U16(bytes, layout.MeshTable + m * MeshSize) > 0 &&
+                Streams(bytes, m, layout.DeclarationCount).Any(s => U32(bytes, layout.MeshTable + m * MeshSize + 20 + s * 4) == offset))
+                return true;
+        return false;
+    }
+
+    /// <summary>Writes each vertex's first UV map over its second, in place: the mesh's UV element already holds four values.</summary>
+    private static void CopyFirstMap(byte[] model, Layout layout, int mesh)
+    {
+        var uv = UvElement(model, mesh)!.Value;
+        var (start, stride, vertices) = UvStream(model, layout, mesh, uv)!.Value;
+        var map = uv.Type == TypeHalf4 ? 4 : 8;
+        for (var v = 0; v < vertices; v++)
+        {
+            var at = (int)(start + (long)v * stride + uv.Offset);
+            model.AsSpan(at, map).CopyTo(model.AsSpan(at + map, map));
+        }
+    }
+
+    private static float Value(byte[] bytes, int at, bool half)
+        => half ? (float)BinaryPrimitives.ReadHalfLittleEndian(bytes.AsSpan(at, 2)) : BinaryPrimitives.ReadSingleLittleEndian(bytes.AsSpan(at, 4));
 
     /// <summary>The vertex streams (0 to 2) the mesh's declaration reads.</summary>
     private static IEnumerable<int> Streams(byte[] bytes, int mesh, int declarationCount)
@@ -287,7 +373,7 @@ internal static class ModelUv2
             if (bytes[at] == 0xFF)
                 break;
             if (bytes[at] > 2)
-                throw new InvalidDataException("A mesh reads a vertex stream past the third.");
+                throw new InvalidDataException("A mesh uses an unsupported vertex stream.");
             seen[bytes[at]] = true;
         }
         for (var s = 0; s < 3; s++)
@@ -347,7 +433,7 @@ internal static class ModelUv2
         int declarationCount = U16(bytes, 12);
         int lodCount = bytes[64];
         if (lodCount is < 1 or > 3)
-            throw new InvalidDataException("The model has no valid LOD count.");
+            throw new InvalidDataException("The model has an invalid LOD count.");
         var stringHeader = FileHeaderSize + declarationCount * DeclarationSize;
         Require(stringHeader + 8 <= bytes.Length, "vertex declarations");
         var stringBlock = stringHeader + 8;
@@ -364,7 +450,7 @@ internal static class ModelUv2
         var flags2 = bytes[meshHeader + 27];
         int terrainShadowSubmeshCount = U16(bytes, meshHeader + 38);
         if (terrainShadowMeshCount > 0)
-            throw new NotSupportedException("The model has terrain shadow meshes, which this can't move yet.");
+            throw new NotSupportedException("Models with terrain shadow meshes aren't supported.");
         var cursor = meshHeader + MeshHeaderSize + elementIdCount * ElementIdSize;
         var lodTable = cursor;
         cursor += 3 * LodSize;
@@ -376,7 +462,7 @@ internal static class ModelUv2
             for (var l = 0; l < 3; l++)
                 for (var field = 0; field < 8; field += 2)
                     if (U16(bytes, cursor + l * ExtraLodSize + field * 2 + 2) != 0)
-                        throw new NotSupportedException("The model has extra meshes (glass, light shafts or crest changes), which this can't move yet.");
+                        throw new NotSupportedException("Models with extra meshes (glass, light shafts or crest changes) aren't supported.");
             cursor += 3 * ExtraLodSize;
         }
         var meshTable = cursor;
@@ -402,7 +488,7 @@ internal static class ModelUv2
     private static void Require(bool condition, string part)
     {
         if (!condition)
-            throw new InvalidDataException($"The model's {part} is cut short.");
+            throw new InvalidDataException($"The model is incomplete ({part}).");
     }
 
     private static ushort U16(byte[] bytes, int at) => BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(at, 2));

@@ -35,8 +35,8 @@
     try {
         sourceFile = doc.fullName;
     } catch (e) {
-        alert(TITLE + ":\n\n\"" + doc.name + "\" has never been saved to disk.\n" +
-              "Save it once so the variant has a folder to go to.");
+        alert(TITLE + ":\n\n\"" + doc.name + "\" has not been saved yet.\n" +
+              "Save it first so the variant can be saved next to it.");
         return;
     }
 
@@ -86,7 +86,7 @@
         if (lower === "original")
             return "\"Original\" is reserved for the edited texture. Pick another name.";
         if (lower === "texture" || lower === "snapshot")
-            return "Instant Edit uses " + lower + ".tga itself. Pick another name.";
+            return "Instant Edit reserves " + lower + ".tga. Pick another name.";
         return "";
     }
 

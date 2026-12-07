@@ -83,7 +83,7 @@ internal sealed class RefitModel
         int declarationCount = U16(bytes, 12);
         int lodCount = bytes[64];
         if (lodCount is < 1 or > 3)
-            throw new InvalidDataException("The model has no valid LOD count.");
+            throw new InvalidDataException("The model has an invalid LOD count.");
         var dataOffset = checked(FileHeaderSize + (long)stackSize + runtimeSize);
         Require(dataOffset <= bytes.Length, "header");
 
@@ -147,7 +147,7 @@ internal sealed class RefitModel
             if (U16(bytes, at + 14) != 0 || U16(bytes, at + 18) != 0 || U16(bytes, at + 22) != 0 || U16(bytes, at + 26) != 0)
                 throw new NotSupportedException("The model has meshes other than its main ones.");
             if (first + count > meshCount)
-                throw new InvalidDataException("A LOD names meshes outside the mesh table.");
+                throw new InvalidDataException("A LOD references meshes outside the mesh table.");
             var vertexData = U32(bytes, at + 52);
             for (var m = first; m < first + count; m++)
             {
@@ -169,7 +169,7 @@ internal sealed class RefitModel
                     _ => throw new NotSupportedException($"Unsupported UV layout (type {uv.Type})."),
                 };
                 if (uv.Stream > 2)
-                    throw new InvalidDataException("A vertex element names an invalid stream.");
+                    throw new InvalidDataException("A vertex element references an invalid stream.");
                 int stride = bytes[mesh + 32 + uv.Stream];
                 if (stride < size || uv.Offset + size > stride)
                     throw new InvalidDataException("A vertex stream stride is inconsistent.");
@@ -186,11 +186,12 @@ internal sealed class RefitModel
 
     /// <summary>
     /// A copy with the UVs of the meshes using <paramref name="materialIndices"/> moved into
-    /// <paramref name="window"/>: both UV sets, as the hair shader reads both. A vertex buffer that
-    /// two LODs share is moved once. Every value must come out exact, which an aligned power-of-two
-    /// window guarantees; anything else throws.
+    /// <paramref name="window"/>: both UV sets for hair, as the hair shader reads both; the first only
+    /// otherwise, as gear's second set places the FC crest. A vertex buffer that two LODs share is
+    /// moved once. Every value must come out exact, which an aligned power-of-two window guarantees;
+    /// anything else throws.
     /// </summary>
-    public byte[] WithWindow(IReadOnlySet<int> materialIndices, UvWindow window)
+    public byte[] WithWindow(IReadOnlySet<int> materialIndices, UvWindow window, bool hair = true)
     {
         var result = (byte[])_bytes.Clone();
         var moved = new HashSet<long>();
@@ -202,7 +203,7 @@ internal sealed class RefitModel
             {
                 var uv = mesh.Uvs[v];
                 var at = (int)(mesh.First + (long)v * mesh.Stride);
-                var moved4 = mesh.FourComponents
+                var moved4 = mesh.FourComponents && hair
                     ? new Vector4(window.MoveU(uv.X), window.MoveV(uv.Y), window.MoveU(uv.Z), window.MoveV(uv.W))
                     : new Vector4(window.MoveU(uv.X), window.MoveV(uv.Y), 0, 0);
                 switch (mesh.Type)
@@ -210,7 +211,7 @@ internal sealed class RefitModel
                     case TypeHalf2 or TypeHalf4:
                         WriteHalf(result, at, moved4.X);
                         WriteHalf(result, at + 2, moved4.Y);
-                        if (mesh.Type == TypeHalf4)
+                        if (mesh.Type == TypeHalf4 && hair)
                         {
                             WriteHalf(result, at + 4, moved4.Z);
                             WriteHalf(result, at + 6, moved4.W);
@@ -219,7 +220,7 @@ internal sealed class RefitModel
                     default:
                         BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(at), moved4.X);
                         BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(at + 4), moved4.Y);
-                        if (mesh.Type == TypeSingle4)
+                        if (mesh.Type == TypeSingle4 && hair)
                         {
                             BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(at + 8), moved4.Z);
                             BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(at + 12), moved4.W);

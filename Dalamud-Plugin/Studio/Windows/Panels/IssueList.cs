@@ -6,6 +6,7 @@ using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Panels;
 
@@ -23,7 +24,7 @@ internal static class IssueList
         var shown = includeInfo ? issues : issues.Where(i => i.Severity != Severity.Info).ToList();
         if (shown.Count == 0)
         {
-            Gui.Icon(FontAwesomeIcon.CheckCircle, Theme.Good);
+            Lu.Icon(FontAwesomeIcon.CheckCircle, Theme.Good);
             ImGui.SameLine();
             ImGui.TextColored(Theme.Good, "No problems found.");
             return false;
@@ -35,7 +36,7 @@ internal static class IssueList
             var issue = shown[i];
             ImGui.PushID(i);
 
-            Gui.Icon(IconFor(issue.Severity), Gui.SeverityColor(issue.Severity));
+            Lu.Icon(IconFor(issue.Severity), LocalWidgets.SeverityColor(issue.Severity));
             ImGui.SameLine();
 
             if (ImGui.Selectable($"{issue.Message}##issue", false, ImGuiSelectableFlags.None))
@@ -43,7 +44,7 @@ internal static class IssueList
                 focus(issue.Target);
                 clicked = true;
             }
-            Gui.Tooltip("Go to it");
+            Lu.Tooltip("Go to this problem");
 
             ImGui.PopID();
         }
@@ -58,7 +59,8 @@ internal static class IssueList
         if (!ImGui.BeginPopup(PopupId))
             return;
 
-        Gui.SectionHeader("Problems", "Checked continuously against your set-up and the files on disk.");
+        Lu.SectionHeader("Problems");
+        Lu.Tooltip("Checked continuously against your set-up and the files on disk.");
         if (Draw(issues, focus))
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
@@ -80,14 +82,13 @@ internal static class IssueList
         var worst = PortValidator.Worst(issues, target);
         if (worst == null)
         {
-            ImGui.PushFont(UiBuilder.IconFont);
-            ImGui.Dummy(ImGui.CalcTextSize(FontAwesomeIcon.TimesCircle.ToIconString()));
-            ImGui.PopFont();
+            using (LinkUi.Fonts.Icons())
+                ImGui.Dummy(ImGui.CalcTextSize(FontAwesomeIcon.TimesCircle.ToIconString()));
             return;
         }
 
-        Gui.Icon(IconFor(worst.Value.Severity), Gui.SeverityColor(worst.Value.Severity));
+        Lu.Icon(IconFor(worst.Value.Severity), LocalWidgets.SeverityColor(worst.Value.Severity));
         var all = issues.Where(i => i.Target == target).Select(i => i.Message);
-        Gui.Tooltip(string.Join("\n", all));
+        Lu.Tooltip(string.Join("\n", all));
     }
 }

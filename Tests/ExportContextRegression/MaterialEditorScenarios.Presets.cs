@@ -16,6 +16,7 @@ internal static partial class MaterialEditorScenarios
         CheckModelUv2();
         CheckModelChangeSaves();
         CheckGlass();
+        CheckSetupsMakeMissingTextures();
         CheckCleanUp();
         CheckUsedRowsTarget();
         CheckSingleRowTargets();
@@ -60,7 +61,7 @@ internal static partial class MaterialEditorScenarios
     private static void CheckMaskPainting()
     {
         var metal = PresetNamed("Metal");
-        Require(metal.MaskEdit == new MaskEdit(1f, 0.5f), "Metal paints full shine (red) and leaves the rows' roughness (green 0.5)");
+        Require(metal.MaskEdit == new MaskEdit(1f, 0.5f, 1f), "Metal paints the metal mask (255, 128, 255)");
         var rough = metal.Apply(Context(PresetDocument(MaskPreset), mask: Solid(4, 0, 255)) with { AdjustsMask = true }, RowTarget.All);
         Require(rough.Warnings.Count == 0, "with Adjust mask, Metal doesn't warn about a mask it paints");
 
@@ -69,12 +70,12 @@ internal static partial class MaterialEditorScenarios
         for (var i = 0; i < 16 * 16; i++)
             mask.Bgra[i * 4] = 77;
         var index = RampIndex();
-        bool Painted(byte[] bgra, int x, int y) => bgra[(y * 16 + x) * 4 + 2] == 255 && bgra[(y * 16 + x) * 4 + 1] == 128 && bgra[(y * 16 + x) * 4] == 77;
+        bool Painted(byte[] bgra, int x, int y) => bgra[(y * 16 + x) * 4 + 2] == 255 && bgra[(y * 16 + x) * 4 + 1] == 128 && bgra[(y * 16 + x) * 4] == 255;
         bool Untouched(byte[] bgra, int x, int y) => bgra[(y * 16 + x) * 4 + 2] == 0 && bgra[(y * 16 + x) * 4 + 1] == 255;
 
         var (top, topChanged) = MaskPainting.Paint(mask, index, [14], metal.MaskEdit!);
         Require(topChanged == 64 && Painted(top, 15, 0) && Painted(top, 10, 7) && Untouched(top, 15, 8) && Untouched(top, 3, 3),
-            "pair 8/1 paints only where the index shows that top row, and keeps the mask's blue");
+            "pair 8/1 paints only where the index shows that top row");
         Require(Painted(top, 8, 0) && Painted(top, 9, 7) && Untouched(top, 7, 0),
             "the ramp column next to pair 8 takes pair 8's paint, so the painted area has no gap");
 
@@ -94,7 +95,7 @@ internal static partial class MaterialEditorScenarios
 
         var halfIndex = Solid(1, 0, 128);
         var (half, _) = MaskPainting.Paint(Solid(1, 0, 255), halfIndex, [0], metal.MaskEdit!);
-        Require(half[2] is >= 127 and <= 129 && half[1] is >= 191 and <= 192,
+        Require(half[2] is >= 127 and <= 129 && half[1] is >= 191 and <= 192 && half[0] is >= 127 and <= 129,
             "where the index blends a row half and half, the mask moves half way");
     }
 
@@ -126,6 +127,14 @@ internal static partial class MaterialEditorScenarios
             "translucency is refused on skin and stockings only");
         Require(!PresetNamed("See-through").Applies(Context(PresetDocument(MaskPreset).WithShaderPackage("skin.shpk"))),
             "See-through doesn't apply to skin");
+
+        // characterreflection's visible passes read only the normal's red and green; the cutoff only hides all of it above 1 (disassembled 2026-10-21).
+        Require(PresetChecks.NoPixelAlpha("characterreflection.shpk") && !PresetChecks.NoPixelAlpha("character.shpk") && !PresetChecks.NoPixelAlpha("characterscroll.shpk"),
+            "only the matcap shader is flagged as having no per-pixel alpha");
+        var matcap = PresetNamed("See-through").Apply(Context(PresetDocument(MaskPreset).WithShaderPackage("characterreflection.shpk")), RowTarget.All);
+        Require(matcap.Warnings.Contains(PresetChecks.NoPixelAlphaNote), "See-through on a matcap material warns that it has no per-pixel alpha");
+        var gear = PresetNamed("See-through").Apply(Context(PresetDocument(MaskPreset)), RowTarget.All);
+        Require(!gear.Warnings.Contains(PresetChecks.NoPixelAlphaNote), "See-through on a gear material doesn't");
     }
 
     private static void CheckScrollingPattern()
@@ -139,6 +148,8 @@ internal static partial class MaterialEditorScenarios
         Require(doc.Constant(0x738A241C)?.Values.SequenceEqual([0.2f]) == true && doc.Constant(0x71CC9A45)?.Values.SequenceEqual([0.2f]) == true
                 && doc.Constant(0x43345395)?.Values.SequenceEqual([1.5f]) == true && doc.Table!.Rows.All(row => row.ScrollLayer == 1f),
             "layer 1 moves at 0.2 and repeats 1.5 times, and every row shows layer 1");
+        // The pattern is the rows' reflection: at reflection strength 0 the part glowed flat in game (2026-10-29).
+        Require(doc.Table!.Rows.All(row => row.SphereMapMask == 1f), "every scrolling row shows the pattern at full reflection strength");
         Require(doc.Slots.Select(slot => slot.SamplerId).ToHashSet().SetEquals([0x0C5EC1F1u, 0x8A4E82B6u, 0x565F8FD8u, CatchlightSampler]),
             "the result has the Hair RGB Shader mod's shape: normal, mask, index and catchlight");
         Require(doc.Table!.Rows.All(row => MathF.Max(row.Emissive.X, MathF.Max(row.Emissive.Y, row.Emissive.Z)) > 0f),
@@ -187,15 +198,125 @@ internal static partial class MaterialEditorScenarios
             "Glass moves to the glass shader without the texture mode key, turns translucency on and sets the refraction");
     }
 
+    /// <summary>The Mask material with no textures at all, on the matcap shader (no colour rows), like a bare matcap mod.</summary>
+    private static MaterialDocument BareMatcapDocument() => BareMaterial(PresetDocument(MaskPreset).WithShaderPackage("characterreflection.shpk").WithTable(null));
+
+    /// <summary>The material with every texture slot removed.</summary>
+    private static MaterialDocument BareMaterial(MaterialDocument doc)
+    {
+        while (doc.Slots.Count > 0)
+            doc = doc.WithoutSlot(doc.Slots.Count - 1);
+        return doc;
+    }
+
+    /// <summary>The first texel of a preset's 4 x 4 texture, as (red, green, blue).</summary>
+    private static (byte Red, byte Green, byte Blue) FirstTexel(PresetResult result, string suffix)
+    {
+        var texture = result.NewTextures.Single(texture => texture.GamePath.EndsWith(suffix, StringComparison.Ordinal));
+        var decoded = TextureDecoder.Decode(texture.Bytes);
+        return (decoded.Bgra[2], decoded.Bgra[1], decoded.Bgra[0]);
+    }
+
+    private static void CheckSetupsMakeMissingTextures()
+    {
+        // Add a texture slot: a path with no file behind it would stop the material loading, so the slot gets a plain texture.
+        const uint diffuse = 0x115306BE;
+        const string suggested = "chara/equipment/e0085/texture/v01_c0201e0085_glv_base.tex";
+        var plain = PresetDocument(MaskPreset);
+        List<PresetTexture> made = [];
+        var withPlain = PresetChecks.WithNewSlot(Context(plain), plain, diffuse, suggested, [], made);
+        Require(made.Count == 1 && withPlain.Slots.Single(slot => slot.SamplerId == diffuse).Path == made[0].GamePath && made[0].GamePath != suggested,
+            "a new slot whose suggested path has no file gets a plain texture made beside the material");
+        List<PresetTexture> none = [];
+        Require(PresetChecks.WithNewSlot(Context(plain) with { PathTaken = path => path == suggested }, plain, diffuse, suggested, [], none)
+                    .Slots.Single(slot => slot.SamplerId == diffuse).Path == suggested && none.Count == 0
+                && PresetChecks.WithNewSlot(Context(plain), plain, 0x12345678, suggested, [], none).Slots.Any(slot => slot.SamplerId == 0x12345678 && slot.Path == suggested),
+            "a new slot keeps the suggested path when a file is there, or when there is no plain texture for its sampler");
+
+        var bare = BareMatcapDocument();
+        var looks = EffectPresets.All.Where(preset => preset.Kind == PresetKind.Look && !preset.Applies(Context(bare))).Select(preset => preset.Name).ToArray();
+        Require(looks.Contains("Metal") && looks.Contains("Dyeable") && EffectPresets.All.Where(preset => preset.Kind == PresetKind.Setup).All(preset => preset.Applies(Context(bare))),
+            "on the matcap shader the row looks can't apply, but every shader setup can");
+
+        var scroll = PresetNamed("Scrolling pattern").Apply(Context(bare), RowTarget.Used);
+        var doc = scroll.Doc;
+        Require(doc.ShaderPackage == "characterscroll.shpk" && doc.Table is { Kind: ColorTableKind.Dawntrail }
+                && doc.Slots.Select(slot => slot.SamplerId).ToHashSet().SetEquals([0x0C5EC1F1u, 0x8A4E82B6u, 0x565F8FD8u, CatchlightSampler]),
+            "Scrolling pattern on a bare material gets a colour table and normal, mask, index and catchlight slots");
+        Require(scroll.NewTextures.Count == 4 && scroll.NewTextures.All(texture => doc.Slots.Any(slot => slot.Path == texture.GamePath)),
+            "it makes all four textures, and each slot reads one of them");
+        Require(FirstTexel(scroll, "_n.tex") == (128, 128, 255) && FirstTexel(scroll, "_m.tex") == (255, 128, 255) && FirstTexel(scroll, "_id.tex") == (0, 255, 0),
+            "a flat, opaque normal, a neutral mask (full shine, the rows' roughness, full base colour) and an index showing pair 1's top row");
+        Require(doc.Table!.Rows.All(row => row.ScrollLayer == 1f) && !scroll.Warnings.Any(warning => warning.Contains("index", StringComparison.OrdinalIgnoreCase)),
+            "with a new index every row scrolls, and nothing warns that the index couldn't be read");
+        Require(scroll.NewTextures.All(texture => scroll.Changes.Any(change => change.Contains(texture.GamePath, StringComparison.Ordinal))),
+            "the changes name every texture it added");
+
+        var normalPath = PresetChecks.BesideMaterial(Context(bare).MaterialGamePath, "_n.tex");
+        var taken = PresetNamed("Matcap").Apply(Context(bare) with { PathTaken = path => path == normalPath }, RowTarget.All);
+        Require(taken.Doc.ShaderPackage == "characterreflection.shpk" && taken.NewTextures.Single().GamePath == normalPath[..^4] + "_ie.tex",
+            "Matcap makes only the normal map, beside a path that's taken");
+        var matcap = PresetNamed("Matcap").Apply(Context(BareMaterial(PresetDocument(MaskPreset))), RowTarget.All);
+        Require(matcap.Doc.ShaderPackage == "characterreflection.shpk" && matcap.NewTextures.Count == 2
+                && matcap.NewTextures.Any(texture => texture.GamePath.EndsWith("_m.tex", StringComparison.Ordinal))
+                && matcap.Doc.Slots.Single(slot => slot.SamplerId == CatchlightSampler).Path == InstantEdit.Studio.Services.MaterialPatcher.MatcapLibraryDefault
+                && matcap.Changes.Count(change => change.Contains("catchlight", StringComparison.Ordinal)) == 1,
+            "Matcap from another shader also makes the mask the matcap shader samples, and names the library catchlight once");
+
+        // A switch from the Shader list fills the slots the new shader samples, and the index the fitting points at a missing file (2026-10-31).
+        var switchChanges = new List<string>();
+        var switchTextures = new List<PresetTexture>();
+        var hairDoc = PresetDocument(HairPreset);
+        var toCharacter = PresetChecks.SwitchShader(Context(hairDoc), hairDoc, ShaderPackages.Get("character.shpk")!, switchChanges, switchTextures);
+        var madeIndex = switchTextures.SingleOrDefault(texture => texture.GamePath.EndsWith("_id.tex", StringComparison.Ordinal));
+        Require(toCharacter.ShaderPackage == "character.shpk" && madeIndex != null
+                && toCharacter.Slots.Single(slot => slot.SamplerId == PresetChecks.IndexSampler).Path == madeIndex.GamePath
+                && !switchChanges.Any(change => change.Contains("Make that texture", StringComparison.Ordinal)),
+            "switching hair to character.shpk makes the index texture instead of pointing at one nothing has");
+        var keptChanges = new List<string>();
+        var keptTextures = new List<PresetTexture>();
+        var keptIndex = PresetChecks.SwitchShader(Context(hairDoc) with { PathTaken = _ => true }, hairDoc, ShaderPackages.Get("character.shpk")!, keptChanges, keptTextures);
+        Require(keptTextures.All(texture => !texture.GamePath.Contains("_id", StringComparison.Ordinal))
+                && keptIndex.Slots.Single(slot => slot.SamplerId == PresetChecks.IndexSampler).Path == "chara/human/c0101/obj/hair/h0001/texture/c0101h0001_hir_id.tex",
+            "an index the mod or game already has is kept");
+        var bareChanges = new List<string>();
+        var bareTextures = new List<PresetTexture>();
+        var bareSwitch = PresetChecks.SwitchShader(Context(bare), bare, ShaderPackages.Get("character.shpk")!, bareChanges, bareTextures);
+        Require(bareTextures.Count == 3 && bareTextures.All(texture => bareSwitch.Slots.Any(slot => slot.Path == texture.GamePath))
+                && !bareChanges.Any(change => change.Contains("needs an Index texture", StringComparison.Ordinal)),
+            "switching a bare material makes its normal, mask and index textures");
+        var fullTextures = new List<PresetTexture>();
+        _ = PresetChecks.SwitchShader(Context(PresetDocument(MaskPreset)), PresetDocument(MaskPreset), ShaderPackages.Get("characterglass.shpk")!, [], fullTextures);
+        Require(fullTextures.Count == 0, "a switch makes no textures when the material has them all");
+        var glass = PresetNamed("Glass").Apply(Context(bare), RowTarget.All);
+        Require(glass.Doc.ShaderPackage == "characterglass.shpk" && glass.NewTextures.Count == 3 && glass.Doc.Table != null,
+            "Glass on a bare material makes normal, mask and index textures and gets a colour table");
+        var full = PresetNamed("Glass").Apply(Context(PresetDocument(MaskPreset)), RowTarget.All);
+        Require(full.NewTextures.Count == 0, "a setup makes no textures when the material has them all");
+
+        // The bundled legacy materials carry Dawntrail rows; a 16-row table is the legacy shape.
+        var legacyInfo = Preset("characterlegacy/Default Equipment - Mask.mtrl").Clone();
+        legacyInfo.AdditionalData = [0x04, 0, 0, 0];
+        legacyInfo.DataSet = new byte[512];
+        var legacy = MaterialDocument.From(legacyInfo);
+        Require(legacy.Table is { Kind: ColorTableKind.Legacy } &&!PresetNamed("Scrolling pattern").Applies(Context(legacy)) && !PresetNamed("Glass").Applies(Context(legacy)) && PresetNamed("Matcap").Applies(Context(legacy)),
+            "legacy colour rows need Convert to Dawntrail before a setup with rows; Matcap has none");
+        var onLegacyShader = PresetDocument("characterlegacy/Default Equipment - Mask.mtrl");
+        Require(onLegacyShader.Table is { Kind: ColorTableKind.Dawntrail } && !PresetNamed("Scrolling pattern").Applies(Context(onLegacyShader)),
+            "32 rows on characterlegacy.shpk mean other things than on the Dawntrail shaders, so they need Convert to Dawntrail too");
+        Require(!PresetNamed("Metal").Applies(Context(onLegacyShader)) && !PresetNamed("Dyeable").Applies(Context(onLegacyShader)),
+            "the looks that write Dawntrail row fields (metalness, roughness, Dawntrail dyes) wait for Convert to Dawntrail on characterlegacy.shpk too");
+    }
+
     private static void CheckCleanUp()
     {
         var glass = PresetDocument("characterglass/Glasses.mtrl").WithKey(0xD2777173, 0xF35F5131).WithKey(0xB616DC5A, 0x600EF9DF).WithConstant(0x36080AD0, [1f]);
-        var clean = PresetNamed("Clean up").Apply(Context(glass), RowTarget.All);
+        var clean = EffectPresets.CleanUp.Apply(Context(glass), RowTarget.All);
         Require(clean.Doc.KeyValue(0xD2777173) is null or 0x4242B842 && clean.Doc.KeyValue(0xB616DC5A) == null && clean.Doc.Constant(0x36080AD0) == null
                 && clean.Changes.Count >= 3,
             "Clean up drops a decal value glass has no shader for, a key glass doesn't have and a constant it ignores, and lists them");
         var mask = PresetDocument(MaskPreset).WithKey(0xF52CCF05, 0xDFE74BAC);
-        Require(PresetNamed("Clean up").Apply(Context(mask), RowTarget.All).Doc.KeyValue(0xF52CCF05) == 0xA7D2FF60,
+        Require(EffectPresets.CleanUp.Apply(Context(mask), RowTarget.All).Doc.KeyValue(0xF52CCF05) == 0xA7D2FF60,
             "Clean up sets the vertex colour key to the value mods use");
     }
 
@@ -219,8 +340,10 @@ internal static partial class MaterialEditorScenarios
     private static void CheckEveryPreset()
     {
         var names = EffectPresets.All.Select(preset => preset.Name).ToArray();
-        Require(names.SequenceEqual(["Metal", "Glow", "Scrolling pattern", "Glass", "See-through", "Matcap", "Dyeable", "Detail pattern", "Velvet", "Clean up"]),
-            "the presets are the spec's ten, in its order");
+        Require(names.SequenceEqual(["Matcap", "Scrolling pattern", "Glass", "Metal", "Glow", "Velvet", "Dyeable", "Detail pattern", "See-through"]),
+            "the presets are the three shader setups, then the six looks; Clean up is on its own");
+        Require(EffectPresets.All.Take(3).All(preset => preset.Kind == PresetKind.Setup) && EffectPresets.All.Skip(3).All(preset => preset.Kind == PresetKind.Look),
+            "the first three are shader setups, the rest looks");
         var mask = PresetDocument(MaskPreset);
         var failures = new List<string>();
         foreach (var preset in EffectPresets.All)

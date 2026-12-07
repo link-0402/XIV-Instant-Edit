@@ -8,10 +8,12 @@ from collections      import defaultdict
 
 from .shapes          import create_shape_data, submesh_to_mesh_shapes, create_face_data
 from .weights         import sort_weights, normalise_weights, empty_vertices
-from .streams         import create_stream_arrays, get_submesh_streams, update_mesh_streams
+from .streams         import create_stream_arrays, get_corner_vertices, get_submesh_streams, update_mesh_streams
 from .accessors       import get_weights, get_xiv_uv_layers
-from ...logging       import YetAnotherLogger
 from .validators      import clean_material_path, USHORT_LIMIT
+from .                import vertex_rules
+from ..handler        import exportable_shape_keys
+from ..com.schema     import get_array_type
 from ..com.helpers    import normalised_int_array, WEIGHT_THRESHOLD, unweighted_message
 from ..com.exceptions import XIVModelError, XIVMeshError
 
@@ -67,13 +69,13 @@ def decl_from_blend_mesh(submeshes: list[Object], export_flow=False) -> VertexDe
     has_flow  = False
     for obj in submeshes:
         # Imported flow data lives in the "xiv_flow" colour layer; the property can switch it off.
-        if obj.get("xiv_flow", "xiv_flow" in obj.data.color_attributes):
+        if obj.get("xiv_flow", "xiv_flow" in obj.data.color_attributes) or vertex_rules.plan(obj).flow:
             has_flow = True
 
         col_count = max(col_count, len([layer for layer in obj.data.color_attributes 
                                         if layer.name.lower().startswith(XIV_COL)]))
         
-        uv_count = max(uv_count, len(get_xiv_uv_layers(obj)))
+        uv_count = max(uv_count, len(get_xiv_uv_layers(obj)), 2 if vertex_rules.plan(obj).uv2 else 1)
 
     col_count = min(col_count, 2)
     uv_count  = min(uv_count, 3)
@@ -94,10 +96,85 @@ def decl_from_blend_mesh(submeshes: list[Object], export_flow=False) -> VertexDe
 
     return decl
 
+def mesh_has_flow(blend_objs: list[Object]) -> bool:
+    # Any part with flow gives the mesh its flow stream; the parts without flow write no direction.
+    return any(obj.get("xiv_flow", "xiv_flow" in obj.data.color_attributes) or vertex_rules.plan(obj).flow
+               for obj in blend_objs)
+
+def export_vertex_count(blend_objs: list[Object]) -> tuple[int, int, bool]:
+    """The MDL vertices the parts of one mesh export as: corners of a Blender vertex
+    whose normal, tangent, UV or colour differ become separate vertices. Returns them,
+    apart the copies of such vertices that the shape keys Keep Shape Keys exports move,
+    and whether that second count is an estimate (see _shape_vertex_count)."""
+    mesh_flow = mesh_has_flow(blend_objs)
+    vert_decl = decl_from_blend_mesh(blend_objs, mesh_flow)
+    vertices = shape_vertices = 0
+    estimated = False
+    for obj in blend_objs:
+        if len(obj.data.vertices):
+            source_vertices = get_corner_vertices(obj, vert_decl, mesh_flow)[1]
+            vertices += len(source_vertices)
+            shapes, guessed = _shape_vertex_count(obj, source_vertices)
+            shape_vertices += shapes
+            estimated |= guessed
+    return vertices, shape_vertices, estimated
+
+def _shape_vertex_count(obj: Object, source_vertices: NDArray) -> tuple[int, bool]:
+    # As create_shape_data counts them: per exported key, the split vertices it moves from the basis.
+    # A modifier that changes the vertex count (Decimate, Mirror, Subdivision) leaves the keys on the
+    # vertices before it. The export evaluates a copy per key for those (_shape_vert_mismatch), too
+    # slow to run after every edit, so each key's share of moved vertices stands in: an estimate.
+    keys = obj.data.shape_keys
+    kept = [key for key in exportable_shape_keys(obj) if key.name != keys.reference_key.name] if keys else []
+    if not kept:
+        return 0, False
+    count = len(keys.reference_key.data)
+    same = count == len(obj.data.vertices)
+    base = np.zeros(count * 3, single)
+    keys.reference_key.data.foreach_get("co", base)
+    base = base.reshape(-1, 3)
+    shape = np.zeros(count * 3, single)
+    total = 0
+    for key in kept:
+        key.data.foreach_get("co", shape)
+        moved = np.any(np.abs(shape.reshape(-1, 3) - base) > 1e-6, axis=1)
+        if same:
+            total += int(moved[source_vertices].sum())
+        elif count:
+            total += round(int(moved.sum()) / count * len(source_vertices))
+    return total, not same
+
+HALF_TYPES = {
+    VertexType.SINGLE2: VertexType.HALF2,
+    VertexType.SINGLE3: VertexType.HALF4,
+    VertexType.SINGLE4: VertexType.HALF4,
+}
+
+def reduce_decl_precision(decl: VertexDeclaration) -> None:
+    # As TexTools writes a model that would exceed the vertex buffer limit: half positions,
+    # normals and UVs, and no flow.
+    decl.vertex_elements = [element for element in decl.vertex_elements if element.usage != VertexUsage.FLOW]
+    for element in decl.vertex_elements:
+        if element.usage in (VertexUsage.POSITION, VertexUsage.NORMAL, VertexUsage.UV):
+            element.type = HALF_TYPES[element.type]
+    decl.update_offsets()
+
+def half_stream(array: NDArray, half_type: np.dtype) -> NDArray:
+    half_array = np.zeros(len(array), half_type)
+    for field in half_type.names:
+        if field == "position":
+            half_array[field][:, :3] = array[field]
+            half_array[field][:, 3]  = 1
+        elif field == "normal":
+            half_array[field][:, :3] = array[field]
+        else:
+            half_array[field] = array[field]
+
+    return half_array
+
 class CreateLOD:
-    def __init__(self, model: XIVModel, lod_level: int, face_data: bool, logger: YetAnotherLogger = None):
+    def __init__(self, model: XIVModel, lod_level: int, face_data: bool):
         self.model        = model
-        self.logger       = logger
         self.lod_level    = lod_level
         self.face_data    = face_data
 
@@ -115,8 +192,8 @@ class CreateLOD:
         self.unweighted  : list[str]                            = []
 
     @classmethod
-    def construct(cls, model: XIVModel, lod_level: int, active_lod: Lod, face_data: bool, sorted_meshes: list[list[Object]], logger: YetAnotherLogger = None ) -> 'CreateLOD':
-        lod = cls(model, lod_level, face_data, logger=logger)
+    def construct(cls, model: XIVModel, lod_level: int, active_lod: Lod, face_data: bool, sorted_meshes: list[list[Object]]) -> 'CreateLOD':
+        lod = cls(model, lod_level, face_data)
         lod._construct(active_lod, sorted_meshes)
         return lod
 
@@ -135,10 +212,6 @@ class CreateLOD:
 
         for mesh_scene_idx, blend_objs in enumerate(sorted_meshes):
             self.mesh_idx = active_lod.mesh_idx + mesh_scene_idx
-            if self.logger:
-                self.logger.last_item = f"Mesh #{self.mesh_idx}"
-                self.logger.log(f"Processing Mesh #{self.mesh_idx}...", 3)
-            
             try:
                 self._create_mesh(blend_objs)
             except XIVMeshError as e:
@@ -159,11 +232,34 @@ class CreateLOD:
             self.model.mdl_bounding_box = self.bbox
 
         bone_name_to_table(self.lod_bones)
-        
+
+        if sum(buffer.nbytes for buffer in self.vertex_buffers) > self.model.VERTEX_BUFFER_LIMIT:
+            self._reduce_precision(active_lod)
+
         self.model.buffers += self._lod_buffer(active_lod, self.lod_level)
 
         if self.shape_meshes:
             self._create_shape_meshes(self.lod_level)
+
+    def _reduce_precision(self, active_lod: Lod) -> None:
+        stream_offset = 0
+        for count in range(active_lod.mesh_count):
+            mesh_idx  = active_lod.mesh_idx + count
+            mesh      = self.model.meshes[mesh_idx]
+            vert_decl = self.model.vertex_declarations[mesh_idx]
+            reduce_decl_precision(vert_decl)
+
+            for stream, half_type in get_array_type(vert_decl).items():
+                buffer_idx = count * 2 + stream
+                self.vertex_buffers[buffer_idx] = half_stream(self.vertex_buffers[buffer_idx], half_type)
+
+                mesh.vertex_buffer_offset[stream] = stream_offset
+                mesh.vertex_buffer_stride[stream] = half_type.itemsize
+                stream_offset += self.vertex_buffers[buffer_idx].nbytes
+
+        self.stream_offset = stream_offset
+        self.export_stats[f"LOD {self.lod_level}"].append(
+            "Saved at half precision to fit the 8 MiB vertex limit; flow data was left out.")
 
     def _lod_buffer(self, active_lod: Lod, lod_level: int) -> bytes:
 
@@ -174,9 +270,6 @@ class CreateLOD:
             for submesh in self.model.submeshes[start: start + count]:
                 submesh.idx_offset += padding
 
-        if self.logger:
-            self.logger.last_item = "Model buffers"
-
         header = self.model.header
         current_offset = len(self.model.buffers)
         lod_buffer     = b''
@@ -186,12 +279,15 @@ class CreateLOD:
             byte_buffer = buffer.tobytes()
             lod_buffer += byte_buffer
             vert_buffer_size += len(byte_buffer)
+        print(f"Vertex buffer: LOD {lod_level} total {vert_buffer_size:,} bytes "
+              f"({vert_buffer_size / 1024 / 1024:.2f} MiB) of the {self.model.VERTEX_BUFFER_LIMIT:,} byte limit")
 
         idx_offset = current_offset + vert_buffer_size
         header.vert_buffer_size[lod_level] = vert_buffer_size
         header.vert_offset[lod_level]      = current_offset
         header.idx_offset[lod_level]       = idx_offset
 
+        active_lod.vertex_data_offset        = current_offset
         active_lod.vertex_buffer_size        = vert_buffer_size
         active_lod.idx_data_offset           = idx_offset
         active_lod.edge_geometry_data_offset = idx_offset
@@ -221,9 +317,6 @@ class CreateLOD:
         return lod_buffer
 
     def _create_shape_meshes(self, lod_level: int) -> None:
-        if self.logger:
-            self.logger.last_item = f"LOD{lod_level} shape meshes"
-
         arr_offset = len(self.model.shape_values)
         if arr_offset < self.model.mesh_header.shape_value_count:
             self.model.shape_values = np.resize(self.model.shape_values, self.model.mesh_header.shape_value_count)
@@ -267,8 +360,7 @@ class CreateLOD:
         except:
             raise XIVMeshError(f"Missing material path.")
 
-        # Any part with flow gives the mesh its flow stream; the parts without flow write no direction.
-        mesh_flow = any(obj.get("xiv_flow", "xiv_flow" in obj.data.color_attributes) for obj in blend_objs)
+        mesh_flow = mesh_has_flow(blend_objs)
         vert_decl = decl_from_blend_mesh(blend_objs, mesh_flow)
         self.model.vertex_declarations.append(vert_decl)
 
@@ -278,10 +370,6 @@ class CreateLOD:
         vert_offset = 0
         self.shape_arrays: dict[str, list[tuple[NDArray, dict[int, NDArray]]]] = defaultdict(list)
         for obj in blend_objs:
-            if self.logger:
-                self.logger.last_item = f"{obj.name}"
-                self.logger.log(f"Processing {obj.name}...", 4)
-
             if len(obj.data.vertices) == 0:
                 continue
 
@@ -294,10 +382,6 @@ class CreateLOD:
             vert_offset             += submesh_vert_count
             self.mesh.vertex_count  += submesh_vert_count
             self.mesh.submesh_count += 1
-        
-        if self.logger:
-            self.logger.last_item = f"Mesh #{self.mesh_idx}"
-            self.logger.log(f"Finalising Mesh #{self.mesh_idx}...", 3)
 
         if self.bone_limit < 5:
             vert_decl.update_usage_type(VertexUsage.BLEND_WEIGHTS, VertexType.UBYTE4)
@@ -353,9 +437,12 @@ class CreateLOD:
             return bitmask
         
         submesh = Submesh()
+        notes: list[str] = []
         indices, submesh_streams, shapes, source_vertices = get_submesh_streams(
-            obj, vert_decl, mesh_flow
+            obj, vert_decl, mesh_flow, notes=notes
         )
+        if notes:
+            self.export_stats[obj.name].extend(notes)
         if vert_offset + len(source_vertices) > USHORT_LIMIT:
             raise XIVMeshError(f"Exceeds the {USHORT_LIMIT} vertices limit.")
         submesh.attribute_idx_mask       = attribute_bitmask(obj)

@@ -4,6 +4,7 @@ using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.Materials;
 using FileDrop = InstantEdit.Studio.Windows.UI.FileDrop;
 
 namespace InstantEdit.Ui.Main;
@@ -24,6 +25,7 @@ internal sealed class OnScreenTab
     private readonly ResourceHoverCards _hoverCards;
     private readonly TextureSessionsTab _textureTab;
     private readonly SlotIcons _slotIcons;
+    private MaterialHighlight? _highlight;
 
     // View-model state: drawing must not rebuild, re-classify, or re-search the resource
     // tree every frame. The views are replaced when the snapshot or the vanilla toggle changes.
@@ -36,6 +38,14 @@ internal sealed class OnScreenTab
     private bool _actorSnapshotIncludesVanilla;
     private List<ActorView> _actors = [];
 
+    // The player's modded VRAM and triangles, measured on a worker once per snapshot. The last
+    // result stays up while the next is measured.
+    private readonly ResourceCostCache _costCache = new();
+    private IReadOnlyList<OnScreenObject>? _costSnapshot;
+    private Task<ResourceCostTotals>? _costTask;
+    private string _costText = string.Empty;
+    private int _costUnreadable;
+
     public OnScreenTab(Configuration config, Action saveConfig, OnScreenService onScreen, ResourceRows rows, ResourceHoverCards hoverCards,
         TextureSessionsTab textureTab, SlotIcons slotIcons, ExpansionState expansion)
     {
@@ -47,6 +57,16 @@ internal sealed class OnScreenTab
         _textureTab = textureTab;
         _slotIcons = slotIcons;
         _expansion = expansion;
+    }
+
+    /// <summary> Hovering a material row lights up where the material is drawn on the character. </summary>
+    internal void AttachMaterialHighlight(MaterialHighlight highlight) => _highlight = highlight;
+
+    private void HighlightMaterial(ActorView actor, ResourceView row)
+    {
+        if (_highlight is not null && actor.Entity is { } entity && (row.Kinds & ResourceKinds.Material) != 0
+            && row.GamePath.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
+            _highlight.Show(entity.ObjectIndex, row);
     }
 
     public void Draw()
@@ -63,20 +83,20 @@ internal sealed class OnScreenTab
     /// <summary> Search, kind chips and (on screen) the vanilla toggle. </summary>
     private void DrawFilterBar(IReadOnlyList<ActorView> actors, ResourceKindChipSet chips, bool showVanillaToggle)
     {
-        Widgets.SearchBox("##resource-filter", ref _filter, "Search names, mods and paths");
+        Lu.SearchBox("##resource-filter", ref _filter, "Search names, mods and paths");
         _search.Text = _filter;
         var counts = _counter.Count(actors, chips.Counts);
-        if (Widgets.Chip("All", counts[0], _kinds.IsAll))
+        if (Lu.Chip("All", counts[0], _kinds.IsAll))
             _kinds.Clear();
         for (var i = 0; i < chips.Chips.Count; i++)
         {
             ImGui.SameLine(0, Theme.Gap);
             var (kind, label) = chips.Chips[i];
-            if (Widgets.Chip(label, counts[i + 1], _kinds.Contains(kind), KindSwatch(kind)))
+            if (Lu.Chip(label, counts[i + 1], _kinds.Contains(kind), KindSwatch(kind)))
                 _kinds.Toggle(kind);
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("All shows the resource tree. Pick one or more kinds to list just those rows.");
+        Lu.HelpTip("All shows the resource tree. Pick one or more types to list only those rows.");
 
         if (!showVanillaToggle)
             return;
@@ -88,7 +108,44 @@ internal sealed class OnScreenTab
             _saveConfig();
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("Show resources loaded directly from game data alongside Penumbra-modified resources. Needed to edit vanilla models and textures.");
+        Lu.HelpTip("Also lists files from game data so you can edit vanilla models and textures.");
+        DrawPlayerCost();
+    }
+
+    /// <summary> The player's modded VRAM and triangles, at the right end of the chips row. </summary>
+    private void DrawPlayerCost()
+    {
+        var items = _onScreen.Items;
+        if (!ReferenceEquals(items, _costSnapshot))
+        {
+            _costSnapshot = items;
+            var player = items.FirstOrDefault(item => item.ObjectIndex == 0);
+            _costTask = player is null ? null : Task.Run(() => ResourceCost.Measure(player.ResourceRoots, _costCache.Read));
+            if (player is null)
+                _costText = string.Empty;
+        }
+        if (_costTask is { IsCompleted: true } done)
+        {
+            if (done.IsCompletedSuccessfully)
+            {
+                var totals = done.Result;
+                _costText = totals.Textures + totals.Models == 0 ? string.Empty
+                    : $"{TextureCompressionViews.Bytes(totals.Vram)} VRAM · {totals.Triangles:N0} tris";
+                _costUnreadable = totals.Unreadable;
+            }
+            _costTask = null;
+        }
+        if (_costText.Length == 0)
+            return;
+
+        var width = ImGui.CalcTextSize(_costText).X;
+        ImGui.SameLine(0, Theme.Scaled(16));
+        ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - width));
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Muted, _costText);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Video memory and full-detail triangle count for your character's modded textures and models, including hidden gear."
+                + (_costUnreadable == 0 ? string.Empty : _costUnreadable == 1 ? "\n1 file couldn't be read and isn't counted." : $"\n{_costUnreadable} files couldn't be read and aren't counted."));
     }
 
     private void DrawResources(IReadOnlyList<ActorView> actors, string? emptyMessage = null)
@@ -102,13 +159,13 @@ internal sealed class OnScreenTab
         if (actors.Count == 0)
         {
             if (emptyMessage is null && _onScreen.IsRefreshing)
-                Widgets.EmptyState(FontAwesomeIcon.Sync, "Refreshing resources", "Collecting the on-screen resource list from Penumbra.");
+                Lu.EmptyState(FontAwesomeIcon.Sync, "Refreshing resources", "Collecting the on-screen resource list from Penumbra.");
             else if (emptyMessage is not null)
-                Widgets.EmptyState(FontAwesomeIcon.FolderOpen, "Nothing to show", emptyMessage);
+                Lu.EmptyState(FontAwesomeIcon.FolderOpen, "Nothing to show", emptyMessage);
             else if (_search.Active || _kinds.IsFlat)
-                Widgets.EmptyState(FontAwesomeIcon.Search, "No matching resources", "Clear the search or choose other kinds.");
+                Lu.EmptyState(FontAwesomeIcon.Search, "No matching resources", "Clear the search or choose other types.");
             else
-                Widgets.EmptyState(FontAwesomeIcon.Eye, "No snapshot loaded", "Use the refresh button in the toolbar to collect on-screen resources.");
+                Lu.EmptyState(FontAwesomeIcon.Eye, "No resources loaded", "Use the refresh button in the toolbar to load on-screen resources.");
             return;
         }
 
@@ -144,9 +201,9 @@ internal sealed class OnScreenTab
     private static bool DrawActorHeader(ActorView actor, bool expanded)
     {
         ResourceRows.DrawOpaqueRow();
-        Widgets.Icon(expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, Theme.Muted);
+        Lu.Icon(expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, Theme.Muted);
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.Icon(ActorIcon(actor.Entity!.PresentationCategory), Theme.Label);
+        Lu.Icon(ActorIcon(actor.Entity!.PresentationCategory), Theme.Label);
         ImGui.SameLine(0, Theme.Gap);
         var clicked = ImGui.Selectable($"{actor.Header}##actor-label", false, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFrameHeight()));
         var summary = actor.Summary;
@@ -204,7 +261,7 @@ internal sealed class OnScreenTab
         // so its matches do not hide behind the collapsed header.
         var defaultExpanded = section != ResourceSection.Other;
         var expanded = _expansion.IsExpanded(key, defaultExpanded, _search.Active && (!flat || !defaultExpanded));
-        if (Widgets.GhostIconButton("##section-toggle", expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, expanded ? "Collapse" : "Expand"))
+        if (Lu.GhostIconButton("##section-toggle", expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, expanded ? "Collapse" : "Expand"))
             _expansion.Toggle(key, expanded, defaultExpanded);
         ImGui.SameLine(0, Theme.Gap);
         if (ImGui.Selectable($"{label}##section-label", false, ImGuiSelectableFlags.SpanAllColumns, new Vector2(0, ImGui.GetFrameHeight())))
@@ -259,7 +316,10 @@ internal sealed class OnScreenTab
         ImGui.OpenPopupOnItemClick(ResourceRows.RowMenuPopup, ImGuiPopupFlags.MouseButtonRight);
         _textureTab.DrawTextureSource(resource);
         if (hovered)
+        {
             _hoverCards.DrawRowHover(resource, UiText.Safe(item.Slot, item.Type), scope);
+            HighlightMaterial(actor, resource);
+        }
         if (context.Length > 0)
         {
             ImGui.SameLine(0, Theme.Gap);
@@ -335,8 +395,8 @@ internal sealed class OnScreenTab
         if (hasChildren)
         {
             // A square arrow keeps both carets centred on the guide line that hangs from it.
-            if (Widgets.GhostIconButton("##expand", expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, expanded ? "Collapse" : "Expand",
-                    new Vector2(ImGui.GetFrameHeight())))
+            if (Lu.GhostIconButton("##expand", expanded ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight, expanded ? "Collapse" : "Expand",
+                    size: new Vector2(ImGui.GetFrameHeight())))
                 _expansion.Toggle(key, expanded, false);
         }
         else
@@ -356,13 +416,20 @@ internal sealed class OnScreenTab
         ImGui.SameLine(0, Theme.Gap);
         if (ImGui.Selectable(node.LabelId, false, ImGuiSelectableFlags.None, new Vector2(0, ImGui.GetFrameHeight())) && hasChildren)
             _expansion.Toggle(key, expanded, false);
-        var hovered = ImGui.IsItemHovered();
-        ImGui.OpenPopupOnItemClick(ResourceRows.RowMenuPopup, ImGuiPopupFlags.MouseButtonRight);
-        _textureTab.DrawTextureSource(node);
-        if (hovered)
-            _hoverCards.DrawRowHover(node, presentation, key);
-        DrawRowCells(actor, node, rowLeft);
-        _rows.DrawRowMenu(actor, node);
+        // A group row has no file of its own: no hover card, menu, source, path or actions.
+        if (!ResourceViews.IsGroup(node))
+        {
+            var hovered = ImGui.IsItemHovered();
+            ImGui.OpenPopupOnItemClick(ResourceRows.RowMenuPopup, ImGuiPopupFlags.MouseButtonRight);
+            _textureTab.DrawTextureSource(node);
+            if (hovered)
+            {
+                _hoverCards.DrawRowHover(node, presentation, key);
+                HighlightMaterial(actor, node);
+            }
+            DrawRowCells(actor, node, rowLeft);
+            _rows.DrawRowMenu(actor, node);
+        }
 
         if (!expanded || !hasChildren)
             return;
@@ -391,7 +458,7 @@ internal sealed class OnScreenTab
         ResourceRows.DrawSourceBadge(node);
 
         ImGui.TableSetColumnIndex(2);
-        Widgets.PathText(UiText.Safe(node.SourceRelativePath, UiText.Safe(node.GamePath, node.ActualPath)), UiText.Safe(node.ActualPath));
+        LocalWidgets.PathText(UiText.Safe(node.SourceRelativePath, UiText.Safe(node.GamePath, node.ActualPath)), UiText.Safe(node.ActualPath));
 
         ImGui.TableSetColumnIndex(3);
         if (TextureSessionsTab.IsTextureRow(node))
@@ -410,10 +477,11 @@ internal sealed class OnScreenTab
         var result = new List<ActorView>(items.Count);
         foreach (var entity in items)
         {
-            var roots = OnScreenService.ProjectVisibleResourceNodes(entity.ResourceRoots, includeVanilla)
+            var byModel = OnScreenService.ProjectVisibleResourceNodes(entity.ResourceRoots, includeVanilla)
                 .Select(ResourceViews.FromNode)
                 .ToList();
-            result.Add(new ActorView(entity, entity.PresentationCategory.ToString(), UiText.Safe(entity.Name), roots, entity.ObjectIndex));
+            result.Add(new ActorView(entity, entity.PresentationCategory.ToString(), UiText.Safe(entity.Name),
+                ResourceViews.GroupBodyFeatures(byModel), entity.ObjectIndex, byModel));
         }
 
         _actorSnapshot = items;

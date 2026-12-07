@@ -6,6 +6,7 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using InstantEdit.Services.Materials.Presets;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
@@ -115,9 +116,18 @@ internal sealed class ModWriter
         /// <summary>The file the last update wrote is gone from the folder, while the mod still points at it.</summary>
         public bool Missing { get; init; }
 
+        /// <summary>Other entries point at the file the last update wrote, so this one is written to a file of its own (<see cref="RelPath"/>).</summary>
+        public bool Moved { get; init; }
+
         public PlanState State { get; set; }
         public Content? Content { get; set; }
         public MaterialRecipe? Material { get; set; }
+
+        /// <summary>The replacement it is made for, when that one is made from a file outside the mod and is let go of once written (its file is backed up first).</summary>
+        public ResourceReplacement? Adopts { get; init; }
+
+        /// <summary>Written over a copy an earlier update made from a file of the user's own (see <see cref="StudioProject.AdoptedCopies"/>), not beside it.</summary>
+        public bool ReusesCopy { get; init; }
 
         // What the report says about it.
         public required string Label { get; init; }
@@ -163,6 +173,9 @@ internal sealed class ModWriter
     private readonly WriteOutput _output = new();
     private readonly List<Planned> _files = new();
 
+    /// <summary>Entries this update takes out of their option (see <see cref="ResourceReplacement.Removes"/>).</summary>
+    private readonly List<OutputFile> _removals = new();
+
     /// <summary>What the mod was last updated with.</summary>
     private WriteLedger _previous = new();
 
@@ -178,6 +191,9 @@ internal sealed class ModWriter
     /// <summary>Every mod-relative path meta.json pointed at when the update was asked for.</summary>
     private HashSet<string> _inUse = new(StringComparer.Ordinal);
 
+    /// <summary>For each of those paths, the entries (<see cref="WriteConflict.KeyFor"/>) pointing at it.</summary>
+    private readonly Dictionary<string, HashSet<string>> _mappedBy = new(StringComparer.Ordinal);
+
     private WriteReport _report = null!;
     private string _modPath = string.Empty;
     private int _done;
@@ -185,6 +201,19 @@ internal sealed class ModWriter
 
     /// <summary>The last Auto texture was written uncompressed without being checked; <see cref="Provide"/> takes it.</summary>
     private bool _autoUnchecked;
+
+    /// <summary>The replacement being prepared, and whether it is made from a file outside the mod (see <see cref="SourceLinks"/>).</summary>
+    private ResourceReplacement? _current;
+    private bool _currentAdopts;
+
+    /// <summary>
+    /// The backup of what the files made from outside the mod change: they are let go of once written,
+    /// so this is how the user undoes them. Null when there is none to take.
+    /// </summary>
+    private Backups.BackupOperation? _adoption;
+
+    /// <summary>Whether any file made from outside the mod was written: a backup with only meta.json in it is not recorded.</summary>
+    private bool _adoptedWritten;
 
     /// <summary>Stops the update between steps, before it writes anything.</summary>
     private CancellationToken _cancel;
@@ -217,9 +246,8 @@ internal sealed class ModWriter
         try
         {
             if (!Directory.Exists(_modPath))
-                throw new DirectoryNotFoundException("the mod's folder is gone");
+                throw new DirectoryNotFoundException("the mod folder is missing");
 
-            report.SourceFingerprint = SourceFingerprint.Of(_req.SourcePaths);
             LoadPrevious();
             _total = 1 + _req.Replacements.Count;   // meta.json, replacements
 
@@ -260,9 +288,16 @@ internal sealed class ModWriter
         foreach (var file in _previous.Files)
             _previousFiles[WriteConflict.KeyFor(OptionRef.Parse(file.Option), file.GamePath)] = file;
         _owned = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var file in _previous.Files)
+        foreach (var file in _previous.Files.Where(f => !f.Removed))
             _owned.TryAdd(PathNormalizer.RelKey(file.RelPath), WriteConflict.KeyFor(OptionRef.Parse(file.Option), file.GamePath));
         _inUse = _req.Meta.ReferencedRelKeys();
+        foreach (var file in _req.Meta.AllFiles().Where(f => !f.IsAbsolute))
+        {
+            var rel = PathNormalizer.RelKey(file.RelPath);
+            if (!_mappedBy.TryGetValue(rel, out var entries))
+                _mappedBy[rel] = entries = new HashSet<string>(StringComparer.Ordinal);
+            entries.Add(WriteConflict.KeyFor(file.Option, file.GamePath));
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -278,12 +313,36 @@ internal sealed class ModWriter
     {
         var entry = WriteConflict.KeyFor(option, gamePath);
         _previousFiles.TryGetValue(entry, out var previous);
+        if (previous is { Removed: true })
+            previous = null;   // a removal wrote no file; the merge carries what the entry pointed at before
+        bool reuses = false;
+        if (previous == null && _currentAdopts && AdoptedCopyAt(entry, option, gamePath) is { } copy)
+        {
+            // The mod's own copy of an earlier pick here: written over in place (backed up first), with
+            // no hash to check, as a file replaced in the mod is.
+            previous = new LedgerFile { GamePath = gamePath, Option = option.Serialize(), RelPath = copy };
+            reuses = true;
+        }
+        _removals.RemoveAll(r => r.Option == option && PathNormalizer.SameGamePath(r.GamePath, gamePath));
         string rel;
+        bool moved = false;
         if (previous != null && PathNormalizer.IsSafeRel(previous.RelPath))
         {
-            // Where it was written before, so it stays put however the mod's own files moved.
-            rel = previous.RelPath;
-            _claimed.TryAdd(PathNormalizer.RelKey(rel), entry);
+            var key = PathNormalizer.RelKey(previous.RelPath);
+            if (_mappedBy.TryGetValue(key, out var mappedBy) && mappedBy.Any(e => e != entry))
+            {
+                // Other entries point at it too (a duplicate clean-up elsewhere re-pointed them): it stays
+                // theirs as it is, and this entry gets a file of its own. No entry here takes the old place.
+                _claimed[key] = string.Empty;
+                rel = Place(preferredRel, entry);
+                moved = true;
+            }
+            else
+            {
+                // Where it was written before, so it stays put however the mod's own files moved.
+                rel = previous.RelPath;
+                _claimed.TryAdd(key, entry);
+            }
         }
         else
         {
@@ -302,12 +361,31 @@ internal sealed class ModWriter
             Intent   = intent,
             Previous = previous,
             Missing  = missing,
+            Moved    = moved,
             State    = same && !missing ? PlanState.Unchanged : PlanState.Write,
             Label    = label,
             Source   = source,
+            Adopts   = _currentAdopts ? _current : null,
+            ReusesCopy = reuses,
         };
         _files.Add(plan);
         return plan;
+    }
+
+    /// <summary>
+    /// The copy an earlier update left at this entry (see <see cref="StudioProject.AdoptedCopies"/>),
+    /// while the option still points at it and no other entry does. Null otherwise.
+    /// </summary>
+    private string? AdoptedCopyAt(string entry, OptionRef option, string gamePath)
+    {
+        var copy = _req.Sidecar.AdoptedCopies.FirstOrDefault(c => WriteConflict.KeyFor(OptionRef.Parse(c.Option), c.GamePath) == entry);
+        if (copy == null || !PathNormalizer.IsSafeRel(copy.RelPath)
+            || !_req.Meta.TryGetFile(option, gamePath, out var rel) || !PathNormalizer.SameRel(rel, copy.RelPath))
+            return null;
+        var key = PathNormalizer.RelKey(copy.RelPath);
+        if (_mappedBy.TryGetValue(key, out var mappedBy) && mappedBy.Any(e => e != entry) || _owned.ContainsKey(key))
+            return null;
+        return copy.RelPath;
     }
 
     /// <summary>
@@ -341,8 +419,8 @@ internal sealed class ModWriter
     /// </summary>
     private bool Fail(Planned plan, string error)
     {
-        bool keeps = plan.Previous != null && !plan.Missing;
-        _report.Add(WriteOutcome.Failed, plan.Label, plan.GamePath, keeps ? $"{error} — the mod keeps the one it has" : error, plan.Source);
+        bool keeps = plan.Previous != null && !plan.Missing && !plan.ReusesCopy;
+        _report.Add(WriteOutcome.Failed, plan.Label, plan.GamePath, keeps ? $"{error} — keeping the existing file" : error, plan.Source);
 
         if (keeps)
         {
@@ -366,15 +444,32 @@ internal sealed class ModWriter
 
     /// <summary>A texture made from an image (or a .tex taken as it is). Auto's result also depends on how the texture is read.</summary>
     private static string TextureIntent(string source, TextureCompression compression, IReadOnlyList<TextureUse> uses)
-        => TextureSources.IsTex(source) ? Intent("copy", source)
+        => TextureSources.IsTex(source) ? Recompresses(source, compression) ? Intent("retex", source, compression) : Intent("copy", source)
             : compression == TextureCompression.Auto ? Intent("tex", source, compression, AutoCompression.KeyOf(uses))
             : Intent("tex", source, compression);
 
+    /// <summary>
+    /// Whether a .tex is written at another format than it has: its slot asks for one (not Auto) that
+    /// differs from the file's. Otherwise it is copied as it is.
+    /// </summary>
+    private static bool Recompresses(string texPath, TextureCompression compression)
+        => compression != TextureCompression.Auto && TexHeader.TryRead(texPath, out var head) && CompressionOf(head.Format) != compression;
+
+    /// <summary>The compression a .tex format is, as the slots name them; null for a format no slot writes.</summary>
+    private static TextureCompression? CompressionOf(uint format) => format switch
+    {
+        0x1450 or 0x1451 => TextureCompression.None,
+        0x3431           => TextureCompression.Bc3,
+        0x6230           => TextureCompression.Bc5,
+        0x6432           => TextureCompression.Bc7,
+        _                => null,
+    };
+
     /// <summary>A texture slot of a material made here: its placeholder, or its image.</summary>
-    private string SlotIntent(TextureSlot tex, IReadOnlyList<TextureUse> uses)
+    private string SlotIntent(TextureSlot tex, IReadOnlyList<TextureUse> uses, ShaderType shader, float opacityScale = 1f)
     {
         if (!tex.UseWhiteDummy)
-            return TextureIntent(tex.SourcePath, tex.Compression, uses);
+            return TextureIntent(AlphaNormal.SourceOf(tex, _req.CacheDirectory, out _, out _, shader, opacityScale) ?? tex.SourcePath, tex.Compression, uses);
 
         var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
         return $"dummy:{TextureCache.KeyForGenerated(option, DummyTextureLibrary.Size, TextureCompressionInfo.ForPlaceholder(tex.Compression))}";
@@ -394,7 +489,7 @@ internal sealed class ModWriter
     {
         var rel = PathNormalizer.RelPathForMeta(preferredRel);
         if (!PathNormalizer.IsSafeRel(rel))
-            throw new InvalidOperationException($"refusing to write outside the mod folder ({preferredRel})");
+            throw new InvalidOperationException($"cannot write outside the mod folder ({preferredRel})");
 
         for (int attempt = 0; ; attempt++)
         {
@@ -449,6 +544,8 @@ internal sealed class ModWriter
         foreach (var replacement in _req.Replacements)
         {
             Checkpoint();
+            _current       = replacement;
+            _currentAdopts = SourceLinks.LinksOutside(replacement, _modPath);
             var option   = OptionRef.Parse(replacement.Option);
             var gamePath = replacement.GamePath;
             var label    = Path.GetFileName(gamePath);
@@ -457,14 +554,35 @@ internal sealed class ModWriter
 
             if (!meta.OptionExists(option))
             {
-                _report.Add(WriteOutcome.Failed, label, gamePath, "the option it was meant for is no longer in the mod", target);
+                _report.Add(WriteOutcome.Failed, label, gamePath, "its option is no longer in the mod", target);
                 continue;
             }
             // A game path with ".." in it would be written outside the mod folder (Place refuses it):
             // only this replacement fails, the rest of the update goes ahead.
             if (!PathNormalizer.IsSafeRel(PathNormalizer.GamePath(gamePath)))
             {
-                _report.Add(WriteOutcome.Failed, label, gamePath, "not a valid game path: it would write outside the mod folder", target);
+                _report.Add(WriteOutcome.Failed, label, gamePath, "invalid game path: would write outside the mod folder", target);
+                continue;
+            }
+            if (replacement.Removes)
+            {
+                PrepareRemoval(meta, option, gamePath, label, target);
+                continue;
+            }
+            if (replacement.Generated is { } generated)
+            {
+                switch (generated.Kind)
+                {
+                    case GeneratedKind.Model:
+                        PrepareGeneratedModel(meta, replacement, generated, option, gamePath, target);
+                        break;
+                    case GeneratedKind.DummyModel:
+                        PrepareDummyModel(meta, generated, option, gamePath, target);
+                        break;
+                    case GeneratedKind.Texture:
+                        PrepareSlotTexture(meta, generated, option, gamePath, target);
+                        break;
+                }
                 continue;
             }
             if (replacement.Authored is { } authored)
@@ -511,9 +629,192 @@ internal sealed class ModWriter
             }
             else
             {
-                Provide(plan, Content.FromFile(source), $"{how} from {Path.GetFileName(source)}, copied as it is → {plan.RelPath}{where}");
+                Provide(plan, Content.FromFile(source), $"{how} from {Path.GetFileName(source)}, copied unchanged → {plan.RelPath}{where}");
             }
         }
+    }
+
+    /// <summary>
+    /// Takes the option's entry at a game path out of the mod. No file is written or deleted: the
+    /// mod's own file stays on disk, and the merge puts the entry back when the removal goes.
+    /// </summary>
+    private void PrepareRemoval(PenumbraModMeta meta, OptionRef option, string gamePath, string label, Target target)
+    {
+        _files.RemoveAll(p => p.Option == option && PathNormalizer.SameGamePath(p.GamePath, gamePath));
+        _removals.RemoveAll(r => r.Option == option && PathNormalizer.SameGamePath(r.GamePath, gamePath));
+        _removals.Add(new OutputFile
+        {
+            GamePath = gamePath,
+            RelPath  = string.Empty,
+            Option   = option,
+            Removes  = true,
+            Ledger   = new LedgerFile { GamePath = gamePath, Option = option.Serialize(), Removed = true },
+        });
+        var where = option.IsDefault ? string.Empty : $" · {meta.OptionLabel(option)}";
+        _report.Add(WriteOutcome.Ok, label, gamePath, $"removed from the mod{where}", target);
+    }
+
+    /// <summary>
+    /// A model the builder writes: its meshes pointed at the item's materials and its hair meshes
+    /// given a second UV map, as a build writes it (<see cref="ModelFiles.Make"/>). Made from the
+    /// user's file or the mod's own; the mod's own file is never written over.
+    /// </summary>
+    private void PrepareGeneratedModel(PenumbraModMeta meta, ResourceReplacement replacement, GeneratedFile generated, OptionRef option,
+        string gamePath, Target target)
+    {
+        var label = Path.GetFileName(gamePath);
+        var source = replacement.SourcePath;
+        if (string.IsNullOrWhiteSpace(source))
+        {
+            _report.Add(WriteOutcome.Skipped, label, gamePath, "no file set", target);
+            return;
+        }
+
+        byte[]? bytes = null;
+        string? error = null;
+        try
+        {
+            bytes = File.ReadAllBytes(source);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = File.Exists(source) ? $"could not be read ({ex.Message})" : $"file not found ({source})";
+        }
+
+        var made = bytes != null ? ModelFiles.Make(bytes, generated.Links, generated.WrittenNames, generated.HairNames) : default;
+        var plan = Plan(gamePath, option, ReplacementRel(meta, gamePath, option),
+            bytes != null && !made.Failed ? Generated("mdl", made.Bytes) : NoIntent, label, target);
+        if (bytes == null)
+        {
+            Fail(plan, error!);
+            return;
+        }
+        if (made.Failed)
+        {
+            Fail(plan, made.Detail ?? "could not assign the item's materials");
+            return;
+        }
+        if (!plan.NeedsContent)
+            return;
+
+        var how   = replacement.IsNew ? "added" : "replaced";
+        var where = option.IsDefault ? string.Empty : $" · {meta.OptionLabel(option)}";
+        Provide(plan, Content.Of(made.Bytes), $"{how} from {Path.GetFileName(source)}{(made.Detail != null ? $", {made.Detail}" : string.Empty)} → {plan.RelPath}{where}");
+    }
+
+    /// <summary>A dummy model: the game's model at <see cref="GeneratedFile.BaseModelPath"/> with one empty mesh part per material of the item.</summary>
+    private void PrepareDummyModel(PenumbraModMeta meta, GeneratedFile generated, OptionRef option, string gamePath, Target target)
+    {
+        var label = Path.GetFileName(gamePath);
+        byte[]? made = null;
+        string? error = null;
+        if (generated.WrittenNames.Count == 0)
+        {
+            error = "a dummy model needs at least one material";
+        }
+        else if (_req.Vanilla?.TryReadBytes(PathNormalizer.GamePath(generated.BaseModelPath)) is not { } game)
+        {
+            error = "could not read the game model";
+        }
+        else
+        {
+            try
+            {
+                made = DummyModelBuilder.Build(VanillaModelReader.Read(game), generated.WrittenNames);
+            }
+            catch (Exception ex)
+            {
+                error = $"could not be generated ({ex.Message})";
+            }
+        }
+
+        var plan = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), made != null ? Generated("mdl", made) : NoIntent, label, target);
+        if (made == null)
+        {
+            Fail(plan, error!);
+            return;
+        }
+        if (plan.NeedsContent)
+            Provide(plan, Content.Of(made), $"generated: the game's skeleton with {generated.WrittenNames.Count} empty mesh part(s) → {plan.RelPath}");
+    }
+
+    /// <summary>A texture of a material the builder makes, from its slot: placeholder, made mask, alpha overlay or image, as a build makes it.</summary>
+    private void PrepareSlotTexture(PenumbraModMeta meta, GeneratedFile generated, OptionRef option, string gamePath, Target target)
+    {
+        var label = Path.GetFileName(gamePath);
+        if (generated.Slot is not { } slot)
+        {
+            _report.Add(WriteOutcome.Skipped, label, gamePath, "no texture set", target);
+            return;
+        }
+        if (generated.Dyeable is { } dyeable)
+        {
+            PrepareDyeableTexture(meta, generated, slot, dyeable, option, gamePath, target);
+            return;
+        }
+        if (!slot.UseWhiteDummy && !(slot.UseMadeMask && slot.Type == TextureType.Mask) && string.IsNullOrWhiteSpace(slot.SourcePath))
+        {
+            _report.Add(WriteOutcome.Skipped, label, gamePath, "no image set", target);
+            return;
+        }
+
+        var uses = slot.Compression == TextureCompression.Auto ? AutoCompression.UsesFor(slot.Type, generated.Shader, null) : Array.Empty<TextureUse>();
+        if (generated.OpacityFrom.Length > 0)
+        {
+            // A normal of a material made dyeable: the diffuse's alpha in its blue, unless the diffuse is fully opaque.
+            var opacity = DyeableBuild.OpacityNormal(slot, generated.OpacityFrom, _req.CacheDirectory, generated.OpacityScale, out var opacityError);
+            if (opacity == null && opacityError.Length > 0)
+            {
+                Fail(Plan(gamePath, option, ReplacementRel(meta, gamePath, option), NoIntent, label, target), opacityError);
+                return;
+            }
+            if (opacity != null)
+            {
+                var made = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), TextureIntent(opacity, slot.Compression, uses), label, target);
+                if (!made.NeedsContent)
+                    return;
+                if (!ConvertTexture(opacity, slot.Compression, uses, label, out var content, out var error, out var detail))
+                {
+                    Fail(made, error);
+                    return;
+                }
+                Provide(made, content, $"{DyeableBuild.Note(slot, generated.OpacityFrom)}: {detail}");
+                return;
+            }
+        }
+
+        var plan = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), SlotIntent(slot, uses, generated.Shader, generated.OpacityScale), label, target);
+        MakeTexture(plan, slot, uses, generated.Shader, string.Empty, generated.OpacityScale);
+    }
+
+    /// <summary>
+    /// The index or shaded mask of a material made dyeable, from its diffuse's analysis, as a build makes them. Written
+    /// as made: neither goes through Auto. Asked for by the dyeable source and its files as they are now.
+    /// </summary>
+    private void PrepareDyeableTexture(PenumbraModMeta meta, GeneratedFile generated, TextureSlot slot, DyeableBuildSource dyeable, OptionRef option,
+        string gamePath, Target target)
+    {
+        var label = Path.GetFileName(gamePath);
+        bool index = slot.Type == TextureType.Index;
+        var key = DyeableBuild.StampedKey(dyeable);
+        var intent = index ? $"dyeindex:{TextureCache.KeyForGenerated(key)}"
+            : $"dyemask:{TextureCache.KeyForGenerated(key, slot.UseVariants ? "none" : SlotIntent(slot, Array.Empty<TextureUse>(), generated.Shader))}";
+        var plan = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), intent, label, target);
+        if (!plan.NeedsContent)
+            return;
+
+        if (DyeableBuild.Analyze(dyeable, out var error) is not { } result)
+        {
+            Fail(plan, error);
+            return;
+        }
+        var bytes = index ? DyeableBuild.IndexTex(result) : DyeableBuild.MaskOf(slot, result, _req.CacheDirectory, generated.Shader, out error);
+        if (bytes == null)
+        {
+            Fail(plan, error);
+            return;
+        }
+        Provide(plan, Content.Of(bytes), DyeableBuild.Note(slot, dyeable.DiffusePath));
     }
 
     /// <summary>
@@ -525,7 +826,8 @@ internal sealed class ModWriter
     {
         var label = Path.GetFileName(gamePath);
         var names = replacement.MaterialNames.Select(n => string.IsNullOrWhiteSpace(n) ? null : n.Trim()).ToList();
-        var namesKey = string.Join(",", names.Select(n => n ?? string.Empty));
+        bool perMesh = replacement.MaterialNamesPerMesh;
+        var namesKey = (perMesh ? "mesh:" : string.Empty) + string.Join(",", names.Select(n => n ?? string.Empty));
 
         string? file = null;
         string from;
@@ -567,34 +869,36 @@ internal sealed class ModWriter
         }
         if (bytes == null)
         {
-            Fail(plan, "neither the mod nor the game has this model to reassign the materials of");
+            Fail(plan, "neither the mod nor the game has this model");
             return;
         }
 
         byte[] rewritten;
         try
         {
-            rewritten = ModelMaterialRewriter.Rewrite(bytes, names);
-            var loads = ModelMaterialRewriter.ReadMaterialsStrict(rewritten);
+            // By mesh: meshes sharing a slot that now load different materials get that slot split.
+            rewritten = perMesh ? ModelMaterialRewriter.RewriteMeshes(bytes, names) : ModelMaterialRewriter.Rewrite(bytes, names);
+            var loads = perMesh ? ModelMaterialRewriter.ReadMeshMaterialsStrict(rewritten) : ModelMaterialRewriter.ReadMaterialsStrict(rewritten);
             for (int i = 0; i < names.Count && i < loads.Count; i++)
             {
                 if (names[i] != null && !string.Equals(loads[i], names[i], StringComparison.Ordinal))
                 {
-                    Fail(plan, $"material slot {i + 1} would not load {names[i]} in the rewritten model");
+                    Fail(plan, perMesh ? $"mesh {i} would not load {names[i]} in the rewritten model"
+                                       : $"material slot {i + 1} would not load {names[i]} in the rewritten model");
                     return;
                 }
             }
         }
         catch (Exception ex)
         {
-            Fail(plan, $"its materials could not be reassigned ({ex.Message})");
+            Fail(plan, $"could not reassign materials ({ex.Message})");
             return;
         }
 
         int changed = names.Count(n => n != null);
         var how   = replacement.IsNew ? "added" : "replaced";
         var where = option.IsDefault ? string.Empty : $" · {meta.OptionLabel(option)}";
-        Provide(plan, Content.Of(rewritten), $"{how} from {from}, {changed} material slot(s) reassigned → {plan.RelPath}{where}");
+        Provide(plan, Content.Of(rewritten), $"{how} from {from}, {changed} {(perMesh ? "mesh(es)" : "material slot(s)")} reassigned → {plan.RelPath}{where}");
     }
 
     /// <summary>
@@ -652,7 +956,7 @@ internal sealed class ModWriter
         }
 
         if (bytes == null)
-            return (null, from, own ? "neither the mod nor the game has a material at this path to start from" : $"neither the mod nor the game has {path} to start from");
+            return (null, from, own ? "neither the mod nor the game has a material at this path" : $"neither the mod nor the game has {path}");
         try
         {
             return (MtrlReader.Read(bytes), from, null);
@@ -687,7 +991,7 @@ internal sealed class ModWriter
         }
         else
         {
-            var presetPath = MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet());
+            var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
             if (presetPath != null && File.Exists(Path.Combine(_req.PluginDirectory, presetPath)))
             {
                 template = MtrlReader.Read(File.ReadAllBytes(Path.Combine(_req.PluginDirectory, presetPath)));
@@ -699,6 +1003,20 @@ internal sealed class ModWriter
                 templateError = $"no bundled preset for {ShaderInfo.DisplayName(mat.ShaderType)} with these textures";
             }
         }
+
+        bool translucent = false, backfaces = false;
+        if (template != null)
+        {
+            var flagged = template;
+            translucent = PresetChecks.ApplyTranslucent(ref flagged, mat.Translucent);
+            backfaces = PresetChecks.ApplyBackfaces(ref flagged, mat.ShowBackfaces);
+            template = flagged;
+        }
+        if (translucent)
+            from += ", translucent";
+        if (backfaces)
+            from += ", backfaces shown";
+        var opacityScale = PresetChecks.OpacityScale(mat.Translucent, template);
 
         foreach (var tex in mat.Textures)
         {
@@ -712,21 +1030,26 @@ internal sealed class ModWriter
             var texPath = ResourceNaming.SlotTexturePath(gamePath, tex);
             var texLabel = Path.GetFileName(texPath);
 
+            if (replacement.Dyeable != null && tex.Type == TextureType.Diffuse)
+            {
+                _report.Add(WriteOutcome.Skipped, texLabel, texPath, "not written (made dyeable)", target);
+                continue;
+            }
             if (tex.UseVariants)
             {
                 _report.Add(WriteOutcome.Skipped, texLabel, texPath,
-                    "a folder of variants is not supported for a material made here — pick one image", target);
+                    "variant folders are not supported here — pick one image", target);
                 continue;
             }
-            if (!tex.UseWhiteDummy && string.IsNullOrWhiteSpace(tex.SourcePath))
+            if (!tex.UseWhiteDummy && !(tex.UseMadeMask && tex.Type == TextureType.Mask) && string.IsNullOrWhiteSpace(tex.SourcePath))
             {
                 _report.Add(WriteOutcome.Skipped, texLabel, texPath, "no image set", target);
                 continue;
             }
 
             var uses = tex.Compression == TextureCompression.Auto ? AutoCompression.UsesFor(tex.Type, mat.ShaderType, template) : Array.Empty<TextureUse>();
-            var plan = Plan(texPath, option, ReplacementRel(meta, texPath, option), SlotIntent(tex, uses), texLabel, target);
-            if (MakeTexture(plan, tex, uses, $"{TextureTypeInfo.DisplayName(tex.Type)} for {label}, from "))
+            var plan = Plan(texPath, option, ReplacementRel(meta, texPath, option), SlotIntent(tex, uses, mat.ShaderType, opacityScale), texLabel, target);
+            if (MakeTexture(plan, tex, uses, mat.ShaderType, $"{TextureTypeInfo.DisplayName(tex.Type)} for {label}, from ", opacityScale))
                 textures[tex.Type] = texPath;
         }
 
@@ -739,31 +1062,45 @@ internal sealed class ModWriter
         var rel = ReplacementRel(meta, gamePath, option);
         if (template == null)
         {
-            Fail(Plan(gamePath, option, rel, NoIntent, label, target), templateError ?? "there is nothing to make it from");
+            Fail(Plan(gamePath, option, rel, NoIntent, label, target), templateError ?? "no template material to build from");
             return;
         }
 
         // Cloned from its own path with every texture kept as it was: nothing to write yet, and the
         // mod keeps its own file (or the game's) until something is changed.
-        if (clones && PathNormalizer.SameGamePath(replacement.TemplateGamePath, gamePath) && mat.Textures.All(t => t.IsShared)
+        if (clones && !translucent && !backfaces && PathNormalizer.SameGamePath(replacement.TemplateGamePath, gamePath) && mat.Textures.All(t => t.IsShared)
             && SameTextures(template, textures))
         {
-            _report.Add(WriteOutcome.Skipped, label, gamePath, "nothing changed from the material it starts from yet", target);
+            _report.Add(WriteOutcome.Skipped, label, gamePath, "no changes from the original material yet", target);
             return;
         }
 
         if (!MaterialPatcher.TryBuildPatchedMaterial(template, textures, isPreset, out var mtrlData, out var patchPlan, out var patchError))
         {
-            Fail(Plan(gamePath, option, rel, NoIntent, label, target), patchError ?? "it could not be written");
+            Fail(Plan(gamePath, option, rel, NoIntent, label, target), patchError ?? "could not be written");
             return;
         }
 
-        var materialPlan = Plan(gamePath, option, rel, Generated("mtrl", mtrlData), label, target);
+        // Made dyeable: its colour table comes from the diffuse's analysis, asked for by the source and its files as they are now.
+        var intent = Generated("mtrl", mtrlData);
+        if (replacement.Dyeable is { } dyeable)
+            intent = $"{intent}|{TextureCache.KeyForGenerated(DyeableBuild.StampedKey(dyeable))}";
+        var materialPlan = Plan(gamePath, option, rel, intent, label, target);
         materialPlan.Material = new MaterialRecipe(template.ShaderPackageName, textures);
         if (materialPlan.NeedsContent)
         {
             var changes = patchPlan.Describe();
-            Provide(materialPlan, Content.Of(mtrlData), $"made here from {from}{(changes.Length > 0 ? $"; {changes}" : string.Empty)} → {materialPlan.RelPath}");
+            if (replacement.Dyeable is { } source)
+            {
+                if (DyeableBuild.Analyze(source, out var dyeError) is not { } result)
+                {
+                    Fail(materialPlan, dyeError);
+                    return;
+                }
+                mtrlData = DyeableBuild.Material(mtrlData, result, source.KeepShading);
+                changes = changes.Length > 0 ? $"{changes}; {DyeableBuild.Describe(result, source.DiffusePath)}" : DyeableBuild.Describe(result, source.DiffusePath);
+            }
+            Provide(materialPlan, Content.Of(mtrlData), $"created from {from}{(changes.Length > 0 ? $"; {changes}" : string.Empty)} → {materialPlan.RelPath}");
         }
     }
 
@@ -786,7 +1123,7 @@ internal sealed class ModWriter
     /// Makes a planned texture from its slot, if the plan needs it: the placeholder, or the image
     /// converted. Returns whether the mod has the texture afterwards.
     /// </summary>
-    private bool MakeTexture(Planned plan, TextureSlot tex, IReadOnlyList<TextureUse> uses, string prefix = "")
+    private bool MakeTexture(Planned plan, TextureSlot tex, IReadOnlyList<TextureUse> uses, ShaderType shader, string prefix = "", float opacityScale = 1f)
     {
         if (!plan.NeedsContent)
             return true;
@@ -800,10 +1137,18 @@ internal sealed class ModWriter
         }
         else
         {
-            if (!File.Exists(tex.SourcePath))
+            if (!(tex.UseMadeMask && tex.Type == TextureType.Mask) && !File.Exists(tex.SourcePath))
                 return Fail(plan, $"file not found ({tex.SourcePath})");
-            if (!ConvertTexture(tex.SourcePath, tex.Compression, uses, plan.Label, out content, out var error, out detail))
+            if (AlphaNormal.SourceOf(tex, _req.CacheDirectory, out var alphaError, out var note, shader, opacityScale) is not { } sourcePath)
+                return Fail(plan, alphaError);
+            if (!ConvertTexture(sourcePath, tex.Compression, uses, plan.Label, out content, out var error, out detail))
                 return Fail(plan, error);
+            if (tex.UseAlphaOverlay)
+                detail = $"{Path.GetFileName(tex.SourcePath)} with {(GameNormal.ReadsBlueAsOpacity(shader) ? "opacity" : "alpha")} from {Path.GetFileName(tex.AlphaSourcePath)}: {detail}";
+            else if (tex.UseDiffuseNormal)
+                detail = $"normal made from {Path.GetFileName(tex.SourcePath)}{ModBuilder.HairAlphaNote(tex, shader)}: {detail}";
+            else if (note.Length > 0)
+                detail = $"{note}: {detail}";
         }
 
         Provide(plan, content, prefix + detail);
@@ -814,6 +1159,13 @@ internal sealed class ModWriter
     private bool ConvertTexture(string sourcePath, TextureCompression compression, IReadOnlyList<TextureUse> uses, string label,
         out Content content, out string error, out string detail)
     {
+        if (TextureSources.SizeProblem(ImageFileCache.ReadHeader(sourcePath)) is { Length: > 0 } size)
+        {
+            content = null!;
+            error   = size;
+            detail  = string.Empty;
+            return false;
+        }
         if (compression == TextureCompression.Auto && !TextureSources.IsTex(sourcePath))
             return AutoTexture(sourcePath, uses, label, out content, out error, out detail);
 
@@ -837,12 +1189,12 @@ internal sealed class ModWriter
             if (!ConvertTexture(sourcePath, TextureCompression.None, label, out plain, out failure, out bool reused))
                 return string.Empty;
             _autoUnchecked = true;
-            return $"{name}, uncompressed (Auto: {why}){(reused ? " (converted before, reused)" : string.Empty)}";
+            return $"{name}, uncompressed (Auto: {why}){(reused ? " (reused from cache)" : string.Empty)}";
         }
 
         if (_req.CheckTexture is not { } convert)
         {
-            detail = Uncompressed("Penumbra isn't there to check compressing it", out content, out error);
+            detail = Uncompressed("Penumbra isn't available to check compression", out content, out error);
             return detail.Length > 0;
         }
 
@@ -852,7 +1204,7 @@ internal sealed class ModWriter
             content = Content.FromFile(hit);
             error   = string.Empty;
             var head = ReadHead(hit);
-            detail  = AutoCompression.Describe(name, AutoCompression.FormatOf(head), AutoCompression.KeptReason(head), " (converted before, reused)");
+            detail  = AutoCompression.Describe(name, AutoCompression.FormatOf(head), AutoCompression.KeptReason(head), " (reused from cache)");
             return true;
         }
 
@@ -886,7 +1238,7 @@ internal sealed class ModWriter
         catch (Exception ex)
         {
             StudioServices.Log.Information("[Studio] Penumbra did not encode {0} for Auto ({1}); writing it uncompressed", sourcePath, ex.Message);
-            detail = Uncompressed($"Penumbra couldn't encode it, {ex.Message}", out content, out error);
+            detail = Uncompressed($"Penumbra couldn't encode it: {ex.Message}", out content, out error);
             return detail.Length > 0;
         }
         finally
@@ -924,26 +1276,26 @@ internal sealed class ModWriter
     /// PNG first, since neither converter reads TGA itself.
     /// </summary>
     private bool ConvertTexture(string sourcePath, TextureCompression compression, string label,
-        out Content content, out string error, out bool cached)
+        out Content content, out string error, out bool cached, string? keyFrom = null)
     {
         cached = false;
         content = null!;
-        if (TextureSources.IsTex(sourcePath))
+        if (keyFrom == null && TextureSources.IsTex(sourcePath))
         {
             if (!TexHeader.TryRead(sourcePath, out _))
             {
-                error = "not a texture the game can read (its header is not a .tex header)";
+                error = "not a valid .tex file";
                 return false;
             }
+            if (Recompresses(sourcePath, compression))
+                return RecompressTex(sourcePath, compression, label, out content, out error, out cached);
             content = Content.FromFile(sourcePath);
             error = string.Empty;
             return true;
         }
 
-        // Penumbra and this plugin's own encoder do not produce the same bytes, so which one made an
-        // entry is part of what identifies it.
         bool native = _req.ConvertTexture != null && compression != TextureCompression.None;
-        var key = TextureCache.KeyFor(sourcePath, compression, native ? "penumbra" : "managed");
+        var key = ConversionKey(keyFrom ?? sourcePath, compression);
         if (_textures.PathOf(key) is { } hit)
         {
             content = Content.FromFile(hit);
@@ -1007,6 +1359,61 @@ internal sealed class ModWriter
         }
     }
 
+    /// <summary>
+    /// What a conversion is cached under. Penumbra and this plugin's own encoder do not produce the
+    /// same bytes, so which one made an entry is part of what identifies it.
+    /// </summary>
+    private string ConversionKey(string source, TextureCompression compression)
+    {
+        bool native = _req.ConvertTexture != null && compression != TextureCompression.None;
+        return TextureCache.KeyFor(source, compression, native ? "penumbra" : "managed");
+    }
+
+    /// <summary>
+    /// A .tex written at another format than it has (a compression picked for the mod's own texture):
+    /// decoded to an image and converted like one, cached under the .tex itself.
+    /// </summary>
+    private bool RecompressTex(string texPath, TextureCompression compression, string label, out Content content, out string error, out bool cached)
+    {
+        content = null!;
+        cached  = false;
+        if (_textures.PathOf(ConversionKey(texPath, compression)) is { } hit)
+        {
+            content = Content.FromFile(hit);
+            error   = string.Empty;
+            cached  = true;
+            return true;
+        }
+
+        string? png = null;
+        try
+        {
+            var bytes = File.ReadAllBytes(texPath);
+            if (!TexHeader.TryRead(bytes, out var head))
+            {
+                error = "not a valid .tex file";
+                return false;
+            }
+            var decoded = InstantEdit.Services.Previews.TextureDecoder.Decode(bytes, Math.Max(head.Width, head.Height));
+            png = Path.Combine(Path.GetTempPath(), $"instant-edit-{Guid.NewGuid():N}.png");
+            using (var image = SixLabors.ImageSharp.Image.LoadPixelData<SixLabors.ImageSharp.PixelFormats.Bgra32>(decoded.Bgra, decoded.Width, decoded.Height))
+                SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, png);
+            return ConvertTexture(png, compression, label, out content, out error, out cached, keyFrom: texPath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            error = $"could not decode texture to change format ({ex.Message})";
+            return false;
+        }
+        finally
+        {
+            if (png != null)
+            {
+                try { File.Delete(png); } catch (Exception) { /* harmless */ }
+            }
+        }
+    }
+
     /// <summary>Puts a conversion into the cache, handing back its file there (or the bytes, with no cache to keep them in).</summary>
     private Content Keep(string key, byte[] data)
         => _textures.Store(key, data) is { } path ? Content.FromFile(path) : Content.Of(data);
@@ -1019,8 +1426,8 @@ internal sealed class ModWriter
     private static string DescribeTexture(string sourcePath, TextureCompression compression, bool cached)
     {
         var sourceName = Path.GetFileName(sourcePath);
-        if (TextureSources.IsTex(sourcePath))
-            return $"{sourceName}, copied as it is";
+        if (TextureSources.IsTex(sourcePath) && !Recompresses(sourcePath, compression))
+            return $"{sourceName}, copied unchanged";
 
         var format = compression switch
         {
@@ -1029,7 +1436,7 @@ internal sealed class ModWriter
             TextureCompression.Bc5 => ", BC5",
             _                      => string.Empty,
         };
-        return $"{sourceName}{format}{(cached ? " (converted before, reused)" : string.Empty)}";
+        return $"{sourceName}{format}{(cached ? " (reused from cache)" : string.Empty)}";
     }
 
     /// <summary>A slot's placeholder: a generated square of one colour — see <see cref="DummyTextureLibrary"/>.</summary>
@@ -1066,6 +1473,7 @@ internal sealed class ModWriter
     {
         _job.BeginCommit();
         _total = _done + _files.Count(p => p.State == PlanState.Write) + 1;
+        using var adoption = _adoption = BeginAdoptionBackup();
 
         foreach (var plan in _files)
         {
@@ -1074,6 +1482,7 @@ internal sealed class ModWriter
             if (CommitFile(plan) is { } output)
                 _output.Files.Add(output);
         }
+        _output.Files.AddRange(_removals);
 
         Step("meta.json");
         MergeResult merge;
@@ -1086,9 +1495,18 @@ internal sealed class ModWriter
             {
                 var meta = PenumbraModMeta.Load(_modPath);
                 merge = ModMetaMerger.Apply(meta, _output, _previous);
+                var edits = ModMetaMerger.ApplyMeta(meta, _req.Manipulations, _req.OwnedGroups, _previous, _req.Resolutions);
+                merge.Ledger.Manipulations.AddRange(edits.Manipulations);
+                merge.Ledger.Groups.AddRange(edits.Groups);
+                merge.Retracted += edits.Retracted;
+                _report.Conflicts.AddRange(edits.Conflicts);
+                _report.Entries.AddRange(edits.Entries);
                 if (meta.Revision > 0)
                 {
+                    adoption?.KeepMeta();
+                    using var backup = edits.NeedsBackup ? BeginMetaBackup() : null;
                     meta.Save(_modPath, backupFirst: !_req.CreatedHere);
+                    backup?.Commit();
                     _report.MetaWritten = true;
                 }
             }
@@ -1097,6 +1515,7 @@ internal sealed class ModWriter
                 // The files are written, but meta.json wasn't changed: the ledger still has to say
                 // what is on disk now, or the next update takes these files for someone else's.
                 SaveUnmergedLedger();
+                CommitAdoption(adoption);
                 throw;
             }
 
@@ -1106,10 +1525,12 @@ internal sealed class ModWriter
             else
                 StudioProjectStore.SaveLedger(_modPath, ledger, _req.Sidecar);
             _report.NewLedger = ledger;
+            CommitAdoption(adoption);
         }
 
         _report.Deleted   = DeleteStale(merge.StaleFiles);
         _report.Retracted = merge.Retracted;
+        _report.RetractedPaths.AddRange(merge.RetractedPaths);
     }
 
     /// <summary>
@@ -1132,9 +1553,61 @@ internal sealed class ModWriter
         }
     }
 
+    /// <summary>
+    /// Keeps meta.json in the mod's backups before a metadata entry the mod had is first written over
+    /// (none for a mod made here, or with no backup store). Throws when the backup can't be made, so
+    /// meta.json is not written.
+    /// </summary>
+    private Backups.BackupOperation? BeginMetaBackup()
+    {
+        if (_req.CreatedHere || _req.Backups == null || _req.CacheRoot == null)
+            return null;
+        var cacheRoot = Backups.BackupFolder.TryResolve(_req.CacheRoot, out var problem) ?? throw new IOException(problem);
+        var operation = _req.Backups.Begin(_modPath, Backups.ModBackupStore.IdOf(_modPath), "Metadata", cacheRoot);
+        operation.KeepMeta();
+        return operation;
+    }
+
+    /// <summary>
+    /// Begins the backup of what the files made from outside the mod change (each file before it is
+    /// written, and meta.json): those replacements are let go of once written, so this backup is how
+    /// they are undone. None when no such file is written, or with no backup store; throws when it
+    /// can't be made, so nothing is written.
+    /// </summary>
+    private Backups.BackupOperation? BeginAdoptionBackup()
+    {
+        var recipes = _files.Where(p => p.State == PlanState.Write && p.Adopts != null).Select(p => p.Adopts!).Distinct().ToList();
+        if (recipes.Count == 0 || _req.Backups == null || _req.CacheRoot == null)
+            return null;
+        var cacheRoot = Backups.BackupFolder.TryResolve(_req.CacheRoot, out var problem) ?? throw new IOException(problem);
+        var label = recipes.Count == 1
+            ? $"{(recipes[0].IsNew ? "Added" : "Replaced")} {Path.GetFileName(recipes[0].GamePath)}"
+            : $"Changed {recipes.Count} files";
+        return _req.Backups.Begin(_modPath, Backups.ModBackupStore.IdOf(_modPath), label, cacheRoot);
+    }
+
+    /// <summary>Records the backup of the files made from outside the mod, once they are written. A journal that can't be saved leaves the update as it is.</summary>
+    private void CommitAdoption(Backups.BackupOperation? adoption)
+    {
+        try
+        {
+            if (_adoptedWritten)
+                adoption?.Commit();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StudioServices.Log.Warning(ex, "[Studio] Could not record the backup of {0}", _req.ModFolderName);
+        }
+    }
+
     internal static WriteLedger UnmergedLedger(WriteOutput output, WriteLedger previous)
     {
-        var ledger = new WriteLedger { UpdatedAt = DateTime.UtcNow };
+        var ledger = new WriteLedger
+        {
+            UpdatedAt     = DateTime.UtcNow,
+            Manipulations = previous.Manipulations.Select(m => m.Clone()).ToList(),   // meta.json wasn't changed
+            Groups        = previous.Groups.Select(g => g.Clone()).ToList(),
+        };
         var produced = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in output.Files)
         {
@@ -1160,7 +1633,14 @@ internal sealed class ModWriter
         switch (plan.State)
         {
             case PlanState.KeepPrevious:
-                return Output(plan, previous!.Clone(), pointEntry: false);
+            {
+                // Written before, but meta.json couldn't be pointed at it then: it is now, though it
+                // could not be made again (a file of the user's own let go of since, say).
+                var kept = previous!.Clone();
+                bool point = kept.EntryNotPointed;
+                kept.EntryNotPointed = false;
+                return Output(plan, kept, pointEntry: point);
+            }
 
             case PlanState.Unchanged:
             {
@@ -1183,16 +1663,27 @@ internal sealed class ModWriter
             var onDisk = HashIfExists(full);
             if (onDisk is { Length: 0 })
             {
-                Entry(plan, WriteOutcome.Failed, $"it could not be read to compare (is it open elsewhere?), so it was left alone{(previous != null ? " — the mod keeps the one it has" : string.Empty)}");
+                Entry(plan, WriteOutcome.Failed, $"could not be read to compare (is it open elsewhere?), skipped{(previous != null ? " — keeping the existing file" : string.Empty)}");
                 return previous != null ? Output(plan, previous.Clone(), pointEntry: false) : null;
             }
 
             bool alreadyThere = onDisk != null && SameHash(onDisk, content.Sha256);
 
+            // Moved off a file other entries share: one changed elsewhere since is a conflict, as it is in place.
+            if (plan.Moved && HashIfExists(Disk(previous!.RelPath)) is { } theirs && ChangedElsewhere(previous, theirs))
+            {
+                bool chosen = _req.Resolutions.TryGetValue(key, out var choice);
+                if (!chosen || choice != ConflictChoice.UseMine)
+                    return KeepChanged(plan, previous, full, theirs, key, chosen);
+            }
+
             if (onDisk != null && !alreadyThere && previous == null)
             {
-                // Placed where nothing was, and something appeared there meanwhile: placed anew next time.
-                Entry(plan, WriteOutcome.Failed, $"a file appeared at {plan.RelPath} while the mod was updated — it is written next time");
+                // Placed where nothing was, and something appeared there meanwhile: placed anew next time
+                // (a file of the user's own is let go of all the same, and has to be picked again).
+                Entry(plan, WriteOutcome.Failed, plan.Adopts != null
+                    ? $"a file appeared at {plan.RelPath} during the update, so this file was not written"
+                    : $"a file appeared at {plan.RelPath} during the update — it will be written next time");
                 return null;
             }
 
@@ -1204,8 +1695,10 @@ internal sealed class ModWriter
             }
 
             EnsureModFolder();
+            KeepForUndo(plan);
             if (WriteAtomically(full, content, onDisk))
                 _report.FilesWritten++;
+            _adoptedWritten |= plan.Adopts != null;
             var written = Written(plan, content.Sha256, full);
             written.OriginalRelPath = previous?.OriginalRelPath;
             Entry(plan, WriteOutcome.Ok, plan.Detail);
@@ -1214,7 +1707,7 @@ internal sealed class ModWriter
         catch (Exception ex)
         {
             TryDelete(full + ".instant-edit-tmp");
-            Entry(plan, WriteOutcome.Failed, $"could not be written ({ex.Message}){(previous != null ? " — the mod keeps the one it has" : string.Empty)}");
+            Entry(plan, WriteOutcome.Failed, $"could not be written ({ex.Message}){(previous != null ? " — keeping the existing file" : string.Empty)}");
             return previous != null ? Output(plan, previous.Clone(), pointEntry: false) : null;
         }
     }
@@ -1234,19 +1727,21 @@ internal sealed class ModWriter
             kept.Intent          = plan.Intent;
             kept.EditedElsewhere = true;
             kept.Material        = plan.Material?.ToLedger() ?? kept.Material;
-            Entry(plan, WriteOutcome.Skipped, "left as it was changed elsewhere, as you chose");
+            Entry(plan, WriteOutcome.Skipped, "kept the external change, as you chose");
             return Output(plan, kept, pointEntry: false);
         }
 
         string reason;
-        if (plan.Material != null)
+        if (plan.Material != null && !plan.Moved)   // a shared file is never merged into
         {
             if (TryMerge(plan, full, previous, out var merged, out reason))
             {
                 var content = Content.Of(merged);
                 EnsureModFolder();
+                KeepForUndo(plan);
                 if (WriteAtomically(full, content, onDisk))
                     _report.FilesWritten++;
+                _adoptedWritten |= plan.Adopts != null;
                 var entry = Written(plan, content.Sha256, full);
                 entry.EditedElsewhere = true;
                 entry.OriginalRelPath = previous.OriginalRelPath;
@@ -1256,10 +1751,10 @@ internal sealed class ModWriter
         }
         else
         {
-            reason = "changed elsewhere since it was written here, so the change made here was not written over it";
+            reason = "changed elsewhere, so your edit wasn't written";
         }
 
-        _report.Conflicts.Add(new WriteConflict(key, plan.GamePath, plan.Option, plan.RelPath, plan.Label, plan.Source, reason));
+        _report.Conflicts.Add(new WriteConflict(key, plan.GamePath, plan.Option, plan.Moved ? previous.RelPath : plan.RelPath, plan.Label, plan.Source, reason));
         Entry(plan, WriteOutcome.Kept, reason);
         var held = previous.Clone();
         held.EditedElsewhere = true;
@@ -1284,7 +1779,7 @@ internal sealed class ModWriter
         }
         catch (Exception ex)
         {
-            note = $"changed elsewhere, and the changed copy could not be read ({ex.Message}), so the change made here was not written over it";
+            note = $"changed elsewhere and could not be read ({ex.Message}), so your change was not written";
             return false;
         }
 
@@ -1292,7 +1787,7 @@ internal sealed class ModWriter
         var shaderBefore = before?.Shader ?? theirs.ShaderPackageName;
         if (!string.Equals(recipe.Shader, shaderBefore, StringComparison.OrdinalIgnoreCase))
         {
-            note = $"changed elsewhere, and its shader was changed here ({recipe.Shader}), which cannot be carried over onto the changed copy";
+            note = $"changed elsewhere, so the shader change ({recipe.Shader}) could not be applied";
             return false;
         }
 
@@ -1302,22 +1797,22 @@ internal sealed class ModWriter
                 changes[type] = path;
 
         var dropped = before?.Textures.Keys.Where(k => !recipe.Textures.Keys.Any(t => t.ToString() == k)).ToList() ?? new List<string>();
-        var droppedNote = dropped.Count > 0 ? $"; its {string.Join(", ", dropped)} texture stays in the changed copy" : string.Empty;
+        var droppedNote = dropped.Count > 0 ? $"; its {string.Join(", ", dropped)} texture was kept" : string.Empty;
 
         if (changes.Count == 0)
         {
             merged = File.ReadAllBytes(full);
-            note = $"changed elsewhere — kept as it is{droppedNote}";
+            note = $"changed elsewhere — kept unchanged{droppedNote}";
             return true;
         }
 
         if (!MaterialPatcher.TryBuildPatchedMaterial(theirs, changes, isPreset: false, out merged, out _, out var error))
         {
-            note = $"changed elsewhere, and the texture changes made here could not be carried over onto it ({error})";
+            note = $"changed elsewhere, so your texture changes could not be applied ({error})";
             return false;
         }
 
-        note = $"changed elsewhere — kept, with {string.Join(", ", changes.Keys)} set as here{droppedNote}";
+        note = $"changed elsewhere — kept, with {string.Join(", ", changes.Keys)} updated{droppedNote}";
         return true;
     }
 
@@ -1334,11 +1829,18 @@ internal sealed class ModWriter
         return !SameHash(previous.Sha256, onDisk);
     }
 
+    /// <summary>Keeps what is at a file's place before it is written, when it is made from a file outside the mod (see <see cref="BeginAdoptionBackup"/>).</summary>
+    private void KeepForUndo(Planned plan)
+    {
+        if (plan.Adopts != null)
+            _adoption?.Keep(plan.RelPath);
+    }
+
     /// <summary>Stops writing when the mod folder is gone (renamed or deleted in Penumbra meanwhile), rather than creating it again.</summary>
     private void EnsureModFolder()
     {
         if (!Directory.Exists(_modPath))
-            throw new DirectoryNotFoundException("the mod's folder is gone (renamed or deleted in Penumbra?)");
+            throw new DirectoryNotFoundException("the mod folder is missing (renamed or deleted in Penumbra?)");
     }
 
     /// <summary>What the ledger records for a file written now.</summary>

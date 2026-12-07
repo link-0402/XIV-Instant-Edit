@@ -261,17 +261,17 @@ internal static class BodySeamFixer
         }
         var where = BodySeamAnalyzer.Title(seam.Kind).ToLowerInvariant();
         if (Spread(a, movedA, edits) is ({ } edgeA and > 0, var behindA))
-            changes.Add($"{a.Label} model: move {edgeA} edge vertices at the {where} up to {BodySeamAnalyzer.Mm(movedA.Values.Max(v => v.Length()))} " +
-                        $"towards the {b.Label.ToLowerInvariant()}, and {behindA} behind them less");
+            changes.Add($"{a.Label} model: move {edgeA} edge vertices at the {where} up to {BodySeamAnalyzer.Mm(movedA.Values.Max(v => v.Length()))} towards " +
+                        $"the {b.Label.ToLowerInvariant()} (fading across {behindA} nearby vertices)");
         if (Spread(b, movedB, edits) is ({ } edgeB and > 0, var behindB))
-            changes.Add($"{b.Label} model: move {edgeB} edge vertices at the {where} up to {BodySeamAnalyzer.Mm(movedB.Values.Max(v => v.Length()))} " +
-                        $"towards the {a.Label.ToLowerInvariant()}, and {behindB} behind them less");
+            changes.Add($"{b.Label} model: move {edgeB} edge vertices at the {where} up to {BodySeamAnalyzer.Mm(movedB.Values.Max(v => v.Length()))} towards " +
+                        $"the {a.Label.ToLowerInvariant()} (fading across {behindB} nearby vertices)");
         if (normalsA > 0)
-            changes.Add($"{a.Label} model: give {normalsA} edge vertices at the {where} the normals both parts meet at");
+            changes.Add($"{a.Label} model: match {normalsA} edge vertex normals at the {where}");
         if (normalsB > 0)
-            changes.Add($"{b.Label} model: give {normalsB} edge vertices at the {where} the normals both parts meet at");
+            changes.Add($"{b.Label} model: match {normalsB} edge vertex normals at the {where}");
         foreach (var (outer, count) in laid)
-            changes.Add($"{outer.Label} model: give {count} edge vertices at the {where} the normals of the {(outer == a ? b : a).Label.ToLowerInvariant()} skin under them");
+            changes.Add($"{outer.Label} model: match {count} edge vertex normals at the {where} to the {(outer == a ? b : a).Label.ToLowerInvariant()} skin underneath");
     }
 
     private static Vector3 Meet(Vector3 first, Vector3 second, float meet) => NeckSeamAnalyzer.SafeNormalize(Vector3.Lerp(first, second, meet), first);
@@ -392,14 +392,14 @@ internal static class BodySeamFixer
             if (work.Neck.TryGetValue(id, out var neckValues))
             {
                 if (!neckValues.SequenceEqual(values))
-                    changes.Add($"The {BodySeamAnalyzer.Title(seam.Kind).ToLowerInvariant()} would set {SkinMaterial.Names.GetValueOrDefault(id, $"0x{id:X8}")} of " +
-                                $"{FileName(path)} differently from the neck fix; the neck's value was kept");
+                    changes.Add($"The {BodySeamAnalyzer.Title(seam.Kind).ToLowerInvariant()} fix would set {SkinMaterial.Names.GetValueOrDefault(id, $"0x{id:X8}")} in " +
+                                $"{FileName(path)} differently from the neck fix; kept the neck fix's value");
                 continue;
             }
             if (work.Constants.TryGetValue(id, out var existing) && !existing.SequenceEqual(values))
             {
-                changes.Add($"The {BodySeamAnalyzer.Title(seam.Kind).ToLowerInvariant()} would set {SkinMaterial.Names.GetValueOrDefault(id, $"0x{id:X8}")} of " +
-                            $"{FileName(path)} differently from another seam; the first value was kept");
+                changes.Add($"The {BodySeamAnalyzer.Title(seam.Kind).ToLowerInvariant()} fix would set {SkinMaterial.Names.GetValueOrDefault(id, $"0x{id:X8}")} in " +
+                            $"{FileName(path)} differently from another seam; kept the first value");
                 continue;
             }
             work.Constants[id] = values;

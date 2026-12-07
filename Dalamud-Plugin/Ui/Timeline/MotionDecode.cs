@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
+using InstantEdit.Models;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
@@ -13,16 +14,21 @@ namespace InstantEdit.Ui.Timeline;
 /// </summary>
 internal sealed class MotionDecode(TimelineSession session)
 {
-    private Task<MotionClip>? task;
+    private Task<(MotionClip Clip, HashSet<string> Moved)>? task;
     private CancellationTokenSource? cancel;
     private volatile string status = "Reading the motion";
     // Why the last read of this version of the clip failed; it is not read again until Live asks or the clip changes.
     private string? failedKey;
     // The decoded motion as the document last cut or stretched it (see OutputMotion).
     private (MotionClip Decoded, MotionCuts? Cuts, int Length, MotionClip Output)? outputMotion;
+    // A face's output motion held until its face event (see OutputMotion), for the output it was made from.
+    private (MotionClip Output, int Anchor, MotionClip Delayed)? delayedMotion;
 
     /// <summary>The decoded motion; null until read.</summary>
     public MotionClip? Decoded { get; private set; }
+
+    /// <summary>The bones the decoded motion takes off their rest pose (<see cref="AnimationBones.Moved"/>); null until read.</summary>
+    public IReadOnlySet<string>? Moved { get; private set; }
 
     /// <summary>The <see cref="KeyOf"/> of the motion decoded or being decoded.</summary>
     public string? DecodedKey { get; private set; }
@@ -36,17 +42,31 @@ internal sealed class MotionDecode(TimelineSession session)
     /// <summary>A read is running.</summary>
     public bool Reading => task != null;
 
-    /// <summary>Identifies a decode: the clip, its file version, the skeleton it is read on and the motion layers apply to.</summary>
-    public static string KeyOf(AnimationTimelineSource loaded) =>
-        $"{TimelineSession.ClipKey(loaded)}|{loaded.Resource.Hash}|{loaded.Clip.BindingFingerprint}|{loaded.Clip.Resolution?.Selected?.Skeleton.Fingerprint}|{loaded.BaseHash}";
+    /// <summary>
+    /// Identifies a decode: the clip, its file version, the skeleton it is read on, then the motion layers apply to and the
+    /// rebuild's skeleton. An expression's are its face's (<see cref="AnimationTimelineSource.MotionTarget"/>).
+    /// </summary>
+    public static string KeyOf(AnimationTimelineSource loaded)
+    {
+        var motion = loaded.MotionTarget;
+        return $"{TimelineSession.ClipKey(loaded)}|{motion.Resource.Hash}|{motion.Clip.BindingFingerprint}|{motion.Clip.Resolution?.Selected?.Skeleton.Fingerprint}|" +
+               $"{motion.BaseHash}~{loaded.Rebuild?.Target.Skeleton.Fingerprint}";
+    }
+
+    /// <summary>
+    /// A <see cref="KeyOf"/> without its last part, the motion layers apply to and the rebuild's skeleton: the same clip
+    /// played on the same skeleton, so Live reads it again and starts again on it.
+    /// </summary>
+    public static string ClipPart(string key) => key[..key.LastIndexOf('|')];
 
     /// <summary>Whether the last read failed for <paramref name="loaded"/> as it is now.</summary>
     public bool FailedFor(AnimationTimelineSource loaded) => Error != null && failedKey == KeyOf(session.Fresh(loaded));
 
-    /// <summary>Starts decoding the clip's motion unless this version of it is decoded or being decoded.</summary>
+    /// <summary>Starts decoding the clip's motion unless this version of it is decoded or being decoded, or its skeleton is still being matched.</summary>
     public void Ensure(AnimationTimelineSource loaded)
     {
-        if (session.Animations is not { } service)
+        // A clip whose skeleton is still being matched can't be read yet (back in GPose it is matched again for a moment).
+        if (session.Animations is not { } service || loaded.Clip.Resolution is { State: SkeletonResolutionState.Searching })
             return;
         var key = KeyOf(loaded);
         if (key == DecodedKey && (Decoded != null || task != null) || key == failedKey)
@@ -56,7 +76,11 @@ internal sealed class MotionDecode(TimelineSession session)
         status = "Reading the motion";
         cancel = new CancellationTokenSource();
         var token = cancel.Token;
-        task = Task.Run(() => service.DecodeMotionAsync(loaded, message => status = message, token), token);
+        task = Task.Run(async () =>
+        {
+            var clip = await service.DecodeMotionAsync(loaded, message => status = message, token).ConfigureAwait(false);
+            return (clip, AnimationBones.Moved(clip));
+        }, token);
     }
 
     /// <summary>Lets a clip whose last read failed be read again.</summary>
@@ -82,7 +106,7 @@ internal sealed class MotionDecode(TimelineSession session)
             DecodedKey = null;
             return true;
         }
-        Decoded = done.Result;
+        (Decoded, Moved) = done.Result;
         return false;
     }
 
@@ -94,6 +118,7 @@ internal sealed class MotionDecode(TimelineSession session)
         cancel = null;
         task = null;
         Decoded = null;
+        Moved = null;
         DecodedKey = null;
         failedKey = null;
         Error = null;
@@ -111,11 +136,33 @@ internal sealed class MotionDecode(TimelineSession session)
 
     /// <summary>
     /// <paramref name="clip"/> as the document's cuts and length play it, as Live and a save cut it before the
-    /// bone layers; the clip itself when neither changes it. During a drag the last cut stands until it ends.
+    /// bone layers; the clip itself when neither changes it. During a drag the last cut stands until it ends. A face
+    /// plays at its own length, not the canvas's, held at its first frame until its face event (<see cref="TimelineFace.Delayed"/>).
     /// </summary>
     public MotionClip OutputMotion(TimelineEditor current, MotionClip clip)
     {
-        var doc = current.Document;
+        // A prop's view has neither cuts nor a length of its own: asked with its editor, the motion would come back uncut without a word.
+        var face = PropMotions.RequireWhole(current.Document).Face;
+        var output = Stretched(current, clip, face != null ? current.Document with { Face = null, Length = face.Frames, SourceLength = face.SourceFrames }
+            : current.Document);
+        if (face is not { Anchor: > 0 })
+            return output;
+        if (delayedMotion is { } cached && ReferenceEquals(cached.Output, output) && cached.Anchor == face.Anchor)
+            return cached.Delayed;
+        try
+        {
+            var delayed = TimelineFace.Delayed(output, face.Anchor);
+            delayedMotion = (output, face.Anchor, delayed);
+            return delayed;
+        }
+        catch (InvalidDataException)
+        {
+            return output;
+        }
+    }
+
+    private MotionClip Stretched(TimelineEditor current, MotionClip clip, TimelineDocument doc)
+    {
         if (!doc.Cut && !doc.Stretched)
             return clip;
         if (outputMotion is { } cached && ReferenceEquals(cached.Decoded, clip) &&
@@ -123,7 +170,7 @@ internal sealed class MotionDecode(TimelineSession session)
             return cached.Output;
         try
         {
-            var whole = (int)Math.Round(clip.Duration * TimelineDocument.Fps);
+            var whole = (int)TimelineDocument.Frames(clip.Duration);
             var output = MotionCutter.Apply(clip, doc.Cuts ?? MotionCuts.WholeOf(whole), doc.Length);
             outputMotion = (clip, doc.Cuts, doc.Length, output);
             return output;
@@ -140,10 +187,10 @@ internal sealed class MotionDecode(TimelineSession session)
         if (Error is { } error)
         {
             using var wrap = ImRaii.TextWrapPos(0f);
-            ImGui.TextColored(Theme.Warning, "The motion could not be read: " + error);
+            ImGui.TextColored(Theme.Warning, "Couldn't read the motion: " + error);
             return;
         }
-        Widgets.Spinner();
+        Lu.Spinner();
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, status);
@@ -153,7 +200,7 @@ internal sealed class MotionDecode(TimelineSession session)
     public void DrawNote()
     {
         if (session.Source is { } loaded && FailedFor(loaded))
-            ImGui.TextColored(Theme.Warning, "The motion could not be read: " + Error);
+            ImGui.TextColored(Theme.Warning, "Couldn't read the motion: " + Error);
         else
             ImGui.TextColored(Theme.Muted, status);
     }

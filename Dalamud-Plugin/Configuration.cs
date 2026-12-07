@@ -35,14 +35,29 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary> Substance Painter executable, started when a project is sent while Painter is closed; empty searches the usual folders. </summary>
     public string PainterExecutablePath { get; set; } = "";
 
-    /// <summary>Re-encode texture saves in their original TEX format instead of uncompressed BGRA32.</summary>
-    public bool RecompressTextures { get; set; } = true;
-
     /// <summary>Base directory for the shared XIV Instant Edit cache.</summary>
     public string TextureCacheDirectory { get; set; } = "";
 
+    /// <summary>The cache is outside temp and holds the backups and edit records; until then they stay where they always were.</summary>
+    public bool CacheFolderConfirmed { get; set; }
+
+    /// <summary>The cache base folder to move to at the next start; empty when no move waits.</summary>
+    public string PendingCacheDirectory { get; set; } = "";
+
+    /// <summary>The cache base folders finished moves left, while files they kept may still wait there.</summary>
+    public List<string> PreviousCacheDirectories { get; set; } = [];
+
+    /// <summary>The cache folder window has opened once.</summary>
+    public bool CacheFolderAsked { get; set; }
+
     /// <summary>Automatically remove stale model cache jobs and inactive texture sessions.</summary>
     public bool AutomaticCacheCleanup { get; set; } = true;
+
+    /// <summary>
+    /// The skeleton library and the expression set list may be built from every installed mod. Off by default:
+    /// a list saved before still loads, but nothing reads the mods to build or rebuild one.
+    /// </summary>
+    public bool ReadInstalledMods { get; set; }
 
     public const int MinCacheCleanupDays = 7;
     public const int MaxCacheCleanupDays = 90;
@@ -119,6 +134,9 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary>Render a small shaded thumbnail of Dawntrail models in the hover card.</summary>
     public bool RenderModelThumbnails { get; set; } = true;
 
+    /// <summary>Show a small Instant Edit icon at the top left in GPose that opens the Timeline, hidden while it is open.</summary>
+    public bool ShowGPoseTimelineIcon { get; set; } = true;
+
     /// <summary>The folder Game Files exports last went to.</summary>
     public string GameExportDirectory { get; set; } = "";
 
@@ -150,6 +168,18 @@ public sealed class Configuration : IPluginConfiguration
     public bool AutoFixHeels { get; set; }
 
     /// <summary>
+    /// Quick Actions' face asymmetry: build the asymmetric face preview for every new face the local
+    /// player draws, and build it again when that face's mods change, without pressing Make asymmetric.
+    /// </summary>
+    public bool AutoFaceAsymmetry { get; set; }
+
+    /// <summary> Make face asymmetric splits the skin. </summary>
+    public bool FaceAsymmetrySkin { get; set; } = true;
+
+    /// <summary> Make face asymmetric splits the brows and lashes. </summary>
+    public bool FaceAsymmetryBrows { get; set; }
+
+    /// <summary>
     /// Quick Actions' Optimize textures: compress the uncompressed mod textures your character loads and
     /// shrink the ones that hold a single color, when a check finds that what their shaders read stays
     /// the same. Originals are backed up in the cache folder. The name predates the card's other tasks.
@@ -157,7 +187,7 @@ public sealed class Configuration : IPluginConfiguration
     public bool AutoCompressTextures { get; set; }
 
     /// <summary>
-    /// Optimize textures also refits hair whose UVs use only part of its textures: the mod's models
+    /// Optimize textures also refits hair and gear whose UVs use only part of their textures: the mod's models
     /// are moved onto the part used and the textures cut down to it. Off by default: it changes models.
     /// </summary>
     public bool RefitHairUvs { get; set; }
@@ -189,20 +219,69 @@ public sealed class Configuration : IPluginConfiguration
     /// </summary>
     public List<Services.Physics.PhysicsSavedMod> PhysicsMods { get; set; } = [];
 
+    /// <summary> The Head tracking card's mod (one for every race saved) and its identifier, so saves follow it when renamed. </summary>
+    public string HeadTrackingModDirectory { get; set; } = "";
+    public Guid HeadTrackingModIdentifier { get; set; }
+
+    /// <summary> The head tracking each race was saved with. Replaced as a whole, never changed in place. </summary>
+    public List<Services.Skeletons.HeadTrackingSaved> HeadTrackingRaces { get; set; } = [];
+
+    /// <summary> Mods whose sounds and effects the Timeline's pickers list. Replaced as a whole, never changed in place. </summary>
+    public List<Services.Animations.Timeline.TimelineLibrarySetting> SoundEffectLibraries { get; set; } = [];
+
+    /// <summary> The expression library timeline saves copy faces from several sets into. Replaced as a whole, never changed in place. </summary>
+    public Services.Animations.Timeline.ExpressionLibrarySetting ExpressionLibrary { get; set; } = new();
+
+    /// <summary> Copied expressions and lip sync go into the saved mod; false: into <see cref="ExpressionLibrary"/>. </summary>
+    public bool ExpressionsIntoMod { get; set; } = true;
+
     /// <summary> The physics builder previews every change on your character once you let go of a control. </summary>
     public bool PhysicsAutoPreview { get; set; }
-
-    /// <summary>
-    /// "Fit to my body" puts breast tips in the middle of the breast, sized to fill it, instead of on the
-    /// nipple (<see cref="Services.Physics.PhysicsTipAt"/>).
-    /// </summary>
-    public bool PhysicsFitTipMiddle { get; set; }
 
     /// <summary> The physics builder draws the area being edited on your character. </summary>
     public bool PhysicsShowOverlay { get; set; } = true;
 
     /// <summary> Which parts of the area the physics builder draws on your character (<see cref="Services.Physics.PhysicsOverlayShown"/> flags). </summary>
     public int PhysicsOverlayShown { get; set; } = (int)Services.Physics.PhysicsOverlayShown.Default;
+
+    /// <summary> Whether the physics builder draws ties, connectors and pins on your character (its own setting, so configs saved before keep them on). </summary>
+    public bool PhysicsShowLinks { get; set; } = true;
+
+    /// <summary> The Bones window's View > Bone Overlay (<c>BoneOverlayMode</c> value): 0 Off, 1 Selected, 2 All. </summary>
+    public int BonesOverlayMode { get; set; } = 2;
+
+    /// <summary> The Bones window's View > Every bone. </summary>
+    public bool BonesEveryBone { get; set; }
+
+    /// <summary> The Bones window's View > Mirror view; off shows the left side on the right, as seen from the front. </summary>
+    public bool BonesMirrorView { get; set; } = true;
+
+    /// <summary> The Bones window's View > Onion skins. </summary>
+    public bool BonesOnionSkins { get; set; }
+
+    /// <summary> The Bones window's View > Paths. </summary>
+    public bool BonesPaths { get; set; }
+
+    /// <summary> The frames View > Paths shows before and after the playhead. </summary>
+    public int BonesPathRange { get; set; } = 15;
+
+    /// <summary> The folders the Timeline's pose browser lists. </summary>
+    public List<string> PoseBrowserFolders { get; set; } = [];
+
+    /// <summary> The folder the pose browser showed last; empty for the list of folders. </summary>
+    public string PoseBrowserFolder { get; set; } = "";
+
+    /// <summary> The folder a Timeline save state was last saved to or loaded from; empty for none yet. </summary>
+    public string SaveStateFolder { get; set; } = "";
+
+    public const int MinPoseBrowserTile = 64;
+    public const int MaxPoseBrowserTile = 360;
+
+    /// <summary> The size of the pose browser's pictures, in pixels before the UI scale. </summary>
+    public int PoseBrowserTile { get; set; } = 140;
+
+    /// <summary> The pose browser lists the newest folders and poses first instead of by name. </summary>
+    public bool PoseBrowserNewestFirst { get; set; }
 
     /// <summary> The Mod Browser: the modpack being built, recent mods, layout and defaults for new content. </summary>
     public Studio.StudioSettings Studio { get; set; } = new();
@@ -216,4 +295,13 @@ public sealed class Configuration : IPluginConfiguration
     public bool ShouldSerializeExportContexts()
         => Version < 10 || ExportContexts.Count > 0;
 
+}
+
+/// <summary> A key the user bound, with the modifiers held with it. </summary>
+[Serializable]
+public sealed record KeyBinding(Dalamud.Game.ClientState.Keys.VirtualKey Key, bool Ctrl, bool Shift, bool Alt)
+{
+    /// <summary> "Ctrl+Shift+Page Up". </summary>
+    public override string ToString() =>
+        (Ctrl ? "Ctrl+" : "") + (Shift ? "Shift+" : "") + (Alt ? "Alt+" : "") + Dalamud.Game.ClientState.Keys.VirtualKeyExtensions.GetFancyName(Key);
 }

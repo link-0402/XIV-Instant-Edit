@@ -13,7 +13,7 @@ namespace InstantEdit.Studio.Services;
 /// Provides slot + item browsing over the game's Item sheet so the user can
 /// pick which piece of gear the imported outfit should replace.
 /// </summary>
-public sealed class GameDataService : IItemNames, Check.IItemVariants
+public sealed class GameDataService : IItemNames, Check.IItemVariants, Project.IItemCatalog
 {
     private readonly IDataManager _data;
     private readonly IPluginLog   _log;
@@ -234,8 +234,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants
             return GetNativeModelRaces(gear.Item.Slot, gear.Item.ModelId);
 
         // A weapon has one model for everyone, kept under the placeholder race its model row uses.
-        if (subject is WeaponSubject weapon)
-            return Exists(weapon.ModelGamePath(default)) ? new HashSet<RaceGender> { WeaponRace } : new HashSet<RaceGender>();
+        if (subject is WeaponSubject or CreatureSubject)
+            return Exists(subject.ModelGamePath(default)) ? new HashSet<RaceGender> { WeaponRace } : new HashSet<RaceGender>();
 
         if (subject is not FeatureSubject feature)
             return new HashSet<RaceGender>();
@@ -343,7 +343,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants
         foreach (var referenced in names)
         {
             var name = MaterialNaming.SanitizeFileName(referenced.TrimStart('/'));
-            var setup = new MaterialSetup { Name = name, ShaderType = subject.Kind is SubjectKind.Gear or SubjectKind.Weapon ? ShaderType.Character : ShaderType.Hair };
+            var setup = new MaterialSetup { Name = name, ShaderType = subject.Kind is SubjectKind.Gear or SubjectKind.Weapon or SubjectKind.Minion or SubjectKind.Mount ? ShaderType.Character : ShaderType.Hair };
 
             var mtrl = TryReadVanillaMaterial(subject, referenced, race);
             if (mtrl != null)
@@ -444,9 +444,8 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants
     internal RaceGender MaterialRaceFor(PortSubject subject, RaceGender modelRace)
     {
         if (subject is GearSubject gear)
-            return (VanillaEqdp(modelRace, SlotInfo.IsAccessory(gear.Item.Slot), gear.Item.ModelId) & EqdpInfo.Material(gear.Item.Slot)) != 0
-                ? modelRace
-                : RaceInfo.BaseFor(modelRace.Gender);
+            return MaterialNaming.GearMaterialRace(gear.Item.Slot, modelRace,
+                VanillaEqdp(modelRace, SlotInfo.IsAccessory(gear.Item.Slot), gear.Item.ModelId));
 
         if (subject is not FeatureSubject feature)
             return modelRace;   // weapons: one race-shared set
@@ -494,19 +493,7 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants
     /// will ask it for. With nothing set up, gear keeps the name it was given.
     /// </summary>
     internal IReadOnlyList<RaceGender?> MaterialRaces(PortSubject subject, IReadOnlyList<RaceModelEntry> models)
-    {
-        if (!subject.HasRaces)
-            return subject.MaterialRaces(models);
-        if (models.Count == 0)
-            return subject.BaseRace is { } baseRace
-                ? new RaceGender?[] { MaterialRaceFor(subject, baseRace) }
-                : subject.MaterialRaces(models);
-
-        return models.Select(m => (RaceGender?)MaterialRaceFor(subject, m.RaceGender))
-            .Distinct()
-            .OrderBy(r => r!.Value.RaceCode, StringComparer.Ordinal)
-            .ToList();
-    }
+        => MaterialNaming.MaterialRaces(subject, models, race => MaterialRaceFor(subject, race));
 
     /// <summary>The skeleton the game ships for a hair id on a race, or null when that race has no entry for it.</summary>
     public ushort? VanillaHairSkeleton(RaceGender race, ushort hairId)
@@ -861,6 +848,245 @@ public sealed class GameDataService : IItemNames, Check.IItemVariants
         emotes.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
         _log.Information("[Studio] Animation targets: {0} emotes, {1} other timelines", emotes.Count, others.Count);
         return (emotes, others);
+    }
+
+    // ── Items of an open mod (the mod reader's lookups) ──────────────────────
+
+    private Dictionary<(EquipSlot Slot, ushort SetId), GameItem>? _gearBySet;
+    private Dictionary<(ushort Id, ushort Body), WeaponModel>? _weaponsByModel;
+    private Dictionary<string, AnimationTarget>? _animationsByTimeline;
+
+    bool Project.IItemCatalog.Ready => IsItemCacheReady && AnimationScanStatus != AnimationScanState.Pending;
+
+    GameItem? Project.IItemCatalog.Gear(EquipSlot slot, ushort setId)
+    {
+        if (!IsItemCacheReady)
+            return null;
+        Dictionary<(EquipSlot, ushort), GameItem> index;
+        lock (_cacheLock)
+        {
+            if (_gearBySet == null)
+            {
+                _gearBySet = new();
+                foreach (var item in _itemsByRowId!.Values.OrderBy(i => i.RowId))
+                {
+                    _gearBySet.TryAdd((item.Slot, item.ModelId), item);
+                    // Rings fit either hand: a left ring's model is the same item.
+                    if (item.Slot is EquipSlot.RingRight or EquipSlot.RingLeft)
+                        _gearBySet.TryAdd((item.Slot == EquipSlot.RingRight ? EquipSlot.RingLeft : EquipSlot.RingRight, item.ModelId), item);
+                }
+            }
+            index = _gearBySet;
+        }
+        return index.GetValueOrDefault((slot, setId));
+    }
+
+    WeaponModel? Project.IItemCatalog.Weapon(ushort id, ushort body)
+    {
+        if (!IsItemCacheReady)
+            return null;
+        Dictionary<(ushort, ushort), WeaponModel> index;
+        lock (_cacheLock)
+        {
+            if (_weaponsByModel == null)
+            {
+                _weaponsByModel = new();
+                foreach (var weapon in _weapons.OrderBy(w => w.OffHand).ThenBy(w => w.RowId))
+                    _weaponsByModel.TryAdd((weapon.Id, weapon.Body), weapon);
+            }
+            index = _weaponsByModel;
+        }
+        return index.GetValueOrDefault((id, body));
+    }
+
+    AnimationTarget? Project.IItemCatalog.AnimationFor(string timelineKey)
+    {
+        var scan = StartAnimationScan();
+        if (!scan.IsCompletedSuccessfully)
+            return null;
+        Dictionary<string, AnimationTarget> index;
+        lock (_animationLock)
+        {
+            if (_animationsByTimeline == null)
+            {
+                _animationsByTimeline = new(StringComparer.Ordinal);
+                foreach (var target in scan.Result.Emotes.Concat(scan.Result.Others).OrderBy(t => t.Key))
+                    foreach (var timeline in target.Timelines)
+                        _animationsByTimeline.TryAdd(timeline.Key, target);
+            }
+            index = _animationsByTimeline;
+        }
+        return index.GetValueOrDefault(timelineKey);
+    }
+
+    CreatureModel? Project.IItemCatalog.Creature(GameModelKind kind, ushort id, ushort body, EquipSlot? part)
+    {
+        if (kind is not (GameModelKind.Monster or GameModelKind.Demihuman))
+            return null;
+        ReadCreatures();
+        return _creaturesByModel!.GetValueOrDefault((kind == GameModelKind.Demihuman, id, body, kind == GameModelKind.Demihuman ? part : null))?[0];
+    }
+
+    PortSubject? Project.IItemCatalog.Subject(uint key) => PortSubject.FromKey(key, this);
+
+    // ── Minions and mounts ───────────────────────────────────────────────────
+
+    private readonly object _creatureLock = new();
+    private IReadOnlyList<CreatureModel>? _minions;
+    private IReadOnlyList<CreatureModel>  _mounts = Array.Empty<CreatureModel>();
+    private Dictionary<uint, CreatureModel> _creaturesByKey = new();
+    private Dictionary<(bool Demihuman, ushort Id, ushort Body, EquipSlot? Part), List<CreatureModel>>? _creaturesByModel;
+
+    private static readonly EquipSlot[] DemihumanParts = { EquipSlot.Head, EquipSlot.Body, EquipSlot.Hands, EquipSlot.Legs, EquipSlot.Feet };
+
+    /// <summary>Every minion or every mount, sorted by name; a demihuman mount once per part. Read from the sheets on first use.</summary>
+    internal IReadOnlyList<CreatureModel> GetCreatures(CreatureKind kind)
+    {
+        ReadCreatures();
+        return kind == CreatureKind.Minion ? _minions! : _mounts;
+    }
+
+    /// <summary>The other minions and mounts that show the same model (part), whose look a set-up changes too.</summary>
+    internal IReadOnlyList<CreatureModel> CreaturesSharing(CreatureModel creature)
+    {
+        ReadCreatures();
+        return _creaturesByModel!.TryGetValue((creature.Demihuman, creature.Id, creature.Body, creature.Part), out var all)
+            ? all.Where(c => CreatureSubject.KeyOf(c) != CreatureSubject.KeyOf(creature)).ToList()
+            : Array.Empty<CreatureModel>();
+    }
+
+    /// <summary>The minion or mount (part) a saved key names, or null.</summary>
+    internal CreatureModel? GetCreature(uint key)
+    {
+        ReadCreatures();
+        return _creaturesByKey.GetValueOrDefault(key);
+    }
+
+    private void ReadCreatures()
+    {
+        if (_minions != null)
+            return;
+        lock (_creatureLock)
+        {
+            if (_minions != null)
+                return;
+            var minions = new List<CreatureModel>();
+            var mounts  = new List<CreatureModel>();
+            var sets    = new Dictionary<string, ImcFile?>(StringComparer.Ordinal);
+            try
+            {
+                foreach (var row in _data.GetExcelSheet<Companion>())
+                    if (row.Model.RowId != 0 && row.Model.IsValid)
+                        AddCreatures(CreatureKind.Minion, row.RowId, row.Singular.ExtractText(), row.Icon, row.Model.Value, minions, sets);
+                foreach (var row in _data.GetExcelSheet<Mount>())
+                    if (row.ModelChara.RowId != 0 && row.ModelChara.IsValid)
+                        AddCreatures(CreatureKind.Mount, row.RowId, row.Singular.ExtractText(), row.Icon, row.ModelChara.Value, mounts, sets);
+            }
+            catch (Exception ex)
+            {
+                _log.Warning(ex, "[Studio] Failed to read the minions and mounts");
+            }
+
+            minions.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            mounts.Sort((a, b) => string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase));
+            var all = minions.Concat(mounts).ToList();
+            _creaturesByKey   = all.GroupBy(CreatureSubject.KeyOf).ToDictionary(g => g.Key, g => g.First());
+            // Minions first, then mounts, lowest row first: the mod reader names a shared model after the first.
+            _creaturesByModel = all.OrderBy(c => c.Kind).ThenBy(c => c.RowId)
+                .GroupBy(c => (c.Demihuman, c.Id, c.Body, c.Part)).ToDictionary(g => g.Key, g => g.ToList());
+            _mounts  = mounts;
+            _minions = minions;   // published last: readers treat non-null as "fully read"
+            _log.Information("[Studio] Creatures read: {0} minions, {1} mount models", minions.Count, mounts.Count);
+        }
+    }
+
+    /// <summary>
+    /// Adds a minion or mount with a monster model, or one entry per part a demihuman model has.
+    /// Each remembers the material folder its own IMC variant reads.
+    /// </summary>
+    private void AddCreatures(CreatureKind kind, uint rowId, string sheetName, uint icon, ModelChara model, List<CreatureModel> into,
+        Dictionary<string, ImcFile?> imcFiles)
+    {
+        var name = CreatureNaming.DisplayName(sheetName.Trim());
+        if (name.Length == 0 || model.Type is not (2 or 3) || model.Model == 0)
+            return;
+        bool demihuman = model.Type == 2;
+        var variant = (ushort)Math.Max((int)model.Variant, 1);
+        var basic = new CreatureModel(kind, rowId, name, icon, demihuman, model.Model, model.Base, variant, null);
+        IEnumerable<CreatureModel> entries = demihuman
+            ? DemihumanParts.Select(part => basic with { Part = part }).Where(c => Exists(CreatureNaming.ModelGamePath(c)))
+            : new[] { basic };
+        foreach (var entry in entries)
+            into.Add(entry with { MaterialSet = OwnMaterialSet(entry, imcFiles) });
+    }
+
+    /// <summary>The material id of the creature's IMC variant (its part's, for a demihuman), or 1 when the file can't be read.</summary>
+    private byte OwnMaterialSet(CreatureModel creature, Dictionary<string, ImcFile?> imcFiles)
+    {
+        var path = CreatureNaming.ImcGamePath(creature);
+        try
+        {
+            if (!imcFiles.TryGetValue(path, out var imc))
+                imcFiles[path] = imc = Exists(path) ? _data.GetFile<ImcFile>(path) : null;
+            int partIdx = creature.Part is { } part ? SlotInfo.ImcPartIndex(part) : 0;
+            var parts = imc?.GetParts();
+            if (imc == null || parts == null || partIdx >= parts.Length || creature.Variant > imc.Count)
+                return 1;
+            var id = parts[partIdx].Variants[creature.Variant - 1].MaterialId;
+            return id == 0 ? (byte)1 : id;
+        }
+        catch (Exception)
+        {
+            return 1;
+        }
+    }
+
+    /// <summary>
+    /// The creature's IMC overrides, one per variant of its model (its part's, for a demihuman), each
+    /// forcing the material back to v0001 and keeping every other field. Null when the IMC file
+    /// can't be read, or when Penumbra takes no IMC entries for the model (<see cref="CreatureNaming.TakesImc"/>).
+    /// </summary>
+    internal List<ModImcOverride>? GetCreatureImcOverridesForcingV1(CreatureModel creature)
+    {
+        if (!CreatureNaming.TakesImc(creature))
+            return null;
+        var path = CreatureNaming.ImcGamePath(creature);
+        try
+        {
+            var imc = _data.GetFile<ImcFile>(path);
+            if (imc == null) return null;
+            int partIdx = creature.Part is { } part ? SlotInfo.ImcPartIndex(part) : 0;
+            var parts = imc.GetParts();
+            if (partIdx >= parts.Length || creature.Demihuman && (imc.PartMask & (1 << partIdx)) == 0)
+                return null;
+
+            var variants = parts[partIdx].Variants;
+            var overrides = new List<ModImcOverride>(imc.Count);
+            for (int v = 1; v <= imc.Count; v++)
+            {
+                var entry = variants[v - 1];
+                overrides.Add(new ModImcOverride
+                {
+                    Object              = creature.Demihuman ? ImcObject.Demihuman : ImcObject.Monster,
+                    Slot                = creature.Part ?? default,
+                    SetId               = creature.Id,
+                    SecondaryId         = creature.Body,
+                    Variant             = (byte)v,
+                    DecalId             = entry.DecalId,
+                    VfxId               = entry.VfxId,
+                    MaterialAnimationId = entry.MaterialAnimationId,
+                    AttributeMask       = entry.AttributeMask,
+                    // Lumina's SoundId keeps the raw high bits; see GetImcOverridesForcingV1.
+                    SoundId             = (byte)(entry.SoundId >> 10),
+                });
+            }
+            return overrides;
+        }
+        catch (Exception ex)
+        {
+            _log.Debug(ex, "[Studio] Failed to read IMC file {0}", path);
+            return null;
+        }
     }
 
     // ── Weapons ──────────────────────────────────────────────────────────────

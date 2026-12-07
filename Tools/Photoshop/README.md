@@ -1,57 +1,46 @@
 # SaveFlattenedTGA.jsx
 
-Overwrites the currently open `.tga` with a flattened, 32-bit (8bpc RGBA) copy,
-without prompting for a save path and without flattening your working
-document's layers. Solves the problem where Photoshop's Actions panel only
-records a *static* Save As path/filename.
+Overwrites the open `.tga` with a flattened, 32-bit (8bpc RGBA) copy, without asking for a path and
+without flattening your document's layers.
 
-## Why a script instead of an Action
+A Photoshop Action can't do this: a recorded Save As step always saves to the path you had open while
+recording. The script reads `activeDocument` when it runs, so it saves to the open document's own
+file.
 
-Photoshop Actions can't read "what file is this document, and where did it
-come from" dynamically — a recorded Save As step always targets the exact
-path you had open while recording. A script can query `activeDocument`
-at run time, so it always saves back to wherever the current document
-actually lives.
-
-Works in Photoshop CC or newer (developed with Photoshop 2025). Photoshop Elements has
-no scripting, so it can't run these.
+Works in Photoshop CC or newer (developed with Photoshop 2025). Photoshop Elements has no scripting
+and can't run it.
 
 ## Install from Instant Edit
 
-The first-time setup and **Settings > Texture editing** find Photoshop and offer **Install save
-scripts**, which copies `SaveFlattenedTGA.jsx` and `SaveFlattenedTGAVariant.jsx` into
-Photoshop's `Presets\Scripts` folder. That folder is in Program Files, so Windows asks for
-administrator permission first. Restart Photoshop afterwards; the scripts are under
-`File > Scripts`. The setup offers **Update save scripts** when the installed copies differ from
-the ones your Instant Edit version ships.
+Setup and **Settings > Editors** find Photoshop. **Install save scripts** copies
+`SaveFlattenedTGA.jsx` and `SaveFlattenedTGAVariant.jsx` into Photoshop's `Presets\Scripts` folder.
+That folder is in Program Files, so Windows asks for administrator permission first. Restart
+Photoshop afterwards; the scripts are under `File > Scripts`. When the installed copies differ from
+the ones your Instant Edit version ships, setup offers **Update save scripts**.
 
-## One-off use (no install)
+## Run it once without installing
 
-`File > Scripts > Browse...` → select `SaveFlattenedTGA.jsx`. Runs immediately
-against the active document.
+`File > Scripts > Browse...`, then pick `SaveFlattenedTGA.jsx`. It runs on the active document right
+away.
 
-## Permanent menu entry + optional keyboard shortcut
+## Install by hand
 
 1. Copy `SaveFlattenedTGA.jsx` into Photoshop's Scripts folder:
    - Windows: `C:\Program Files\Adobe\Adobe Photoshop <version>\Presets\Scripts\`
    - macOS: `/Applications/Adobe Photoshop <version>/Presets/Scripts/`
-2. Restart Photoshop. It now appears as
-   `File > Scripts > SaveFlattenedTGA`.
-3. (Optional) `Edit > Keyboard Shortcuts...` → App Menus → `File > Scripts` →
-   find the entry → assign a shortcut, e.g. `Ctrl+Alt+S` / `Cmd+Opt+S`.
+2. Restart Photoshop. It's now under `File > Scripts > SaveFlattenedTGA`.
+3. Optional: in `Edit > Keyboard Shortcuts...`, open App Menus, find the entry under
+   `File > Scripts` and assign a shortcut, for example `Ctrl+Alt+S` / `Cmd+Opt+S`.
 
-This is the simplest one-click setup and needs no Action at all.
+## Using it in an Action
 
-## Wiring it into an Action (e.g. to bind an F-key via the Actions panel, or bundle with other steps)
+An Action can bind the script to an F-key or run it with other steps.
 
-1. Actions panel → New Action → Record.
-2. `File > Scripts > Browse...` → select `SaveFlattenedTGA.jsx` (or, if
-   installed per above, `File > Scripts > SaveFlattenedTGA`).
+1. In the Actions panel, make a new Action and start recording.
+2. `File > Scripts > Browse...` and pick `SaveFlattenedTGA.jsx`, or `File > Scripts > SaveFlattenedTGA`
+   if you installed it.
 3. Stop recording.
 
-The action step stores a reference to the script file's path, not the script's
-logic, so if you export the `.atn` to share it, send `SaveFlattenedTGA.jsx`
-alongside it and keep them at the same relative location the action was
-recorded with (or have the recipient install the script per-machine and
-re-record the one step). The script itself is the portable part — the Action
-is just a convenience trigger.
+The Action stores the script file's path, not its code. To share the `.atn`, send
+`SaveFlattenedTGA.jsx` with it at the same relative location the Action was recorded with, or have
+the other person install the script and record the step again.

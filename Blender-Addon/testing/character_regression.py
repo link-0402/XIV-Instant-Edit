@@ -5,6 +5,7 @@ the same character replacing the previous one, poses keyed onto the send's armat
 queue running imports before animations, and models shown as the game draws them (hidden parts
 hidden but exported, the game's shape keys on but not exported). Run through run_blender_suites.py."""
 
+import contextlib
 import importlib
 import json
 import math
@@ -15,6 +16,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import bmesh
 import bpy
 import numpy as np
 from mathutils import Matrix, Quaternion, Vector
@@ -504,7 +506,7 @@ def check_replace(context, importer):
         groups={"j_kao": [(0, 1.0), (1, 1.0), (2, 1.0)]})
     other_armature = character.body_armature(context.scene, SEND_C)
     require(other_armature.name != "Skeleton"
-            and f'the armature is named "{other_armature.name}"' in context.scene.xiv_ie_instant_edit_props.last_status,
+            and f'the armature was named "{other_armature.name}"' in context.scene.xiv_ie_instant_edit_props.last_status,
             "the status line says when the armature's name was taken, since animations sent by name go to the other object")
     # Part of the previous send is selected and active, as after clicking it to look at it; the
     # replacement removes it while the import runs.
@@ -514,9 +516,24 @@ def check_replace(context, importer):
     previous.select_set(True)
     context.view_layer.objects.active = previous
     queued, scheduled = [], []
-    with patch.object(revocation, "queue_context_revocations", lambda collections: queued.extend(
-            c.get("context_id") for c in collections) or len(collections)), \
+    previous_objects = {obj.name for obj in bpy.data.objects if obj.get(character.SEND_PROPERTY) == SEND_A}
+    previous_collections = {c.name for c in bpy.data.collections if c.get(character.SEND_PROPERTY) == SEND_A}
+    with patch.object(revocation, "revocation_records", lambda collections: [
+            {"contextId": c.get("context_id")} for c in collections]), \
+            patch.object(revocation, "queue_revocation_records", lambda records: queued.extend(
+                r["contextId"] for r in records) or len(records)), \
             patch.object(revocation, "schedule_revocations", lambda: scheduled.append(True)):
+        failed, _failed_mesh = importer.run(
+            "context-top-b-failed", entry(send_id=SEND_B), bones=["j_kao"], skeleton=payload(CHARACTER),
+            name="Top B Failed", vertices=[Vector((0, 0, 1)), Vector((0.1, 0, 1)), Vector((0, 0.1, 1))],
+            groups={"j_kao": [(0, 1.0), (1, 1.0), (2, 1.0)]}, fail_armature=True)
+        require(failed == {"CANCELLED"} and not queued and not scheduled
+                and {obj.name for obj in bpy.data.objects if obj.get(character.SEND_PROPERTY) == SEND_A} == previous_objects
+                and {c.name for c in bpy.data.collections if c.get(character.SEND_PROPERTY) == SEND_A} == previous_collections
+                and {"context-top", "context-hair", "context-weapon"} <= {c.get("context_id") for c in bpy.data.collections}
+                and "User Keepsake" in holder_a.objects
+                and not any(c.get(character.SEND_PROPERTY) == SEND_B for c in bpy.data.collections),
+                "a new send whose model fails to bind leaves the previous send and its contexts as they were")
         result, new_top = importer.run(
             "context-top-b", entry(send_id=SEND_B), bones=["j_kao"], skeleton=payload(CHARACTER), name="Top B",
             vertices=[Vector((0, 0, 1)), Vector((0.1, 0, 1)), Vector((0, 0.1, 1))], groups={"j_kao": [(0, 1.0), (1, 1.0), (2, 1.0)]})
@@ -537,8 +554,217 @@ def check_replace(context, importer):
     require(single.name in names and any(c.get("context_id") == "context-single" for c in bpy.data.collections)
             and character.body_armature(context.scene, SEND_C) is not None,
             "single imports and other characters' sends stay")
-    require(new_top.parent is not None and new_top.parent == character.body_armature(context.scene, SEND_B),
+    new_armature = character.body_armature(context.scene, SEND_B)
+    require(new_top.parent is not None and new_top.parent == new_armature,
             "the new send builds its own armature")
+    holder_b = character.character_collection(context.scene, character.CharacterImport(SEND_B, KEY, "", "body", "Skeleton"),
+                                              create=False)
+    require(new_armature.name == "Skeleton.001" and holder_b.name == "XIV Instant Edit Character [Firstname Lastname]"
+            and 'the armature was named "Skeleton.001"' in context.scene.xiv_ie_instant_edit_props.last_status,
+            "the new send takes the names the previous one held while it was built")
+
+
+SEND_G = "1" * 32
+SEND_H = "2" * 32
+SEND_I = "3" * 32
+EDIT_KEY = "Edited Person@73"
+
+
+def check_edited_send(context, importer):
+    """A new send asks before it replaces a send whose meshes were edited (positions, weights, Edit
+    Mode edits, UVs, colours, shape keys, materials), keeps the old send when nobody answers, and
+    revokes the old contexts once the new import has gone through, or when it fails after removing
+    them."""
+    character = module("instant_edit.character")
+    server = module("instant_edit.server")
+    ops = module("instant_edit.ops")
+    revocation = module("instant_edit.revocation")
+    triangle = [Vector((0, 0, 1)), Vector((0.1, 0, 1)), Vector((0, 0.1, 1))]
+    weights = {"j_kao": [(0, 1.0), (1, 1.0), (2, 1.0)]}
+
+    def send(send_id, context_id, name):
+        return importer.run(context_id, entry(send_id=send_id, key=EDIT_KEY, name="Edited Person"), bones=["j_kao"],
+                            skeleton=payload(CHARACTER), name=name, vertices=triangle, groups=weights)
+
+    def asked(send_id):
+        return character.from_property(character.to_property(character.parse_request(
+            entry(send_id=send_id, key=EDIT_KEY, name="Edited Person"))))
+
+    _result, mesh = send(SEND_G, "context-edit-g", "Edit G")
+    new_character = asked(SEND_H)
+    require(bool(mesh.get(character.FINGERPRINT_PROPERTY)) and not character.edited_in_previous(context.scene, new_character),
+            "an imported mesh carries its fingerprint, and an untouched send asks nothing")
+    mesh.data.vertices[0].co.z += 0.5
+    require(character.edited_in_previous(context.scene, new_character) == [mesh.name], "a moved vertex counts as an edit")
+    mesh.data.vertices[0].co.z -= 0.5
+    require(not character.edited_in_previous(context.scene, new_character), "putting the vertex back is no edit")
+    mesh.vertex_groups["j_kao"].add([0], 0.5, "REPLACE")
+    require(character.edited_in_previous(context.scene, new_character) == [mesh.name], "a changed weight counts as an edit")
+    mesh.vertex_groups["j_kao"].add([0], 1.0, "REPLACE")
+    require(not character.edited_in_previous(context.scene, new_character), "putting the weight back is no edit")
+
+    # A mesh in Edit Mode counts as edited, since Edit Mode holds its edits until it is left.
+    for obj in tuple(context.selected_objects):
+        obj.select_set(False)
+    mesh.select_set(True)
+    context.view_layer.objects.active = mesh
+    bpy.ops.object.mode_set(mode="EDIT")
+    try:
+        edit_mesh = bmesh.from_edit_mesh(mesh.data)
+        edit_mesh.verts.ensure_lookup_table()
+        edit_mesh.verts[0].co.z += 0.5
+        bmesh.update_edit_mesh(mesh.data)
+        require(character.edited_in_previous(context.scene, new_character) == [mesh.name],
+                "a vertex moved in Edit Mode counts as an edit before Edit Mode is left")
+    finally:
+        bpy.ops.object.mode_set(mode="OBJECT")
+    require(character.edited_in_previous(context.scene, new_character) == [mesh.name],
+            "and after it is left")
+    mesh.data.vertices[0].co.z -= 0.5
+    require(not character.edited_in_previous(context.scene, new_character), "putting that vertex back is no edit")
+
+    # UVs, colours, shape keys and materials count too; turning a shape key on doesn't.
+    mesh.data.uv_layers.new(name="uv0")
+    mesh.data.color_attributes.new(name="vc0", type="FLOAT_COLOR", domain="CORNER")
+    mesh.shape_key_add(name="Basis")
+    mesh.shape_key_add(name="shp_edit")
+    mesh.data.materials.append(bpy.data.materials.new("Edited Send Material"))
+    other_material = bpy.data.materials.new("Edited Send Other Material")
+    character.stamp_fingerprints([mesh])
+    require(not character.edited_in_previous(context.scene, new_character), "a restamped mesh counts as unedited")
+
+    def uv_point():
+        return mesh.data.uv_layers["uv0"].uv[0]
+
+    def colour_point():
+        return mesh.data.color_attributes["vc0"].data[0]
+
+    def shape_point():
+        return mesh.data.shape_keys.key_blocks["shp_edit"].data[0]
+
+    def slot():
+        return mesh.material_slots[0]
+
+    for label, read, write, value in (
+            ("a moved UV", lambda: tuple(uv_point().vector), lambda v: setattr(uv_point(), "vector", v), (0.25, 0.75)),
+            ("a painted colour", lambda: tuple(colour_point().color), lambda v: setattr(colour_point(), "color", v),
+             (0.2, 0.4, 0.6, 1.0)),
+            ("a sculpted shape key", lambda: tuple(shape_point().co), lambda v: setattr(shape_point(), "co", v),
+             (0.3, 0.3, 1.3)),
+            ("a swapped material", lambda: slot().material, lambda v: setattr(slot(), "material", v), other_material)):
+        was = read()
+        write(value)
+        require(character.edited_in_previous(context.scene, new_character) == [mesh.name], f"{label} counts as an edit")
+        write(was)
+        require(not character.edited_in_previous(context.scene, new_character), f"undoing {label} is no edit")
+    mesh.data.shape_keys.key_blocks["shp_edit"].value = 0.7
+    require(not character.edited_in_previous(context.scene, new_character), "turning a shape key on is no edit")
+    for active_key in (0, 1):
+        mesh.active_shape_key_index = active_key
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        require(not character.edited_in_previous(context.scene, new_character),
+                f"leaving Edit Mode on shape key {active_key} without a change is no edit")
+    mesh.active_shape_key_index = 0
+    mesh.data.vertices[0].co.z += 0.5
+
+    # The queue asks once, waits for the answer, then runs or refuses the import.
+    data = {"character": character.parse_request(entry(send_id=SEND_H, key=EDIT_KEY, name="Edited Person"))}
+    questions, ran, refused = [], [], []
+    with patch.object(server, "_ask_replace", lambda send_id: questions.append(send_id) or True), \
+            patch.object(server, "_run_queued_import", ran.append), \
+            patch.object(server, "_refuse_queued_import", refused.append):
+        server._import_queue.put_nowait(data)
+        server.poll_import_queue()
+        server.poll_import_queue()
+        require(questions == [SEND_H] and not ran and not refused and server._held_import is not None,
+                "a send over edited meshes is asked about once, and the import waits for the answer")
+        ops.ConfirmReplaceSend.cancel(SimpleNamespace(send_id=SEND_H), None)
+        server.poll_import_queue()
+        require(refused == [data] and not ran and server._held_import is None,
+                "declining refuses the import and leaves the previous send")
+        require(any(obj.get(character.SEND_PROPERTY) == SEND_G for obj in bpy.data.objects),
+                "and the edited meshes are still there")
+        data = {"character": character.parse_request(entry(send_id=SEND_I, key=EDIT_KEY, name="Edited Person"))}
+        server._import_queue.put_nowait(data)
+        server.poll_import_queue()
+        bpy.ops.xiv_ie.confirm_replace_send("EXEC_DEFAULT", send_id=SEND_I)
+        server.poll_import_queue()
+        require(ran == [data] and questions == [SEND_H, SEND_I], "confirming runs the import")
+        # No answer in time keeps the previous send: every model of the new send is refused, and
+        # a late answer changes nothing.
+        unanswered = "5" * 32
+        first_model, second_model = (
+            {"character": character.parse_request(entry(send_id=unanswered, key=EDIT_KEY, name="Edited Person"))}
+            for _ in range(2))
+        server._import_queue.put_nowait(first_model)
+        server._import_queue.put_nowait(second_model)
+        server.poll_import_queue()
+        require(server._held_import is not None and server._held_import[0] is first_model and not ran[1:],
+                "the unanswered send waits for the answer")
+        server._held_import = (first_model, server._held_import[1] - server.REPLACE_ANSWER_SECONDS - 1)
+        server.poll_import_queue()
+        bpy.ops.xiv_ie.confirm_replace_send("EXEC_DEFAULT", send_id=unanswered)
+        server.poll_import_queue()
+        require(refused[1:] == [first_model, second_model] and ran == [data] and server._held_import is None,
+                "an unanswered question keeps the previous send and refuses every model of the new one, "
+                "even after a late Replace")
+        require(any(obj.get(character.SEND_PROPERTY) == SEND_G for obj in bpy.data.objects),
+                "the edited meshes are kept when the question goes unanswered")
+    with patch.object(server, "_ask_replace", lambda send_id: False), \
+            patch.object(server, "_run_queued_import", ran.append):
+        other = {"character": character.parse_request(entry(send_id="4" * 32, key=EDIT_KEY, name="Edited Person"))}
+        require(server._replace_answer(other) is True, "without a window to ask in the send replaces as it always did")
+    require(server._replace_answer({"character": None}) is True, "an import without a character asks nothing")
+
+    # The scripted import (EXEC_DEFAULT) replaces without asking, and revokes after the import.
+    queued, order = [], []
+    real_replace = character.replace_previous
+    real_preselect = ops._preselect_sole_export_context
+
+    def replacing(*args, **kwargs):
+        removed = real_replace(*args, **kwargs)
+        order.append(("replaced", list(queued)))
+        return removed
+
+    def committing(*args, **kwargs):
+        order.append(("committed", list(queued)))
+        return real_preselect(*args, **kwargs)
+
+    @contextlib.contextmanager
+    def revocations():
+        with patch.object(revocation, "revocation_records", lambda collections: [
+                {"contextId": c.get("context_id")} for c in collections]), \
+                patch.object(revocation, "queue_revocation_records", lambda records: order.append(("revoked", None))
+                             or queued.extend(r["contextId"] for r in records) or len(records)), \
+                patch.object(revocation, "schedule_revocations", lambda: None):
+            yield
+
+    with revocations(), patch.object(character, "replace_previous", replacing), \
+            patch.object(ops, "_preselect_sole_export_context", committing):
+        result, new_mesh = send(SEND_I, "context-edit-i", "Edit I")
+    require(result == {"FINISHED"} and not any(obj.get(character.SEND_PROPERTY) == SEND_G for obj in bpy.data.objects),
+            "a scripted import replaces the edited send without asking")
+    require(order == [("replaced", []), ("committed", []), ("revoked", None)] and queued == ["context-edit-g"],
+            f"the replaced contexts stay valid until the new import went through, then are revoked {order}")
+    require(not character.edited_in_previous(context.scene, asked("6" * 32)),
+            "the send that replaced another counts as unedited")
+
+    # A failure after the previous send was removed still revokes its contexts.
+    queued.clear()
+    racial_scaling = module("instant_edit.racial_scaling")
+
+    def failing_mark(*_args, **_kwargs):
+        raise RuntimeError("late failure")
+
+    with revocations(), patch.object(racial_scaling, "mark", failing_mark):
+        try:
+            failed = send("7" * 32, "context-edit-late", "Edit Late")[0]
+        except RuntimeError:
+            failed = {"CANCELLED"}
+    require(failed == {"CANCELLED"} and not any(obj.get(character.SEND_PROPERTY) == SEND_I for obj in bpy.data.objects)
+            and queued == ["context-edit-i"],
+            "an import that fails after removing the previous send still revokes that send's contexts")
 
 
 def check_failure_cleanup(context, importer):
@@ -604,13 +830,15 @@ def check_draw_state(addon, context, importer):
     require(result == {"FINISHED"} and len(by_name) == 6 and hidden == {"1.0 Robe A", "3.0 Long Nails"}
             and all(obj.hide_get() == (name in hidden) for name, obj in by_name.items()),
             "parts the game doesn't draw are imported hidden and marked; a part is drawn when one drawn copy enables all of its attributes")
-    require("2 parts the character doesn't show now are hidden" in context.scene.xiv_ie_instant_edit_props.last_status,
+    require("2 parts not currently shown on the character are hidden" in context.scene.xiv_ie_instant_edit_props.last_status,
             "the status line counts the hidden parts")
     body = by_name["0.0 Body"]
     keys = body.data.shape_keys.key_blocks
     require(keys["shpx_wr_yab"].value == 1.0 and keys["shp_brw_a"].value == 0.0
             and body.get(character.GAME_SHAPES_PROPERTY) == "shpx_wr_yab",
             "the shape keys the game has on are turned on and remembered")
+    require(not character.edited_in_previous(context.scene, character.CharacterImport("9" * 32, "Drawn@73", "", "body", "Skeleton")),
+            "a send shown as the game draws it, parts hidden and shape keys on, counts as unedited")
     require(importer_module.occupied_mesh_group_ids(context) == {0, 1, 2, 3, 4}
             and importer_module.visible_mesh_group_ids() == {0, 2, 4},
             "later imports keep clear of the groups of hidden parts too, which export with their model")
@@ -655,6 +883,8 @@ def check_draw_state(addon, context, importer):
 
     for obj in objects:
         _exportable(obj)
+    # As if the import had given them their UVs, colours and material.
+    character.stamp_fingerprints(objects)
     settings = context.scene.xiv_ie_settings
     settings.model_format = "MDL"
     original = {tuple(round(c, 4) for c in co) for co in vertices}
@@ -675,6 +905,8 @@ def check_draw_state(addon, context, importer):
         require(all(obj.hide_get() == (obj.name in hidden) for obj in objects) and keys["shpx_wr_yab"].value == 1.0,
                 f"keep shape keys {keep}: afterwards the hidden parts are hidden again and the game's shape keys on again")
     settings.keep_shapekeys = False
+    require(not character.edited_in_previous(context.scene, character.CharacterImport("9" * 32, "Drawn@73", "", "body", "Skeleton")),
+            "exporting a send's meshes doesn't count as an edit")
 
 
 def check_add_bones_outside_view_layer(context):
@@ -703,6 +935,7 @@ def run():
             check_pose(context, armature)
             check_replace(context, importer)
             check_failure_cleanup(context, importer)
+            check_edited_send(context, importer)
         with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-character-jobs-") as folder:
             check_draw_state(addon, context, Importer(folder))
         with temporary_scene_data():

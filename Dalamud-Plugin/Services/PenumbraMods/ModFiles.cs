@@ -10,7 +10,7 @@ internal static class ModFiles
         if (!IsSafeRelativeResourcePath(relativePath))
             throw new InvalidDataException("A generated mashup path is unsafe.");
         var target = Path.GetFullPath(Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar)));
-        var parent = Path.GetDirectoryName(target) ?? throw new InvalidDataException("Mashup file has no parent.");
+        var parent = Path.GetDirectoryName(target) ?? throw new InvalidDataException("A mashup file path has no parent folder.");
         if (!IsPathWithin(target, root) || HasReparsePointInPath(root, parent) ||
             (File.Exists(target) && (File.GetAttributes(target) & FileAttributes.ReparsePoint) != 0))
             throw new InvalidDataException("A generated mashup destination is unsafe.");

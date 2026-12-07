@@ -25,7 +25,7 @@ internal sealed class ResourceHoverCards
         var texture = (node.Kinds & ResourceKinds.Texture) != 0;
         var material = (node.Kinds & ResourceKinds.Material) != 0;
         var model = (node.Kinds & ResourceKinds.Model) != 0;
-        if ((texture || material || model) && PreviewReadable(node) && Widgets.HoverDelay(hoverId))
+        if ((texture || material || model) && PreviewReadable(node) && Lu.HoverDelay(hoverId))
         {
             if (texture)
                 DrawTexturePreviewTooltip(node, presentation);
@@ -62,7 +62,7 @@ internal sealed class ResourceHoverCards
         var info = preview.Info;
         var box = new Vector2(Theme.Scaled(256));
         if (preview.Thumbnail is not null)
-            Widgets.FittedImage(preview.Thumbnail, box);
+            LocalWidgets.FittedImage(preview.Thumbnail, box);
         else if (preview.ThumbnailNote is not null)
         {
             using (ImRaii.TextWrapPos(Theme.Scaled(360)))
@@ -139,21 +139,21 @@ internal sealed class ResourceHoverCards
         ImGui.TextColored(Theme.Label, presentation);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Hint, UiText.Safe(node.GamePath, "(no game path)"));
-        Widgets.PreviewImage(entry, box, large ? PreviewLayer.WithAlpha : PreviewLayer.Colour);
+        LocalWidgets.PreviewImage(entry, box, large ? PreviewLayer.WithAlpha : PreviewLayer.Colour);
         if (large)
         {
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.PreviewImage(entry, box, PreviewLayer.Alpha);
+            LocalWidgets.PreviewImage(entry, box, PreviewLayer.Alpha);
         }
-        Widgets.PreviewCaption(entry);
+        LocalWidgets.PreviewCaption(entry);
         if (large)
         {
             if (entry.State == PreviewState.Ready)
-                ImGui.TextColored(Theme.Hint, entry.Value?.Alpha is null ? "Alpha applied · alpha channel (building)" : "Alpha applied · alpha channel");
+                ImGui.TextColored(Theme.Hint, entry.Value?.Alpha is null ? "Alpha applied · alpha channel (loading)" : "Alpha applied · alpha channel");
         }
         else
         {
-            ImGui.TextColored(Theme.Hint, "Hold Shift for a larger view with the alpha applied.");
+            ImGui.TextColored(Theme.Hint, "Hold Shift for a larger view with alpha applied.");
         }
     }
 
@@ -179,7 +179,7 @@ internal sealed class ResourceHoverCards
         var slots = entry.Value?.Textures ?? Array.Empty<MaterialTextureSlot>();
         if (slots.Count == 0)
         {
-            ImGui.TextColored(Theme.Muted, "This material references no textures.");
+            ImGui.TextColored(Theme.Muted, "This material uses no textures.");
             return;
         }
 
@@ -189,7 +189,7 @@ internal sealed class ResourceHoverCards
             var child = FindTextureChild(node, slot.GamePath);
             using var group = ImRaii.Group();
             if (child is not null && PreviewReadable(child))
-                Widgets.PreviewImage(_previews.GetTexture(_previews.KeyFor(child.ActualPath, child.SourceState == ResourceSourceState.GameData)), thumb);
+                LocalWidgets.PreviewImage(_previews.GetTexture(_previews.KeyFor(child.ActualPath, child.SourceState == ResourceSourceState.GameData)), thumb);
             else
                 ImGui.Dummy(thumb);
             ImGui.SameLine(0, Theme.Gap);
@@ -198,11 +198,11 @@ internal sealed class ResourceHoverCards
                 ImGui.TextColored(Theme.TextureRoleColour(TextureRoleClassifier.FromUsage(slot.Usage)), UsageLabel(slot.Usage));
                 ImGui.TextColored(Theme.Muted, Path.GetFileName(slot.GamePath));
                 if (child is null)
-                    ImGui.TextColored(Theme.Hint, "not loaded for this actor");
+                    ImGui.TextColored(Theme.Hint, "Not loaded for this actor");
                 else if (child.SourceModName.Length > 0)
                     ImGui.TextColored(Theme.ModSource, child.SourceModName);
                 else if (child.SourceState == ResourceSourceState.GameData)
-                    ImGui.TextColored(Theme.GameSource, "Game Data");
+                    ImGui.TextColored(Theme.GameSource, "Game data");
             }
         }
     }

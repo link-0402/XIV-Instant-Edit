@@ -161,19 +161,82 @@ static void CheckSessionStore(string testRoot)
 
 }
 
+// A save still waiting to persist when the plugin unloads used to save an empty list, which the
+// session store records as every context deleted.
+static void CheckDisposeDuringSave()
+{
+    const string path = "chara/equipment/e0001/model/c0101e0001_top.mdl";
+    var saves = new List<IReadOnlyList<PersistedExportContext>>();
+    using var firstSaveHeld = new ManualResetEventSlim();
+    using var releaseFirstSave = new ManualResetEventSlim();
+    var registry = new ExportContextRegistry("dispose-race", persist: contexts =>
+    {
+        bool first;
+        lock (saves)
+        {
+            saves.Add(contexts);
+            first = saves.Count == 1;
+        }
+        if (first)
+        {
+            firstSaveHeld.Set();
+            releaseFirstSave.Wait(TimeSpan.FromSeconds(10));
+        }
+    });
+    void Save()
+    {
+        try { registry.CreateGameContext(path, path, 0, 42428); }
+        catch (ObjectDisposedException) { }
+    }
+    var firstThread = new Thread(Save);
+    firstThread.Start();
+    Require(firstSaveHeld.Wait(TimeSpan.FromSeconds(10)), "dispose race: the first save reaches its persist callback");
+    var secondThread = new Thread(Save);
+    secondThread.Start();
+    // The second save has added its context and now waits for the first save to finish.
+    Require(SpinWait.SpinUntil(() => (secondThread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, 10000),
+        "dispose race: the second save waits behind the first");
+    registry.Dispose();
+    releaseFirstSave.Set();
+    firstThread.Join();
+    secondThread.Join();
+    lock (saves)
+        Require(saves.Count == 1 && saves.All(saved => saved.Count > 0),
+            "dispose race: a save that runs after the plugin unloads saves nothing rather than an empty list");
+}
+
 var testRoot = Path.Combine(Path.GetTempPath(), "InstantEditExportContextRegression", Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(testRoot);
 try
 {
     Scenarios.Run(ResultCodeScenarios.Run);
+    Scenarios.Run(() => CacheFolderScenarios.Run(testRoot));
+    Scenarios.Run(() => HistoryLogScenarios.Run(testRoot));
+    Scenarios.Run(HistoryEntryScenarios.Run);
+    Scenarios.Run(() => ItemEffectScenarios.Run(testRoot));
+    Scenarios.Run(() => HistoryImportScenarios.Run(testRoot));
+    Scenarios.Run(HistoryPlannerScenarios.Run);
+    Scenarios.Run(() => HistoryUndoScenarios.Run(testRoot));
+    Scenarios.Run(() => HistoryUndoerScenarios.Run(testRoot));
+    Scenarios.Run(() => GroupShrinkReloadScenarios.Run(testRoot));
     Scenarios.Run(() => VariantExportScenarios.Run(testRoot));
     Scenarios.Run(() => SizesExportScenarios.Run(testRoot));
     Scenarios.Run(() => RaceExportScenarios.Run(testRoot));
     Scenarios.Run(() => EstEntryScenarios.Run(testRoot));
+    Scenarios.Run(() => HairSkeletonScenarios.Run(testRoot));
+    Scenarios.Run(() => HairPhysicsScenarios.Run());
     Scenarios.Run(() => CheckSessionStore(testRoot));
+    Scenarios.Run(CheckDisposeDuringSave);
     Scenarios.Run(() => SelectorStabilityScenarios.Run(testRoot));
+    Scenarios.Run(() => SourceModIdentityScenarios.Run(testRoot));
     Scenarios.Run(() => ModHandoffScenarios.Run(testRoot));
     Scenarios.Run(() => ModHandoffScenarios.RunCopies(testRoot));
+    Scenarios.Run(() => ModPasteScenarios.Run(testRoot));
+    Scenarios.Run(() => OptionMoveScenarios.Run(testRoot));
+    Scenarios.Run(OptionMoveScenarios.RunReorderAndMerge);
+    Scenarios.Run(MoveInputsScenarios.Run);
+    Scenarios.Run(ModFileReplaceScenarios.Run);
+    Scenarios.Run(() => MaterialVariantScenarios.Run(testRoot));
     Scenarios.Run(() => ModCheckScenarios.RunReaders(testRoot));
     Scenarios.Run(() => ModCheckScenarios.RunAnalysis(testRoot));
     Scenarios.Run(() => ModCheckScenarios.RunApply(testRoot));
@@ -184,7 +247,32 @@ try
     Scenarios.Run(() => ModCleanUpScenarios.RunDuplicates(testRoot));
     Scenarios.Run(() => LibraryFilterScenarios.Run(testRoot));
     Scenarios.Run(() => ModLibraryScenarios.Run(testRoot));
+    Scenarios.Run(FreeSetScenarios.Run);
+    Scenarios.Run(LookScenarios.Run);
     Scenarios.Run(() => ModBuildScenarios.Run(testRoot));
+    Scenarios.Run(BuildHandoffScenarios.Run);
+    Scenarios.Run(PackStoreScenarios.Run);
+    Scenarios.Run(() => BuildToolScenarios.Run(testRoot));
+    Scenarios.Run(() => AlphaNormalScenarios.Run(testRoot));
+    Scenarios.Run(() => DiffuseNormalScenarios.Run(testRoot));
+    Scenarios.Run(() => HairMaskScenarios.Run(testRoot));
+    Scenarios.Run(() => GameTextureScenarios.Run(testRoot));
+    Scenarios.Run(() => NormalGreenScenarios.Run(testRoot));
+    Scenarios.Run(MeshMaterialScenarios.Run);
+    Scenarios.Run(DyeableScenarios.Run);
+    Scenarios.Run(() => BuilderDyeableScenarios.Run(testRoot));
+    Scenarios.Run(PathRuleScenarios.Run);
+    Scenarios.Run(() => TextureCacheScenarios.Run(testRoot));
+    Scenarios.Run(() => DdsAlphaScenarios.Run(testRoot));
+    Scenarios.Run(() => ModCleanupMemoryScenarios.Run(testRoot));
+    Scenarios.Run(() => MashupLegacyAtrScenarios.Run(testRoot));
+    Scenarios.Run(() => MashupSharedGroupScenarios.Run(testRoot));
+    Scenarios.Run(ImporterRobustnessScenarios.Run);
+    Scenarios.Run(SeamSpaceScenarios.Run);
+    Scenarios.Run(FaceAsymmetryScenarios.Run);
+    Scenarios.Run(MaterialReadOnlyScenarios.Run);
+    Scenarios.Run(() => TextureCompressionScenarios.RunRefitRestore(testRoot));
+    Scenarios.Run(() => TextureCompressionScenarios.RunHistoryRestores(testRoot));
     Scenarios.Run(MaterialEditorScenarios.RunRows);
     Scenarios.Run(MaterialEditorScenarios.RunPackages);
     Scenarios.Run(MaterialEditorScenarios.RunLabels);
@@ -199,14 +287,31 @@ try
     Scenarios.Run(MaterialEditorScenarios.RunLegacyConversion);
     Scenarios.Run(() => SimsImportScenarios.Run(testRoot));
     Scenarios.Run(() => PackageImportScenarios.Run(testRoot));
+    Scenarios.Run(() => ReviewHardeningScenarios.Run(testRoot));
     Scenarios.Run(() => AnimationPackScenarios.Run(testRoot));
     Scenarios.Run(() => ModEditingScenarios.Run(testRoot));
+    Scenarios.Run(() => AddPathPatternScenarios.Run(testRoot));
     Scenarios.Run(() => ModResourceScenarios.Run(testRoot));
+    Scenarios.Run(() => ModItemReaderScenarios.Run(testRoot));
+    Scenarios.Run(() => ContentsRowsScenarios.Run(testRoot));
+    Scenarios.Run(LiveCompileScenarios.Run);
     Scenarios.Run(CollectionActivationScenarios.Run);
     Scenarios.Run(UiViewModelScenarios.Run);
+    Scenarios.Run(UiViewModelScenarios.RunEqpShowAll);
+    Scenarios.Run(UiViewModelScenarios.RunEqpDefaultWrite);
+    Scenarios.Run(UiViewModelScenarios.RunBodyFeatures);
+    Scenarios.Run(UiViewModelScenarios.RunFaceAsymmetry);
+    Scenarios.Run(UiViewModelScenarios.RunLiveFocus);
+    Scenarios.Run(UiViewModelScenarios.RunUnderlay);
+    Scenarios.Run(UiViewModelScenarios.RunMaterialPick);
+    Scenarios.Run(UiViewModelScenarios.RunTimelineKeyMap);
+    Scenarios.Run(UiViewModelScenarios.RunClipMeasure);
+    Scenarios.Run(UiViewModelScenarios.RunHistory);
+    Scenarios.Run(UiViewModelScenarios.RunPhysicsNavigation);
     Scenarios.Run(ResourceUiNamesScenarios.Run);
     Scenarios.Run(AnimationRowScenarios.Run);
     Scenarios.Run(() => PainterScenarios.Run(testRoot));
+    Scenarios.Run(TextureEditorScenarios.Run);
     Scenarios.Run(() => GameFileScenarios.Run(testRoot));
     Scenarios.Run(() => ToolSetupScenarios.Run(testRoot));
     Scenarios.Run(ComponentVersionScenarios.Run);
@@ -221,6 +326,8 @@ try
     Scenarios.Run(HeelsOffsetScenarios.Run);
     Scenarios.Run(CharacterSendScenarios.Run);
     Scenarios.Run(() => PhysicsScenarios.Run(testRoot));
+    Scenarios.Run(() => HeadTrackingScenarios.Run(testRoot));
+    Scenarios.Run(() => TextureCopyScenarios.Run(testRoot));
     await Scenarios.RunAsync(() => CheckExportContextsAsync(testRoot));
 }
 finally
@@ -456,45 +563,45 @@ static async Task CheckExportContextsAsync(string testRoot)
         "plugin-owned staging is removed after export completion");
 
     // ---- On Screen resource-tree reconciliation for EST-swapped and vanilla models ----
-    const string galianModel = @"G:\Penumbra\Galian Hair\chara\human\c0801\obj\hair\h0154\model\c0801h0154_hir.mdl";
+    const string hairModel = @"D:\Mods\Hair Mod\chara\human\c0801\obj\hair\h0154\model\c0801h0154_hir.mdl";
     const string effectiveHairPath = "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl";
-    var galianResolvedPaths = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+    var hairResolvedPaths = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
     {
-        [galianModel] = new(StringComparer.OrdinalIgnoreCase) { effectiveHairPath },
+        [hairModel] = new(StringComparer.OrdinalIgnoreCase) { effectiveHairPath },
     };
-    var galianSource = new ResourceSource(
+    var hairSource = new ResourceSource(
         ResourceSourceState.LoadedMod,
-        "Loaded from: Galian Hair",
-        "Galian Hair",
-        "Galian Hair",
-        @"G:\Penumbra\Galian Hair",
+        "Loaded from: Hair Mod",
+        "Hair Mod",
+        "Hair Mod",
+        @"D:\Mods\Hair Mod",
         "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl");
     var supplementedHair = OnScreenService.AddMissingResolvedModels(
         Array.Empty<ResourceNode>(),
-        galianResolvedPaths,
-        _ => galianSource);
+        hairResolvedPaths,
+        _ => hairSource);
     Require(supplementedHair is [
         {
             ResourceSection: ResourceSection.CharacterFeatures,
             SlotLabel: "Hair",
             GamePath: effectiveHairPath,
-            ActualPath: galianModel,
+            ActualPath: hairModel,
             SourceState: ResourceSourceState.LoadedMod,
-            SourceModDirectory: "Galian Hair",
+            SourceModDirectory: "Hair Mod",
         }
-    ], "EST-swapped Galian Hair is restored to the Character features model list");
+    ], "EST-swapped Hair Mod is restored to the Character features model list");
 
     var deduplicatedHair = OnScreenService.AddMissingResolvedModels(
         supplementedHair,
-        galianResolvedPaths,
-        _ => galianSource);
+        hairResolvedPaths,
+        _ => hairSource);
     Require(deduplicatedHair.Count == 1,
         "resource-path reconciliation does not duplicate a model already present in the tree");
 
     var unattributedHair = OnScreenService.AddMissingResolvedModels(
         Array.Empty<ResourceNode>(),
-        galianResolvedPaths,
-        path => new ResourceSource(ResourceSourceState.ExternalResolvedFile, "External resolved file", null, null, null, path));
+        hairResolvedPaths,
+        path => new ResourceSource(ResourceSourceState.ExternalResolvedFile, "External file", null, null, null, path));
     Require(unattributedHair.Count == 0,
         "resource-path reconciliation does not admit models outside registered Penumbra mods");
 
@@ -542,13 +649,13 @@ static async Task CheckExportContextsAsync(string testRoot)
         "the disabled visibility projection removes vanilla rows while retaining modded descendants");
 
     // ---- Gear other gear hides (legs under a robe) stays loaded but isn't listed ----
-    const string robeLegsModel = @"G:\Penumbra\Robe\chara\equipment\e6001\model\c0201e6001_dwn.mdl";
+    const string robeLegsModel = @"D:\Mods\Robe\chara\equipment\e6001\model\c0201e6001_dwn.mdl";
     const string robeLegsPath = "chara/equipment/e6001/model/c0201e6001_dwn.mdl";
     var robeLegsPaths = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
     {
         [robeLegsModel] = new(StringComparer.OrdinalIgnoreCase) { robeLegsPath },
     };
-    var robeSource = new ResourceSource(ResourceSourceState.LoadedMod, "Loaded from: Robe", "Robe", "Robe", @"G:\Penumbra\Robe", robeLegsPath);
+    var robeSource = new ResourceSource(ResourceSourceState.LoadedMod, "Loaded from: Robe", "Robe", "Robe", @"D:\Mods\Robe", robeLegsPath);
     var hiddenLegs = OnScreenService.AddMissingResolvedModels([], robeLegsPaths, _ => robeSource,
         new HashSet<string>(StringComparer.Ordinal) { InstantEdit.Services.Painter.PainterVisibility.NormalizePath(robeLegsModel) });
     Require(hiddenLegs is [{ Hidden: true, SlotLabel: "Legs" }] &&
@@ -664,7 +771,7 @@ static async Task CheckExportContextsAsync(string testRoot)
 
     // ---- On Screen resource-type classification behind the cached filters ----
     Require(ResourceKindClassifier.Classify(
-                "Mdl", "chara/equipment/e0001/model/c0101e0001_top.mdl", @"G:\Penumbra\Mod\top.mdl") ==
+                "Mdl", "chara/equipment/e0001/model/c0101e0001_top.mdl", @"D:\Mods\Mod\top.mdl") ==
                 ResourceKinds.Model &&
             ResourceKindClassifier.Classify("Tex", "chara/common/texture/--sky.tex", "") == ResourceKinds.Texture &&
             ResourceKindClassifier.Classify("Resource", "vfx/common/eff/x.ATEX", null) == ResourceKinds.Texture &&
@@ -788,7 +895,7 @@ static async Task CheckExportContextsAsync(string testRoot)
     const string swappedMaterial = "chara/human/c0201/obj/hair/h0179/material/v0001/mt_c0201h0179_hir_b_c0801.mtrl";
     var swappedResources = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
     {
-        [swappedMaterial] = [@"G:\Penumbra\Swapped\mt_c0201h0179_hir_b_c0801.mtrl"],
+        [swappedMaterial] = [@"D:\Mods\Swapped\mt_c0201h0179_hir_b_c0801.mtrl"],
     };
     var materialWarnings = new List<string>();
     Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
@@ -799,12 +906,12 @@ static async Task CheckExportContextsAsync(string testRoot)
         "dependency capture resolves an unambiguous race-swapped material mapping");
     swappedResources[
         "chara/human/c0301/obj/hair/h0179/material/v0001/mt_c0301h0179_hir_b_c0801.mtrl"] =
-        [@"G:\Penumbra\Swapped\mt_c0301h0179_hir_b_c0801.mtrl"];
+        [@"D:\Mods\Swapped\mt_c0301h0179_hir_b_c0801.mtrl"];
     Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
             "chara/human/c0801/obj/hair/h0179/model/c0801h0179_hir.mdl",
             "/mt_c0101h0179_hir_b_c0801.mtrl",
             swappedResources,
-            materialWarnings) is null && materialWarnings.Any(item => item.Contains("racial remapping")),
+            materialWarnings) is null && materialWarnings.Any(item => item.Contains("race remapping")),
         "dependency capture rejects ambiguous race-swapped material mappings");
     Require(MaterialPreviewBundleBuilder.ReadModelMaterials(MinimalModel(
             "/mt_c0801h0154_hir_b_c0801.mtrl")).SequenceEqual(
@@ -928,6 +1035,93 @@ static async Task CheckExportContextsAsync(string testRoot)
                 dyeColorSetJson.RootElement.GetProperty("values").GetArrayLength() == 1024,
             "expanded colorsets followed by a 64-byte dye table are previewed");
     }
+
+    // ---- Material preview manifest size budget ----
+    // The add-on rejects manifests over 1 MiB. A full manifest keeps its leading
+    // materials and names the rest instead of dropping every preview.
+    static (string ModelMaterial, object Entry) PreviewEntry(int index, Func<int, float> value)
+    {
+        var name = $"/mt_c0201e{index:D4}_top_a.mtrl";
+        return (name, new
+        {
+            modelMaterial = name,
+            gamePath = $"chara/equipment/e{index:D4}/material/v0001{name}",
+            shaderPackage = "characterlegacy.shpk",
+            materialFlags = 0u,
+            additionalData = string.Empty,
+            shaderKeys = Enumerable.Range(0, 6).Select(key => new { category = (uint)key, value = 0u }).ToArray(),
+            shaderConstants = Enumerable.Range(0, 16).Select(id => new { id = (uint)id, values = new[] { 0.5f, 1f, 0.25f } }).ToArray(),
+            colorSet = new { width = 8, height = 32, values = Enumerable.Range(0, 1024).Select(value).ToArray() },
+            textures = Enumerable.Range(0, 4).Select(texture => new
+            {
+                usage = "normal",
+                samplerId = 0x0C5EC1F1u,
+                samplerFlags = 0u,
+                gamePath = $"chara/equipment/e{index:D4}/texture/v01_c0201e{index:D4}_top_{texture}.tex",
+                file = $"textures/{new string('a', 64)}.rgba",
+                width = 1024,
+                height = 1024,
+                uvSet = 0,
+                colorSpace = "Non-Color",
+            }).ToArray(),
+        });
+    }
+
+    var random = new Random(7);
+    var randomEntries = Enumerable.Range(0, 256)
+        .Select(index => PreviewEntry(index, _ => (float)BitConverter.UInt16BitsToHalf((ushort)random.Next(0, 0x7C00))))
+        .ToArray();
+    var (fullJson, fullWarnings) = MaterialPreviewBundleBuilder.SerializeManifest(
+        "chara/equipment/e0001/model/c0201e0001_top.mdl", randomEntries, [], ["earlier warning"]);
+    using (var fullManifest = JsonDocument.Parse(fullJson))
+    {
+        var keptMaterials = fullManifest.RootElement.GetProperty("materials");
+        var kept = keptMaterials.GetArrayLength();
+        Require(fullJson.Length <= 1024 * 1024 && kept > 0 && kept < randomEntries.Length,
+            "an over-budget preview manifest keeps the materials that fit within 1 MiB");
+        Require(Enumerable.Range(0, kept).All(index =>
+                keptMaterials[index].GetProperty("modelMaterial").GetString() == randomEntries[index].ModelMaterial),
+            "an over-budget preview manifest keeps its materials in model order");
+        var skippedWarning = fullManifest.RootElement.GetProperty("warnings")[0].GetString() ?? string.Empty;
+        Require(fullWarnings.Count == 2 && fullWarnings[0] == skippedWarning && fullWarnings[1] == "earlier warning" &&
+                skippedWarning.Contains($"{randomEntries.Length - kept} material(s)") &&
+                skippedWarning.Contains(randomEntries[kept].ModelMaterial.TrimStart('/')) &&
+                skippedWarning.Contains($"(+{randomEntries.Length - kept - 8} more)") &&
+                skippedWarning.Length <= 512,
+            "an over-budget preview manifest names the skipped materials in a bounded warning");
+    }
+
+    // Indented, 100 all-zero Dawntrail colorsets came to about 1.9 MB.
+    var zeroEntries = Enumerable.Range(0, 100).Select(index => PreviewEntry(index, _ => 0f)).ToArray();
+    var (zeroJson, zeroWarnings) = MaterialPreviewBundleBuilder.SerializeManifest(
+        "chara/equipment/e0001/model/c0201e0001_top.mdl", zeroEntries, [], []);
+    using (var zeroManifest = JsonDocument.Parse(zeroJson))
+        Require(zeroManifest.RootElement.GetProperty("materials").GetArrayLength() == 100 && zeroWarnings.Count == 0 &&
+                !zeroJson.AsSpan().Contains((byte)'\n'),
+            "the preview manifest is compact JSON, so typical material counts fit");
+
+    var smallEntries = zeroEntries.Take(3).ToArray();
+    var (exactJson, _) = MaterialPreviewBundleBuilder.SerializeManifest("a.mdl", smallEntries, [], []);
+    var (atLimitJson, atLimitWarnings) = MaterialPreviewBundleBuilder.SerializeManifest(
+        "a.mdl", smallEntries, [], [], exactJson.Length);
+    var (underLimitJson, underLimitWarnings) = MaterialPreviewBundleBuilder.SerializeManifest(
+        "a.mdl", smallEntries, [], [], exactJson.Length - 1);
+    using (var underLimitManifest = JsonDocument.Parse(underLimitJson))
+        Require(atLimitJson.AsSpan().SequenceEqual(exactJson) && atLimitWarnings.Count == 0 &&
+                underLimitJson.Length < exactJson.Length &&
+                underLimitManifest.RootElement.GetProperty("materials").GetArrayLength() is > 0 and < 3 &&
+                underLimitWarnings.Count == 1,
+            "the preview manifest budget is exact to the byte");
+    var oversizedEnvelope = false;
+    try
+    {
+        MaterialPreviewBundleBuilder.SerializeManifest("a.mdl", smallEntries, [], [new string('w', 512)], 256);
+    }
+    catch (InvalidDataException)
+    {
+        oversizedEnvelope = true;
+    }
+    Require(oversizedEnvelope, "a preview manifest whose warnings alone exceed the budget is rejected");
 
     // Mod tools can write mip offsets that do not match the stored data; the
     // preview rebuilds them so Lumina decodes the first surface correctly.
@@ -1077,7 +1271,7 @@ static async Task CheckExportContextsAsync(string testRoot)
         Textures = [],
     };
     // ---- Mashup planning: canonical slot allocation across contributors ----
-    var galianManifest = new ResourceDependencyManifest
+    var hairManifest = new ResourceDependencyManifest
     {
         Materials =
         [
@@ -1087,7 +1281,7 @@ static async Task CheckExportContextsAsync(string testRoot)
                 'b'),
         ],
     };
-    var bucklerManifest = new ResourceDependencyManifest
+    var shieldManifest = new ResourceDependencyManifest
     {
         Materials =
         [
@@ -1102,16 +1296,16 @@ static async Task CheckExportContextsAsync(string testRoot)
                 'e'),
         ],
     };
-    var galianContext = manifestRegistry.CreateContext(
+    var hairContext = manifestRegistry.CreateContext(
         "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl", 8,
-        "galian-mod", originalTarget, "Galian", 42428, originalRoot, relative, galianManifest);
-    var bucklerContext = manifestRegistry.CreateContext(
+        "hair-mod", originalTarget, "Hair", 42428, originalRoot, relative, hairManifest);
+    var shieldContext = manifestRegistry.CreateContext(
         "chara/human/c0801/obj/hair/h0179/model/c0801h0179_hir.mdl", 9,
-        "buckler-mod", originalTarget, "Buckler", 42428, originalRoot, relative, bucklerManifest);
-    var canonicalPlan = MashupPlanning.BuildMashupPlan(galianContext,
+        "shield-mod", originalTarget, "Shield", 42428, originalRoot, relative, shieldManifest);
+    var canonicalPlan = MashupPlanning.BuildMashupPlan(hairContext,
     [
-        new MashupContributor(galianContext, ["/mt_c0801h0154_hir_b_c0801.mtrl"]),
-        new MashupContributor(bucklerContext,
+        new MashupContributor(hairContext, ["/mt_c0801h0154_hir_b_c0801.mtrl"]),
+        new MashupContributor(shieldContext,
         [
             "/mt_c0101h0179_hir_b_c0801.mtrl",
             "/mt_c0101h0179_hir_c_c0801.mtrl",
@@ -1125,7 +1319,7 @@ static async Task CheckExportContextsAsync(string testRoot)
             "/mt_c0201h0154_hir_d_c0801.mtrl",
             "/mt_c0201h0154_hir_e_c0801.mtrl",
         ]) && canonicalPlan.Assignments.All(item => !item.Alias.Contains("xivie", StringComparison.OrdinalIgnoreCase)),
-        "mashup planning preserves the Galian material and allocates Buckler into canonical c, d, and e slots");
+        "mashup planning preserves the Hair material and allocates Shield into canonical c, d, and e slots");
 
     var customTopManifest = new ResourceDependencyManifest
     {
@@ -1471,6 +1665,19 @@ static async Task CheckExportContextsAsync(string testRoot)
     Require(bodyOnlyPlan.Success && bodyOnlyPlan.Assignments[^1].GamePath ==
             "chara/equipment/e8888/material/v0001/mt_c0201e8888_top_b.mtrl",
         "models without a local active material derive the standard model-local fallback namespace");
+    var uncapturedPubePlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext,
+            [.. urgfManifest.Materials.Select(item => item.ModelMaterial), "/mt_c0201b0001_bibopube.mtrl"]),
+        new MashupContributor(incomingTopContext, ["/anything.mtrl", "/mt_c0201b0001_bibopube.mtrl"]),
+    ]);
+    Require(uncapturedPubePlan.Success &&
+            uncapturedPubePlan.Assignments.Count(item => item.PassThrough) == 2 &&
+            uncapturedPubePlan.Assignments.Where(item => item.PassThrough).All(item =>
+                item.Alias == "/mt_c0201b0001_bibopube.mtrl" && item.ModelMaterial == item.Alias) &&
+            uncapturedPubePlan.Assignments.Single(item => item.ModelMaterial == "/anything.mtrl").Alias ==
+            "/mt_c0201e6106_top_b.mtrl",
+        "shared body materials missing from a manifest pass through unchanged instead of failing the mashup");
 
     var duplicateAliasManifest = new ResourceDependencyManifest
     {
@@ -1686,6 +1893,42 @@ static async Task CheckExportContextsAsync(string testRoot)
             customHairPlan.Assignments[1].Alias == "/mt_c0201h0154_hir_b_c0801.mtrl",
         "custom race-swapped target materials derive canonical components from the captured material directory");
 
+    // Some converted hair models name their material as "/" plus its full game path.
+    const string fullPathHairMaterial =
+        "chara/human/c0201/obj/hair/h0154/material/v0001/mt_c0201h0154_c0801_hir_b.mtrl";
+    var fullPathHairContext = manifestRegistry.CreateContext(
+        "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl", 22,
+        "full-path-hair", originalTarget, "Full Path Hair", 42428, originalRoot, relative,
+        new ResourceDependencyManifest { Materials = [CapturedMaterial("/" + fullPathHairMaterial, fullPathHairMaterial, '5')] });
+    var fullPathHairPlan = MashupPlanning.BuildMashupPlan(fullPathHairContext,
+    [
+        new MashupContributor(fullPathHairContext, ["/" + fullPathHairMaterial]),
+        new MashupContributor(incomingTopContext, ["/anything.mtrl"]),
+    ]);
+    Require(fullPathHairPlan.Success &&
+            fullPathHairPlan.Assignments[0].Alias == "/" + fullPathHairMaterial &&
+            fullPathHairPlan.Assignments[0].GamePath == fullPathHairMaterial &&
+            fullPathHairPlan.Assignments[1].Alias == "/mt_c0201h0154_hir_b_c0801.mtrl",
+        "an active material named by its full game path keeps that name in the mashup");
+    var mismatchedFullPathContext = manifestRegistry.CreateContext(
+        "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl", 23,
+        "mismatched-full-path-hair", originalTarget, "Mismatched Full Path Hair", 42428, originalRoot, relative,
+        new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedMaterial(
+                    "/chara/human/c0201/obj/hair/h0154/material/v0001/mt_other.mtrl", fullPathHairMaterial, '6'),
+            ],
+        });
+    var mismatchedFullPathPlan = MashupPlanning.BuildMashupPlan(mismatchedFullPathContext,
+    [
+        new MashupContributor(mismatchedFullPathContext,
+            ["/chara/human/c0201/obj/hair/h0154/material/v0001/mt_other.mtrl"]),
+    ]);
+    Require(!mismatchedFullPathPlan.Success && mismatchedFullPathPlan.Code == ResultCode.MashupMaterialAliasUnsafe,
+        "a full-path material name that differs from its loaded path stays refused");
+
     const string activeMashupHair = "chara/human/c0801/obj/hair/h0004/model/c0801h0004_hir.mdl";
     const string sourceMashupHair = "chara/human/c0801/obj/hair/h0154/model/c0801h0154_hir.mdl";
     const string sourceMashupTexture =
@@ -1784,7 +2027,7 @@ static async Task CheckExportContextsAsync(string testRoot)
         "MTRL rewriting retains DX11 flags and removes the contributor model identity");
 
     Require(MashupPlanning.AllocateMashupTexturePath(
-            galianContext.GamePath, 'c', "normal", 0,
+            hairContext.GamePath, 'c', "normal", 0,
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)) ==
             "chara/human/c0801/obj/hair/h0154/texture/c0801h0154_hir_c_n.tex",
         "texture conflicts use the target item stem, assigned material slot, and sampler role");
@@ -2179,15 +2422,163 @@ static async Task CheckExportContextsAsync(string testRoot)
             File.ReadAllText(cleanupFailurePath) == cleanupFailureBefore,
         "cleanup failures warn and retain the committed mashup unchanged");
 
+    // An old file another program holds can't be deleted once meta.json is written: the mod stays normalised.
+    var cleanupHeldRoot = Path.Combine(testRoot, "CleanupHeld");
+    var cleanupHeldFile = Path.Combine(cleanupHeldRoot, "legacy", "item.mdl");
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupHeldFile)!);
+    File.WriteAllBytes(cleanupHeldFile, [1, 2, 3]);
+    File.WriteAllText(Path.Combine(cleanupHeldRoot, "meta.json"), new JsonObject
+    {
+        ["FileVersion"] = 4,
+        ["Identifier"] = Guid.NewGuid(),
+        ["LastWrite"] = DateTime.UtcNow,
+        ["Name"] = "Cleanup Held",
+        ["DefaultData"] = new JsonObject { ["Files"] = new JsonObject { [cleanupModelPath] = "legacy/item.mdl" } },
+        ["Groups"] = new JsonArray(),
+    }.ToJsonString());
+    (IReadOnlyList<string> Warnings, ModPathRemap? PathRemap) cleanupHeld;
+    // Readers may share it (the clean-up hashes and snapshots it), but nobody may delete it.
+    using (new FileStream(cleanupHeldFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+        cleanupHeld = ModCleanup.NormalizeAndDeduplicateModForRegression(cleanupHeldRoot, "cleanup-held");
+    var cleanupHeldMeta = JsonNode.Parse(File.ReadAllText(Path.Combine(cleanupHeldRoot, "meta.json")))!;
+    Require(cleanupHeld.PathRemap is not null && cleanupHeld.Warnings is [var cleanupHeldWarning] &&
+            cleanupHeldWarning.Contains("legacy/item.mdl", StringComparison.Ordinal) &&
+            cleanupHeldMeta["DefaultData"]!["Files"]![cleanupModelPath]!.GetValue<string>() == "Files/" + cleanupModelPath &&
+            File.Exists(Path.Combine(cleanupHeldRoot, "Files", cleanupModelPath.Replace('/', Path.DirectorySeparatorChar))) &&
+            File.Exists(cleanupHeldFile),
+        "cleanup: an old file that can't be deleted is a warning naming it, and the mod stays normalised");
+
+    // A Studio save while the clean-up writes its files: the clean-up refuses and undoes only its own files.
+    var cleanupRaceRoot = Path.Combine(testRoot, "CleanupRace");
+    var cleanupRaceLegacy = Path.Combine(cleanupRaceRoot, "legacy", "item.mdl");
+    var cleanupRaceReadme = Path.Combine(cleanupRaceRoot, "Files", "readme.txt");
+    var cleanupRaceCanonical = Path.Combine(cleanupRaceRoot, "Files", cleanupModelPath.Replace('/', Path.DirectorySeparatorChar));
+    var cleanupRaceStudioFile = Path.Combine(cleanupRaceRoot, "studio", "new.mtrl");
+    var cleanupRaceMetaPath = Path.Combine(cleanupRaceRoot, "meta.json");
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupRaceLegacy)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupRaceReadme)!);
+    File.WriteAllBytes(cleanupRaceLegacy, [4, 5, 6]);
+    File.WriteAllText(cleanupRaceReadme, "keep me");
+    var cleanupRaceMeta = new JsonObject
+    {
+        ["FileVersion"] = 4,
+        ["Identifier"] = Guid.NewGuid(),
+        ["LastWrite"] = DateTime.UtcNow,
+        ["Name"] = "Cleanup Race",
+        ["DefaultData"] = new JsonObject { ["Files"] = new JsonObject { [cleanupModelPath] = "legacy/item.mdl" } },
+        ["Groups"] = new JsonArray(),
+    };
+    File.WriteAllText(cleanupRaceMetaPath, cleanupRaceMeta.ToJsonString());
+    cleanupRaceMeta["Name"] = "Cleanup Race (Studio save)";
+    var cleanupRaceStudioMeta = cleanupRaceMeta.ToJsonString();
+    Task<(IReadOnlyList<string> Warnings, ModPathRemap? PathRemap)> cleanupRaceTask;
+    var cleanupRaceSawWrite = false;
+    lock (InstantEdit.Studio.Services.Project.ModFiles.Gate)
+    {
+        cleanupRaceTask = Task.Run(() => ModCleanup.NormalizeAndDeduplicateModForRegression(cleanupRaceRoot, "cleanup-race"));
+        // The clean-up writes its files, then waits on the gate this thread holds.
+        var cleanupRaceDeadline = DateTime.UtcNow.AddSeconds(30);
+        while (!cleanupRaceTask.IsCompleted && DateTime.UtcNow < cleanupRaceDeadline &&
+               !(cleanupRaceSawWrite = File.Exists(cleanupRaceCanonical)))
+            Thread.Sleep(10);
+        Thread.Sleep(50);
+        File.WriteAllText(cleanupRaceMetaPath, cleanupRaceStudioMeta);
+        Directory.CreateDirectory(Path.GetDirectoryName(cleanupRaceStudioFile)!);
+        File.WriteAllBytes(cleanupRaceStudioFile, [7, 8, 9]);
+    }
+    var cleanupRace = cleanupRaceTask.Result;
+    Require(cleanupRaceSawWrite && cleanupRace.PathRemap is null &&
+            cleanupRace.Warnings is [var cleanupRaceWarning] &&
+            cleanupRaceWarning.Contains("meta.json changed", StringComparison.Ordinal) &&
+            File.ReadAllText(cleanupRaceMetaPath) == cleanupRaceStudioMeta,
+        "cleanup: a meta.json change made meanwhile is refused and the Studio save stays");
+    Require(File.Exists(cleanupRaceStudioFile) && File.ReadAllBytes(cleanupRaceStudioFile).SequenceEqual(new byte[] { 7, 8, 9 }) &&
+            File.ReadAllText(cleanupRaceReadme) == "keep me" &&
+            File.ReadAllBytes(cleanupRaceLegacy).SequenceEqual(new byte[] { 4, 5, 6 }) &&
+            !File.Exists(cleanupRaceCanonical) &&
+            !Directory.Exists(Path.Combine(cleanupRaceRoot, "Files", "chara")) &&
+            Directory.Exists(Path.Combine(cleanupRaceRoot, "Files")) &&
+            Directory.GetDirectories(testRoot, ".instant-edit-cleanup-*").Length == 0,
+        "cleanup rollback undoes only the files it wrote and leaves the mod's other files and folders alone");
+
+    // The rollback copy holds only what the clean-up writes over: a file of the mod nobody can read doesn't stop it.
+    var cleanupLockedRoot = Path.Combine(testRoot, "CleanupLocked");
+    var cleanupLockedFile = Path.Combine(cleanupLockedRoot, "notes", "locked.bin");
+    Directory.CreateDirectory(Path.Combine(cleanupLockedRoot, "legacy"));
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupLockedFile)!);
+    File.WriteAllBytes(Path.Combine(cleanupLockedRoot, "legacy", "item.mdl"), [1, 2, 3]);
+    File.WriteAllBytes(cleanupLockedFile, [9]);
+    File.WriteAllText(Path.Combine(cleanupLockedRoot, "meta.json"), new JsonObject
+    {
+        ["FileVersion"] = 4,
+        ["Identifier"] = Guid.NewGuid(),
+        ["LastWrite"] = DateTime.UtcNow,
+        ["Name"] = "Cleanup Locked",
+        ["DefaultData"] = new JsonObject { ["Files"] = new JsonObject { [cleanupModelPath] = "legacy/item.mdl" } },
+        ["Groups"] = new JsonArray(),
+    }.ToJsonString());
+    (IReadOnlyList<string> Warnings, ModPathRemap? PathRemap) cleanupLocked;
+    using (new FileStream(cleanupLockedFile, FileMode.Open, FileAccess.Read, FileShare.None))
+        cleanupLocked = ModCleanup.NormalizeAndDeduplicateModForRegression(cleanupLockedRoot, "cleanup-locked");
+    Require(cleanupLocked.PathRemap is not null && cleanupLocked.Warnings.Count == 0 &&
+            File.Exists(Path.Combine(cleanupLockedRoot, "Files", cleanupModelPath.Replace('/', Path.DirectorySeparatorChar))) &&
+            File.Exists(cleanupLockedFile) &&
+            Directory.GetDirectories(testRoot, ".instant-edit-cleanup-*").Length == 0,
+        "cleanup: the rollback copy never takes the whole mod, so a file it doesn't write can be locked");
+
+    // A read-only file the clean-up can't write over: it gives up, and its rollback copy goes too.
+    var cleanupReadOnlyRoot = Path.Combine(testRoot, "CleanupReadOnly");
+    var cleanupReadOnlyFile = Path.Combine(cleanupReadOnlyRoot, "Files", cleanupModelPath.Replace('/', Path.DirectorySeparatorChar));
+    var cleanupReadOnlyLegacy = Path.Combine(cleanupReadOnlyRoot, "legacy", "item.mtrl");
+    var cleanupReadOnlyMaterialPath = "chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl";
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupReadOnlyFile)!);
+    Directory.CreateDirectory(Path.GetDirectoryName(cleanupReadOnlyLegacy)!);
+    File.WriteAllBytes(cleanupReadOnlyFile, [1, 2, 3]);
+    File.WriteAllBytes(cleanupReadOnlyLegacy, [4, 5, 6]);
+    File.WriteAllText(Path.Combine(cleanupReadOnlyRoot, "meta.json"), new JsonObject
+    {
+        ["FileVersion"] = 4,
+        ["Identifier"] = Guid.NewGuid(),
+        ["LastWrite"] = DateTime.UtcNow,
+        ["Name"] = "Cleanup Read Only",
+        ["DefaultData"] = new JsonObject
+        {
+            ["Files"] = new JsonObject
+            {
+                [cleanupModelPath] = "Files/" + cleanupModelPath,
+                [cleanupReadOnlyMaterialPath] = "legacy/item.mtrl",
+            },
+        },
+        ["Groups"] = new JsonArray(),
+    }.ToJsonString());
+    File.SetAttributes(cleanupReadOnlyFile, FileAttributes.ReadOnly);
+    (IReadOnlyList<string> Warnings, ModPathRemap? PathRemap) cleanupReadOnly;
+    bool cleanupReadOnlyKept;
+    try
+    {
+        cleanupReadOnly = ModCleanup.NormalizeAndDeduplicateModForRegression(cleanupReadOnlyRoot, "cleanup-read-only");
+        cleanupReadOnlyKept = (File.GetAttributes(cleanupReadOnlyFile) & FileAttributes.ReadOnly) != 0;
+    }
+    finally
+    {
+        File.SetAttributes(cleanupReadOnlyFile, FileAttributes.Normal);   // or the test folder can't be deleted
+    }
+    Require(cleanupReadOnly.PathRemap is null && cleanupReadOnly.Warnings.Count == 1 && cleanupReadOnlyKept &&
+            File.ReadAllBytes(cleanupReadOnlyFile).SequenceEqual(new byte[] { 1, 2, 3 }) &&
+            File.ReadAllBytes(cleanupReadOnlyLegacy).SequenceEqual(new byte[] { 4, 5, 6 }) &&
+            !Directory.Exists(Path.Combine(cleanupReadOnlyRoot, "Files", "chara", "equipment", "e0001", "material")) &&
+            Directory.GetDirectories(testRoot, ".instant-edit-cleanup-*").Length == 0,
+        "cleanup: a read-only file in the way undoes the run and leaves no rollback copy behind");
+
     var sourceDescription = MashupPlanning.FormatMashupDescription(
     [
-        new MashupContributor(galianContext with { SourceModName = "Galian Hair" }, []),
-        new MashupContributor(bucklerContext with { SourceModName = "[178] Buckler (Swapped)" }, []),
+        new MashupContributor(hairContext with { SourceModName = "Hair Mod" }, []),
+        new MashupContributor(shieldContext with { SourceModName = "[178] Shield (Swapped)" }, []),
     ]);
-    Require(sourceDescription == "Mashup created by XIV Instant Edit from \"Galian Hair\" and \"[178] Buckler (Swapped)\".",
+    Require(sourceDescription == "Mashup created by XIV Instant Edit from \"Hair Mod\" and \"[178] Shield (Swapped)\".",
         "mashup descriptions list source mods in contributor order");
     var externalDescription = MashupPlanning.FormatMashupDescription(
-        [new MashupContributor(galianContext with { SourceModName = "Galian Hair" }, [])],
+        [new MashupContributor(hairContext with { SourceModName = "Hair Mod" }, [])],
         ["External Skin", "External Hair"]);
     Require(externalDescription.EndsWith(
             "Requires external mods: External Skin, External Hair.", StringComparison.Ordinal),

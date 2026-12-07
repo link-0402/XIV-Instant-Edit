@@ -180,7 +180,7 @@ internal sealed partial class ScdModel
     private void Validate()
     {
         if (Sounds.Count > short.MaxValue || Tracks.Count > short.MaxValue || Audio.Count > short.MaxValue || Sounds.Count + Tracks.Count + Audio.Count > ScdFile.MaxEntries)
-            throw new InvalidDataException("The SCD has too many entries.");
+            throw new InvalidDataException("The SCD file has too many entries.");
         if (Layouts.Count != Sounds.Count)
             throw new InvalidDataException("Every SCD sound needs its layout slot.");
         foreach (var sound in Sounds)
@@ -189,7 +189,7 @@ internal sealed partial class ScdModel
                 throw new InvalidDataException("An SCD sound can play at most 255 tracks.");
             foreach (var entry in sound.Entries)
                 if (entry.Track < -1 || entry.Track >= Tracks.Count || entry.Audio < -1 || entry.Audio >= Audio.Count)
-                    throw new InvalidDataException("An SCD sound entry names a track or audio entry that does not exist.");
+                    throw new InvalidDataException("An SCD sound entry points to a missing track or audio entry.");
         }
     }
 

@@ -121,7 +121,7 @@ def request_deformer(model_race: int, race: int, port: int | None = None) -> tup
         status, body = post_json(port, "/racial-deformer", payload, timeout=REQUEST_TIMEOUT_SECONDS,
                                  max_response_size=MAX_RESPONSE_BYTES)
     except PluginResponseTooLarge:
-        raise ValueError("the plugin's answer was too large") from None
+        raise ValueError("the plugin's response was too large") from None
     except OSError:
         raise ValueError("the XIV Instant Edit plugin isn't running") from None
     try:
@@ -129,17 +129,38 @@ def request_deformer(model_race: int, race: int, port: int | None = None) -> tup
     except (UnicodeDecodeError, json.JSONDecodeError):
         response = None
     if not isinstance(response, dict):
-        raise ValueError(f"the plugin gave an unreadable answer (HTTP {status})")
+        raise ValueError(f"the plugin returned an unreadable response (HTTP {status})")
     if status == 404 and response.get("code") == "endpoint_not_found":
         raise ValueError("the plugin is too old for this tool; update XIV Instant Edit")
     if status == 422 and "not an ancestor" in str(response.get("error")):
-        # Each race's deformer builds on its parent race's: c0201 reaches c0801, never the other way.
+        # The plugin goes through the race both descend from (c1801 to c0801 through c0201); older
+        # plugins and broken race trees still refuse races off the model race's own branch.
         target = RACE_LABELS.get(race, "that race") if race else "your character's race"
         raise ValueError(f"the game can't reshape c{model_race:04d} models for {target}")
     if not 200 <= status < 300:
         message = response.get("error") or response.get("cause") or response.get("message")
-        raise ValueError(str(message or f"the plugin refused (HTTP {status})")[:300])
+        raise ValueError(str(message or f"the plugin rejected the request (HTTP {status})")[:300])
     return parse_deformer(response)
+
+
+def inherit(obj, matrices: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """The deformer's matrices plus, for each of the mesh's vertex groups it doesn't list, the matrix
+    of the group's nearest listed parent in the mesh's armature, as TexTools does: custom bones such
+    as earring bones on j_kao move with the bone they hang from. Groups without one stay put."""
+    armature = obj.find_armature()
+    if armature is None:
+        return matrices
+    result = dict(matrices)
+    for group in obj.vertex_groups:
+        bone = armature.data.bones.get(group.name)
+        if group.name in matrices or bone is None:
+            continue
+        parent = bone.parent
+        while parent is not None and parent.name not in matrices:
+            parent = parent.parent
+        if parent is not None:
+            result[group.name] = matrices[parent.name]
+    return result
 
 
 def parse_deformer(response: dict) -> tuple[int, dict[str, np.ndarray]]:
@@ -147,19 +168,19 @@ def parse_deformer(response: dict) -> tuple[int, dict[str, np.ndarray]]:
     race = response.get("race")
     bones = response.get("bones")
     if not isinstance(race, int) or isinstance(race, bool) or race not in RACE_LABELS or not isinstance(bones, list):
-        raise ValueError("the plugin's racial deformer is malformed")
+        raise ValueError("the plugin's racial deformer data is invalid")
     matrices = {}
     for bone in bones:
         name = bone.get("name") if isinstance(bone, dict) else None
         values = bone.get("matrix") if isinstance(bone, dict) else None
         if not isinstance(name, str) or not name or not isinstance(values, list) or len(values) != 12:
-            raise ValueError("the plugin's racial deformer is malformed")
+            raise ValueError("the plugin's racial deformer data is invalid")
         try:
             matrix = np.array(values, dtype=np.float64).reshape(3, 4)
         except (TypeError, ValueError):
-            raise ValueError("the plugin's racial deformer is malformed") from None
+            raise ValueError("the plugin's racial deformer data is invalid") from None
         if not np.all(np.isfinite(matrix)):
-            raise ValueError("the plugin's racial deformer is malformed")
+            raise ValueError("the plugin's racial deformer data is invalid")
         matrices[name] = matrix
     return race, matrices
 
@@ -172,10 +193,10 @@ def parse_request(value) -> str:
     if value is None:
         return ""
     if not isinstance(value, dict):
-        raise ValueError("racialScaling is not an object")
+        raise ValueError("unexpected data format")
     model_race, race = value.get("modelRace"), value.get("race")
     if not all(isinstance(item, str) and _RACE.fullmatch(item) for item in (model_race, race)) or model_race == race:
-        raise ValueError("racialScaling names invalid races")
+        raise ValueError("invalid race values")
     return f"{model_race} to {race}"
 
 
@@ -268,10 +289,18 @@ def mismatch_refusal(objects, game_path: str) -> str:
     model = f"a c{target:04d} model" if target else "this model"
     shaped = " and ".join(race_label(code) for code in sorted(wrong))
     advice = (
-        f"Pick Save as c{race:04d} Model as the target." if len(wrong) == 1 and race_model_path(game_path, race)
-        else "Re-import it with racial scaling off to export it here."
+        f"Select Save as c{race:04d} Model as the target." if len(wrong) == 1 and race_model_path(game_path, race)
+        else "Re-import with racial scaling off to export here."
     )
-    return f"{listed} {'are' if several else 'is'} shaped for {shaped}, so {'they' if several else 'it'} can't go into {model}. {advice}"
+    return f"{listed} {'are' if several else 'is'} shaped for {shaped}, so {'they' if several else 'it'} can't be exported to {model}. {advice}"
+
+
+def own_race(objects, game_path: str) -> int | None:
+    """The race of the model at ``game_path`` when some of the objects are shaped for it (c0201 gear
+    reshaped for c0801 going into c0801e6000_top.mdl), else None. The plugin then makes sure that race's
+    EQDP entry says it has its own model, so the race loads the file."""
+    target = path_race(game_path)
+    return target if target is not None and target in shaped_races(objects) else None
 
 
 def race_model(objects, game_path: str) -> tuple[int | None, str]:
@@ -280,13 +309,13 @@ def race_model(objects, game_path: str) -> tuple[int | None, str]:
     The race is None when they aren't shaped for one race."""
     found = shaped_races(objects)
     if not found:
-        return None, "Nothing here is racially scaled."
+        return None, "No meshes are racially scaled."
     if len(found) > 1:
         return None, "The meshes are shaped for different races: " + ", ".join(
             race_label(race) for race in sorted(found)) + "."
     race = next(iter(found))
     if path_race(game_path) == race:
-        return race, f"The model already is a c{race:04d} model. Export it in place."
+        return race, f"This is already a c{race:04d} model. Export it in place."
     if not race_model_path(game_path, race):
         return race, "Only gear and accessory models can be saved for another race."
     unscaled = [obj.name for obj in objects if shaped_race(obj) is None]
@@ -307,5 +336,5 @@ def simple_export_warning(objects) -> str:
     listed, scalings, several = _describe(found)
     return (
         f"{listed} {'are' if several else 'is'} racially scaled ({scalings}) for preview. "
-        "The file keeps that shape, not the model's own race's."
+        "The exported file will keep that shape instead of the model's original race."
     )

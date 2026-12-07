@@ -1,10 +1,15 @@
 namespace InstantEdit.Services.PreviewMods;
 
-/// <summary> A kept backup of one file a preview can write: the file's source and the backup. </summary>
-internal sealed record PreviewBackupFile(PreviewSource Source, ManagedBackup Backup);
+/// <summary> A kept backup of one file a preview can write: the file's source and the backup. <paramref name="Restored"/>: for the backup
+/// a restore took of the file it replaced, when the backups it put back were made. </summary>
+internal sealed record PreviewBackupFile(PreviewSource Source, ManagedBackup Backup, DateTimeOffset? Restored = null);
 
 /// <summary> Backups made together, such as by one apply: restoring them puts every file back as it was before that moment. </summary>
-internal sealed record PreviewBackupGroup(DateTimeOffset Created, IReadOnlyList<PreviewBackupFile> Files);
+internal sealed record PreviewBackupGroup(DateTimeOffset Created, IReadOnlyList<PreviewBackupFile> Files)
+{
+    /// <summary> Made by a restore: when the backups it put back were made. </summary>
+    public DateTimeOffset? Restored => Files.Select(f => f.Restored).FirstOrDefault(r => r != null);
+}
 
 /// <summary>
 /// Groups the kept backups of files a Quick Action reads by when they were made. An apply backs up
@@ -33,6 +38,21 @@ internal static class PreviewBackups
     /// <summary> The groups of <paramref name="groups"/> that back up <paramref name="file"/>: a save of it, not another tool's backup of a file beside it. </summary>
     public static IReadOnlyList<PreviewBackupGroup> Holding(IEnumerable<PreviewBackupGroup> groups, PreviewSource file)
         => groups.Where(group => group.Files.Any(f => SameFile(f.Source, file))).ToList();
+
+    /// <summary> What Undo last save puts back, from <paramref name="groups"/> newest first: the newest save older than every save that a
+    /// newer restore put back, so undoing again goes further back instead of undoing the undo. Null when there is none. </summary>
+    public static PreviewBackupGroup? UndoTarget(IReadOnlyList<PreviewBackupGroup> groups)
+    {
+        DateTimeOffset? before = null;
+        foreach (var group in groups)
+        {
+            if (group.Restored is { } restored)
+                before = before is { } limit && limit < restored ? limit : restored;
+            else if (before is not { } limit || group.Created < limit)
+                return group;
+        }
+        return null;
+    }
 
     private static bool SameFile(PreviewSource a, PreviewSource b)
         => string.Equals(a.ModDirectory, b.ModDirectory, StringComparison.OrdinalIgnoreCase) &&

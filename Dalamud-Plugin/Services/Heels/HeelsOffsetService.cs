@@ -6,6 +6,7 @@ using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Graphics.Scene;
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
@@ -220,6 +221,60 @@ internal sealed class HeelsOffsetService : IDisposable
         return true;
     }
 
+    /// <summary> Why the save history can't undo a heels fix now (a fix runs); null when it can. </summary>
+    public string? HistoryUndoBlock => Busy ? WaitForFix : null;
+
+    private const string WaitForFix = "Wait for the heels fix to finish.";
+
+    /// <summary>
+    /// The save history is about to put back a Heels row's <paramref name="files"/>, whichever button started it: the service is busy until the
+    /// returned end is called (once), and the automatic fix leaves those models alone before their files change. When the row is the last fix
+    /// (its file holds what that fix wrote), an end told the files went back marks that fix undone as <see cref="UndoLast"/> does; an end told
+    /// they didn't lets the automatic fix look after the models again. Throws while a fix runs.
+    /// </summary>
+    public Action<bool, IReadOnlyList<string>> HistoryUndoStarting(IReadOnlyList<HistoryFile> files)
+    {
+        if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+            throw new InvalidOperationException(WaitForFix);
+        HeelsOffsetResult? last;
+        var added = new List<string>();
+        lock (_lock)
+        {
+            last = _last is { Undo: { } undo } result && files.Any(file => SamePath(file.FullPath, undo.Source.ActualPath) &&
+                       string.Equals(file.AfterHash, undo.Source.Sha256, StringComparison.OrdinalIgnoreCase))
+                ? result
+                : null;
+            foreach (var model in files.Select(file => PainterVisibility.NormalizePath(file.FullPath)).Append(last?.Model.ModelFile))
+                if (model is not null && _undone.Add(model))
+                    added.Add(model);
+        }
+        var ended = 0;
+        return (undone, warnings) =>
+        {
+            if (Interlocked.Exchange(ref ended, 1) != 0)
+                return;
+            var stamp = undone && last is not null ? FileStamp.Of(last.Undo!.Source.ActualPath) : null;
+            lock (_lock)
+            {
+                if (!undone)
+                {
+                    // Nothing was undone, so the automatic fix still looks after the models.
+                    foreach (var model in added)
+                        _undone.Remove(model);
+                }
+                else if (last is not null && ReferenceEquals(_last, last))
+                {
+                    _handled[last.Model] = stamp;
+                    _last = last with { Written = false, Undo = null, Undone = true, Warnings = [.. last.Warnings, .. warnings] };
+                    _lastError = null;
+                }
+            }
+            Interlocked.Exchange(ref _busy, 0);
+        };
+    }
+
+    private static bool SamePath(string a, string b) => PainterVisibility.NormalizePath(a) == PainterVisibility.NormalizePath(b);
+
     /// <param name="checking">The model the automatic fix marked as being checked, which it checks again once its file changes if the fix doesn't get to it.</param>
     private bool Start(bool automatic, HeelsModelKey? checking)
     {
@@ -286,7 +341,7 @@ internal sealed class HeelsOffsetService : IDisposable
         var slot = live.Key.Slot;
         var (actualPath, gamePath) = HeelsMeasure.Resolve(resolved, live.Key.ModelFile, slot)
             ?? (Path.IsPathRooted(live.Key.ModelFile)
-                ? throw new InvalidOperationException($"Penumbra doesn't list the {slot.Name()} model your character draws. Redraw your character and try again.")
+                ? throw new InvalidOperationException($"Penumbra doesn't list the {slot.Name()} model your character is wearing. Redraw your character and try again.")
                 : (live.Key.ModelFile, live.Key.ModelFile));
         try
         {
@@ -332,11 +387,11 @@ internal sealed class HeelsOffsetService : IDisposable
             return result with
             {
                 NotWritten = source.State == ResourceSourceState.GameData
-                    ? "The model is one of the game's own files, which Instant Edit doesn't change."
-                    : "The model isn't a file of an installed mod, so there is no file to write the offset into.",
+                    ? "This model is a game file, which Instant Edit doesn't change."
+                    : "This model isn't from an installed mod, so there is no file to write the offset into.",
             };
         if (source.ModDirectory is { } directory && _previews.Any(store => store.HoldsMod(directory)))
-            return result with { NotWritten = $"The model is part of the preview mod {directory}. Apply or discard that preview first." };
+            return result with { NotWritten = $"This model is part of the preview mod {directory}. Apply or discard that preview first." };
 
         token.ThrowIfCancellationRequested();
         var patched = HeelsModelTag.Apply(bytes, plan.Attribute);
@@ -345,7 +400,7 @@ internal sealed class HeelsOffsetService : IDisposable
         var after = HeelsMeasure.Measure(patched, scaling?.Deformer, null, live.Key.Shapes);
         if (after.Lowest != before.Lowest || after.DrawnParts != before.DrawnParts || after.OffsetAttributes != 1 ||
             after.ModelOffset?.Attribute != plan.Attribute)
-            throw new InvalidDataException("Writing the offset would have changed more of the model than its offset, so the model was left alone.");
+            throw new InvalidDataException("Writing the offset would have changed other parts of the model, so it was left alone.");
         var file = new PreviewSource
         {
             GamePath = gamePath,
@@ -360,7 +415,11 @@ internal sealed class HeelsOffsetService : IDisposable
         };
         // The measuring took a while; an unloading plugin writes nothing more.
         token.ThrowIfCancellationRequested();
-        warnings.AddRange(await _previewMods.WritePreviewSourcesAsync([(file, patched)], live.ObjectIndex, "Fix the offset again").ConfigureAwait(false));
+        var changed = new List<HistoryFile>();
+        warnings.AddRange(await _previewMods.WritePreviewSourcesAsync([(file, patched)], live.ObjectIndex, "Fix the offset again", changed: changed)
+            .ConfigureAwait(false));
+        if (changed.Count > 0)
+            _previewMods.History?.Add(HistoryEntries.Preview(new HistoryNote(HistorySource.Heels, "Heels offset"), changed, DateTimeOffset.UtcNow));
         return result with { Written = true, Undo = new HeelsUndo(file with { Sha256 = PreviewSource.Hash(patched) }, bytes, live.ObjectIndex) };
     }
 
@@ -455,7 +514,7 @@ internal sealed class HeelsOffsetService : IDisposable
             return new DrawnModel(player.ObjectIndex, player.Address, key, modelId,
                 float.IsFinite(scale) && scale > 0 ? scale : 1, FirstOffset(drawObject, slot.ReadBefore()), hidden);
         }
-        problem = "Your character draws no feet, legs or body model right now.";
+        problem = "Your character has no visible feet, legs or body model right now.";
         return null;
     }
 

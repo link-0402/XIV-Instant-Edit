@@ -35,6 +35,14 @@ internal sealed class BuildController
 
     public bool IsRunning => Running != null;
 
+    private int _startRevision;
+
+    /// <summary>Whether the modpack changed since the last build took its copy of it: those changes are not in the built mod.</summary>
+    public bool DraftChangedSinceStart => _session.Revision != _startRevision;
+
+    /// <summary>Raised on the render thread once per finished build, after <see cref="LastReport"/> is set.</summary>
+    public event Action<BuildReport>? Finished;
+
     /// <summary>The folder name the pack builds into: its mod name, made safe for a folder.</summary>
     public string FolderName
         => PortSession.SanitizeFolderName(string.IsNullOrWhiteSpace(_session.ModName) ? _session.DefaultModName() : _session.ModName.Trim());
@@ -46,8 +54,8 @@ internal sealed class BuildController
         if (Running != null)                     { reason = "A build is already running.";                             return false; }
         if (items.Count == 0)                    { reason = "Add at least one item to the modpack first.";              return false; }
         if (!items.Any(i => i.HasWork))          { reason = "Add a race model or a material to at least one item.";     return false; }
-        if (!_host.PenumbraIpc.IsAvailable)    { reason = "Penumbra is not available — cannot resolve the mod directory."; return false; }
-        if (_host.AnySyncRunning)              { reason = "Wait a moment, until the mod edited last is written.";     return false; }
+        if (!_host.PenumbraIpc.IsAvailable)    { reason = "Penumbra isn't available, so the mod folder can't be found."; return false; }
+        if (_host.AnySyncRunning)              { reason = "Wait for the current edit to finish saving to the mod.";     return false; }
 
         var root = _host.PenumbraIpc.GetModDirectory();
         if (!string.IsNullOrEmpty(root))
@@ -57,7 +65,7 @@ internal sealed class BuildController
                 && string.Equals(last.ModPath, folder, StringComparison.OrdinalIgnoreCase)
                 && Directory.Exists(folder))
             {
-                reason = "This mod is built. Use \"Edit the built mod\" to change it, or give the modpack another name to build a new mod.";
+                reason = "This mod is already built. Use \"Edit the built mod\", or rename the modpack to build a new one.";
                 return false;
             }
             if (BuildTarget.Problem(folder) is { } problem)
@@ -82,18 +90,22 @@ internal sealed class BuildController
         var modRoot = _host.PenumbraIpc.GetModDirectory();
         if (string.IsNullOrEmpty(modRoot))
         {
-            _session.Notify("Penumbra did not report a mod directory.", Severity.Error);
+            _session.Notify("Penumbra did not return a mod folder.", Severity.Error);
             return;
         }
 
         // Save first, so a crash mid-build cannot lose the edits being built.
         _session.Flush();
         var request = _session.CreateBuildRequest(modRoot);
+        _startRevision = _session.Revision;
         Running = new BuildJob(request);
         _session.GoToStage(StageId.Build);
     }
 
     public void Cancel() => Running?.Cancel();
+
+    /// <summary>Drops the last build's report: the modpack it was built from is gone.</summary>
+    public void ForgetReport() => LastReport = null;
 
     /// <summary>Called once per frame from the render thread.</summary>
     public void Update()
@@ -129,13 +141,10 @@ internal sealed class BuildController
             if (result == PenumbraApiEc.ModMissing)
                 result = ipc.AddMod(report.ModName);
             report.AddModResult = result;
-            if (_host.Configuration.RedrawAfterBuild)
-                ipc.RedrawAll();
 
             // That folder is a mod of its own now, changed in Edit mode. The next build (under
             // another name) makes another mod, with an id of its own.
-            _host.Configuration.ModId = null;
-            _host.Configuration.Save();
+            _session.ForgetModId();
         }
 
         LastReport = report;
@@ -143,6 +152,8 @@ internal sealed class BuildController
         _session.Notify(report.Summary(), report.Succeeded ? Severity.Info : report.Failed > 0 || report.FatalError != null
             ? Severity.Error
             : Severity.Warning);
+
+        Finished?.Invoke(report);
     }
 
     /// <summary>Whether a build is writing <paramref name="folder"/> right now.</summary>
@@ -182,7 +193,7 @@ internal static class BuildTarget
             exists = true;
         }
         return exists
-            ? $"{Path.GetFileName(folder)} is already in Penumbra's mod folder. Open it from the library to edit it, or give this mod another name in the Overview."
+            ? $"{Path.GetFileName(folder)} is already in Penumbra. Open it from the library, or rename this mod in the Overview."
             : null;
     }
 }

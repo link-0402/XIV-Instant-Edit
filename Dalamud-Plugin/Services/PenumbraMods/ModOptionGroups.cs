@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -58,7 +59,7 @@ internal static class ModOptionGroups
                 return new SourceOptionResolution(nameMatches[0].Option, nameMatches[0].Locator, null);
             if (!string.IsNullOrWhiteSpace(locator.Membership))
                 return new SourceOptionResolution(null, null,
-                    "The saved legacy Penumbra option could not be matched uniquely. Re-import the model from the intended option.");
+                    "Couldn't match the saved Penumbra option. Re-import the model from the intended option.");
         }
         var defaultData = meta["DefaultData"] as JsonObject;
         var defaultMapping = defaultData?["Files"] is JsonObject defaultFiles
@@ -70,10 +71,10 @@ internal static class ModOptionGroups
         {
             (0, true) => new SourceOptionResolution(null, null, null, true),
             (0, false) => new SourceOptionResolution(null, null,
-                "The source Penumbra option could not be rediscovered safely. Re-import the model, then export again."),
+                "Couldn't find the source Penumbra option. Re-import the model, then export again."),
             (1, false) => new SourceOptionResolution(candidates[0].Option, candidates[0].Locator, null),
             _ => new SourceOptionResolution(null, null,
-                "Multiple Penumbra options or Default provide the imported model. Re-import it from the intended option, then export again.",
+                "Several Penumbra options (or Default) provide the imported model. Re-import it from the intended option, then export again.",
                 mapsFromDefault),
         };
     }
@@ -142,7 +143,7 @@ internal static class ModOptionGroups
                 var backupTarget = backups is not null && modDirectory is not null
                     ? backups.Describe(modDirectory, modelPath) : null;
                 targets.Add(new VariantOptionTarget(selector,
-                    JsonString(option["Name"]) ?? "Unnamed Option", modelPath,
+                    JsonString(option["Name"]) ?? "Unnamed option", modelPath,
                     backupTarget?.Id, backupTarget?.Directory));
             }
             if (targets.Count > 0)
@@ -203,13 +204,21 @@ internal static class ModOptionGroups
         return parts is ["group", var group] && Guid.TryParse(group, out groupId);
     }
 
-    internal sealed record VariantGroupWrite(string Path, JsonObject Document);
+    /// <summary>A planned group write; <paramref name="Replan"/> makes the same plan again from meta.json as it is then.</summary>
+    internal sealed record VariantGroupWrite(string Path, JsonObject Document, Func<(string? Error, VariantGroupWrite? Prepared)> Replan);
 
     internal static string? CommitVariantGroup(VariantGroupWrite prepared)
     {
         try
         {
-            WriteJsonAtomic(prepared.Path, prepared.Document);
+            lock (Studio.Services.Project.ModFiles.Gate)
+            {
+                // The plan was read before the model write; planned again under the gate, a Studio save since then stays.
+                var (error, current) = prepared.Replan();
+                if (error is not null)
+                    return error;
+                WriteJsonAtomic(current!.Path, current.Document);
+            }
             return null;
         }
         catch (Exception error)
@@ -246,6 +255,7 @@ internal static class ModOptionGroups
     /// Prepare an update to a Penumbra group whose options redirect the original model path to
     /// exported models, preserving unrelated v4 metadata. A new group starts with a None option when
     /// <paramref name="addNone"/>; <paramref name="selectedName"/> is the option the group turns on by default.
+    /// With <paramref name="sizeSections"/> (one per option file), the options are sizes: see OrderSizeOptions.
     /// </summary>
     internal static string? PrepareOptionGroup(
         string modFolder,
@@ -256,7 +266,8 @@ internal static class ModOptionGroups
         bool addNone,
         out VariantGroupWrite? prepared,
         JsonObject? sourceOption = null,
-        string? targetId = null)
+        string? targetId = null,
+        IReadOnlyList<string?>? sizeSections = null)
     {
         prepared = null;
         try
@@ -291,13 +302,19 @@ internal static class ModOptionGroups
                 existingGroup is null ? highestOtherPriority + 1 : JsonInt(existingGroup["Priority"]),
                 selectedName,
                 addNone,
-                sourceOption);
+                sourceOption,
+                sizeSections);
             if (existingIndex >= 0)
                 groups[existingIndex] = updatedGroup;
             else
                 groups.Add(updatedGroup);
             TouchV4ModMetadata(meta);
-            prepared = new VariantGroupWrite(metaPath, meta);
+            prepared = new VariantGroupWrite(metaPath, meta, () =>
+            {
+                var error = PrepareOptionGroup(modFolder, sourceGamePath, optionFiles, groupName, selectedName, addNone,
+                    out var again, sourceOption, targetId, sizeSections);
+                return (error, again);
+            });
             return null;
         }
         catch (Exception e)
@@ -347,9 +364,9 @@ internal static class ModOptionGroups
         }
 
         if (targetId is not null && existingGroup is null)
-            return "The selected Penumbra group no longer contains a replacement for this model.";
+            return "The selected Penumbra group no longer replaces this model.";
         if (existingGroup is null && nameConflict)
-            return "An existing Penumbra group with this name is not a compatible Single group for this model.";
+            return "A Penumbra group with this name already exists, but it isn't a Single group for this model.";
         if (existingGroup is null && highestOtherPriority == int.MaxValue)
             return "penumbra_group_priority_exhausted";
         return null;
@@ -377,10 +394,13 @@ internal static class ModOptionGroups
         int priority,
         string selectedName,
         bool addNone,
-        JsonObject? sourceOption = null)
+        JsonObject? sourceOption = null,
+        IReadOnlyList<string?>? sizeSections = null)
     {
         var groupId = ReadGuid(existingGroup?["Id"]) ?? Guid.NewGuid();
         var options = existingGroup?["Options"]?.DeepClone() as JsonArray ?? new JsonArray();
+        var defaultOption = existingGroup is null ? null
+            : options.ElementAtOrDefault(Math.Max(0, JsonInt(existingGroup["DefaultSettings"]))) as JsonObject;
         if (existingGroup is null && addNone)
         {
             // A newly created Single group gets a disable entry. When extending
@@ -425,6 +445,8 @@ internal static class ModOptionGroups
                 option["Files"] = files;
             }
         }
+        if (sizeSections is not null)
+            OrderSizeOptions(options, optionFiles.Select(file => FindOption(options, file.Name)!).ToArray(), sizeSections);
         var selected = FindOption(options, selectedName);
         var selectedIndex = selected is null ? -1 : options.IndexOf(selected);
         if (selectedIndex < 0)
@@ -438,11 +460,60 @@ internal static class ModOptionGroups
             ["Description"] = marker,
             ["Priority"] = priority,
         };
-        // An existing group keeps its own default; its options keep their places, so the index stays valid.
+        // An existing group keeps its own default: its options keep their places, or sizes moved it with them.
         if (existingGroup is null)
             result["DefaultSettings"] = selectedIndex;
+        else if (sizeSections is not null)
+            result["DefaultSettings"] = Math.Max(0, defaultOption is null ? 0 : options.IndexOf(defaultOption));
         result["Options"] = options;
         return result;
+    }
+
+    /// <summary>The name of the options that separate sizes of different bodies.</summary>
+    internal const string SizeSeparatorName = "----------";
+
+    internal static bool IsSizeSeparator(JsonObject option)
+        => JsonString(option["Name"]) == SizeSeparatorName && option["Files"] is not JsonObject { Count: > 0 } &&
+           option["FileSwaps"] is not JsonObject { Count: > 0 } && option["Manipulations"] is not JsonArray { Count: > 0 };
+
+    /// <summary>
+    /// List the size options <paramref name="sizes"/> in their order where the first of them was (at the end
+    /// when the group had none), the group's other options around them as they were, with a separator
+    /// between sizes of different <paramref name="sections"/>. When the group separates its options or the
+    /// sizes have several sections, separators also set the sizes apart from the other options; separators
+    /// never come first, last or twice in a row.
+    /// </summary>
+    internal static void OrderSizeOptions(JsonArray options, IReadOnlyList<JsonObject> sizes, IReadOnlyList<string?> sections)
+    {
+        static JsonObject Separator() => new() { ["Id"] = Guid.NewGuid(), ["Name"] = SizeSeparatorName };
+        var all = options.OfType<JsonObject>().ToList();
+        var inSizes = new HashSet<JsonObject>(sizes, ReferenceEqualityComparer.Instance);
+        var others = all.Where(option => !inSizes.Contains(option)).ToList();
+        var first = all.FindIndex(option => inSizes.Contains(option));
+        var at = first < 0 ? others.Count : first;
+        var separated = others.Any(IsSizeSeparator) ||
+                        sections.OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).Count() > 1;
+
+        var listed = others.Take(at).ToList();
+        if (separated)
+            listed.Add(Separator());
+        for (var index = 0; index < sizes.Count; index++)
+        {
+            if (index > 0 && sections[index] is { } section && sections[index - 1] is { } previous &&
+                !string.Equals(section, previous, StringComparison.OrdinalIgnoreCase))
+                listed.Add(Separator());
+            listed.Add(sizes[index]);
+        }
+        if (separated)
+            listed.Add(Separator());
+        listed.AddRange(others.Skip(at));
+
+        options.Clear();
+        foreach (var option in listed)
+            if (!IsSizeSeparator(option) || (options.Count > 0 && !IsSizeSeparator((JsonObject)options[^1]!)))
+                options.Add(option);
+        while (options.Count > 0 && IsSizeSeparator((JsonObject)options[^1]!))
+            options.RemoveAt(options.Count - 1);
     }
 
     internal static JsonObject? FindOption(JsonArray options, string name)
@@ -470,14 +541,11 @@ internal static class ModOptionGroups
         return false;
     }
 
-    /// <summary>Whether the default data or an option not named <paramref name="optionName"/> maps <paramref name="file"/>.</summary>
-    internal static bool IsMappedOutsideOption(JsonObject meta, string modRoot, string file, string optionName)
+    /// <summary>Whether the default data or an option or container other than <paramref name="owner"/> maps <paramref name="file"/>.</summary>
+    internal static bool IsMappedOutsideOption(JsonObject meta, string modRoot, string file, JsonObject? owner)
     {
         var relative = Path.GetRelativePath(modRoot, file).Replace('\\', '/');
-        bool Maps(JsonNode? container) => container is JsonObject value && value["Files"] is JsonObject files &&
-            files.Any(pair => string.Equals(JsonString(pair.Value)?.Replace('\\', '/').TrimStart('/'), relative,
-                StringComparison.OrdinalIgnoreCase));
-        if (Maps(meta["DefaultData"]))
+        if (MapsFile(meta["DefaultData"], relative))
             return true;
         if (meta["Groups"] is not JsonArray groups)
             return false;
@@ -485,10 +553,34 @@ internal static class ModOptionGroups
             foreach (var key in new[] { "Options", "Containers" })
                 if (group[key] is JsonArray options)
                     foreach (var option in options.OfType<JsonObject>())
-                        if (Maps(option) &&
-                            !string.Equals(JsonString(option["Name"]), optionName, StringComparison.OrdinalIgnoreCase))
+                        if (!ReferenceEquals(option, owner) && MapsFile(option, relative))
                             return true;
         return false;
+    }
+
+    private static bool MapsFile(JsonNode? container, string relative)
+        => container is JsonObject value && value["Files"] is JsonObject files &&
+           files.Any(pair => string.Equals(JsonString(pair.Value)?.Replace('\\', '/').TrimStart('/'), relative,
+               StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Whether a variant may write over its existing <paramref name="file"/>: only when the option that receives
+    /// it (<paramref name="variantName"/> in the group it goes into) maps the file and nothing else does, so the
+    /// same variant can be saved again. Without a receiving group (<paramref name="groupName"/> and
+    /// <paramref name="groupTargetId"/> null: not set up in Penumbra) a file no option maps is taken, so a
+    /// variant saved that way can be saved again.
+    /// </summary>
+    internal static bool MayOverwriteVariantFile(JsonObject meta, string modRoot, string file, string sourceGamePath,
+        string variantName, string? groupName, string? groupTargetId)
+    {
+        if (groupName is null && groupTargetId is null)
+            return !IsMappedOutsideOption(meta, modRoot, file, owner: null);
+        if (FindOptionGroup(meta["Groups"] as JsonArray ?? [], sourceGamePath, groupName ?? "", groupTargetId,
+                out var group, out _, out _) is not null ||
+            group?["Options"] is not JsonArray options || FindOption(options, variantName) is not { } option)
+            return false;
+        return MapsFile(option, Path.GetRelativePath(modRoot, file).Replace('\\', '/')) &&
+               !IsMappedOutsideOption(meta, modRoot, file, option);
     }
 
     internal static JsonObject BuildVariantOptionForRegression(
@@ -563,7 +655,7 @@ internal static class ModOptionGroups
             foreach (var manipulation in manipulations)
             {
                 if (manipulation is not JsonObject entry)
-                    throw new InvalidDataException("A source manipulation entry is invalid.");
+                    throw new InvalidDataException("A source meta manipulation is invalid.");
                 var type = JsonString(entry["Type"]);
                 if (type is not ("Eqp" or "Eqdp" or "Imc" or "Est" or "Atr"))
                     continue;
@@ -572,7 +664,7 @@ internal static class ModOptionGroups
                 var clone = entry.DeepClone();
                 serializedBytes += Encoding.UTF8.GetByteCount(clone.ToJsonString()) + 1;
                 if (result.Count >= 4096 || serializedBytes > 4 * 1024 * 1024)
-                    throw new InvalidDataException("The source manipulation snapshot is too large.");
+                    throw new InvalidDataException("The source meta manipulation data is too large.");
                 result.Add(clone);
             }
         }
@@ -614,5 +706,165 @@ internal static class ModOptionGroups
 
         Append(meta["DefaultData"]);
         return result;
+    }
+
+    /// <summary>
+    /// A selection for every group of the mod, for <see cref="EffectiveFiles"/>: the group's entry in
+    /// <paramref name="settings"/> (Penumbra's current settings, group names in any case) when it has one, else the
+    /// group's DefaultSettings from meta.json (a Single the option at that index, a Multi or Combining the options
+    /// whose bit is set). Null <paramref name="settings"/>, for a mod Penumbra has no settings for, gives every
+    /// group its default.
+    /// </summary>
+    internal static IReadOnlyDictionary<string, IReadOnlyList<string>> Selection(
+        string modFolder,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? settings)
+    {
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        if (settings is not null)
+            foreach (var (group, options) in settings)
+                result[group] = options;
+        foreach (var group in ReadAllVariantGroups(modFolder))
+        {
+            if (JsonString(group["Name"]) is not { } name || result.ContainsKey(name))
+                continue;
+            var options = (group["Options"] as JsonArray ?? []).OfType<JsonObject>()
+                .Select(option => JsonString(option["Name"]) ?? "").ToArray();
+            var value = DefaultSetting(group["DefaultSettings"]);
+            if (string.Equals(JsonString(group["Type"]), "Single", StringComparison.OrdinalIgnoreCase))
+                result[name] = value < (ulong)options.Length ? [options[value]] : options.Length > 0 ? [options[0]] : [];
+            else
+                result[name] = options.Where((_, index) => index < 64 && (value & (1UL << index)) != 0).ToArray();
+        }
+        return result;
+    }
+
+    private static ulong DefaultSetting(JsonNode? node)
+        => node is not JsonValue value ? 0
+            : value.TryGetValue<ulong>(out var bits) ? bits
+            : value.TryGetValue<long>(out var signed) && signed > 0 ? (ulong)signed
+            : 0;
+
+    /// <summary>
+    /// The file a mod serves for each game path under <paramref name="enabledOptions"/> (group name to picked
+    /// option names), as Penumbra builds it: the first mapping of a path wins, taken from the groups highest
+    /// priority first (of equal priority the group listed later), then the default files. In a group a Single
+    /// serves its picked option, a Multi its picked options highest option priority first (of equal priority the
+    /// option listed first) and a Combining the container its picked options select. A file swap takes its path
+    /// too, though no file of the mod serves it, so the path is left out. A group without an entry in
+    /// <paramref name="enabledOptions"/> contributes nothing. Keys are lower case with '/', values absolute
+    /// paths under <paramref name="modFolder"/>; a mapping whose file is missing, or lies outside the mod, is skipped.
+    /// </summary>
+    internal static ImmutableDictionary<string, string> EffectiveFiles(
+        string modFolder,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions)
+        => EffectiveMapping(modFolder, enabledOptions).Files;
+
+    /// <summary>
+    /// Every game path a mod serves under <paramref name="enabledOptions"/>, by a file or a file swap
+    /// (<see cref="EffectiveFiles"/> leaves out the swapped ones). Keys as in <see cref="EffectiveFiles"/>.
+    /// </summary>
+    internal static IReadOnlySet<string> ServedGamePaths(
+        string modFolder,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions)
+        => EffectiveMapping(modFolder, enabledOptions).Taken;
+
+    /// <summary>
+    /// Every game path a mod can serve under any option: its default files and swaps, and those of every option
+    /// and container of every group. Keys as in <see cref="EffectiveFiles"/>; no file is checked to exist.
+    /// </summary>
+    internal static IReadOnlySet<string> AllGamePaths(string modFolder)
+    {
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var container in AllContainers(LoadV4ModMetadata(modFolder)))
+            foreach (var table in new[] { container?["Files"], container?["FileSwaps"] })
+                if (table is JsonObject mappings)
+                    foreach (var (key, _) in mappings)
+                        if (PathRules.NormalizeGamePath(key).ToLowerInvariant() is { Length: > 0 } gamePath)
+                            paths.Add(gamePath);
+        return paths;
+    }
+
+    /// <summary>Whether the mod carries meta manipulations (EQP, EQDP, IMC and the like) under any option: in its default data or any option or container.</summary>
+    internal static bool HasManipulations(string modFolder)
+        => AllContainers(LoadV4ModMetadata(modFolder)).Any(container => container?["Manipulations"] is JsonArray { Count: > 0 });
+
+    /// <summary>The default data, then every option and container of every group.</summary>
+    private static IEnumerable<JsonNode?> AllContainers(JsonObject meta)
+    {
+        yield return meta["DefaultData"];
+        foreach (var group in meta["Groups"] as JsonArray ?? [])
+        {
+            foreach (var option in group?["Options"] as JsonArray ?? [])
+                yield return option;
+            foreach (var container in group?["Containers"] as JsonArray ?? [])
+                yield return container;
+        }
+    }
+
+    private static (ImmutableDictionary<string, string> Files, IReadOnlySet<string> Taken) EffectiveMapping(
+        string modFolder,
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions)
+    {
+        var meta = LoadV4ModMetadata(modFolder);
+        var root = Path.GetFullPath(modFolder);
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var taken = new HashSet<string>(StringComparer.Ordinal);
+
+        void Apply(JsonNode? container)
+        {
+            if (container?["Files"] is JsonObject files)
+                foreach (var (key, value) in files)
+                {
+                    var relative = JsonString(value);
+                    var gamePath = PathRules.NormalizeGamePath(key).ToLowerInvariant();
+                    if (string.IsNullOrWhiteSpace(relative) || gamePath.Length == 0)
+                        continue;
+                    var file = Path.Combine(root, relative.Replace('\\', '/').Replace('/', Path.DirectorySeparatorChar));
+                    if (IsSafeModResourceFile(root, file) && taken.Add(gamePath))
+                        result[gamePath] = Path.GetFullPath(file);
+                }
+            if (container?["FileSwaps"] is JsonObject swaps)
+                foreach (var (key, _) in swaps)
+                    if (PathRules.NormalizeGamePath(key).ToLowerInvariant() is { Length: > 0 } gamePath)
+                        taken.Add(gamePath);
+        }
+
+        var groups = ReadAllVariantGroups(modFolder)
+            .Select((group, index) => (Group: group, Index: index))
+            .OrderByDescending(item => JsonInt(item.Group["Priority"]))
+            .ThenByDescending(item => item.Index);
+        foreach (var (group, _) in groups)
+        {
+            var groupName = JsonString(group["Name"]);
+            var selected = enabledOptions.FirstOrDefault(pair =>
+                string.Equals(pair.Key, groupName, StringComparison.OrdinalIgnoreCase)).Value;
+            if (selected is null || group["Options"] is not JsonArray options)
+                continue;
+            bool Picked(JsonObject option)
+                => selected.Contains(JsonString(option["Name"]) ?? "", StringComparer.OrdinalIgnoreCase);
+
+            var type = JsonString(group["Type"]);
+            if (string.Equals(type, "Combining", StringComparison.OrdinalIgnoreCase))
+            {
+                if (group["Containers"] is not JsonArray containers)
+                    continue;
+                var containerIndex = 0;
+                for (var optionIndex = 0; optionIndex < options.Count && optionIndex < 31; ++optionIndex)
+                    if (options[optionIndex] is JsonObject option && Picked(option))
+                        containerIndex |= 1 << optionIndex;
+                if (containerIndex < containers.Count)
+                    Apply(containers[containerIndex]);
+                continue;
+            }
+
+            var picked = options.OfType<JsonObject>().Where(Picked);
+            picked = string.Equals(type, "Single", StringComparison.OrdinalIgnoreCase)
+                ? picked.Take(1)
+                : picked.OrderByDescending(option => JsonInt(option["Priority"]));
+            foreach (var option in picked)
+                Apply(option);
+        }
+        Apply(meta["DefaultData"]);
+        return (result.ToImmutableDictionary(StringComparer.Ordinal), taken);
     }
 }

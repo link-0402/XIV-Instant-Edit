@@ -30,6 +30,10 @@ internal sealed class GameFileExportDialog
     private string _gameExportSummary = string.Empty;
     private bool _openGameExportDialog;
     private GameExportResult? _dismissedGameExport;
+    // The dialog and the result banner draw every frame; these ask the disk only when their path changes.
+    private readonly PathCheck<string?> _rootProblem;
+    private readonly PathCheck<bool> _folderExists = new(Directory.Exists);
+    private readonly PathCheck<bool> _fileExists = new(File.Exists);
 
     public GameFileExportDialog(Configuration config, Action saveConfig, PenumbraIpc penumbra, IPluginLog log, StatusFeed feed, ResourceRows rows)
     {
@@ -39,6 +43,7 @@ internal sealed class GameFileExportDialog
         _log = log;
         _feed = feed;
         _rows = rows;
+        _rootProblem = new PathCheck<string?>(root => GameExportPaths.RootProblem(root, _gameExportForbidden, _gameExportCacheRoot));
     }
 
     /// <summary> The export service, once the plugin has started it. </summary>
@@ -71,6 +76,7 @@ internal sealed class GameFileExportDialog
         _gameExportSummary = string.Join(" · ", models.GroupBy(model => model.Id.Category).OrderBy(group => group.Key)
             .Select(group => $"{group.Count():N0} {GameModelPaths.CategoryLabel(group.Key).ToLowerInvariant()}"));
         _gameExportForbidden = ForbiddenExportFolders();
+        _rootProblem.Reset();
         _openGameExportDialog = true;
     }
 
@@ -125,8 +131,7 @@ internal sealed class GameFileExportDialog
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Muted, _gameExportSummary);
         using (ImRaii.TextWrapPos(Theme.Scaled(620)))
-            Widgets.HintWrapped("Each file is written at its game path under the folder, so files several models use are written once. " +
-                                "A manifest lists every model with its materials, textures and skeleton files, and whatever could not be exported.");
+            Lu.HintWrapped("Files are saved at their game paths. A manifest lists each model's files and anything that failed.");
         ImGui.Spacing();
 
         ImGui.TextColored(Theme.Label, "Export folder");
@@ -158,12 +163,12 @@ internal sealed class GameFileExportDialog
         if (defaultFolder.Length > 0 && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip($"Export to the folder in Instant Edit's cache: {defaultFolder}");
         if (defaultFolder.Length > 0 && InFolder(_gameExportRoot, defaultFolder))
-            Widgets.Hint(_config.AutomaticCacheCleanup
-                ? $"In Instant Edit's cache: automatic cache cleanup removes files here that no export has written for {_config.CacheRetentionDays} days."
+            Lu.Hint(_config.AutomaticCacheCleanup
+                ? $"In Instant Edit's cache. Automatic cache cleanup removes files not updated by an export for {_config.CacheRetentionDays} days."
                 : "In Instant Edit's cache. Automatic cache cleanup is off in Settings, so files here are kept.");
 
         ImGui.Spacing();
-        Widgets.SectionHeader("Include", "models are always exported");
+        Lu.SectionHeader("Include", "models are always exported");
         var changed = false;
         var materials = _config.GameExportMaterials;
         if (ImGui.Checkbox("Materials", ref materials))
@@ -172,7 +177,7 @@ internal sealed class GameFileExportDialog
             changed = true;
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("Each model's .mtrl files, and for gear and weapons the IMC file that picks their material variants.");
+        Lu.HelpTip("Each model's .mtrl files, plus the IMC file that sets material variants for gear and weapons.");
         var textures = _config.GameExportTextures;
         if (ImGui.Checkbox("Textures", ref textures))
         {
@@ -180,7 +185,7 @@ internal sealed class GameFileExportDialog
             changed = true;
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("The .tex files the materials use, as the game stores them.");
+        Lu.HelpTip("The .tex files the materials use, as the game stores them.");
         using (ImRaii.Disabled(!materials && !textures))
         {
             var variants = _config.GameExportAllVariants;
@@ -191,7 +196,7 @@ internal sealed class GameFileExportDialog
             }
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("Gear and weapons: the materials of every variant (dye and colour versions) instead of the default one only.");
+        Lu.HelpTip("Export all material variants for gear and weapons, not just the default.");
         var skeletonFiles = _config.GameExportSkeletonFiles;
         if (ImGui.Checkbox("Skeleton files", ref skeletonFiles))
         {
@@ -199,8 +204,7 @@ internal sealed class GameFileExportDialog
             changed = true;
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("The .sklb files the game loads for each model: the race's body and the hair, face, headgear or top skeleton its EST table picks, " +
-                        "and the EST tables themselves. A hairstyle's skeleton number can differ from its own.");
+        Lu.HelpTip("The skeleton files each model loads, plus the EST tables.");
         var canDecode = _gameExport?.CanDecodeSkeletons ?? false;
         using (ImRaii.Disabled(!canDecode))
         {
@@ -212,22 +216,20 @@ internal sealed class GameFileExportDialog
             }
         }
         ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip("One .skeleton.json next to each skeleton file set: the body and its partial skeleton merged, with every bone's name, parent " +
-                        "and rest transform, in the format Instant Edit's Blender add-on reads (instant_edit/skeleton.py). The game decodes one skeleton per frame, " +
-                        "so large exports take a minute.");
+        Lu.HelpTip("Also saves each skeleton as a .skeleton.json for the Blender add-on. Large exports take a minute.");
         if (changed)
             _saveConfig();
 
-        var problem = GameExportPaths.RootProblem(_gameExportRoot, _gameExportForbidden, _gameExportCacheRoot);
+        var problem = _rootProblem.For(_gameExportRoot);
         if (problem is not null && _gameExportRoot.Length > 0)
         {
             ImGui.Spacing();
-            Widgets.Banner("##game-export-problem", FeedbackSeverity.Error, problem);
+            Lu.Banner("##game-export-problem", LinkUi.Severity.Error, problem);
         }
         if (textures && models.Count > ManyTextureModels)
         {
             ImGui.Spacing();
-            Widgets.Banner("##game-export-size", FeedbackSeverity.Warning,
+            Lu.Banner("##game-export-size", LinkUi.Severity.Warning,
                 $"Textures for {models.Count:N0} models can take many gigabytes of disk space.");
         }
 
@@ -258,7 +260,7 @@ internal sealed class GameFileExportDialog
             try { TextureFiles.EnsureCacheRoot(_config.TextureCacheDirectory); }
             catch (Exception e)
             {
-                _feed.SetStatus($"The export can't go into Instant Edit's cache folder: {e.Message}", FeedbackSeverity.Error);
+                _feed.SetStatus($"Can't export to Instant Edit's cache folder: {e.Message}", FeedbackSeverity.Error);
                 return;
             }
         }
@@ -278,6 +280,9 @@ internal sealed class GameFileExportDialog
     {
         var (text, severity) = GameExportSummary(result);
         _feed.SetStatus(text, severity);
+        // The new result's folder and manifest are looked at again, even at the same paths.
+        _folderExists.Reset();
+        _fileExists.Reset();
     }
 
     private static (string Text, FeedbackSeverity Severity) GameExportSummary(GameExportResult result)
@@ -286,8 +291,8 @@ internal sealed class GameFileExportDialog
         var files = result.Files == 1 ? "1 file" : $"{result.Files:N0} files";
         var size = result.Bytes >= 1L << 30 ? $"{result.Bytes / (double)(1L << 30):0.0} GB" : $"{result.Bytes / (double)(1L << 20):0.0} MB";
         var failed = result.Failures.Length == 0 ? ""
-            : result.Failures.Length == 1 ? " One model could not be exported; the manifest says why."
-            : $" {result.Failures.Length:N0} models could not be exported; the manifest says why.";
+            : result.Failures.Length == 1 ? " 1 model could not be exported; see the manifest for details."
+            : $" {result.Failures.Length:N0} models could not be exported; see the manifest for details.";
         return result.Status switch
         {
             GameExportResult.Completed => ($"Exported {models} ({files}, {size}) to {result.Root}.{failed}",
@@ -324,13 +329,13 @@ internal sealed class GameFileExportDialog
             return;
         ImGui.Spacing();
         var (text, severity) = GameExportSummary(result);
-        Widgets.Banner("##game-export-result", severity, text);
-        using (ImRaii.Disabled(!Directory.Exists(result.Root)))
+        Lu.Banner("##game-export-result", severity switch { FeedbackSeverity.Warning => LinkUi.Severity.Warning, FeedbackSeverity.Error => LinkUi.Severity.Error, FeedbackSeverity.Info => LinkUi.Severity.Info, _ => LinkUi.Severity.Success }, text);
+        using (ImRaii.Disabled(!_folderExists.For(result.Root)))
         {
             if (ImGui.SmallButton("Open folder"))
                 _rows.OpenFolder(result.Root);
         }
-        if (result.ManifestPath is { } manifest && File.Exists(manifest))
+        if (result.ManifestPath is { } manifest && _fileExists.For(manifest))
         {
             ImGui.SameLine();
             if (ImGui.SmallButton("Open manifest"))

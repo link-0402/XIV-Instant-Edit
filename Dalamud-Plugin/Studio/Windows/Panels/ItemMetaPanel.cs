@@ -29,8 +29,8 @@ internal sealed class ItemMetaPanel
 
     public void Draw(PortItem item)
     {
-        Gui.SectionHeader("Metadata", "Written into the mod's meta.json as Penumbra manipulations. " +
-                                     "Everything here is an override of what the game ships.");
+        Lu.SectionHeader("Metadata");
+        Lu.Tooltip("Saved to meta.json as Penumbra overrides for the game's defaults.");
 
         if (item.Subject is GearSubject gear)
         {
@@ -44,11 +44,15 @@ internal sealed class ItemMetaPanel
         }
         else if (item.Subject is WeaponSubject)
         {
-            Gui.HintWrapped("Weapons need no metadata here. Their IMC variants are pointed at your material automatically.");
+            Lu.HintWrapped("Weapons need no metadata here. IMC variants use your material automatically.");
+        }
+        else if (item.Subject is CreatureSubject { UsesImc: true })
+        {
+            Lu.HintWrapped("No metadata needed. Every colour variant of this model uses your material.");
         }
         else
         {
-            Gui.Hint($"A {item.Subject.KindLabel.ToLowerInvariant()} needs no metadata — its files replace the game's directly.");
+            Lu.Hint($"This {item.Subject.KindLabel.ToLowerInvariant()} needs no metadata. Its files replace the game's.");
         }
     }
 
@@ -63,19 +67,18 @@ internal sealed class ItemMetaPanel
         bool accessory = SlotInfo.IsAccessory(slot);
 
         Heading("EQDP", "race deformer parameters", "automatic");
-        Gui.Tooltip("Per race, the game records whether it has a model and a material of its own for this item. " +
-                   "A race this item writes files for needs those bits, or the game keeps loading another race's. " +
-                   "Follows the race models and materials — nothing to set here.");
+        Lu.Tooltip("Controls whether each race has its own model and material. Set automatically from your race models and materials.");
 
-        if (item.Models.Count == 0 && item.Materials.Count == 0)
+        var native = gameData.GetNativeRaces(item.Subject);
+        var modelsOff = VanillaModels.Off(item, native);
+        if (item.Models.Count == 0 && item.Materials.Count == 0 && modelsOff.Count == 0)
         {
-            Gui.Hint("(nothing set up yet, so no entries are needed)");
+            Lu.Hint("(nothing set up yet, so no entries are needed)");
             return;
         }
 
         // Exactly what the build claims: a model for every race it writes one for, and a material
         // for each base race the materials are named after (male c0101, female c0201).
-        var native = gameData.GetNativeRaces(item.Subject);
         var claims = new Dictionary<RaceGender, ushort>();
         foreach (var model in item.Models.Where(m => !native.Contains(m.RaceGender)))
             claims[model.RaceGender] = (ushort)(claims.GetValueOrDefault(model.RaceGender) | EqdpInfo.Model(slot));
@@ -87,34 +90,42 @@ internal sealed class ItemMetaPanel
         foreach (var model in item.Models)
         {
             bool needed = !native.Contains(model.RaceGender);
-            Gui.Icon(needed ? FontAwesomeIcon.Plus : FontAwesomeIcon.Check, needed ? Theme.Accent : Theme.Good);
+            Lu.Icon(needed ? FontAwesomeIcon.Plus : FontAwesomeIcon.Check, needed ? Theme.Accent : Theme.Good);
             ImGui.SameLine();
             ImGui.TextColored(Theme.Muted, needed
                 ? $"{model.RaceGender.DisplayName}: model entry added, so this race uses its own model"
-                : $"{model.RaceGender.DisplayName}: has a vanilla model, no model entry needed");
+                : $"{model.RaceGender.DisplayName}: has a vanilla model; no entry needed");
+        }
+
+        // Switched off: the entry drops the race's own bits, so it always counts as written.
+        foreach (var race in modelsOff)
+        {
+            added++;
+            Lu.Icon(FontAwesomeIcon.Minus, Theme.Accent);
+            ImGui.SameLine();
+            ImGui.TextColored(Theme.Muted, $"{race.DisplayName}: vanilla model off; uses {VanillaModels.FallbackRace(item, race, native).DisplayName}'s");
         }
 
         foreach (var (race, claimed) in claims.OrderBy(c => c.Key.RaceCode, StringComparer.Ordinal))
         {
             ushort vanilla = (ushort)(gameData.VanillaEqdp(race, accessory, gear.Item.ModelId) & EqdpInfo.Mask(slot));
             ushort missing = (ushort)(claimed & ~vanilla);
-            if (missing != 0) added++;
+            if (missing != 0 && !modelsOff.Contains(race)) added++;
 
             if ((claimed & EqdpInfo.Material(slot)) == 0)
                 continue;   // the model side is already listed above
 
             bool hasMaterial = (vanilla & EqdpInfo.Material(slot)) != 0;
-            Gui.Icon(hasMaterial ? FontAwesomeIcon.Check : FontAwesomeIcon.Plus, hasMaterial ? Theme.Good : Theme.Accent);
+            Lu.Icon(hasMaterial ? FontAwesomeIcon.Check : FontAwesomeIcon.Plus, hasMaterial ? Theme.Good : Theme.Accent);
             ImGui.SameLine();
             ImGui.TextColored(Theme.Muted, hasMaterial
-                ? $"{race.DisplayName}: the game already looks its material up here"
-                : $"{race.DisplayName}: material entry added, so this item's .mtrl is found");
-            Gui.Tooltip($"Materials are written as mt_c{race.RaceCode} materials for this gender, and every race of it " +
-                       "that has no material of its own looks here.");
+                ? $"{race.DisplayName}: the game already loads its material here"
+                : $"{race.DisplayName}: material entry added so the game finds its .mtrl");
+            Lu.Tooltip($"Materials are written as mt_c{race.RaceCode} for this gender. Races without their own material use it.");
         }
 
-        Gui.Hint(added == 0
-            ? $"Nothing to add — the game already covers {SlotInfo.DisplayLabelMap[slot]} set {gear.Item.ModelId}."
+        Lu.Hint(added == 0
+            ? $"Nothing to add. The game already covers {SlotInfo.DisplayLabelMap[slot]} set {gear.Item.ModelId}."
             : $"{added} entr{(added == 1 ? "y" : "ies")} for {SlotInfo.DisplayLabelMap[slot]} set {gear.Item.ModelId}.");
     }
 
@@ -137,14 +148,13 @@ internal sealed class ItemMetaPanel
 
         Heading("EQP", "what this piece hides or shows",
             changes.Count == 0 ? "as the game has it" : $"{changes.Count} change(s)");
-        Gui.Tooltip("These flags let the game hide parts of other gear (a long coat hiding the thighs) or keep " +
-                   "them visible. They apply to every item sharing this model id.");
+        Lu.Tooltip("These flags hide or show parts of other gear, such as a coat hiding the thighs. They apply to every item with this model ID.");
 
         if (vanilla == 0)
         {
-            Gui.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
+            Lu.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
             ImGui.SameLine();
-            ImGui.TextColored(Theme.Warn, "The game has no entry for this set id, so every flag starts off.");
+            ImGui.TextColored(Theme.Warn, "The game has no entry for this set ID, so every flag starts off.");
         }
 
         var flags = EqpInfo.Flags(slot);
@@ -160,22 +170,22 @@ internal sealed class ItemMetaPanel
                 if (ImGui.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
                 {
                     ulong next = on ? current | flag.Bit : current & ~flag.Bit;
-                    item.Meta.EqpEntry = next == vanilla ? null : next;
+                    item.Meta.SetEqp(next == vanilla ? null : next);
                     _session.MarkDirty();
                 }
                 if (changed) ImGui.PopStyleColor();
-                Gui.Tooltip(changed ? $"{flag.Help}\n\nChanged from the game's own value." : flag.Help);
+                Lu.Tooltip(changed ? $"{flag.Help}\n\nChanged from the game's default." : flag.Help);
             }
             ImGui.EndTable();
         }
 
         ImGui.Spacing();
-        using (Gui.Disabled(item.Meta.EqpEntry == null))
+        using (Lu.Disabled(item.Meta.EqpEntry == null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Undo, "Reset to vanilla",
-                    item.Meta.EqpEntry == null ? "Already the game's own entry — nothing is written." : $"Drops: {string.Join(", ", changes)}"))
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Reset to vanilla",
+                    item.Meta.EqpEntry == null ? "Already matches the game's defaults — nothing is written." : $"Resets: {string.Join(", ", changes)}"))
             {
-                item.Meta.EqpEntry = null;
+                item.Meta.SetEqp(null);
                 _session.MarkDirty();
             }
         }
@@ -198,12 +208,11 @@ internal sealed class ItemMetaPanel
     {
         int set = item.Meta.EstByRace.Count;
         Heading("EST", "extra skeleton table", set == 0 ? "as the game has it" : $"{set} race(s) set");
-        Gui.Tooltip("Which skeleton the game loads for this hair id on each race. A hairstyle with its own " +
-                   "bones (physics) needs an entry, and a race the game has no entry for needs one to load it at all.");
+        Lu.Tooltip("The skeleton this hair loads on each race. Hair with its own bones needs an entry.");
 
         if (item.Models.Count == 0)
         {
-            Gui.Hint("(add a race model first \u2014 each race gets its own entry)");
+            Lu.Hint("(add a race model first; each race gets its own entry)");
             return;
         }
 
@@ -246,11 +255,11 @@ internal sealed class ItemMetaPanel
             ImGui.SetNextItemWidth(-(pickW + ImGui.GetStyle().ItemSpacing.X));
             if (ImGui.InputInt("##skeleton", ref value, 1, 1))
                 SetSkeleton(item, race, value, vanilla);
-            Gui.Tooltip("Skeleton id for this race. Matching the game's own value writes nothing.");
+            Lu.Tooltip("Skeleton ID for this race. Matching the game's default writes nothing.");
 
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Copy, "From hair",
-                    "Take the skeleton another of this race's hairstyles uses \u2014 the number rarely matches the hair id itself."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Copy, "From hair",
+                    "Use the skeleton of another hairstyle for this race. Its number rarely matches the hair ID."))
             {
                 _estFilter = string.Empty;
                 ImGui.OpenPopup("##fromhair");
@@ -287,7 +296,7 @@ internal sealed class ItemMetaPanel
         var entries = _host.GameData.HairSkeletonEntries(race);
         ImGui.TextColored(Theme.Muted, $"{race.DisplayName}: {entries.Count} hairstyle(s) with a skeleton");
         ImGui.SetNextItemWidth(Theme.S(180));
-        ImGui.InputTextWithHint("##estsearch", "hair id", ref _estFilter, 8);
+        ImGui.InputTextWithHint("##estsearch", "Hair ID", ref _estFilter, 8);
 
         if (ImGui.BeginChild("##estlist", new Vector2(Theme.S(220), Theme.S(240)), false))
         {
@@ -305,13 +314,13 @@ internal sealed class ItemMetaPanel
                     ImGui.CloseCurrentPopup();
                 }
                 if (self) ImGui.PopStyleColor();
-                Gui.Tooltip($"Uses the same skeleton as this race's hair {hairId}. A generated dummy model takes its bones from that hair too.");
+                Lu.Tooltip($"Uses the skeleton of hair {hairId}. A generated dummy model uses its bones too.");
             }
         }
         ImGui.EndChild();
 
         if (entries.Count == 0)
-            Gui.HintWrapped("This race has no hairstyle with a skeleton entry, so there is nothing to copy.");
+            Lu.HintWrapped("No hairstyle for this race has a skeleton entry to copy.");
         ImGui.EndPopup();
     }
 
@@ -325,24 +334,24 @@ internal sealed class ItemMetaPanel
             return;
         }
 
-        if (!gameData.HasHairSkeleton(race, skeleton))
+        if (!gameData.HasHairSkeleton(race, skeleton) && !item.Meta.ShipsHairSkeleton(race, skeleton))
         {
             ImGui.TextColored(Theme.Warn, $"this race has no skeleton h{skeleton:D4}");
-            Gui.Tooltip($"chara/human/c{race.RaceCode}/skeleton/hair/h{skeleton:D4}/ does not exist, so the game cannot load it.");
+            Lu.Tooltip($"chara/human/c{race.RaceCode}/skeleton/hair/h{skeleton:D4}/ does not exist, so the game cannot load it.");
             return;
         }
 
         var source = gameData.HairUsingSkeleton(race, skeleton);
-        var from = source != null && source != hair.Id ? $" (as hair {source})" : string.Empty;
+        var from = source != null && source != hair.Id ? $" (same as hair {source})" : string.Empty;
 
         // Every race set up here gets an Est manipulation; the accent only marks the ones whose
         // value differs from what the game ships.
         bool differs = vanilla != skeleton;
         ImGui.TextColored(differs ? Theme.Accent : Theme.Muted,
             differs ? $"entry written{from}" : $"entry written, as the game has it{from}");
-        Gui.Tooltip(source != null && source != hair.Id
-            ? $"Written into the mod as an Est manipulation. A generated dummy model for this race is built on hair {source}'s skeleton."
-            : "Written into the mod as an Est manipulation, so the mod says outright which skeleton this hair loads.");
+        Lu.Tooltip(source != null && source != hair.Id
+            ? $"Saved as an EST entry. The generated dummy model uses hair {source}'s skeleton."
+            : "Saved as an EST entry that sets this hair's skeleton.");
     }
 
     private static void Heading(string name, string what, string state)
@@ -351,7 +360,7 @@ internal sealed class ItemMetaPanel
         ImGui.SameLine();
         ImGui.TextColored(Theme.Muted, what);
         ImGui.SameLine();
-        Gui.AlignRight(ImGui.CalcTextSize(state).X);
+        Lu.AlignRight(ImGui.CalcTextSize(state).X);
         ImGui.TextColored(Theme.Faint, state);
     }
 }

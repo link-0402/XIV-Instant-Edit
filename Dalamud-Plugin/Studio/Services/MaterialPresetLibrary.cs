@@ -16,14 +16,18 @@ public static class MaterialPresetLibrary
 {
     private const string Root = "Resources/MaterialPresets";
 
+    /// <summary>The bundled preset <paramref name="mat"/> is built from: its own template (the Metal preset's) while it is still on character.shpk.</summary>
+    public static string? FindPresetPath(MaterialSetup mat)
+        => FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet(), mat.Template);
+
     /// <summary>
     /// Returns a path relative to the plugin's own directory, or null if no bundled
     /// preset exists for this shader.
     /// </summary>
-    public static string? FindPresetPath(ShaderType shaderType, IReadOnlyCollection<TextureType> configuredTypes)
+    public static string? FindPresetPath(ShaderType shaderType, IReadOnlyCollection<TextureType> configuredTypes, string template = "")
         => shaderType switch
         {
-            ShaderType.Character        => Combine("character", "Default Equipment - Mask.mtrl"),
+            ShaderType.Character        => Combine("character", template == MaterialPresets.MetalTemplate ? template : "Default Equipment - Mask.mtrl"),
             ShaderType.CharacterLegacy   => Combine("characterlegacy", PickLegacyVariant(configuredTypes)),
             ShaderType.CharacterGlass    => Combine("characterglass", "Glasses.mtrl"),
             ShaderType.CharacterTattoo   => Combine("charactertattoo", "Default Face Tattoo.mtrl"),
@@ -31,7 +35,7 @@ public static class MaterialPresetLibrary
             ShaderType.Iris              => Combine("iris", "Default Eye.mtrl"),
             ShaderType.Skin              => Combine("skin", "Default Skin.mtrl"),
 
-            // Not a TexTools preset: the material of Westlaketea's MatCap Library mod.
+            // Not a TexTools preset: the material of the MatCap Library mod.
             ShaderType.CharacterReflection => Combine("characterreflection", "Matcap.mtrl"),
 
             // No bundled preset yet for these — caller falls back to vanilla-cloning.

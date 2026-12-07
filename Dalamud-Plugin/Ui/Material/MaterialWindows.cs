@@ -25,12 +25,14 @@ internal sealed class MaterialWindows : IDisposable
     private readonly List<MaterialWindow> joining = [];
     private MaterialWindow? last;
 
+    /// <param name="picker">Picks a row from the character; disposed with the windows.</param>
     public MaterialWindows(WindowSystem system, IEnumerable<int> recordedSlots, Func<int, MaterialPreviewService> newPreview,
-        Func<int, MaterialPreviewService, MaterialWindow> newWindow)
+        Func<int, MaterialPreviewService, MaterialWindow> newWindow, LookPicker picker)
     {
         this.system = system;
         this.newPreview = newPreview;
         this.newWindow = newWindow;
+        Picker = picker;
         // A crash may have left previews of other slots behind; their services take them down at start.
         foreach (var slot in recordedSlots.Prepend(0).Distinct())
             previews[slot] = newPreview(slot);
@@ -57,6 +59,16 @@ internal sealed class MaterialWindows : IDisposable
         target.BringToFront();
         last = target;
     }
+
+    /// <summary>Picks a row from the character, from an open window's material where one shows it.</summary>
+    public LookPicker Picker { get; }
+
+    /// <summary>Whether an open window shows the row's material (and may write into it on the character).</summary>
+    public bool Shows(ResourceView row) => windows.Any(window => window.IsOpen && window.Holds(row));
+
+    /// <summary>The materials open windows show on the object, with their current documents; framework thread.</summary>
+    public IReadOnlyList<OpenMaterial> OpenOn(int objectIndex)
+        => windows.Select(window => window.Showing(objectIndex)).OfType<OpenMaterial>().ToList();
 
     /// <summary>Adds windows made while drawing and ends closed windows' jobs; call before the window system draws.</summary>
     public void AddJoining()
@@ -105,5 +117,6 @@ internal sealed class MaterialWindows : IDisposable
         }
         foreach (var preview in previews.Values)
             preview.Dispose();
+        Picker.Dispose();
     }
 }

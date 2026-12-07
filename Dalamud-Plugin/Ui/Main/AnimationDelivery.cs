@@ -65,7 +65,42 @@ internal sealed class AnimationDelivery
     /// </summary>
     public async Task<AnimationRead> ReadMotionAsync(AnimationReadRequest request, CancellationToken token)
     {
-        var pluginVersion = _blenderConnection.PluginVersion;
+        var port = await ReadablePortAsync(token).ConfigureAwait(false);
+        var body = AnimationReadFormat.WriteRequest(request, AnimationArmature, null, _blenderConnection.PluginVersion);
+        try
+        {
+            return await _blender.ReadAnimationAsync(port, body, request, token).ConfigureAwait(false);
+        }
+        catch (BlenderBridgeException e)
+        {
+            // The Timeline's line already says the motion was not read; the full message and diagnostic ID stay inside.
+            throw new InvalidOperationException(e.Failure.ShortMessage, e);
+        }
+    }
+
+    /// <summary>
+    /// The animations Motion from Blender can read, for the clip at <paramref name="gamePath"/>: the actions that key the bones
+    /// of the armature a read reads. Null when the add-on can't list them, so the read takes the action Blender shows.
+    /// </summary>
+    public async Task<BlenderActionList?> ListActionsAsync(string gamePath, CancellationToken token)
+    {
+        var port = await ReadablePortAsync(token).ConfigureAwait(false);
+        if (!await _blender.SupportsAnimationActionsAsync(port, token).ConfigureAwait(false))
+            return null;
+        var body = AnimationReadFormat.WriteActionsRequest(gamePath, AnimationArmature, null, _blenderConnection.PluginVersion);
+        try
+        {
+            return await _blender.ListAnimationActionsAsync(port, body, token).ConfigureAwait(false);
+        }
+        catch (BlenderBridgeException e)
+        {
+            throw new InvalidOperationException(e.Failure.ShortMessage, e);
+        }
+    }
+
+    /// <summary>Blender's port once it is online with an add-on that sends motions back; throws with a user-facing message otherwise.</summary>
+    private async Task<int> ReadablePortAsync(CancellationToken token)
+    {
         var port = _config.BlenderPort;
         var status = await _blenderConnection.CheckStatusAsync(port, token).ConfigureAwait(false);
         if (!status.Reachable)
@@ -74,14 +109,6 @@ internal sealed class AnimationDelivery
             throw new InvalidOperationException(BlenderClient.VersionMismatchMessage(status.AddonVersion, ComponentVersions.BlenderAddonMinimum));
         if (!await _blender.SupportsAnimationReadAsync(port, token).ConfigureAwait(false))
             throw new InvalidOperationException("The XIV Instant Edit add-on is too old to send animations back. Update the add-on and restart Blender.");
-        var body = AnimationReadFormat.WriteRequest(request, AnimationArmature, null, pluginVersion);
-        try
-        {
-            return await _blender.ReadAnimationAsync(port, body, request, token).ConfigureAwait(false);
-        }
-        catch (BlenderBridgeException e)
-        {
-            throw new InvalidOperationException(e.Failure.UserMessage);
-        }
+        return port;
     }
 }

@@ -2,40 +2,43 @@ from pathlib import Path
 import uuid
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
-from bpy.types import Context, Operator
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, IntProperty, StringProperty
+from bpy.types import Context, Operator, OperatorFileListElement
 
-from .instant_edit.context import ContextValidationError
+from .instant_edit.context import ContextValidationError, try_mesh_ids_from_name
 from .materials import (
     ATTRIBUTE_PRESET_CATEGORIES,
     assign_material_path,
     backface_copies,
     commit_mesh_id_plan,
     find_material_group,
+    follow_hand_changed_slots,
+    game_hidden_parts,
+    group_mesh_objects,
     mesh_part_instance_objects,
     mesh_part_instances,
     material_mismatch_parts,
     material_paths,
+    material_sources,
     material_suggestions,
     matching_material_path,
     other_group_materials,
+    rename_mesh_parts,
+    same_context_objects,
     set_mesh_part_attribute,
+    shared_base_contexts,
+    split_mesh_label,
+    split_mesh_plan,
     convert_suffix_mesh_names,
 )
 from .mesh_list import (DragSession, ListMetrics, list_parts, moved_part, placement_plan, scene_parts,
                         untangled_placement)
-from .mesh.export import (check_triangulation, check_uv_layers, check_weights, dropped_shape_keys_warning, export_result,
-                          get_export_stats, ShapeExports)
+from .mesh.export import (auto_triangulate, check_triangulation,check_uv_layers, check_weights, check_armatures, dropped_shape_keys_warning, export_result,
+                          get_export_stats, prepare_for_export, ShapeExports)
 from .mesh.hidden import hidden_vertices, remove_vertices
 from .mesh.racial_scaling import apply_deformer
 from .mesh.objects import baked_copy, visible_meshobj
 from .mesh.armatures import available_armatures, combine_armatures
-from .mesh.vertex_data import (
-    ACTIONS as VERTEX_DATA_ACTIONS,
-    action_name as vertex_data_action_name,
-    apply_vertex_data,
-    missing_data_label,
-)
 from .pose import delete_action, pose_armature, show_action, shown_action, toggle_rest_pose
 from .properties import get_settings
 from .xivpy.model import XIVModel
@@ -47,7 +50,7 @@ _ACTIVE_MESH_DRAG_PLAN: dict[int, tuple[int, int]] | None = None
 # The Add Attribute dialog lists one category's presets at a time. Blender
 # needs dynamic enum strings kept alive, so every category's items are built once.
 _ATTRIBUTE_CATEGORY_ITEMS = tuple(
-    (category, label, f"Show the {label} attributes")
+    (category, label, f"Show {label} attributes")
     for category, label, _presets in ATTRIBUTE_PRESET_CATEGORIES
 )
 _ATTRIBUTE_PRESET_ITEMS = {
@@ -196,11 +199,66 @@ def _simple_import_select_objects(objects: list) -> None:
         bpy.context.view_layer.objects.active = valid_objects[-1]
 
 
+class _StashListError(RuntimeError):
+    """A model Save to Stash wrote that its stash folder's list of exports couldn't take."""
+
+
+def _source_files(objects) -> list[str]:
+    """The files the meshes were imported from (Simple Import records them), each once, in order."""
+    return list(dict.fromkeys(
+        value for value in (obj.get("instant_edit_source_file") for obj in objects)
+        if isinstance(value, str) and value.strip()))
+
+
+def _stash_name(value: str) -> str:
+    """Simple Export's file name as Save to Stash takes it, without '.mdl'; "" when it can't take it.
+    The name may name a stash folder too, so it can't hold characters folder names can't have."""
+    from .instant_edit import sizes
+
+    name = (value or "").strip()
+    if not name or name in {".", ".."} or Path(name).name != name:
+        return ""
+    if name.lower().endswith(".mdl"):
+        name = name[:-len(".mdl")]
+    return name if name and sizes.file_part(name) == name else ""
+
+
+# (cache base, sources, file name) and the stash folder they pick, for the panel.
+_automatic_stash_folder: tuple = (None, "")
+
+
+def automatic_stash_folder(context: Context) -> str:
+    """The name of the stash folder Save to Stash picks when none is chosen; "" when the file name
+    can't name one. For the panel, which draws often: it remembers its answer while the sources
+    and name stay the same."""
+    from .instant_edit import cache, stash
+
+    global _automatic_stash_folder
+    try:
+        objects = XIVIE_OT_simple_export._objects(context, persist=False)
+    except ContextValidationError:
+        objects = []
+    key = (cache.cache_base_directory(), tuple(_source_files(objects)), _stash_name(get_settings().export_name))
+    if _automatic_stash_folder[0] != key:
+        try:
+            folder = stash.target_folder(key[1], None, key[2]).name if key[2] else ""
+        except ValueError:
+            folder = ""
+        _automatic_stash_folder = (key, folder)
+    return _automatic_stash_folder[1]
+
+
 class XIVIE_OT_simple_export(Operator):
     bl_idname = "xiv_ie.simple_export"
     bl_label = "Export Model File"
     bl_description = "Export the meshes chosen by Export Parts to the export folder in the selected format"
-    bl_options = {"REGISTER"}
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def description(cls, context, properties):
+        if get_settings().export_destination == "STASH":
+            return "Save the meshes chosen by Export Parts as an MDL into the plugin's stash"
+        return cls.bl_description
 
     @classmethod
     def poll(cls, context: Context):
@@ -208,17 +266,18 @@ class XIVIE_OT_simple_export(Operator):
             cls.poll_message_set("Switch to Object Mode to export")
             return False
         if not visible_meshobj():
-            cls.poll_message_set("There are no visible meshes to export")
+            cls.poll_message_set("No visible meshes to export")
             return False
         return True
 
     @staticmethod
-    def _objects(context: Context) -> list:
-        """The meshes Export Parts picks. Raises ContextValidationError without a needed Context."""
+    def _objects(context: Context, persist: bool = True) -> list:
+        """The meshes Export Parts picks. Raises ContextValidationError without a needed Context.
+        ``persist`` False stores no Context choice, as a panel's draw needs."""
         from .instant_edit.ops import export_destination_context, export_objects_for_scope
 
         scope = getattr(context.scene.xiv_ie_instant_edit_props, "export_scope", "VISIBLE")
-        ref = export_destination_context(context) if scope == "CURRENT_COLLECTION" else None
+        ref = export_destination_context(context, persist=persist) if scope == "CURRENT_COLLECTION" else None
         return export_objects_for_scope(ref, scope)
 
     def invoke(self, context: Context, event):
@@ -249,17 +308,35 @@ class XIVIE_OT_simple_export(Operator):
         )
 
     def execute(self, context: Context):
+        from contextlib import nullcontext
+
+        from .instant_edit import cache, sizes, stash, steps
+        from .instant_edit.ops import _exporting_as_mdl
+
         settings = get_settings()
-        directory = Path(bpy.path.abspath(settings.export_directory)).resolve()
+        # Save to Stash writes an MDL into the plugin's stash (instant_edit/stash.py) and lists it there.
+        to_stash = settings.export_destination == "STASH"
+        model_format = "MDL" if to_stash else settings.model_format
         name = (settings.export_name or "").strip()
-        if not directory.is_dir():
-            self.report({"ERROR"}, "Choose an existing export folder.")
-            return {"CANCELLED"}
-        if not name or name in {".", ".."} or Path(name).name != name:
+        if to_stash:
+            try:
+                cache.ensure_cache_root()
+            except (OSError, ValueError) as error:
+                self.report({"ERROR"}, f"Could not use the cache folder: {error}")
+                return {"CANCELLED"}
+        else:
+            # abspath("") (an empty setting, or "//" in a file that was never saved) is "", and Path("") is the
+            # directory Blender was started from: the model would be written there, over whatever has its name.
+            chosen = bpy.path.abspath((settings.export_directory or "").strip())
+            directory = Path(chosen).resolve() if chosen else None
+            if directory is None or not directory.is_dir():
+                self.report({"ERROR"}, "Choose an existing export folder.")
+                return {"CANCELLED"}
+        if not name or name in {".", ".."} or Path(name).name != name or (to_stash and not _stash_name(name)):
             self.report({"ERROR"}, "Enter a valid file name without a path.")
             return {"CANCELLED"}
 
-        suffix = {"MDL": ".mdl", "FBX": ".fbx", "GLTF": ".gltf"}[settings.model_format]
+        suffix = {"MDL": ".mdl", "FBX": ".fbx", "GLTF": ".gltf"}[model_format]
         if name.lower().endswith(suffix):
             name = name[:-len(suffix)]
         scope = getattr(context.scene.xiv_ie_instant_edit_props, "export_scope", "VISIBLE")
@@ -267,7 +344,7 @@ class XIVIE_OT_simple_export(Operator):
             objects = self._objects(context)
         except ContextValidationError as error:
             message = (
-                "Select a Context before exporting the XIV Instant Edit Collection."
+                "Select a Context before exporting the Context Collection."
                 if scope == "CURRENT_COLLECTION" else str(error)
             )
             self.report({"ERROR"}, message)
@@ -275,20 +352,31 @@ class XIVIE_OT_simple_export(Operator):
         if not objects:
             self.report({"ERROR"}, "No visible mesh objects match Export Parts.")
             return {"CANCELLED"}
+        # Meshes without an armature get the selected Context's, and every mesh its transforms applied.
+        from .instant_edit.ops import export_destination_context
+        try:
+            collection = export_destination_context(context, persist=False).collection
+        except ContextValidationError:
+            collection = None
+        prepare_for_export(objects, collection)
         # The game only takes weighted triangles, whichever format carries them there.
+        auto_triangulate(objects)
         not_triangulated = check_triangulation(objects)
         if not_triangulated:
-            self.report({"ERROR"}, "Not Triangulated: " + ", ".join(not_triangulated))
+            self.report({"ERROR"}, "Not triangulated: " + ", ".join(not_triangulated))
             return {"CANCELLED"}
-        unweighted = check_weights(objects)
+        no_armature = check_armatures(objects)
+        if no_armature:
+            self.report({"ERROR"}, "No armature: " + ", ".join(no_armature))
+            return {"CANCELLED"}
+        unweighted = check_weights(objects, no_armature)
         if unweighted:
             self.report({"ERROR"}, "No bone weights: " + ", ".join(unweighted))
             return {"CANCELLED"}
-        uv_problems = check_uv_layers(objects) if settings.model_format == "MDL" else []
+        uv_problems = check_uv_layers(objects) if model_format == "MDL" else []
         if uv_problems:
             self.report({"ERROR"}, " ".join(uv_problems))
             return {"CANCELLED"}
-        from .instant_edit import sizes, steps
         from .instant_edit.racial_scaling import simple_export_warning
 
         scaled = simple_export_warning(objects)
@@ -298,16 +386,60 @@ class XIVIE_OT_simple_export(Operator):
             from .instant_edit.ops import refresh_variant_targets_after_operation
 
             get_export_stats(bpy.context)
-            refresh_error = refresh_variant_targets_after_operation(bpy.context)
+            # A model saved to the stash goes into no Penumbra mod, so there are no targets to refresh.
+            refresh_error = None if folder is not None else refresh_variant_targets_after_operation(bpy.context)
             message = f"Exported {', '.join(written)}" if written else f"Exported {name}{suffix}"
+            if folder is not None:
+                message += f" to the stash folder {folder.name}"
             if scaled or dropped:
                 message += ". " + " ".join(warning for warning in (scaled, dropped) if warning)
             if refresh_error is not None:
-                message += f"; Penumbra targets could not refresh: {refresh_error}"
+                message += f"; could not refresh Penumbra targets: {refresh_error}"
             report({"WARNING"} if refresh_error is not None or scaled or dropped else {"INFO"}, message)
 
         def failed(report, error):
-            report({"ERROR"}, f"Export failed: {error}")
+            report({"ERROR"}, str(error) if isinstance(error, _StashListError) else f"Export failed: {error}")
+
+        # The stash folder: the one chosen, else the one holding a file the meshes came from, else
+        # a new one named after the file. The models go in its Blender folder.
+        folder, sources, hair_skeleton = None, [], None
+        if to_stash:
+            # A hair's own rig goes in the list too, so a mod pack built from the model gets its skeleton.
+            from .instant_edit.hair_rig import hair_skeleton_payload
+
+            hair_skeleton, hair_skeleton_issue = hair_skeleton_payload(
+                objects, reset_scaling=settings.reset_scaling_on_export)
+            if hair_skeleton_issue:
+                self.report({"ERROR"}, hair_skeleton_issue)
+                return {"CANCELLED"}
+            source_files = _source_files(objects)
+            try:
+                folder = stash.target_folder(source_files, settings.export_stash_folder, name)
+            except ValueError:
+                self.report({"ERROR"}, "Choose a folder in the Stash menu.")
+                return {"CANCELLED"}
+            sources = stash.export_sources(source_files)
+            directory = folder / stash.EXPORTS_FOLDER
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+            except OSError as error:
+                failed(self.report, error)
+                return {"CANCELLED"}
+
+        def listed(file_name):
+            """List ``file_name``, just written, in the stash folder's blender-exports.json, which
+            the plugin reads to show the model."""
+            if folder is None:
+                return
+            try:
+                stash.record_export(folder, directory / file_name, sources, hair_skeleton)
+            except (OSError, ValueError) as error:
+                raise _StashListError(f"Saved {file_name}, but could not add it to the stash list: {error}") from error
+
+        def as_model_format():
+            """The scene's Format for the export, which SceneHandler reads: MDL for the stash
+            (the Format the panel hides there may be another), else as it is."""
+            return _exporting_as_mdl() if to_stash else nullcontext()
 
         if sizes.wanted():
             # A file per size picked in Magic Fit, the size added to its name, a size at a time
@@ -318,21 +450,26 @@ class XIVIE_OT_simple_export(Operator):
 
                 def session(exported):
                     nonlocal exports
-                    exports = ShapeExports(exported, settings.model_format)
+                    exports = ShapeExports(exported, model_format)
                     return exports
 
                 def export(_sized, _index, size_name):
                     file_name = f"{name} {sizes.file_part(size_name)}"
                     exports.write(directory / file_name)
                     written.append(file_name + suffix)
+                    listed(file_name + suffix)
 
-                yield from sizes.export_steps(objects, export, session)
+                # Inside the steps: with a window, steps.start returns before they run.
+                with as_model_format():
+                    yield from sizes.export_steps(objects, export, session)
                 return written
 
             return steps.start(context, size_steps(), done, failed, self.report,
-                               "The sizes exported so far stay in the folder.")
+                               "Sizes already exported remain in the folder.")
         try:
-            export_result(directory / name, settings.model_format, export_objects=objects)
+            with as_model_format():
+                export_result(directory / name, model_format, export_objects=objects)
+            listed(name + suffix)
         except Exception as error:
             failed(self.report, error)
             return {"CANCELLED"}
@@ -340,31 +477,71 @@ class XIVIE_OT_simple_export(Operator):
         return {"FINISHED"}
 
 
-_IMPORT_SUFFIXES = {"MDL": (".mdl",), "FBX": (".fbx",), "GLTF": (".gltf", ".glb")}
+class XIVIE_OT_select_stash_folder(Operator):
+    bl_idname = "xiv_ie.select_stash_folder"
+    bl_label = "Select Stash Folder"
+    bl_description = "Save into this stash folder"
+    bl_options = {"INTERNAL"}
+
+    # A folder name in the stash; empty picks it from the model.
+    folder: StringProperty(options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
+
+    @classmethod
+    def description(cls, context, properties):
+        if not properties.folder:
+            return "Save into the stash folder the model came from, or a new one named after the file"
+        return cls.bl_description
+
+    def execute(self, _context):
+        get_settings().export_stash_folder = self.folder
+        return {"FINISHED"}
+
+
+_IMPORT_SUFFIXES = {"MDL": (".mdl",), "FBX": (".fbx",), "GLTF": (".gltf", ".glb"), "DAE": (".dae",)}
+
+
+def _collada_importer():
+    """The operator that imports .dae files: Blender 4.5's own, or on Blender 5 (which dropped it)
+    one a COLLADA add-on registers. None when there is neither. Looked up at each import, so an
+    add-on enabled later counts."""
+    for module, name in (("wm", "collada_import"), ("import_scene", "collada")):
+        operator = getattr(getattr(bpy.ops, module), name)
+        try:
+            operator.get_rna_type()
+        except KeyError:
+            continue
+        return operator
+    return None
 
 
 class XIVIE_OT_simple_import(Operator):
     bl_idname = "xiv_ie.simple_import"
     bl_label = "Import Model File"
-    bl_description = "Import an MDL, FBX, or glTF file into the current scene"
+    bl_description = "Import one or more MDL, FBX, glTF, or COLLADA files into the current scene"
     bl_options = {"REGISTER", "UNDO"}
 
     filepath: StringProperty(options={"HIDDEN"})  # type: ignore
+    # The file browser fills these when several files are selected.
+    directory: StringProperty(subtype="DIR_PATH", options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
+    files: CollectionProperty(type=OperatorFileListElement, options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
     filter_glob: StringProperty(
-        default="*.mdl;*.fbx;*.gltf;*.glb",
+        default="*.mdl;*.fbx;*.gltf;*.glb;*.dae",
         subtype="FILE_PATH",
         options={"HIDDEN"},
     )  # type: ignore
     import_format: EnumProperty(
         items=[
-            ("AUTO", "Automatic", "Choose the format from the file extension"),
+            ("AUTO", "Automatic", "Detect the format from the file extension"),
             ("MDL", "MDL", "FFXIV model"),
             ("FBX", "FBX", "Autodesk FBX"),
             ("GLTF", "glTF", "glTF"),
+            ("DAE", "COLLADA", "COLLADA (.dae)"),
         ],
         default="AUTO",
         options={"HIDDEN", "SKIP_SAVE"},
     )  # type: ignore
+    # The bridge imports from the plugin's package folders, which aren't export folders.
+    keep_export_directory: BoolProperty(default=False, options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
 
     @classmethod
     def poll(cls, context: Context):
@@ -377,34 +554,36 @@ class XIVIE_OT_simple_import(Operator):
         context.window_manager.fileselect_add(self)
         return {"RUNNING_MODAL"}
 
-    def execute(self, context: Context):
-        file_path = Path(bpy.path.abspath(self.filepath)).resolve()
-        suffix = file_path.suffix.casefold()
+    def _file_paths(self) -> list[Path]:
+        names = [item.name for item in self.files if item.name]
+        if names and self.directory:
+            directory = Path(bpy.path.abspath(self.directory))
+            return [(directory / name).resolve() for name in names]
+        return [Path(bpy.path.abspath(self.filepath)).resolve()]
+
+    def _import_format(self, file_path: Path) -> tuple[str, tuple]:
+        """The format to import file_path as and the suffixes that format takes."""
         import_format = self.import_format
         if import_format == "AUTO":
+            suffix = file_path.suffix.casefold()
             import_format = next(
                 (name for name, suffixes in _IMPORT_SUFFIXES.items() if suffix in suffixes), "")
-        expected_suffixes = _IMPORT_SUFFIXES.get(import_format, ())
-        settings = get_settings()
-        skeleton = settings.simple_import_skeleton
-        use_existing_skeleton = settings.simple_import_use_existing_skeleton
+        return import_format, _IMPORT_SUFFIXES.get(import_format, ())
 
-        if not file_path.is_file() or suffix not in expected_suffixes:
-            valid = "/".join(
-                item[1:].upper() for item in (expected_suffixes or (".mdl", ".fbx", ".gltf", ".glb")))
-            self.report({"ERROR"}, f"Choose a valid {valid} file.")
-            return {"CANCELLED"}
-        if use_existing_skeleton and (skeleton is None or skeleton.type != "ARMATURE"):
-            self.report({"ERROR"}, "Choose an existing Blender Armature for the imported meshes.")
-            return {"CANCELLED"}
-
+    @staticmethod
+    def _import_file(context: Context, file_path: Path, import_format: str, skeleton) -> tuple[list, str]:
+        """Import one file. Returns (its objects, skeleton note); on failure removes what it
+        created and raises."""
         imported_objects = []
+        tracker = None
         skeleton_note = ""
         try:
             if import_format == "MDL":
                 from .io.model import ModelImport
 
-                created_objects = []
+                # The importer appends each object to this list as it makes it, so the list is what a failure part-way
+                # has to remove; imported_objects is only reassigned once the importer has returned.
+                created_objects = imported_objects = []
                 imported = ModelImport.from_file(
                     str(file_path),
                     file_path.stem,
@@ -413,7 +592,7 @@ class XIVIE_OT_simple_import(Operator):
                 )
                 imported_objects = list(created_objects or imported)
                 mesh_objects = [obj for obj in imported_objects if obj.type == "MESH"]
-                if use_existing_skeleton:
+                if skeleton is not None:
                     imported_objects = _simple_import_bind_existing_skeleton(imported_objects, skeleton)
                 elif mesh_objects:
                     _armature, skeleton_note = _simple_import_create_armature(
@@ -429,49 +608,153 @@ class XIVIE_OT_simple_import(Operator):
                             filepath=str(file_path),
                             colors_type="LINEAR",
                         )
+                    elif import_format == "DAE":
+                        importer = _collada_importer()
+                        if importer is None:
+                            raise RuntimeError("Blender 5 needs a COLLADA add-on to import .dae files")
+                        result = importer(filepath=str(file_path))
                     else:
                         # Bone shapes add an Icosphere in a glTF_not_exported collection.
                         result = bpy.ops.import_scene.gltf(
                             filepath=str(file_path),
                             disable_bone_shape=True,
                         )
-                    if "FINISHED" not in result:
-                        return set(result)
                 imported_objects = tracker.created
-                if use_existing_skeleton:
+                if "FINISHED" not in result:
+                    raise RuntimeError("the importer was cancelled")
+                if skeleton is not None:
                     imported_objects = _simple_import_bind_existing_skeleton(imported_objects, skeleton)
 
                 import_instance_id = uuid.uuid4().hex
                 for obj in imported_objects:
                     if obj.type == "MESH":
                         obj["instant_edit_import_instance_id"] = import_instance_id
+            # Save to Stash saves next to the stash folder this file came from.
+            for obj in imported_objects:
+                if obj.type == "MESH":
+                    obj["instant_edit_source_file"] = str(file_path)
+        except Exception:
+            # The tracker records what the FBX/glTF importer made when it was left, by an exception too.
+            _simple_import_remove_objects(tracker.created if tracker is not None and not imported_objects else imported_objects)
+            raise
+        return imported_objects, skeleton_note
 
-            _simple_import_select_objects(imported_objects)
-            imported_count = sum(obj.type == "MESH" for obj in imported_objects)
-            if settings.simple_import_set_export_directory:
-                settings.export_directory = str(file_path.parent)
-        except Exception as error:
-            _simple_import_remove_objects(imported_objects)
-            self.report({"ERROR"}, f"Import failed: {error}")
+    @staticmethod
+    def _share_armatures(context: Context, imported_objects: list, batch_armatures: list) -> tuple[list, int, list]:
+        """Move this file's meshes onto an armature from an earlier file in the batch with the
+        same layout (Sims parts exported one file each), deleting its own copy.
+        Returns (the file's remaining objects, how many armatures were merged, errors). An
+        armature that fails to merge stays, with the file's objects already imported."""
+        from .mesh.armatures import matching_layout, merge_into
+
+        meshes = [obj for obj in imported_objects if obj.type == "MESH"]
+        merged = []
+        errors = []
+        for armature in [obj for obj in imported_objects if obj.type == "ARMATURE"]:
+            try:
+                base = next((kept for kept in batch_armatures if matching_layout(kept, armature)), None)
+                if base is None:
+                    batch_armatures.append(armature)
+                    continue
+                merge_into(context, base, armature, meshes)
+            except Exception as error:
+                errors.append(str(error))
+                continue
+            merged.append(armature)
+        remaining = [obj for obj in imported_objects if not any(obj is gone for gone in merged)]
+        return remaining, len(merged), errors
+
+    # The last import's result, for the bridge: the plugin's Send to Blender shows it in game.
+    last_report: tuple[str, str] = ("INFO", "")
+
+    def _finish(self, level: set, message: str) -> None:
+        type(self).last_report = (next(iter(level)), message)
+        self.report(level, message)
+
+    def execute(self, context: Context):
+        file_paths = self._file_paths()
+        settings = get_settings()
+        skeleton = settings.simple_import_skeleton
+        use_existing_skeleton = settings.simple_import_use_existing_skeleton
+
+        if use_existing_skeleton and (skeleton is None or skeleton.type != "ARMATURE"):
+            self._finish({"ERROR"}, "Choose an existing armature for the imported meshes.")
             return {"CANCELLED"}
+
+        jobs = []
+        problems = []
+        for file_path in file_paths:
+            import_format, expected_suffixes = self._import_format(file_path)
+            if file_path.is_file() and file_path.suffix.casefold() in expected_suffixes:
+                jobs.append((file_path, import_format))
+                continue
+            valid = "/".join(
+                item[1:].upper() for item in (expected_suffixes or (".mdl", ".fbx", ".gltf", ".glb", ".dae")))
+            if len(file_paths) == 1:
+                self._finish({"ERROR"}, f"Choose a valid {valid} file.")
+                return {"CANCELLED"}
+            problems.append(f"{file_path.name} is not a valid {valid} file")
+
+        all_objects = []
+        imported_names = []
+        skeleton_notes = []
+        last_folder = None
+        # Armatures kept so far; a later file whose armature matches one shares it instead.
+        batch_armatures = []
+        merged_count = 0
+        for file_path, import_format in jobs:
+            try:
+                imported_objects, skeleton_note = self._import_file(
+                    context, file_path, import_format, skeleton if use_existing_skeleton else None)
+            except Exception as error:
+                if len(file_paths) == 1:
+                    self._finish({"ERROR"}, f"Import failed: {error}")
+                    return {"CANCELLED"}
+                problems.append(f"{file_path.name} failed: {error}")
+                continue
+            if not use_existing_skeleton:
+                imported_objects, merged, errors = self._share_armatures(
+                    context, imported_objects, batch_armatures)
+                merged_count += merged
+                problems.extend(f"{file_path.name} kept its own armature: {error}" for error in errors)
+            all_objects.extend(imported_objects)
+            imported_names.append(file_path.name)
+            if skeleton_note:
+                skeleton_notes.append(
+                    skeleton_note if len(jobs) == 1 else f"{file_path.name}: {skeleton_note}")
+            last_folder = file_path.parent
+
+        if not imported_names:
+            self._finish({"ERROR"}, "Import failed: " + "; ".join(problems))
+            return {"CANCELLED"}
+
+        _simple_import_select_objects(all_objects)
+        if (settings.simple_import_set_export_directory and not self.keep_export_directory
+                and last_folder is not None):
+            settings.export_directory = str(last_folder)
 
         from .instant_edit.ops import refresh_variant_targets_after_operation
 
         refresh_error = refresh_variant_targets_after_operation(context)
+        imported_count = sum(obj.type == "MESH" for obj in all_objects)
         count_text = f" ({imported_count} mesh object{'s' if imported_count != 1 else ''})" if imported_count else ""
-        message = f"Imported {file_path.name}{count_text}"
-        if skeleton_note:
-            message += f"; {skeleton_note}"
+        files_text = imported_names[0] if len(imported_names) == 1 else f"{len(imported_names)} files"
+        message = f"Imported {files_text}{count_text}"
+        notes = skeleton_notes + problems
+        if merged_count:
+            message += f"; {merged_count} matching armature{'s' if merged_count != 1 else ''} combined"
+        if notes:
+            message += "; " + "; ".join(notes)
         if refresh_error is not None:
-            message += f"; Penumbra targets could not refresh: {refresh_error}"
-        self.report({"WARNING"} if refresh_error is not None or skeleton_note else {"INFO"}, message)
+            message += f"; could not refresh Penumbra targets: {refresh_error}"
+        self._finish({"WARNING"} if refresh_error is not None or notes else {"INFO"}, message)
         return {"FINISHED"}
 
 
 class XIVIE_OT_restore_backup(Operator):
     bl_idname = "xiv_ie.restore_backup"
     bl_label = "Restore Backup"
-    bl_description = "Restore this model backup and preserve the current model first"
+    bl_description = "Restore this backup after backing up the current model"
     bl_options = {"REGISTER", "UNDO"}
 
     backup_name: StringProperty(options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
@@ -499,7 +782,7 @@ class XIVIE_OT_restore_backup(Operator):
         settings = get_settings()
         folder, source = target_folder(settings, context)
         if folder is None:
-            self.report({"ERROR"}, "The current target export folder is unavailable.")
+            self.report({"ERROR"}, "The target export folder is unavailable.")
             return {"CANCELLED"}
         entry = next((item for item in list_backups(folder) if item.path.name == self.backup_name), None)
         if entry is None:
@@ -548,7 +831,7 @@ class XIVIE_OT_import_backup(Operator):
     def execute(self, context: Context):
         folder, _source = target_folder(get_settings(), context)
         if folder is None:
-            self.report({"ERROR"}, "The current target export folder is unavailable.")
+            self.report({"ERROR"}, "The target export folder is unavailable.")
             return {"CANCELLED"}
         entry = next((item for item in list_backups(folder) if item.path.name == self.backup_name), None)
         if entry is None:
@@ -596,7 +879,7 @@ class XIVIE_OT_import_backup(Operator):
             f"({count} object{'s' if count != 1 else ''})"
         )
         if refresh_error is not None:
-            message += f"; Penumbra targets could not refresh: {refresh_error}"
+            message += f"; could not refresh Penumbra targets: {refresh_error}"
         self.report({"WARNING"} if refresh_error is not None else {"INFO"}, message)
         return {"FINISHED"}
 
@@ -604,7 +887,7 @@ class XIVIE_OT_import_backup(Operator):
 class XIVIE_OT_clear_backups(Operator):
     bl_idname = "xiv_ie.clear_backups"
     bl_label = "Clear All Backups"
-    bl_description = "Delete all recognized model backups in the current target folder"
+    bl_description = "Delete all model backups in the current target folder"
     # Not REGISTER: Repeat Last would delete another target's backups without the confirmation.
 
     folder_label: StringProperty(options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
@@ -633,7 +916,7 @@ class XIVIE_OT_clear_backups(Operator):
                 clear_quick_backups(context)
                 removed = self.backup_count
             except Exception as error:
-                self.report({"ERROR"}, f"Clear failed: {error}")
+                self.report({"ERROR"}, f"Could not delete backups: {error}")
                 return {"CANCELLED"}
         else:
             removed = clear_backups(folder)
@@ -649,7 +932,7 @@ class XIVIE_OT_drag_mesh_order(Operator):
 
     scope: EnumProperty(
         items=(
-            ("GROUP", "Mesh Group", "Reorder the complete mesh group"),
+            ("GROUP", "Mesh Group", "Reorder the entire mesh group"),
             ("PART", "Mesh Part", "Move this part within or between mesh groups"),
         ),
         default="GROUP",
@@ -668,8 +951,8 @@ class XIVIE_OT_drag_mesh_order(Operator):
         item = "mesh group" if properties.scope == "GROUP" else "mesh part"
         # Blender runs button operators on release, so the drag starts on a click.
         return (
-            f"Click to pick up this {item}, move the pointer to where it should go, "
-            "and click again to drop it there. Esc or right-click cancels"
+            f"Click to pick up this {item}, move the pointer to the new position, "
+            "and click again to drop. Esc or right-click cancels"
         )
 
     def invoke(self, context: Context, event):
@@ -695,7 +978,7 @@ class XIVIE_OT_drag_mesh_order(Operator):
 
         context.window.cursor_modal_set("MOVE_Y")
         context.workspace.status_text_set(
-            "Move the pointer to where it should go and click to drop; Esc or right-click to cancel"
+            "Move the pointer to the new position and click to drop; Esc or right-click to cancel"
         )
         context.window_manager.modal_handler_add(self)
         _redraw(context)
@@ -744,8 +1027,8 @@ class XIVIE_OT_untangle_mesh_groups(Operator):
     bl_idname = "xiv_ie.untangle_mesh_groups"
     bl_label = "Untangle Mesh Groups"
     bl_description = (
-        "Move parts with a different material to a new mesh group, "
-        "and give every part its own number without gaps"
+        "Move parts with a different material to new mesh groups "
+        "and renumber parts without duplicates or gaps"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -758,6 +1041,7 @@ class XIVIE_OT_untangle_mesh_groups(Operator):
 
     def execute(self, context: Context):
         visible = tuple(visible_meshobj())
+        follow_hand_changed_slots(visible)
         parts = list_parts(visible)
         placement = untangled_placement(parts)
         plan = placement_plan(parts, placement)
@@ -767,7 +1051,7 @@ class XIVIE_OT_untangle_mesh_groups(Operator):
         try:
             commit_mesh_id_plan(plan, visible)
         except ValueError as error:
-            self.report({"ERROR"}, f"Mesh groups were not untangled: {error}")
+            self.report({"ERROR"}, f"Could not untangle mesh groups: {error}")
             return {"CANCELLED"}
         moved = [part for part in parts if placement[part.ident][0] != part.group]
         renumbered = sum(placement[part.ident] != (part.group, part.part) for part in parts) - len(moved)
@@ -809,10 +1093,10 @@ class XIVIE_OT_select_mesh_part(Operator):
         group = find_material_group(context, properties.mesh_group)
         if group is not None:
             if properties.mesh_part in material_mismatch_parts(group.objects):
-                lines.append("Its material differs from the rest of the mesh group.")
+                lines.append("Uses a different material from the rest of the mesh group.")
             instances = mesh_part_instances(group.objects, properties.mesh_group, properties.mesh_part)
             if len(instances) > 1:
-                lines.append("Another visible part uses the same number; Untangle Mesh Groups gives each its own.")
+                lines.append("Another visible part uses the same number. Use Untangle Mesh Groups to give each part its own.")
         return "\n".join(lines)
 
     def invoke(self, context: Context, event):
@@ -870,7 +1154,7 @@ def _flip_normals_in_edit_mode(context: Context, objects) -> None:
     bpy.ops.object.mode_set(mode="EDIT")
     try:
         if any(obj.mode != "EDIT" for obj in objects):
-            raise RuntimeError("the duplicate could not enter Edit Mode")
+            raise RuntimeError("failed to switch the duplicate to Edit Mode")
         # Hidden faces are neither selected nor flipped, so reveal them on the copy first.
         bpy.ops.mesh.reveal()
         bpy.ops.mesh.select_all(action="SELECT")
@@ -889,10 +1173,9 @@ def _remove_objects(objects) -> None:
 
 class XIVIE_OT_duplicate_backfaces(Operator):
     bl_idname = "xiv_ie.duplicate_backfaces"
-    bl_label = "Generate Duplicate with Backfaces"
+    bl_label = "Duplicate with Backfaces"
     bl_description = (
-        "Duplicate this part as the next part number, moving parts in the way up by one, "
-        "and flip the duplicate's normals"
+        "Duplicate this part with flipped normals and insert it as the next part number"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -938,58 +1221,223 @@ class XIVIE_OT_duplicate_backfaces(Operator):
         return {"FINISHED"}
 
 
-def _bake_targets(context: Context) -> list:
-    """The meshes Bake to Copy works on: the Material tab's object first, then the other selected meshes."""
-    targets = [obj for obj in (context.object, *context.selected_objects) if obj is not None and obj.type == "MESH"]
-    return list(dict.fromkeys(targets))
-
-
 class XIVIE_OT_bake_mesh_copy(Operator):
     bl_idname = "xiv_ie.bake_mesh_copy"
-    bl_label = "Bake to Copy"
+    bl_label = "Duplicate with Modifiers Applied"
     bl_description = (
-        "Copy the selected meshes with their shape keys and modifiers applied, as an export and "
-        "import would, keep the Armature modifier, and hide the originals"
+        "Duplicate this part with shape keys and modifiers applied, keeping the "
+        "Armature modifier and hiding the original"
     )
     bl_options = {"REGISTER", "UNDO"}
+
+    mesh_group: IntProperty(default=0, min=0, options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
+    mesh_part: IntProperty(default=0, min=0, options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
+    mesh_part_instance: StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
 
     @classmethod
     def poll(cls, context: Context):
         if context.mode != "OBJECT":
-            cls.poll_message_set("Switch to Object Mode to bake a copy")
-            return False
-        if not _bake_targets(context):
-            cls.poll_message_set("Select a mesh")
+            cls.poll_message_set("Switch to Object Mode to duplicate with modifiers applied")
             return False
         return True
 
     def execute(self, context: Context):
-        originals = _bake_targets(context)
+        originals = mesh_part_instance_objects(
+            tuple(visible_meshobj()),
+            self.mesh_group,
+            self.mesh_part,
+            self.mesh_part_instance or None,
+        )
+        if not originals:
+            self.report({"ERROR"}, f"Mesh part {self.mesh_group}.{self.mesh_part} is no longer visible.")
+            return {"CANCELLED"}
         copies = []
         for obj in originals:
             try:
                 copies.append(baked_copy(obj))
             except RuntimeError as error:
                 _remove_objects(copies)
-                self.report({"ERROR"}, f"Could not bake {obj.name}: {error}")
+                self.report({"ERROR"}, f"Could not duplicate {obj.name}: {error}")
                 return {"CANCELLED"}
         _share_local_views(context, list(zip(originals, copies)))
         for obj in originals:
             obj.hide_set(True)
-        for copy in copies:
-            copy.select_set(True)
+        for obj in context.view_layer.objects:
+            obj.select_set(obj in copies)
         context.view_layer.objects.active = copies[0]
         if len(copies) == 1:
-            self.report({"INFO"}, f"Baked {copies[0].name} and hid {originals[0].name}")
+            self.report({"INFO"}, f"Created {copies[0].name} and hid {originals[0].name}")
         else:
-            self.report({"INFO"}, f"Baked {len(copies)} copies and hid the originals")
+            self.report({"INFO"}, f"Created {len(copies)} copies and hid the originals")
+        _redraw(context)
+        return {"FINISHED"}
+
+
+# The material path a mesh exports in place of its slot material, and its alias.
+_MATERIAL_PATH_PROPERTIES = ("xiv_material", "instant_edit_xiv_material")
+
+
+def _face_materials(obj) -> list:
+    """The materials `obj`'s faces use, in slot order; a mesh without faces has its first slot's."""
+    slots = obj.material_slots
+    if not slots:
+        return [None]
+    indices = [0] * len(obj.data.polygons)
+    obj.data.polygons.foreach_get("material_index", indices)
+    materials = []
+    for index in sorted({min(index, len(slots) - 1) for index in indices} or {0}):
+        if slots[index].material not in materials:
+            materials.append(slots[index].material)
+    return materials
+
+
+def _merge_material_slots(obj) -> None:
+    """Point every face at the first slot holding its material, so Separate makes one piece per material."""
+    first = {}
+    remap = [first.setdefault(slot.material, index) for index, slot in enumerate(obj.material_slots)]
+    indices = [0] * len(obj.data.polygons)
+    obj.data.polygons.foreach_get("material_index", indices)
+    merged = [remap[min(index, len(remap) - 1)] for index in indices]
+    if merged != indices:
+        obj.data.polygons.foreach_set("material_index", merged)
+
+
+def _separate_by_material(context: Context, obj) -> list:
+    """Split `obj` with Edit Mode's Separate by Material and return its pieces, `obj` first.
+
+    Edit Mode takes in every selected mesh, so only `obj` is selected while it runs.
+    """
+    if obj.data.users > 1:
+        obj.data = obj.data.copy()
+    _merge_material_slots(obj)
+    for other in context.selected_objects:
+        other.select_set(False)
+    obj.select_set(True)
+    context.view_layer.objects.active = obj
+    active_key = obj.active_shape_key_index
+    key_names = {block.name for block in obj.data.shape_keys.key_blocks} if obj.data.shape_keys else set()
+    # Edit Mode then works on the basis shape.
+    obj.active_shape_key_index = 0
+    with _new_objects_since() as new:
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.separate(type="MATERIAL")
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+    pieces = [obj, *new.created]
+    for piece in pieces:
+        # Blender 4.5's Separate gives the pieces of a mesh with custom normals an extra "Basis.001".
+        keys = piece.data.shape_keys
+        for block in [block for block in keys.key_blocks if block.name not in key_names] if keys else ():
+            piece.shape_key_remove(block)
+        piece.active_shape_key_index = active_key
+    return pieces
+
+
+def _keep_material(obj, material) -> None:
+    """Leave `material` alone in slot 0, the slot export reads, with every face on it."""
+    mesh = obj.data
+    slots = obj.material_slots
+    indices = [0] * len(mesh.polygons)
+    mesh.polygons.foreach_get("material_index", indices)
+    kept = not slots or (len(slots) == 1 and slots[0].link == "DATA" and slots[0].material == material)
+    if kept and not any(indices):
+        return
+    if mesh.users > 1:
+        mesh = obj.data = mesh.copy()
+    if not kept:
+        mesh.materials.clear()
+        mesh.materials.append(material)
+        obj.material_slots[0].link = "DATA"
+    mesh.polygons.foreach_set("material_index", [0] * len(indices))
+
+
+class XIVIE_OT_split_by_material(Operator):
+    bl_idname = "xiv_ie.split_by_material"
+    bl_label = "Split by Material"
+    bl_description = (
+        "Split the selected meshes into one mesh per material, "
+        "giving each an unused mesh number"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: Context):
+        if context.mode != "OBJECT":
+            cls.poll_message_set("Switch to Object Mode to split meshes")
+            return False
+        if not any(obj.visible_get() for obj in _selected_meshes(context)):
+            cls.poll_message_set("Select the meshes to split")
+            return False
+        return True
+
+    def execute(self, context: Context):
+        visible = visible_meshobj()
+        selected = [obj for obj in visible if obj.select_get()]
+        used = {obj.as_pointer(): _face_materials(obj) for obj in selected}
+        if all(len(materials) < 2 for materials in used.values()):
+            self.report({"INFO"}, "Each selected mesh uses only one material.")
+            return {"CANCELLED"}
+        # New meshes never join a visible mesh outside the selection, nor a part the game
+        # doesn't show that exports with a visible model.
+        others = [obj for obj in visible if obj.as_pointer() not in used]
+        taken = {
+            ids[0] for obj in (*others, *game_hidden_parts(visible))
+            if (ids := try_mesh_ids_from_name(obj)) is not None
+        }
+        meshes = []
+        for obj in selected:
+            names = tuple(getattr(material, "name", None) for material in used[obj.as_pointer()])
+            meshes.append((obj.name, *split_mesh_label(obj), names))
+        plan = split_mesh_plan(meshes, taken)
+
+        selection = list(context.selected_objects)
+        active = context.view_layer.objects.active
+        targets = []
+        try:
+            for obj in selected:
+                name, materials = obj.name, used[obj.as_pointer()]
+                if len(materials) < 2:
+                    _keep_material(obj, materials[0])
+                    targets.append((obj, *plan[name, getattr(materials[0], "name", None)]))
+                    continue
+                for piece in _separate_by_material(context, obj):
+                    material = _face_materials(piece)[0]
+                    _keep_material(piece, material)
+                    for key in _MATERIAL_PATH_PROPERTIES:
+                        piece.pop(key, None)
+                    targets.append((piece, *plan[name, getattr(material, "name", None)]))
+        except RuntimeError as error:
+            self.report({"ERROR"}, f"Could not split the meshes: {error}")
+            return {"CANCELLED"}
+        finally:
+            for obj in (*selection, *(target[0] for target in targets)):
+                obj.select_set(True)
+            context.view_layer.objects.active = active
+        try:
+            rename_mesh_parts(targets, visible_meshobj())
+        except ValueError as error:
+            self.report({"ERROR"}, f"Could not rename the split meshes: {error}")
+            return {"CANCELLED"}
+
+        numbers = sorted({target[1] for target in targets})
+        message = f"Split into {len(numbers)} meshes: {numbers[0]} to {numbers[-1]}"
+        exported = [obj for group in group_mesh_objects(visible_meshobj()) for obj in group.objects]
+        material_count = len(material_paths(exported))
+        if material_count > XIVModel.MATERIAL_LIMIT:
+            self.report({"WARNING"}, f"{message}. The visible meshes now use {material_count} materials, "
+                                     f"but a model can have at most {XIVModel.MATERIAL_LIMIT}")
+        else:
+            self.report({"INFO"}, message)
+        _redraw(context)
         return {"FINISHED"}
 
 
 class XIVIE_OT_remove_hidden_vertices(Operator):
     bl_idname = "xiv_ie.remove_hidden_vertices"
     bl_label = "Remove Hidden Vertices"
-    bl_description = "Delete the vertices of the selected meshes that other meshes cover, like skin under a top"
+    bl_description = "Delete vertices on the selected meshes covered by other meshes, such as skin under a top"
     bl_options = {"REGISTER", "UNDO"}
 
     # Set by the Mesh Groups right-click menu, which works on that part only.
@@ -1001,17 +1449,17 @@ class XIVIE_OT_remove_hidden_vertices(Operator):
         name="Hidden By",
         items=(
             ("VISIBLE", "Visible Meshes",
-             "Visible meshes with another material cover vertices, like clothes covering the body. "
-             "Hide meshes the game does not draw together with these first, such as a mannequin"),
-            ("SELF", "Only Itself", "Only a mesh's own faces cover its vertices, like layers inside one mesh"),
+             "Check against visible meshes with a different material, like clothes over a body. "
+             "First hide meshes that aren't shown together in game, such as a mannequin"),
+            ("SELF", "Self Only", "Check only against a mesh's own faces, like layers inside one mesh"),
         ),
         default="VISIBLE",
     )  # type: ignore
     margin: IntProperty(
         name="Margin",
         description=(
-            "Keep this many rings of covered vertices around the visible ones, so no gap opens "
-            "where an animation moves the covering mesh"
+            "Keep this many rings of covered vertices around visible ones to prevent gaps "
+            "during animation"
         ),
         default=1,
         min=0,
@@ -1023,11 +1471,8 @@ class XIVIE_OT_remove_hidden_vertices(Operator):
     def description(cls, context, properties):
         target = "this part" if properties.part_only else "the selected meshes"
         return (
-            f"Delete the vertices of {target} that other meshes cover, like skin under a top, with the faces "
-            "that use them.\n"
-            "A vertex counts as covered when the cover hides it from every angle within 70 degrees of its "
-            "normal, in the rest pose with the shape keys as set and in each shp_ shape key. See-through parts "
-            "of a material cover nothing, and neither does the back of a face whose material culls backfaces"
+            f"Delete vertices and faces on {target} covered by other meshes, such as skin under a top.\nChecks "
+            "the rest pose and shp_ shape keys, ignoring transparent areas and culled backfaces"
         )
 
     @classmethod
@@ -1069,7 +1514,7 @@ class XIVIE_OT_remove_hidden_vertices(Operator):
         total = sum(removed.values())
         changed = [obj for obj, count in removed.items() if count]
         if not total:
-            self.report({"INFO"}, "No covered vertices to remove")
+            self.report({"INFO"}, "No hidden vertices to remove")
             return {"FINISHED"}
         where = changed[0].name if len(changed) == 1 else f"{len(changed)} meshes"
         self.report({"INFO"}, f"Removed {total:,} hidden vertices from {where}")
@@ -1087,7 +1532,7 @@ def _model_race_items():
 def _target_race_items():
     from .instant_edit.racial_scaling import PLAYER_RACES, race_label
 
-    return (("0", "My Character", "Your character's race, as the game shows it now"),) + tuple(
+    return (("0", "My Character", "Your character's current race in game"),) + tuple(
         (str(code), race_label(code), f"Reshape for {label}") for code, label in PLAYER_RACES)
 
 
@@ -1100,10 +1545,8 @@ class XIVIE_OT_apply_racial_scaling(Operator):
     bl_idname = "xiv_ie.apply_racial_scaling"
     bl_label = "Apply Racial Scaling"
     bl_description = (
-        "Reshape the selected meshes for another race, the way the game's racial deformer does "
-        "(c0201 gear on a Miqo'te, for example). Unlike a scaled import, the result can be exported. "
-        "Applying again replaces the earlier scaling; the model's own race takes it off.\n"
-        "Needs the XIV Instant Edit plugin running: it reads the deformer your character's collection loads"
+        "Reshape the selected meshes for another race using in-game racial scaling so they can be "
+        "exported.\nRequires XIV Instant Edit running to read your character's collection"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -1157,18 +1600,18 @@ class XIVIE_OT_apply_racial_scaling(Operator):
         current = sorted({mark[1] for mark in marks if mark})
         if current:
             names = " and ".join(race_label(race) for race in current)
-            layout.label(text=f"Now shaped for {names}. This replaces it.", icon="INFO")
-            layout.label(text="Pick the model's own race to undo it.", icon="BLANK1")
+            layout.label(text=f"Currently shaped for {names}. Applying replaces it.", icon="INFO")
+            layout.label(text="Choose the model's own race to remove scaling.", icon="BLANK1")
         elif not self.detected:
-            layout.label(text="Couldn't tell the model's race. Check From.", icon="ERROR")
+            layout.label(text="Could not detect the model's race. Check From.", icon="ERROR")
         notes = layout.column(align=True)
         notes.active = False
-        notes.label(text="Shape keys and normals move too. The armature stays.")
-        notes.label(text="Uses your character's collection, so skeleton mods count.")
+        notes.label(text="Shape keys and normals are updated too. The armature is unchanged.")
+        notes.label(text="Uses your character's collection, so skeleton mods apply.")
 
     def execute(self, context: Context):
         from .instant_edit.racial_scaling import (
-            PROPERTY, applied, applied_matrices, race_label, request_deformer, set_applied,
+            PROPERTY, applied, applied_matrices, inherit, race_label, request_deformer, set_applied,
         )
 
         # (mesh, model race, race it is shaped for now or None), once per mesh data.
@@ -1180,8 +1623,9 @@ class XIVIE_OT_apply_racial_scaling(Operator):
                 meshes.add(obj.data)
                 plans.append((obj, *(applied(obj) or (int(self.model_race), None))))
         if not plans:
-            self.report({"ERROR"}, "The selected meshes were sent racially scaled for preview. "
-                                   "Re-import them with racial scaling off to reshape them.")
+            self.report({"ERROR"}, "The selected meshes were imported with racial scaling for "
+                                   "preview. Re-import them with racial scaling off to "
+                                   "reshape them.")
             return {"CANCELLED"}
         deformers = {}
 
@@ -1196,10 +1640,14 @@ class XIVIE_OT_apply_racial_scaling(Operator):
             if not current:
                 return None
             stored = applied_matrices(obj)
-            return stored if stored is not None else deformer(model_race, current)[1]
+            return stored if stored is not None else inherit(obj, deformer(model_race, current)[1])
+
+        def scaling_for(obj, model_race: int):
+            race, matrices = deformer(model_race, int(self.race))
+            return race, inherit(obj, matrices)
 
         try:
-            steps = [(obj, model_race, current, *deformer(model_race, int(self.race)),
+            steps = [(obj, model_race, current, *scaling_for(obj, model_race),
                       scaling_now(obj, model_race, current))
                      for obj, model_race, current in plans]
         except ValueError as error:
@@ -1218,13 +1666,13 @@ class XIVIE_OT_apply_racial_scaling(Operator):
                 unmoved.append(obj.name)
         if not changed:
             if unmoved:
-                self.report({"WARNING"}, "Nothing moved: the selected meshes have no weights on bones the race changes.")
+                self.report({"WARNING"}, "Nothing changed: the selected meshes have no weights on bones affected by this race.")
             else:
                 self.report({"INFO"}, f"The meshes are already shaped for {' and '.join(race_label(race) for race in sorted(reached))}.")
             return {"CANCELLED"}
         where = changed[0].name if len(changed) == 1 else f"{len(changed)} meshes"
         if all(applied(obj) is None for obj in changed):
-            message = f"Took the racial scaling off {where}"
+            message = f"Removed racial scaling from {where}"
         else:
             message = f"Reshaped {where} for {' and '.join(race_label(race) for race in sorted(reached))}"
 
@@ -1233,11 +1681,11 @@ class XIVIE_OT_apply_racial_scaling(Operator):
 
         problems = []
         if previews:
-            problems.append(f"sent scaled for preview: {listed(previews)}")
+            problems.append(f"scaled for preview: {listed(previews)}")
         if unchanged:
-            problems.append(f"already shaped for it: {listed(unchanged)}")
+            problems.append(f"already shaped for this race: {listed(unchanged)}")
         if unmoved:
-            problems.append(f"no weights to move: {listed(unmoved)}")
+            problems.append(f"no affected bone weights: {listed(unmoved)}")
         if problems:
             message += f" ({'; '.join(problems)})"
         self.report({"WARNING"} if problems else {"INFO"}, message)
@@ -1266,7 +1714,7 @@ class XIVIE_OT_copy_text(Operator):
 class XIVIE_OT_combine_armatures(Operator):
     bl_idname = "xiv_ie.combine_armatures"
     bl_label = "Combine Armatures"
-    bl_description = "Create a combined rest rig, hide the originals, and reassign their visible meshes"
+    bl_description = "Create a combined armature in rest pose, hide the originals, and reassign their visible meshes"
     bl_options = {"REGISTER", "UNDO"}
 
     def _armature_search(self, context, edit_text):
@@ -1274,12 +1722,12 @@ class XIVIE_OT_combine_armatures(Operator):
 
     base_armature: StringProperty(
         name="Base Armature",
-        description="Keep this rig's rest bones wherever both rigs share a bone name",
+        description="Use this armature's rest bones when both armatures share a bone name",
         search=_armature_search,
     )  # type: ignore
     additional_armature: StringProperty(
         name="Additional Armature",
-        description="Add this rig's missing rest bones to the new combined armature",
+        description="Add rest bones from this armature that are missing from the base armature",
         search=_armature_search,
     )  # type: ignore
 
@@ -1289,7 +1737,7 @@ class XIVIE_OT_combine_armatures(Operator):
             cls.poll_message_set("Switch to Object Mode to combine armatures")
             return False
         if len(available_armatures(context)) < 2:
-            cls.poll_message_set("Two armatures are required in the active view layer")
+            cls.poll_message_set("At least two armatures are needed in the active view layer")
             return False
         return True
 
@@ -1312,10 +1760,10 @@ class XIVIE_OT_combine_armatures(Operator):
     def draw(self, context: Context):
         self.layout.prop(self, "base_armature")
         self.layout.prop(self, "additional_armature")
-        self.layout.label(text="Shared bone names use the base rig.")
-        self.layout.label(text="Original rigs are kept and hidden in this view layer.")
+        self.layout.label(text="Shared bone names use the base armature.")
+        self.layout.label(text="Original armatures are kept and hidden in this view layer.")
         self.layout.label(text="Only visible meshes are reassigned; weights stay unchanged.")
-        self.layout.label(text="The new rig starts at rest without animation controls.")
+        self.layout.label(text="The new armature starts in rest pose without animation controls.")
 
     def execute(self, context: Context):
         try:
@@ -1324,7 +1772,7 @@ class XIVIE_OT_combine_armatures(Operator):
                 context.view_layer.objects.get(self.additional_armature),
             )
         except Exception as error:
-            self.report({"ERROR"}, f"Armatures were not combined: {error}")
+            self.report({"ERROR"}, f"Could not combine armatures: {error}")
             return {"CANCELLED"}
         _redraw(context)
         self.report({"INFO"}, f'{result.name}: {len(result.data.bones)} bones, {count} meshes reassigned.')
@@ -1334,7 +1782,7 @@ class XIVIE_OT_combine_armatures(Operator):
 class XIVIE_OT_convert_mesh_names(Operator):
     bl_idname = "xiv_ie.convert_mesh_names"
     bl_label = "Move Mesh IDs to Front"
-    bl_description = "Convert suffix-form mesh IDs in every scene mesh to the prefix naming convention"
+    bl_description = "Move mesh IDs from the end of mesh names to the front across the scene"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
@@ -1350,7 +1798,7 @@ class XIVIE_OT_convert_mesh_names(Operator):
         if converted:
             self.report({"INFO"}, f"Moved mesh IDs to the front on {converted} object{'s' if converted != 1 else ''}.")
         else:
-            self.report({"INFO"}, "No suffix-form mesh IDs found.")
+            self.report({"INFO"}, "No trailing mesh IDs found.")
         _redraw(context)
         return {"FINISHED"}
 
@@ -1358,7 +1806,7 @@ class XIVIE_OT_convert_mesh_names(Operator):
 class XIVIE_OT_mesh_attribute(Operator):
     bl_idname = "xiv_ie.mesh_attribute"
     bl_label = "Mesh Part Attribute"
-    bl_description = "Add or remove an XIV attribute on this mesh part"
+    bl_description = "Add or remove an FFXIV attribute on this mesh part"
     bl_options = {"REGISTER", "UNDO"}
 
     mesh_group: IntProperty(default=0, min=0, options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
@@ -1368,7 +1816,7 @@ class XIVIE_OT_mesh_attribute(Operator):
     custom: BoolProperty(name="Custom", default=False)  # type: ignore
     custom_attribute: StringProperty(
         name="",
-        description="Attribute name, such as atrx_cape, or a heels offset such as heels_offset=0.15",
+        description="Attribute name or heels offset, such as atrx_cape or heels_offset=0.15",
         default="",
         maxlen=128,
     )  # type: ignore
@@ -1388,7 +1836,7 @@ class XIVIE_OT_mesh_attribute(Operator):
     @classmethod
     def description(cls, context, properties):
         if properties.attribute == "NEW":
-            return "Add an XIV attribute to this mesh part"
+            return "Add an FFXIV attribute to this mesh part"
         return f"Remove {properties.attribute} from this mesh part"
 
     def invoke(self, context: Context, event):
@@ -1463,11 +1911,16 @@ def _model_mesh_objects(context: Context) -> list:
 
 
 def _prepare_quick_materials(context: Context, mesh_group: int) -> tuple:
-    """Offer the materials of the model's other mesh groups in the material dialog."""
+    """Offer the materials of the model's other mesh groups in the material dialog,
+    from the group's own Context only."""
     global _QUICK_MATERIALS, _QUICK_MATERIAL_ITEMS
-    _QUICK_MATERIALS = tuple(other_group_materials(_model_mesh_objects(context), mesh_group))
+    objects = _model_mesh_objects(context)
+    group = next((item for item in group_mesh_objects(objects) if item.mesh_index == mesh_group), None)
+    if group is not None:
+        objects = same_context_objects(objects, group)
+    _QUICK_MATERIALS = tuple(other_group_materials(objects, mesh_group))
     _QUICK_MATERIAL_ITEMS = [(_QUICK_MATERIAL_NONE, "None", "")] + [
-        (path, path, f"Use the material of {_mesh_groups_label(groups)}")
+        (path, path, f"Use the material from {_mesh_groups_label(groups)}")
         for path, groups in _QUICK_MATERIALS
     ]
     return _QUICK_MATERIALS
@@ -1484,16 +1937,18 @@ class XIVIE_OT_mesh_material(Operator):
     @classmethod
     def description(cls, context, properties):
         group = find_material_group(context, properties.mesh_group)
-        paths = material_paths(group.objects) if group is not None else []
+        sources = material_sources(group.objects, visible_meshobj()) if group is not None else []
+        paths = [f"{path} ({mod})" if mod else path for path, mod in sources]
         if len(paths) == 1:
             return f"{paths[0]}\nChange the FFXIV material of mesh group {properties.mesh_group}"
         if paths:
-            return "The parts of this mesh group use different materials:\n" + "\n".join(paths)
+            return "Parts in this mesh group use different materials:\n" + "\n".join(paths)
         return f"Set the FFXIV material of mesh group {properties.mesh_group}"
 
     def _material_search(self, context, edit_text):
         group = find_material_group(context, self.mesh_group)
-        suggestions = material_suggestions(group) if group is not None else []
+        suggestions = material_suggestions(
+            group, shared_base_contexts(visible_meshobj())) if group is not None else []
         listed = [path for path, _usage in suggestions]
         suggestions.extend(
             (path, _mesh_groups_label(groups))
@@ -1588,59 +2043,10 @@ def _selected_meshes(context: Context) -> list:
     return [obj for obj in context.selected_objects if obj.type == "MESH"]
 
 
-class XIVIE_OT_vertex_data(Operator):
-    bl_idname = "xiv_ie.vertex_data"
-    bl_label = "Modify Vertex Data"
-    bl_description = "Change a vertex data channel of the selected meshes"
-    bl_options = {"REGISTER", "UNDO"}
-
-    action: EnumProperty(
-        name="Action",
-        items=[(identifier, name, description) for identifier, name, description in VERTEX_DATA_ACTIONS],
-        options={"SKIP_SAVE"},
-    )  # type: ignore
-
-    @classmethod
-    def description(cls, context, properties):
-        return next(
-            (f"{description}.\nApplies to the selected meshes"
-             for identifier, _name, description in VERTEX_DATA_ACTIONS if identifier == properties.action),
-            cls.bl_description,
-        )
-
-    @classmethod
-    def poll(cls, context: Context):
-        if context.mode != "OBJECT":
-            cls.poll_message_set("Switch to Object Mode to change vertex data")
-            return False
-        if not _selected_meshes(context):
-            cls.poll_message_set("Select the meshes to change")
-            return False
-        return True
-
-    def execute(self, context: Context):
-        try:
-            changed, untouched = apply_vertex_data(self.action, _selected_meshes(context))
-        except ValueError as error:
-            self.report({"ERROR"}, str(error))
-            return {"CANCELLED"}
-        name = vertex_data_action_name(self.action)
-        if not changed:
-            self.report({"WARNING"}, f"{name}: the selected meshes have {missing_data_label(self.action)}.")
-            return {"CANCELLED"}
-        message = f"{name}: {len(changed)} mesh{'es' if len(changed) != 1 else ''}"
-        if untouched:
-            names = ", ".join(obj.name for obj in untouched[:3]) + (", ..." if len(untouched) > 3 else "")
-            message += f"; {missing_data_label(self.action)} on {names}"
-        self.report({"INFO"}, message)
-        _redraw(context)
-        return {"FINISHED"}
-
-
 class XIVIE_OT_show_pose_action(Operator):
     bl_idname = "xiv_ie.show_pose_action"
     bl_label = "Show Action"
-    bl_description = "Pose the armature with this action; the timeline frame picks the pose"
+    bl_description = "Pose the armature with this action using the current timeline frame"
     bl_options = {"REGISTER", "UNDO"}
 
     action: StringProperty(default="", options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
@@ -1648,13 +2054,13 @@ class XIVIE_OT_show_pose_action(Operator):
     @classmethod
     def description(cls, context, properties):
         if not properties.action:
-            return "Take the action off the armature, leaving its current pose"
+            return "Clear the action from the armature, keeping its current pose"
         return cls.bl_description
 
     @classmethod
     def poll(cls, context: Context):
         if pose_armature(context) is None:
-            cls.poll_message_set("There is no armature to pose")
+            cls.poll_message_set("No armature to pose")
             return False
         return True
 
@@ -1676,14 +2082,14 @@ class XIVIE_OT_show_pose_action(Operator):
 class XIVIE_OT_delete_pose_action(Operator):
     bl_idname = "xiv_ie.delete_pose_action"
     bl_label = "Delete Action"
-    bl_description = "Delete the shown action from the file; the bones it posed go back to their rest pose"
+    bl_description = "Delete the current action from the file and reset its bones to their rest pose"
     bl_options = {"REGISTER", "UNDO"}
 
     @classmethod
     def poll(cls, context: Context):
         armature = pose_armature(context)
         if armature is None or shown_action(armature) is None:
-            cls.poll_message_set("The armature shows no action")
+            cls.poll_message_set("No active action on the armature")
             return False
         return True
 
@@ -1693,7 +2099,7 @@ class XIVIE_OT_delete_pose_action(Operator):
             self,
             event,
             title="Delete Action?",
-            message=f'Delete "{action.name}" from the file? The bones it posed go back to their rest pose.',
+            message=f'Delete "{action.name}" from the file? Affected bones will return to their rest pose.',
             confirm_text="Delete",
             icon="WARNING",
         )
@@ -1706,7 +2112,7 @@ class XIVIE_OT_delete_pose_action(Operator):
         except (ReferenceError, RuntimeError) as error:
             self.report({"ERROR"}, f'Could not delete "{name}": {error}')
             return {"CANCELLED"}
-        self.report({"INFO"}, f'Deleted the action "{name}"')
+        self.report({"INFO"}, f'Deleted action "{name}"')
         _redraw(context)
         return {"FINISHED"}
 
@@ -1714,14 +2120,14 @@ class XIVIE_OT_delete_pose_action(Operator):
 class XIVIE_OT_toggle_rest_pose(Operator):
     bl_idname = "xiv_ie.toggle_rest_pose"
     bl_label = "Toggle Rest Pose"
-    bl_description = "Switch the armature between its rest pose and its pose or action"
+    bl_description = "Toggle the armature between its rest pose and active pose or action"
     # Not UNDO: like a view toggle, it should not add a step in any mode.
     bl_options = {"REGISTER"}
 
     @classmethod
     def poll(cls, context: Context):
         if pose_armature(context) is None:
-            cls.poll_message_set("There is no armature to pose")
+            cls.poll_message_set("No armature to pose")
             return False
         return True
 
@@ -1730,7 +2136,7 @@ class XIVIE_OT_toggle_rest_pose(Operator):
         try:
             position = toggle_rest_pose(armature)
         except (AttributeError, RuntimeError, TypeError) as error:
-            self.report({"ERROR"}, f"Could not switch {armature.name}: {error}")
+            self.report({"ERROR"}, f"Could not toggle rest pose on {armature.name}: {error}")
             return {"CANCELLED"}
         self.report({"INFO"}, f"{armature.name}: {'rest pose' if position == 'REST' else 'posed'}")
         _redraw(context)

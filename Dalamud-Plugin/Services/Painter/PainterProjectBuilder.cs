@@ -96,11 +96,6 @@ public sealed class PainterDraftSet
     /// <inheritdoc cref="TexturePlanMaterial.AlphaThreshold"/>
     public float? AlphaThreshold { get; init; }
     public TexturePlanColorSet? ColorSet { get; init; }
-    /// <summary>
-    /// Models the project can't know about draw its textures too: every model that shows skin shares
-    /// the body skin's textures, so only the project's UV islands are taken from Painter.
-    /// </summary>
-    public bool AlwaysShared { get; init; }
     public string Label => string.Join(", ", MaterialPaths.Select(Path.GetFileName));
 }
 
@@ -134,8 +129,6 @@ public sealed class PainterDraft
     /// <summary> What the project is called in the dialog, in Painter and under Sessions. </summary>
     public required string Title { get; init; }
     public string NewModName { get; set; } = "";
-    /// <summary> Textures (by source path) that materials outside the project sample too, so only the project's UV islands are taken from Painter. </summary>
-    public IReadOnlySet<string> OutsideTextures { get; init; } = new HashSet<string>();
 
     public IEnumerable<PainterDraftModel> Models => Siblings.Prepend(Main);
 
@@ -182,20 +175,20 @@ internal sealed class PainterProjectBuilder
         var warnings = new List<string>();
         var mainBytes = await ReadModelAsync(request.Model, token).ConfigureAwait(false);
         if (request.RacialScalingProblem is { } problem && ModelSkeletonPaths.Parse(request.Model.GamePath) is { Human: true })
-            warnings.Add($"Racial scaling is on but can't apply: {problem.TrimEnd('.')}. The models keep their own race's shape.");
+            warnings.Add($"Racial scaling is on but can't be applied: {problem.TrimEnd('.')}. Models keep their original race's shape.");
         var mesh = ModelMeshReader.Read(Scaled(request, request.Model, mainBytes, warnings));
         var plan = await _builder.BuildTexturePlanAsync(mainBytes, request.Model.GamePath, request.Resources, token).ConfigureAwait(false);
         warnings.AddRange(plan.Warnings);
 
         var masks = VisibleMasks(request.Live, request.Model, mesh);
         if (masks.Count == 0)
-            warnings.Add("Instant Edit couldn't tell which parts of the model the character shows, so Painter gets all of them.");
+            warnings.Add("Couldn't detect which model parts are visible, so all of them are sent to Painter.");
         bool Draws(ModelSubmesh submesh) => submesh.Indices.Length >= 3 && PainterVisibility.Draws(masks, submesh);
         var hidden = mesh.Meshes.Sum(part => part.Submeshes.Count(s => s.Indices.Length >= 3 && !Draws(s)));
         if (hidden > 0)
             warnings.Add(hidden == 1
-                ? "1 part of the model is turned off on this character (by its gear, customization or mod options) and stays out of Painter."
-                : $"{hidden} parts of the model are turned off on this character (by its gear, customization or mod options) and stay out of Painter.");
+                ? "1 model part is hidden by gear, customisation or mod options and won't be sent to Painter."
+                : $"{hidden} model parts are hidden by gear, customisation or mod options and won't be sent to Painter.");
         var drawnMaterials = mesh.Meshes.Where(part => part.Submeshes.Any(Draws))
             .Select(part => mesh.Materials[part.MaterialIndex])
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -208,7 +201,6 @@ internal sealed class PainterProjectBuilder
         var setByMaterialPath = SetByMaterialPath(sets);
 
         var siblings = new List<PainterDraftModel>();
-        var outside = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var other in request.OtherModels.DistinctBy(m => m.SourcePath, StringComparer.OrdinalIgnoreCase))
         {
             token.ThrowIfCancellationRequested();
@@ -221,8 +213,6 @@ internal sealed class PainterProjectBuilder
                 var shared = otherPlan.Materials
                     .Where(material => material.GamePath.Length > 0 && setByMaterialPath.ContainsKey(material.GamePath))
                     .ToDictionary(material => material.ModelMaterial, material => setByMaterialPath[material.GamePath], StringComparer.OrdinalIgnoreCase);
-                // Its other materials may sample the project's textures in places the project doesn't paint.
-                outside.UnionWith(PainterRules.TextureSources(otherPlan.Materials.Where(material => !shared.ContainsKey(material.ModelMaterial))));
                 if (shared.Count == 0)
                     continue;
                 var otherMesh = ModelMeshReader.Read(Scaled(request, other, bytes, warnings));
@@ -243,7 +233,7 @@ internal sealed class PainterProjectBuilder
         return new PainterDraft
         {
             Request = request, Main = main, Siblings = siblings, Sets = sets, Warnings = warnings, Title = request.Model.FileName,
-            NewModName = ModPaths.IsSafeNewModName(modName) ? modName : "Painter Edit", OutsideTextures = outside,
+            NewModName = ModPaths.IsSafeNewModName(modName) ? modName : "Painter Edit",
         };
     }
 
@@ -256,13 +246,12 @@ internal sealed class PainterProjectBuilder
     /// </summary>
     private async Task<PainterDraft> PrepareSkinAsync(PainterRequest request, CancellationToken token)
     {
-        var skin = request.Skin ?? throw new InvalidOperationException("Your character's body parts weren't looked up.");
+        var skin = request.Skin ?? throw new InvalidOperationException("Couldn't look up your character's body parts.");
         var warnings = new List<string>();
         if (!skin.AsDrawn)
-            warnings.Add("Your character wears gear, so the smallclothes' parts and shapes follow the game's rules. " +
-                         "Take the gear off before painting to get exactly what the game draws.");
+            warnings.Add("Your character is wearing gear, which changes the smallclothes' parts and shapes. Take it off to paint exactly what the game draws.");
         if (request.RacialScalingProblem is { } problem)
-            warnings.Add($"Racial scaling can't apply: {problem.TrimEnd('.')}. Models made for another race keep that race's shape.");
+            warnings.Add($"Racial scaling can't be applied: {problem.TrimEnd('.')}. Models made for another race keep that race's shape.");
         var scaled = new Dictionary<string, int>(StringComparer.Ordinal);
 
         async Task<PainterSkinCandidate> Read(PainterSkinPart part)
@@ -302,20 +291,18 @@ internal sealed class PainterProjectBuilder
                 face = await Read(headPart).ConfigureAwait(false);
                 head = PainterSkin.HeadMaterial(face);
                 if (head is null)
-                    warnings.Add($"{headPart.Model.FileName} draws no face skin, so the head stays out.");
+                    warnings.Add($"{headPart.Model.FileName} draws no face skin, so the head is left out.");
             }
             catch (Exception error) when (error is not OperationCanceledException)
             {
                 _log(error, $"Could not read {headPart.Model.FileName} for the head.");
-                warnings.Add($"{headPart.Model.FileName} couldn't be read, so the head stays out.");
+                warnings.Add($"{headPart.Model.FileName} couldn't be read, so the head is left out.");
             }
         }
 
         var sets = BuildSets(head is null ? [shared] : [shared, head], _ => true, out _);
         var setByMaterialPath = SetByMaterialPath(sets);
         var models = new List<PainterDraftModel>();
-        // Materials the project leaves out (underwear, nails, the face's eyes and brows) may sample its textures elsewhere.
-        var outside = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var leftOut = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         void Add(PainterSkinCandidate candidate, TexturePlanMaterial material, bool selected, string note)
         {
@@ -323,7 +310,6 @@ internal sealed class PainterProjectBuilder
                 .Where(m => string.Equals(m.GamePath, material.GamePath, StringComparison.OrdinalIgnoreCase))
                 .ToDictionary(m => m.ModelMaterial, m => setByMaterialPath[m.GamePath], StringComparer.OrdinalIgnoreCase);
             var others = candidate.Plan.Materials.Where(m => !setByMaterial.ContainsKey(m.ModelMaterial)).ToList();
-            outside.UnionWith(PainterRules.TextureSources(others));
             if (candidate != face)
                 leftOut.UnionWith(others.Select(m => Path.GetFileName(m.ModelMaterial)));
             models.Add(new PainterDraftModel
@@ -341,13 +327,13 @@ internal sealed class PainterProjectBuilder
             warnings.Add(count == 1 ? $"1 model is scaled from {scaling}, as the character wears it."
                 : $"{count} models are scaled from {scaling}, as the character wears them.");
         if (leftOut.Count > 0)
-            warnings.Add($"Only the skin goes to Painter; the smallclothes' other materials stay out: {string.Join(", ", leftOut)}.");
+            warnings.Add($"Only skin is sent to Painter; other smallclothes materials are left out: {string.Join(", ", leftOut)}.");
 
         var title = request.ActorName.Length > 0 ? $"{request.ActorName}'s skin" : "Skin";
         return new PainterDraft
         {
             Request = request, Main = models[0], Siblings = models.Skip(1).ToList(), Sets = sets, Warnings = warnings.Distinct().ToList(),
-            Title = title, NewModName = "Painter Skin", OutsideTextures = outside,
+            Title = title, NewModName = "Painter Skin",
         };
     }
 
@@ -463,7 +449,6 @@ internal sealed class PainterProjectBuilder
                 Flags = material.Flags,
                 AlphaThreshold = material.AlphaThreshold,
                 ColorSet = material.ColorSet,
-                AlwaysShared = materials.Any(PainterSkin.IsBodySkin),
             });
             foreach (var member in materials)
                 setByMaterial[member.ModelMaterial] = name;
@@ -525,7 +510,6 @@ internal sealed class PainterProjectBuilder
         var skipped = draft.Sets.Where(set => set.SkipReason.Length > 0).Select(set => set.Name).ToHashSet(StringComparer.Ordinal);
         var groups = new List<ObjGroup>();
         var coverage = new Dictionary<string, List<PainterCoverageModel>>(StringComparer.Ordinal);
-        var partlyHidden = new HashSet<string>(StringComparer.Ordinal);
         foreach (var model in new[] { draft.Main }.Concat(draft.Siblings.Where(s => s.Selected)))
         {
             var stem = Path.GetFileNameWithoutExtension(model.Model.GamePath);
@@ -547,12 +531,9 @@ internal sealed class PainterProjectBuilder
                 var drawn = false;
                 foreach (var submesh in part.Submeshes)
                 {
+                    // Painter can't paint its texels, so they keep what the texture has.
                     if (!model.Draws(submesh))
-                    {
-                        // Painter can't paint its texels, so they keep what the texture has.
-                        partlyHidden.Add(setName);
                         continue;
-                    }
                     groups.Add(new ObjGroup(ObjWriter.GroupName(stem, part, submesh, model.Mesh.Attributes), part, submesh, setName));
                     drawn = true;
                 }
@@ -574,7 +555,7 @@ internal sealed class PainterProjectBuilder
         // Painter only creates texture sets for materials the mesh draws with.
         var drawnSets = meshGroups.Select(g => g.Material).ToHashSet(StringComparer.Ordinal);
         foreach (var entry in layouts.Where(entry => !drawnSets.Contains(entry.Set.Name) && entry.Layout.Textures.Any(t => t.Exported)))
-            warnings.Add($"{entry.Set.Label} isn't drawn on this character at full detail, so its textures stay out of Painter.");
+            warnings.Add($"{entry.Set.Label} isn't drawn on this character at full detail, so its textures are left out of Painter.");
         layouts.RemoveAll(entry => !drawnSets.Contains(entry.Set.Name));
         var uvScales = layouts.ToDictionary(entry => entry.Set.Name, entry => (entry.Layout.ScaleU, entry.Layout.ScaleV), StringComparer.Ordinal);
         var meshFile = Path.Combine(jobDir, "mesh", modelStem + ".obj");
@@ -634,11 +615,8 @@ internal sealed class PainterProjectBuilder
             }
         }
 
-        // Targets, with the texture sets whose meshes decide which texels Painter may change.
-        var unselectedShared = draft.Siblings.Where(s => !s.Selected).SelectMany(s => s.SetByMaterial.Values).ToHashSet(StringComparer.Ordinal);
-        var usersBySource = draft.Sets.SelectMany(set => set.Textures.Select(t => (t.Texture.SourcePath, set.Name)))
-            .GroupBy(pair => pair.SourcePath, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.Select(pair => pair.Name).Distinct().Count(), StringComparer.OrdinalIgnoreCase);
+        // Targets, with the texture sets whose meshes decide which texels Painter may change. Every texture keeps its texels
+        // outside them: models the project can't know (other faces or races a mod maps the file to) may draw those.
         var targets = new List<PainterTarget>();
         var manifestTargets = new JsonArray();
         foreach (var (set, layout, sources) in layouts)
@@ -646,9 +624,6 @@ internal sealed class PainterProjectBuilder
             foreach (var texture in layout.Textures.Where(t => t.Exported))
             {
                 var draftTexture = sources[texture.Texture];
-                var protect = set.AlwaysShared || unselectedShared.Contains(set.Name) || partlyHidden.Contains(set.Name)
-                    || usersBySource.GetValueOrDefault(draftTexture.Texture.SourcePath) > 1
-                    || draft.OutsideTextures.Contains(draftTexture.Texture.SourcePath);
                 var width = PainterChannelMap.NextPowerOfTwo(texture.Texture.Width);
                 var height = PainterChannelMap.NextPowerOfTwo(texture.Texture.Height);
                 targets.Add(new PainterTarget
@@ -661,8 +636,8 @@ internal sealed class PainterProjectBuilder
                     Height = height,
                     ExportWidth = width * layout.ScaleU,
                     ExportHeight = height * layout.ScaleV,
-                    Protect = protect,
-                    Coverage = protect ? coverage.GetValueOrDefault(set.Name) ?? [] : [],
+                    Protect = true,
+                    Coverage = coverage.GetValueOrDefault(set.Name) ?? [],
                 });
                 manifestTargets.Add(new JsonObject
                 {

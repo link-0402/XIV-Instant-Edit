@@ -228,23 +228,23 @@ internal static class CharacterSendPlan
         var scaled = outcome.Sent.Count(model => model.Scaled);
         if (scaled > 0)
             parts.Add(scaled == 1
-                ? "1 model was reshaped for the character's race. Quick Export can save it only as that race's own model."
-                : $"{scaled} models were reshaped for the character's race. Quick Export can save them only as that race's own model.");
+                ? "1 model was reshaped for the character's race. Quick Export can save it only as that race's model."
+                : $"{scaled} models were reshaped for the character's race. Quick Export can save them only as that race's model.");
         if (outcome.HiddenParts > 0)
             parts.Add(outcome.HiddenParts == 1
-                ? "1 part your character doesn't show now came over hidden; Quick Export still writes it."
-                : $"{outcome.HiddenParts} parts your character doesn't show now came over hidden; Quick Export still writes them.");
+                ? "1 part your character doesn't show was sent hidden. Quick Export still saves it."
+                : $"{outcome.HiddenParts} parts your character doesn't show were sent hidden. Quick Export still saves them.");
         if (outcome.LeftOut.Count > 0)
             parts.Add($"Left out {ModelCount(outcome.LeftOut.Count)} your character doesn't show: " +
                       $"{Listed(outcome.LeftOut.Select(model => $"{model.FileName} ({model.Reason})").ToList())}.");
         if (!outcome.DrawStateKnown)
-            Warn("What your character draws couldn't be read, so every model and part in the On Screen list went over.");
+            Warn("Couldn't check what your character is showing, so every model and part in the On Screen list was sent.");
         if (outcome.Missing.Count > 0)
-            Warn($"Your character draws {ModelCount(outcome.Missing.Count)} the On Screen list doesn't have yet ({Listed(outcome.Missing)}). " +
-                 "Refresh the list and send again.");
+            Warn($"Your character is showing {ModelCount(outcome.Missing.Count)} not in the " +
+                 $"On Screen list yet ({Listed(outcome.Missing)}). Refresh the list and send again.");
         if (outcome.External.Count > 0)
-            Warn($"Your character draws {ModelCount(outcome.External.Count)} from outside your installed mods ({Listed(outcome.External)}), " +
-                 "such as another plugin's temporary mod; those can't be sent.");
+            Warn($"Your character is showing {ModelCount(outcome.External.Count)} from outside your installed mods ({Listed(outcome.External)}), such as " +
+                 "another plugin's temporary mod. Those can't be sent.");
         if (outcome.Failed.Count > 0)
             Warn($"{outcome.Failed.Count} could not be sent: {Listed(outcome.Failed)}.");
         if (outcome.SkeletonWarnings.Count > 0)

@@ -28,6 +28,24 @@ public static class EqpInfo
     public static bool HasEntry(EquipSlot slot) => Mask(slot) != 0;
 
     /// <summary>
+    /// <paramref name="entry"/> with the slot's Enabled and every Show flag on and every Hide flag off,
+    /// so the piece hides nothing. Physics, EVP, unlisted bits and other slots' bytes stay as they are.
+    /// </summary>
+    public static ulong ShowAll(EquipSlot slot, ulong entry)
+    {
+        var (enabled, hide, show) = slot switch
+        {
+            EquipSlot.Body  => (0x0001ul,         0x00FEul,          0x3F00ul),
+            EquipSlot.Legs  => (0x01ul << 16,     0x0Eul << 16,      0x60ul << 16),
+            EquipSlot.Hands => (0x01ul << 24,     0x06ul << 24,      0x70ul << 24),
+            EquipSlot.Feet  => (0x01ul << 32,     0x0Eul << 32,      0ul),
+            EquipSlot.Head  => (0x000001ul << 40, 0x000016ul << 40,  0x033FE8ul << 40),
+            _               => (0ul, 0ul, 0ul),
+        };
+        return (entry & ~hide) | enabled | show;
+    }
+
+    /// <summary>
     /// The editable flags of a slot, in display order. Bits the game has no known use for are
     /// left out of the list but kept as they are when the entry is written.
     /// </summary>
@@ -50,7 +68,7 @@ public static class EqpInfo
             new(0x1000, "Show bracelet",          "Keeps bracelets visible."),
             new(0x2000, "Show tail",              "Keeps the tail visible, for Miqo'te, Au Ra and Hrothgar."),
             new(0x4000, "Disable breast physics", "Stops chest physics while this piece is worn."),
-            new(0x8000, "Uses EVP table",         "The piece has its own deformer entry; best left as the game set it."),
+            new(0x8000, "Uses EVP table",         "This piece has its own deformer entry. Best left unchanged."),
         },
         EquipSlot.Legs => new EqpFlag[]
         {
@@ -82,22 +100,22 @@ public static class EqpInfo
             new(0x000001ul << 40, "Enabled",                   "Off: the game ignores this entry entirely."),
             new(0x000002ul << 40, "Hide scalp",                "Hides the scalp under the hat."),
             new(0x000004ul << 40, "Hide hair",                 "Hides the hairstyle."),
-            new(0x000008ul << 40, "Show hair anyway",          "Overrides hiding the hair."),
+            new(0x000008ul << 40, "Show hair anyway",          "Overrides Hide hair."),
             new(0x000010ul << 40, "Hide neck",                 "Hides the neck area of the body."),
             new(0x000020ul << 40, "Show necklace",             "Keeps a necklace visible."),
-            new(0x000040ul << 40, "Show earrings (Hyur, Roe)", "Keeps earrings visible for those races."),
-            new(0x000080ul << 40, "Show earrings (Lala, Elezen)", "Keeps earrings visible for those races."),
-            new(0x000100ul << 40, "Show earrings (Miqo, Hroth, Viera)", "Keeps earrings visible for those races."),
+            new(0x000040ul << 40, "Show earrings (Hyur, Roegadyn)", "Keeps earrings visible for those races."),
+            new(0x000080ul << 40, "Show earrings (Lalafell, Elezen)", "Keeps earrings visible for those races."),
+            new(0x000100ul << 40, "Show earrings (Miqo'te, Hrothgar, Viera)", "Keeps earrings visible for those races."),
             new(0x000200ul << 40, "Show earrings (Au Ra)",     "Keeps earrings visible for Au Ra."),
-            new(0x000400ul << 40, "Show ears (human)",         "Keeps the human ear visible."),
+            new(0x000400ul << 40, "Show ears (human)",         "Keeps human ears visible."),
             new(0x000800ul << 40, "Show ears (Miqo'te)",       "Keeps Miqo'te ears visible."),
             new(0x001000ul << 40, "Show horns (Au Ra)",        "Keeps Au Ra horns visible."),
             new(0x002000ul << 40, "Show ears (Viera)",         "Keeps Viera ears visible."),
-            new(0x004000ul << 40, "Disable bangs physics",     "Stops the physics of the hair's front strands."),
+            new(0x004000ul << 40, "Disable bangs physics",     "Stops physics on the front hair strands."),
             new(0x008000ul << 40, "Disable hair physics",      "Stops hair physics entirely."),
             new(0x010000ul << 40, "Show Hrothgar hat",         "Draws the hat for Hrothgar."),
             new(0x020000ul << 40, "Show Viera hat",            "Draws the hat for Viera."),
-            new(0x040000ul << 40, "Uses EVP table",            "The piece has its own deformer entry; best left as the game set it."),
+            new(0x040000ul << 40, "Uses EVP table",            "This piece has its own deformer entry. Best left unchanged."),
         },
         _ => Array.Empty<EqpFlag>(),
     };

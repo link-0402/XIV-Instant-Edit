@@ -78,7 +78,7 @@ def _material_key(value: str) -> str:
 
 def _string(value, label: str, max_length: int = 4096) -> str:
     try:
-        return validate_string(value, f"{label} must be a string of at most {max_length} characters", max_length=max_length)
+        return validate_string(value, f"{label} must be text of at most {max_length} characters", max_length=max_length)
     except ValidationError as error:
         raise PreviewValidationError(str(error)) from error
 
@@ -99,7 +99,7 @@ def _bounded_list(value, label: str, maximum: int) -> list:
 
 def _number(value, label: str) -> float:
     try:
-        return validate_number(value, f"{label} must be a finite number")
+        return validate_number(value, f"{label} must be a valid number")
     except ValidationError as error:
         raise PreviewValidationError(str(error)) from error
 
@@ -112,7 +112,7 @@ def _contained_file(root: Path, relative: str) -> Path:
     try:
         resolved.relative_to(root)
     except ValueError as error:
-        raise PreviewValidationError("texture file escapes the preview bundle") from error
+        raise PreviewValidationError("texture file is outside the preview folder") from error
     if resolved.suffix.casefold() != ".rgba" or not resolved.is_file():
         raise PreviewValidationError("texture file is missing or has an invalid extension")
     return resolved
@@ -123,19 +123,19 @@ def load_preview_manifest(manifest_path: str, model_file_path: str) -> PreviewPa
     manifest = Path(manifest_path).resolve()
     model_file = Path(model_file_path).resolve()
     if not manifest.is_file() or manifest.stat().st_size > MAX_MANIFEST_SIZE:
-        raise PreviewValidationError("preview manifest is missing or too large")
+        raise PreviewValidationError("preview data is missing or too large")
 
     preview_root = manifest.parent.resolve()
     import_directory = preview_root.parent.resolve()
     if manifest.name != "materials.json" or preview_root.name != "preview" or import_directory != model_file.parent:
-        raise PreviewValidationError("preview manifest is not contained beside the imported model")
+        raise PreviewValidationError("preview data is not next to the imported model")
 
     try:
         data = json.loads(manifest.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise PreviewValidationError(f"preview manifest could not be read: {error}") from error
+        raise PreviewValidationError(f"preview data could not be read: {error}") from error
     if not isinstance(data, dict) or data.get("schema") != SCHEMA or data.get("version") != VERSION:
-        raise PreviewValidationError("preview manifest has an unsupported schema or version")
+        raise PreviewValidationError("preview data has an unsupported format or version")
 
     warnings = []
     for warning in _bounded_list(data.get("warnings", []), "warnings", 256):
@@ -151,7 +151,7 @@ def load_preview_manifest(manifest_path: str, model_file_path: str) -> PreviewPa
             raise PreviewValidationError("excluded material must not be empty")
         key = _material_key(excluded_material)
         if key in excluded_materials:
-            raise PreviewValidationError("preview manifest contains duplicate excluded materials")
+            raise PreviewValidationError("preview data contains duplicate excluded materials")
         excluded_materials.add(key)
 
     materials: dict[str, PreviewMaterial] = {}
@@ -165,13 +165,13 @@ def load_preview_manifest(manifest_path: str, model_file_path: str) -> PreviewPa
             raise PreviewValidationError("model material must not be empty")
         key = _material_key(model_material)
         if key in materials or key in excluded_materials:
-            raise PreviewValidationError("preview manifest contains duplicate model materials")
+            raise PreviewValidationError("preview data contains duplicate model materials")
 
         textures = []
         for raw_texture in _bounded_list(raw_material.get("textures", []), "textures", MAX_TEXTURES):
             texture_count += 1
             if texture_count > MAX_TEXTURES:
-                raise PreviewValidationError("preview manifest contains too many textures")
+                raise PreviewValidationError("preview data contains too many textures")
             if not isinstance(raw_texture, dict):
                 raise PreviewValidationError("texture entries must be objects")
             width = _integer(raw_texture.get("width"), "texture width", 1, MAX_DIMENSION)
@@ -179,13 +179,13 @@ def load_preview_manifest(manifest_path: str, model_file_path: str) -> PreviewPa
             expected_size = width * height * 4
             decoded_bytes += expected_size
             if decoded_bytes > MAX_DECODED_BYTES:
-                raise PreviewValidationError("preview texture data exceeds 512 MiB")
+                raise PreviewValidationError("preview textures exceed 512 MiB")
             file_path = _contained_file(preview_root, raw_texture.get("file", ""))
             if file_path.stat().st_size != expected_size:
-                raise PreviewValidationError("texture byte count does not match its dimensions")
+                raise PreviewValidationError("texture file size does not match its dimensions")
             color_space = _string(raw_texture.get("colorSpace", "Non-Color"), "texture color space", 32)
             if color_space not in {"sRGB", "Non-Color"}:
-                raise PreviewValidationError("texture color space is invalid")
+                raise PreviewValidationError("texture colour space is invalid")
             usage = _string(raw_texture.get("usage", "other"), "texture usage", 32).casefold()
             if usage not in {"diffuse", "normal", "mask", "index", "specular", "occlusion", "flow", "decal", "other"}:
                 usage = "other"
@@ -224,12 +224,12 @@ def load_preview_manifest(manifest_path: str, model_file_path: str) -> PreviewPa
         color_set = raw_material.get("colorSet")
         if color_set is not None:
             if not isinstance(color_set, dict):
-                raise PreviewValidationError("colorset metadata must be an object")
+                raise PreviewValidationError("colour set metadata must be an object")
             color_width = _integer(color_set.get("width"), "colorset width", 1, 8)
             color_height = _integer(color_set.get("height"), "colorset height", 1, 32)
             values = _bounded_list(color_set.get("values", []), "colorset values", 1024)
             if len(values) != color_width * color_height * 4:
-                raise PreviewValidationError("colorset values do not match its dimensions")
+                raise PreviewValidationError("colour set values do not match its dimensions")
             color_set = {
                 "width": color_width,
                 "height": color_height,
@@ -280,17 +280,17 @@ def _socket_by_id(sockets, identifier: str):
 def _read_texture_pixels(texture: PreviewTexture):
     expected_size = texture.width * texture.height * 4
     if texture.file_path.stat().st_size != expected_size:
-        raise PreviewValidationError("texture byte count changed after manifest validation")
+        raise PreviewValidationError("texture size changed after validation")
     pixels = np.fromfile(texture.file_path, dtype=np.uint8, count=expected_size)
     if pixels.size != expected_size:
-        raise PreviewValidationError("texture data ended before its declared byte count")
+        raise PreviewValidationError("texture file is incomplete")
     return pixels.reshape((texture.height, texture.width, 4)).astype(np.float32) / 255.0
 
 
 def _create_pixels_image(name: str, pixels, color_space: str, package: PreviewPackage):
     height, width, channels = pixels.shape
     if channels != 4 or width < 1 or height < 1:
-        raise PreviewValidationError("generated preview pixels have invalid dimensions")
+        raise PreviewValidationError("generated preview image has invalid dimensions")
     image = bpy.data.images.new(
         name=name,
         width=width,
@@ -470,7 +470,7 @@ def _bake_colorset(preview: PreviewMaterial, index_texture: PreviewTexture) -> _
     row_stride = preview.color_set["width"] * 4
     values = np.asarray(preview.color_set["values"], dtype=np.float32)
     if row_stride not in {16, 32} or values.size < row_stride * 2 or values.size % row_stride:
-        raise PreviewValidationError("character colorset does not contain complete rows")
+        raise PreviewValidationError("character colour set has incomplete rows")
     table = values.reshape((-1, row_stride))
     index_pixels = _read_texture_pixels(index_texture)
     height, width = index_pixels.shape[:2]
@@ -764,9 +764,12 @@ def create_preview_material(
     model_material: str,
     fallback_color,
     package: PreviewPackage,
-    context_key: str,
+    source_label: str,
 ):
-    """Create one import-local Principled material, falling back per texture."""
+    """Create one import-local Principled material, falling back per texture.
+
+    ``source_label`` (the Context's mod name) tags the material's name, as in
+    "mt_x.mtrl [Some Mod]"; clean_material_path drops it again."""
     if package.is_excluded(model_material):
         return None
     preview = package.material_for(model_material)
@@ -786,7 +789,7 @@ def create_preview_material(
         return None
 
     label = Path(model_material.replace("\\", "/")).name or "Material"
-    suffix = (context_key or "preview")[:8]
+    suffix = (source_label or "").strip() or "preview"
     created_image_start = len(package.created_images)
     material = bpy.data.materials.new(f"{label} [{suffix}]")
     package.created_materials.append(material)
@@ -839,7 +842,7 @@ def create_preview_material(
             _wire_character(tree, preview, principled, colorset, label, handled)
         except Exception as error:
             colorset = None
-            package.warnings.append(f"Could not build colorset preview for {label}: {error}")
+            package.warnings.append(f"Could not build colour set preview for {label}: {error}")
 
     hair_built = False
     if can_build_hair_preview:
@@ -848,8 +851,8 @@ def create_preview_material(
             _wire_hair(tree, principled, hair_pixels, normal_texture, mask_texture, label, handled)
             hair_built = True
             package.warnings.append(
-                f"Approximate preview for {label}: hair.shpk has no diffuse texture, using xivModdingFramework's "
-                "default hair colors (real color depends on in-game dye data not stored in the material)"
+                f"Approximate preview for {label}: hair.shpk has no diffuse texture, so default hair colours are "
+                "used (actual colour depends on in-game dye data)"
             )
         except Exception as error:
             package.warnings.append(f"Could not build hair preview for {label}: {error}")
@@ -916,7 +919,7 @@ def create_preview_material(
     )
 
     if not any(socket.is_linked for socket in principled.inputs):
-        package.warnings.append(f"No usable preview could be built for {label}")
+        package.warnings.append(f"Could not build a preview for {label}")
         package.created_materials.remove(material)
         bpy.data.materials.remove(material)
         for image in reversed(package.created_images[created_image_start:]):

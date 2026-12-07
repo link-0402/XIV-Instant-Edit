@@ -39,7 +39,6 @@ public sealed class BlenderClient : IDisposable
 {
     public const string ImportOptionsCapability = "instant-edit.import-options.v1";
     public const string MaterialPreviewCapability = "instant-edit.material-preview.v1";
-    public const string CacheHandoffCapability = "instant-edit.cache-handoff.v1";
     public const string TextureCacheCapability = "instant-edit.texture-cache.v1";
     public const string CacheSettingsCapability = "instant-edit.cache-settings.v1";
     public const string VanillaContextCapability = "instant-edit.vanilla-context.v1";
@@ -49,6 +48,10 @@ public sealed class BlenderClient : IDisposable
     public const string CharacterImportCapability = "instant-edit.character-import.v1";
     /// <summary> The Timeline can read an armature's motion back (Motion from Blender). </summary>
     public const string AnimationReadCapability = "instant-edit.animation-read.v1";
+    /// <summary> The Timeline's picker can list the armature's animations, and a read can name one. </summary>
+    public const string AnimationActionsCapability = "instant-edit.animation-actions.v1";
+    /// <summary> Loose model files (.mdl, .fbx, .gltf, .glb, .dae) can be sent for Simple Import. </summary>
+    public const string ImportFilesCapability = "instant-edit.import-files.v1";
 
     private readonly HttpClient _http;
     private readonly IPluginLog _log;
@@ -164,14 +167,6 @@ public sealed class BlenderClient : IDisposable
         }
     }
 
-    /// <summary>
-    /// Ping Blender's add-on server without blocking the caller's thread.
-    /// A stopped add-on is a normal condition, so connection and timeout failures
-    /// are reported as false rather than escaping to the UI thread.
-    /// </summary>
-    public async Task<bool> IsReachableAsync(int port, CancellationToken cancellationToken = default)
-        => (await GetStatusAsync(port, cancellationToken).ConfigureAwait(false)).Reachable;
-
     /// <summary>Returns whether the connected add-on advertises import options support.</summary>
     public async Task<bool> SupportsImportOptionsAsync(int port, CancellationToken cancellationToken = default)
         => await SupportsCapabilityAsync(port, ImportOptionsCapability, cancellationToken).ConfigureAwait(false);
@@ -179,9 +174,6 @@ public sealed class BlenderClient : IDisposable
     /// <summary>Returns whether the connected add-on can consume material preview bundles.</summary>
     public async Task<bool> SupportsMaterialPreviewAsync(int port, CancellationToken cancellationToken = default)
         => await SupportsCapabilityAsync(port, MaterialPreviewCapability, cancellationToken).ConfigureAwait(false);
-
-    public async Task<bool> SupportsCacheHandoffAsync(int port, CancellationToken cancellationToken = default)
-        => await SupportsCapabilityAsync(port, CacheHandoffCapability, cancellationToken).ConfigureAwait(false);
 
     public async Task<string?> ConfigureCacheAsync(
         int port,
@@ -253,6 +245,67 @@ public sealed class BlenderClient : IDisposable
     public async Task<bool> SupportsAnimationReadAsync(int port, CancellationToken cancellationToken = default)
         => await SupportsCapabilityAsync(port, AnimationReadCapability, cancellationToken).ConfigureAwait(false);
 
+    /// <summary>Returns whether the connected add-on lists the armature's animations for the Timeline's picker.</summary>
+    public async Task<bool> SupportsAnimationActionsAsync(int port, CancellationToken cancellationToken = default)
+        => await SupportsCapabilityAsync(port, AnimationActionsCapability, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>Asks Blender for the animations the Timeline's picker offers; <paramref name="request"/> is the JSON body.</summary>
+    internal async Task<Animations.BlenderActionList> ListAnimationActionsAsync(int port, byte[] request, CancellationToken cancellationToken = default)
+    {
+        if (port is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port));
+        using var content = new ByteArrayContent(request);
+        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.PostAsync($"http://127.0.0.1:{port}/animation/actions", content, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException e)
+        {
+            var failure = BridgeFailure.Create(
+                "blender_addon", "animation_actions", "transport", ResultCode.BlenderConnectionFailed.Wire(),
+                "Couldn't reach the XIV Instant Edit add-on in Blender.",
+                "Start Blender, check the port in Settings, and try again.");
+            _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_actions/transport/{failure.Code}.");
+            throw new BlenderBridgeException(failure, inner: e);
+        }
+        catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+        {
+            var failure = BridgeFailure.Create(
+                "blender_addon", "animation_actions", "transport", ResultCode.BlenderRequestTimeout.Wire(),
+                "Blender didn't respond while listing its animations.",
+                "Blender may be busy. Try again.");
+            _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_actions/transport/{failure.Code}.");
+            throw new BlenderBridgeException(failure, inner: e);
+        }
+
+        using (response)
+        {
+            var body = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+            {
+                var text = Encoding.UTF8.GetString(body);
+                var exception = new BlenderBridgeException(BridgeFailure.FromResponse(response.StatusCode, text, "animation_actions"), text);
+                _log?.Error(exception, $"Blender bridge failure {exception.Failure.DiagnosticId}: HTTP {(int)response.StatusCode}; " +
+                    $"{exception.Failure.Operation}/{exception.Failure.Stage}/{exception.Failure.Code}; response={text}");
+                throw exception;
+            }
+            try
+            {
+                return Animations.AnimationReadFormat.ParseActions(body);
+            }
+            catch (InvalidDataException e)
+            {
+                var failure = BridgeFailure.Create(
+                    "blender_addon", "animation_actions", "response_parsing", ResultCode.InvalidSuccessResponse.Wire(), e.Message,
+                    "Update and restart the XIV Instant Edit Blender add-on, then try again.", (int)response.StatusCode);
+                _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_actions/response_parsing/{failure.Code}.");
+                throw new BlenderBridgeException(failure, inner: e);
+            }
+        }
+    }
+
     /// <summary>
     /// Asks Blender to read its armature's motion (see <c>AnimationReadFormat</c>): <paramref name="request"/>
     /// is the JSON body written from <paramref name="parsed"/>, which the reply is checked against.
@@ -273,8 +326,8 @@ public sealed class BlenderClient : IDisposable
         {
             var failure = BridgeFailure.Create(
                 "blender_addon", "animation_read", "transport", ResultCode.BlenderConnectionFailed.Wire(),
-                "The plugin could not reach Blender's XIV Instant Edit listener.",
-                "Start Blender, verify the configured port, and read the motion again.");
+                "Couldn't reach the XIV Instant Edit add-on in Blender.",
+                "Start Blender, check the port in Settings, and read the motion again.");
             _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_read/transport/{failure.Code}.");
             throw new BlenderBridgeException(failure, inner: e);
         }
@@ -282,8 +335,8 @@ public sealed class BlenderClient : IDisposable
         {
             var failure = BridgeFailure.Create(
                 "blender_addon", "animation_read", "transport", ResultCode.BlenderRequestTimeout.Wire(),
-                "Blender did not answer while reading the motion.",
-                "Check whether Blender is busy, then read the motion again.");
+                "Blender didn't respond while reading the motion.",
+                "Blender may be busy. Read the motion again.");
             _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_read/transport/{failure.Code}.");
             throw new BlenderBridgeException(failure, inner: e);
         }
@@ -325,6 +378,100 @@ public sealed class BlenderClient : IDisposable
         }
     }
 
+    /// <summary>Returns whether the connected add-on imports loose model files.</summary>
+    public async Task<bool> SupportsImportFilesAsync(int port, CancellationToken cancellationToken = default)
+        => await SupportsCapabilityAsync(port, ImportFilesCapability, cancellationToken).ConfigureAwait(false);
+
+    /// <summary>The most files one /import/files request may name: the add-on's MAX_IMPORT_FILES, kept in step by context-protocol.json.</summary>
+    public const int MaxImportFiles = 64;
+
+    /// <summary>
+    /// Has Blender import model files from disk with its Simple Import, which puts files with a
+    /// matching armature on one armature. Returns Blender's report once its main thread is done.
+    /// </summary>
+    public async Task<BlenderFileImportResult> SendImportFilesAsync(int port, IReadOnlyList<string> files,
+        CancellationToken cancellationToken = default)
+    {
+        if (port is < 1 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port));
+        var payload = JsonSerializer.Serialize(new { schema = "instant-edit.import-files", version = 1, files });
+        using var content = new StringContent(payload, Encoding.UTF8, "application/json");
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.PostAsync($"http://127.0.0.1:{port}/import/files", content, cancellationToken).ConfigureAwait(false);
+        }
+        catch (HttpRequestException e)
+        {
+            var failure = BridgeFailure.Create(
+                "blender_addon", "import_files", "transport", ResultCode.BlenderConnectionFailed.Wire(),
+                "Couldn't send the files to the XIV Instant Edit add-on in Blender.",
+                "Start Blender, check the port in Settings, and send the files again.");
+            _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: import_files/transport/{failure.Code}.");
+            throw new BlenderBridgeException(failure, inner: e);
+        }
+        catch (OperationCanceledException e) when (!cancellationToken.IsCancellationRequested)
+        {
+            var failure = BridgeFailure.Create(
+                "blender_addon", "import_files", "transport", ResultCode.BlenderRequestTimeout.Wire(),
+                "Blender didn't respond while importing the files.",
+                "Blender may be busy. Send the files again.");
+            _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: import_files/transport/{failure.Code}.");
+            throw new BlenderBridgeException(failure, inner: e);
+        }
+
+        using (response)
+        {
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return ParseImportFilesResponse(response.StatusCode, body);
+            }
+            catch (BlenderBridgeException exception)
+            {
+                var failure = exception.Failure;
+                _log?.Error(exception,
+                    $"Blender bridge failure {failure.DiagnosticId}: HTTP {(int)response.StatusCode}; " +
+                    $"{failure.Operation}/{failure.Stage}/{failure.Code}; response={exception.RawResponse}");
+                throw;
+            }
+        }
+    }
+
+    internal static BlenderFileImportResult ParseImportFilesResponse(HttpStatusCode status, string responseBody)
+    {
+        if ((int)status is < 200 or >= 300)
+            throw new BlenderBridgeException(BridgeFailure.FromResponse(status, responseBody, "import_files"), responseBody);
+        try
+        {
+            using var document = JsonDocument.Parse(responseBody);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("imported", out var imported))
+            {
+                if (imported.ValueKind == JsonValueKind.True)
+                {
+                    var message = root.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String ? m.GetString() ?? "" : "";
+                    var warning = root.TryGetProperty("warning", out var w) && w.ValueKind == JsonValueKind.True;
+                    return new BlenderFileImportResult(true, message, warning);
+                }
+                if (imported.ValueKind == JsonValueKind.False && root.TryGetProperty("queued", out var queued) &&
+                    queued.ValueKind == JsonValueKind.True)
+                    return new BlenderFileImportResult(false, string.Empty, false);
+            }
+        }
+        catch (JsonException e)
+        {
+            throw new BlenderBridgeException(BridgeFailure.Create(
+                "blender_addon", "import_files", "response_parsing", ResultCode.InvalidSuccessResponse.Wire(),
+                "Blender accepted the files but sent back an invalid reply.",
+                "Update and restart the XIV Instant Edit Blender add-on, then send the files again.", (int)status), responseBody, e);
+        }
+        throw new BlenderBridgeException(BridgeFailure.Create(
+            "blender_addon", "import_files", "response_parsing", ResultCode.InvalidSuccessResponse.Wire(),
+            "Blender accepted the files but did not say what it did with them.",
+            "Update and restart the XIV Instant Edit Blender add-on, then send the files again.", (int)status), responseBody);
+    }
+
     /// <summary>
     /// Sends an encoded take (see <c>AnimationTakeFormat</c>) to Blender, which keys it onto a
     /// scene armature and reports the result once its main thread has done so.
@@ -344,8 +491,8 @@ public sealed class BlenderClient : IDisposable
         {
             var failure = BridgeFailure.Create(
                 "blender_addon", "animation_import", "transport", ResultCode.BlenderConnectionFailed.Wire(),
-                "The animation could not reach Blender's XIV Instant Edit listener.",
-                "Start Blender, verify the configured port, and send the animation again.");
+                "Couldn't send the animation to the XIV Instant Edit add-on in Blender.",
+                "Start Blender, check the port in Settings, and send the animation again.");
             _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_import/transport/{failure.Code}.");
             throw new BlenderBridgeException(failure, inner: e);
         }
@@ -353,8 +500,8 @@ public sealed class BlenderClient : IDisposable
         {
             var failure = BridgeFailure.Create(
                 "blender_addon", "animation_import", "transport", ResultCode.BlenderRequestTimeout.Wire(),
-                "Blender did not answer while receiving the animation.",
-                "Check whether Blender is busy, then send the animation again.");
+                "Blender didn't respond while receiving the animation.",
+                "Blender may be busy. Send the animation again.");
             _log?.Error(e, $"Blender bridge failure {failure.DiagnosticId}: animation_import/transport/{failure.Code}.");
             throw new BlenderBridgeException(failure, inner: e);
         }
@@ -410,12 +557,12 @@ public sealed class BlenderClient : IDisposable
         {
             throw new BlenderBridgeException(BridgeFailure.Create(
                 "blender_addon", "animation_import", "response_parsing", ResultCode.InvalidSuccessResponse.Wire(),
-                "Blender accepted the animation but returned an invalid confirmation.",
+                "Blender accepted the animation but sent back an invalid reply.",
                 "Update and restart the XIV Instant Edit Blender add-on, then send the animation again.", (int)status), responseBody, e);
         }
         throw new BlenderBridgeException(BridgeFailure.Create(
             "blender_addon", "animation_import", "response_parsing", ResultCode.InvalidSuccessResponse.Wire(),
-            "Blender accepted the animation but did not confirm what it did with it.",
+            "Blender accepted the animation but did not say what it did with it.",
             "Update and restart the XIV Instant Edit Blender add-on, then send the animation again.", (int)status), responseBody);
     }
 
@@ -570,6 +717,9 @@ public sealed class BlenderClient : IDisposable
         var refused = true;
         try
         {
+            // A confirmed cache folder that didn't open describes backups with no folder, which Blender refuses without saying why.
+            if (context.BackupTargetId is { Length: > 0 } && context.BackupDirectory?.Length == 0)
+                throw new IOException(CacheFolderRules.UnavailableMessage);
             var payload = JsonSerializer.Serialize(new
             {
                 schema = context.Schema,
@@ -628,8 +778,8 @@ public sealed class BlenderClient : IDisposable
                     "import",
                     "transport",
                     ResultCode.BlenderConnectionFailed.Wire(),
-                    "The request could not reach Blender's XIV Instant Edit listener.",
-                    "Start Blender, verify the configured port, and retry.");
+                    "Couldn't reach the XIV Instant Edit add-on in Blender.",
+                    "Start Blender, check the port in Settings, and try again.");
                 var exception = new BlenderBridgeException(transportFailure, inner: e);
                 _log?.Error(exception,
                     $"Blender bridge failure {transportFailure.DiagnosticId}: " +
@@ -666,8 +816,8 @@ public sealed class BlenderClient : IDisposable
                 "import",
                 "transport",
                 ResultCode.BlenderConnectionFailed.Wire(),
-                "The request could not be completed by Blender's XIV Instant Edit listener.",
-                "Start Blender, verify the configured port, and retry.");
+                "The XIV Instant Edit add-on in Blender couldn't complete the request.",
+                "Start Blender, check the port in Settings, and try again.");
             var exception = new BlenderBridgeException(transportFailure, inner: e);
             _log?.Error(exception,
                 $"Blender bridge failure {transportFailure.DiagnosticId}: " +
@@ -682,8 +832,8 @@ public sealed class BlenderClient : IDisposable
                 "import",
                 "transport",
                 ResultCode.BlenderRequestTimeout.Wire(),
-                "The request to Blender's XIV Instant Edit listener timed out.",
-                "Retry the import and check whether Blender is busy or blocked by local security software.");
+                "The request to the XIV Instant Edit add-on in Blender timed out.",
+                "Try the import again. Check that Blender isn't busy or blocked by security software.");
             var exception = new BlenderBridgeException(timeoutFailure, inner: e);
             _log?.Error(exception,
                 $"Blender bridge failure {timeoutFailure.DiagnosticId}: " +
@@ -723,8 +873,8 @@ public sealed class BlenderClient : IDisposable
                 "import",
                 "response_parsing",
                 ResultCode.InvalidSuccessResponse.Wire(),
-                "Blender accepted the request but did not confirm that the model was cached.",
-                "Update and restart the XIV Instant Edit Blender add-on, then retry.",
+                "Blender accepted the request but did not confirm it cached the model.",
+                "Update and restart the XIV Instant Edit Blender add-on, then try again.",
                 (int)status);
             throw new BlenderBridgeException(failure, responseBody);
         }
@@ -735,8 +885,8 @@ public sealed class BlenderClient : IDisposable
                 "import",
                 "response_parsing",
                 ResultCode.InvalidSuccessResponse.Wire(),
-                "Blender accepted the request but returned an invalid confirmation.",
-                "Update and restart the XIV Instant Edit Blender add-on, then retry.",
+                "Blender accepted the request but sent back an invalid reply.",
+                "Update and restart the XIV Instant Edit Blender add-on, then try again.",
                 (int)status);
             throw new BlenderBridgeException(failure, responseBody, e);
         }

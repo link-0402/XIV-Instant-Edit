@@ -42,6 +42,12 @@ public sealed class StudioSettings
     /// <summary>Per-race model set-ups keyed by item row ID.</summary>
     public Dictionary<uint, List<RaceModelEntry>> ModelsByItem { get; set; } = new();
 
+    /// <summary>
+    /// How <see cref="RaceModelEntry.MaterialLinks"/> are counted: 0 = per material slot of the file
+    /// (set-ups saved before meshes got their own rows), 1 = per mesh. Converted on load.
+    /// </summary>
+    public int MaterialLinkLayout { get; set; }
+
     /// <summary>Dummy-model material slot assignments keyed by item row ID.</summary>
     public Dictionary<uint, List<ModelMaterialSlot>> ModelMaterialSlotsByItem { get; set; } = new();
 
@@ -74,7 +80,10 @@ public sealed class StudioSettings
 
     // ── Defaults for new mods ────────────────────────────────────────────────
 
-    /// <summary>Author written into mods built here.</summary>
+    /// <summary>
+    /// Author written into every new mod the plugin makes, set in Settings or the build window. Empty leaves
+    /// built mods without one and writes "XIV Instant Edit" into the others. Temporary preview mods keep that name.
+    /// </summary>
     public string ModAuthor { get; set; } = string.Empty;
 
     /// <summary>Version written into mods built here.</summary>
@@ -87,9 +96,6 @@ public sealed class StudioSettings
 
     /// <summary>Mod folders opened recently, newest first.</summary>
     public List<string> RecentProjects { get; set; } = new();
-
-    /// <summary>Whether to redraw every character after each change written into an open mod, so it shows at once.</summary>
-    public bool RedrawAfterBuild { get; set; }
 
     // ── Layout ───────────────────────────────────────────────────────────────
 
@@ -120,6 +126,12 @@ public sealed class StudioSettings
     /// <summary>Whether texture thumbnails are shown in the library and the inspectors.</summary>
     public bool ShowThumbnails { get; set; } = true;
 
+    /// <summary>
+    /// The mask hair materials in the build window start from: a made hair mask takes its red, green and blue, and
+    /// its alpha when it has one (see <see cref="Services.HairMask"/>). Empty makes the mask with bands of its own.
+    /// </summary>
+    public string HairBaseMask { get; set; } = string.Empty;
+
     /// <summary>Last .package file opened in the Sims 4 importer.</summary>
     public string LastSimsPackagePath { get; set; } = string.Empty;
 
@@ -128,6 +140,34 @@ public sealed class StudioSettings
 
     /// <summary>Folders of loose files opened in the import window's stash; remembered only, never written to.</summary>
     public List<string> StashOpenedFolders { get; set; } = new();
+
+    /// <summary>Stash folders merged to read as one, each group by full paths; remembered only, no file is moved.</summary>
+    public List<List<string>> StashMergedFolders { get; set; } = new();
+
+    /// <summary>
+    /// These settings with every saved path moved (<paramref name="rebase"/> gives a path its new place, or the
+    /// path itself), or null when none changed: the import folders, and the files a draft's set-ups take from
+    /// them. Read back from its saved form, as Dalamud saves and loads the configuration, so only before
+    /// anything holds on to the settings.
+    /// </summary>
+    internal StudioSettings? WithPathsMoved(Func<string, string> rebase)
+    {
+        var serializer = JsonSerializer.Create(new JsonSerializerSettings
+        {
+            TypeNameHandling = TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = TypeNameAssemblyFormatHandling.Simple,
+        });
+        var saved = Newtonsoft.Json.Linq.JObject.FromObject(this, serializer);
+        bool changed = false;
+        foreach (var value in saved.Descendants().OfType<Newtonsoft.Json.Linq.JValue>().Where(v => v.Type == Newtonsoft.Json.Linq.JTokenType.String).ToList())
+        {
+            var text = (string)value!;
+            if (string.IsNullOrWhiteSpace(text) || rebase(text) is not { } moved || string.Equals(moved, text, StringComparison.Ordinal))
+                continue;
+            value.Value = moved;
+            changed = true;
+        }
+        return changed ? saved.ToObject<StudioSettings>(serializer) : null;
+    }
 
     [JsonIgnore]
     private Action? _save;

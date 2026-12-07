@@ -13,9 +13,15 @@ namespace InstantEdit.Services.Animations.Timeline;
 /// option), so it comes and goes with it. <paramref name="Rebuild"/> makes such a copy the same way
 /// from another file: when the mod maps the original to different files in different options, each
 /// of those gets its own copy. A copy without one is mapped only where the original is the file it was made from.
+/// <paramref name="Library"/> is the mod directory of the sound or effect library the file is saved into; null for the animation's mod.
+/// <paramref name="InLibrary"/>: a save wrote it into that library, so later saves treat it as a file the library has.
+/// <paramref name="InMod"/>: the mod (its folder) an In place save wrote the animation's own import into, so it is no new file there.
 /// </summary>
+// shortcut: a kept edit (TimelineAutosave) loses Rebuild, so a restored copy maps only where its original was found; keep the fix's inputs if per-option copies matter.
 internal sealed record TimelineImport(string GamePath, ImmutableDictionary<string, byte[]> Files, float Seconds,
-    ImmutableDictionary<string, string>? Beside = null, ImmutableDictionary<string, Func<byte[], byte[]>>? Rebuild = null);
+    ImmutableDictionary<string, string>? Beside = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] ImmutableDictionary<string, Func<byte[], byte[]>>? Rebuild = null,
+    string? Library = null, bool InLibrary = false, string? InMod = null);
 
 /// <summary>
 /// Turns files picked on disk into packaged timeline resources. Each gets a new game path under
@@ -56,7 +62,7 @@ internal static class TimelineImports
 
     /// <summary>
     /// A sound for a C063 entry. An .scd is taken as it is (<paramref name="volume"/> does not apply);
-    /// a .wav or .ogg goes through <paramref name="convert"/>, which encodes it at that volume and
+    /// a .wav, .ogg or other audio or video file goes through <paramref name="convert"/>, which encodes it at that volume and
     /// reports its length. <paramref name="seconds"/> reads an .scd's length when one is given.
     /// </summary>
     /// <param name="verify">Checks an .scd taken as it is, throwing <see cref="InvalidDataException"/> for one that doesn't parse.</param>
@@ -74,7 +80,8 @@ internal static class TimelineImports
                 length = seconds?.Invoke(scd) is { } known && float.IsFinite(known) && known >= 0 ? known : 0;
                 break;
             case ".wav" or ".ogg":
-                if (convert == null) throw new InvalidDataException("Converting .wav and .ogg files is not available.");
+            case var other when Audio.AudioImport.NeedsConverter(other):
+                if (convert == null) throw new InvalidDataException("Sound file conversion is not available.");
                 if (!float.IsFinite(volume) || volume < 0) throw new InvalidDataException("The volume is invalid.");
                 if (!File.Exists(file)) throw new FileNotFoundException("The sound file is missing.", file);
                 (scd, length) = convert(file, volume);
@@ -82,7 +89,7 @@ internal static class TimelineImports
                 if (scd.Length > MaxFileSize) throw new InvalidDataException("The converted sound is too large.");
                 if (!float.IsFinite(length) || length < 0) length = 0;
                 break;
-            default: throw new InvalidDataException("Pick a .scd, .wav or .ogg file.");
+            default: throw new InvalidDataException(Audio.AudioImport.WrongFileType);
         }
         var gamePath = SoundPath(file, scd);
         RequireSafe(gamePath);
@@ -113,7 +120,7 @@ internal static class TimelineImports
         foreach (var dependency in paths.Textures.Concat(paths.Sounds).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!AnimationDependencies.SafeGamePath(dependency))
-                throw new InvalidDataException($"The effect names a path the game cannot load: {dependency}");
+                throw new InvalidDataException($"The effect references a path the game cannot load: {dependency}");
             if (files.ContainsKey(dependency) || exists(dependency)) continue;
             // Saving and previewing package only these kinds; refuse others now, not after the edit.
             if (Path.GetExtension(dependency).ToLowerInvariant() is not (".atex" or ".scd" or ".avfx" or ".tmb"))
@@ -128,12 +135,12 @@ internal static class TimelineImports
             else missing.Add(Path.GetFileName(dependency));
         }
         if (missing.Count > 0)
-            throw new InvalidDataException($"Missing next to the effect: {string.Join(", ", missing.Take(MaxListedMissing))}" +
+            throw new InvalidDataException($"Missing files next to the effect: {string.Join(", ", missing.Take(MaxListedMissing))}" +
                 (missing.Count > MaxListedMissing ? $" and {missing.Count - MaxListedMissing} more." : "."));
         return new TimelineImport(gamePath, files.ToImmutable(), 0);
     }
 
-    private static void RequireSafe(string gamePath)
+    internal static void RequireSafe(string gamePath)
     {
         if (!AnimationDependencies.SafeGamePath(gamePath)) throw new InvalidDataException("The file name cannot be used in a game path.");
     }

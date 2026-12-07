@@ -12,7 +12,7 @@ using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
+using LocalWidgets = InstantEdit.Ui.LocalWidgets;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -41,9 +41,6 @@ internal sealed class ResourceInspector
     private TextureSlot? _pathSlot;
     private string _pathText = string.Empty;
 
-    /// <summary>What is being typed into a model's material slot, by node and slot, until it is taken.</summary>
-    private readonly Dictionary<string, string> _slotText = new(StringComparer.Ordinal);
-
     public ResourceInspector(ModEditor editor, ModSession session, TextureThumbnailCache thumbs, ResourceActions actions, TextureSlotEditor textures, HandoffActions handoffs)
     {
         _host   = editor.Host;
@@ -55,12 +52,98 @@ internal sealed class ResourceInspector
         _handoffs = handoffs;
     }
 
+    /// <summary>An entry of the left pane: what it is, how much is in it, and where its files come from.</summary>
+    public void DrawRoot(ResourceRoot root)
+    {
+        using (LinkUi.Fonts.Title())
+            ImGui.TextUnformatted(root.Title);
+        if (root.Subtitle.Length > 0)
+            ImGui.TextColored(Theme.Muted, root.Subtitle);
+        ImGui.Separator();
+        ImGui.Spacing();
+
+        Lu.LabeledValue("Kind", ResourceKinds.SectionLabel(root.Section));
+        Lu.LabeledValue("Files", root.FileCount.ToString());
+        if (root.ReplacedCount > 0)
+            Lu.LabeledValue("Replaced", root.ReplacedCount.ToString());
+        if (root.MissingCount > 0)
+        {
+            Lu.Label("Missing");
+            ImGui.TextColored(Theme.Bad, $"{root.MissingCount} referenced file(s) not found in the mod or game");
+        }
+
+        var meta = _session.Project?.Meta;
+        if (meta != null && root.Options.Count > 0)
+        {
+            ImGui.Spacing();
+            Lu.SectionHeader("Included in");
+            Lu.Tooltip("Mod options that contain these files.");
+            foreach (var option in root.Options)
+            {
+                Lu.Icon(option.IsDefault ? FontAwesomeIcon.CheckCircle : FontAwesomeIcon.ListUl, option.IsDefault ? Theme.Good : Theme.Muted);
+                ImGui.SameLine();
+                ImGui.TextUnformatted(meta.OptionLabel(option));
+            }
+        }
+
+        if (root.Section == ResourceSection.Metadata && meta != null)
+        {
+            ImGui.Spacing();
+            Lu.SectionHeader("Manipulations");
+            Lu.Tooltip("Penumbra metadata edits: hidden gear, race-specific files, skeletons and variants.");
+            foreach (var group in meta.ManipulationCounts().GroupBy(m => m.Type).OrderBy(g => g.Key))
+                ImGui.BulletText($"{group.Sum(m => m.Count)} × {group.Key}");
+        }
+
+        var added = _session.AddedItemsIn(root);
+        if (added.Count > 0 && meta != null)
+        {
+            ImGui.Spacing();
+            Lu.SectionHeader("Added from the game");
+            Lu.Tooltip("Gear or a character feature added from the game, ready for your own files.");
+            foreach (var item in added)
+            {
+                ImGui.PushID((int)item.Key);
+                Lu.Icon(FontAwesomeIcon.Tshirt, Theme.Accent);
+                ImGui.SameLine();
+                ImGui.TextUnformatted(item.Name);
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Faint, meta.OptionLabel(OptionRef.Parse(item.Option)));
+                ImGui.SameLine();
+                if (Lu.IconButton("removeitem", FontAwesomeIcon.Times, $"Remove {item.Name} from the mod", danger: true))
+                    _actions.AskRemoveItem(item);
+                ImGui.PopID();
+            }
+        }
+
+        if (root.Section == ResourceSection.Models && root.Nodes.FirstOrDefault(n => n.Kind == ResourceKind.Model && n.MaterialSlots.Count > 0) is { } model)
+        {
+            ImGui.Spacing();
+            if (Lu.IconTextButton(FontAwesomeIcon.Palette, "New material",
+                    "Create a material for this set from a preset or copy. Assign it in the model inspector."))
+                _actions.BeginNewMaterial(model, -1);
+        }
+
+        if (root.Section != ResourceSection.Metadata)
+        {
+            ImGui.Spacing();
+            ImGui.Spacing();
+            var zone = DropZone.Draw("rootadd", "Drop files here to add them, or click to browse", FontAwesomeIcon.Plus,
+                new Vector2(ImGui.GetContentRegionAvail().X, Theme.T(56)),
+                new FileDropRule(FileDrop.RejectForAdding, _ => { }));
+            if (zone.Dropped is { } dropped)
+                _actions.BeginAdd(dropped.Files, root);
+            else if (zone.Clicked)
+                _actions.BrowseAdd(root);
+        }
+    }
+
     public void Draw(ResourceNode node)
     {
         var meta = _session.Project?.Meta;
         bool texture = node.Kind is ResourceKind.Texture or ResourceKind.VfxTexture or ResourceKind.Interface;
 
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextUnformatted(node.FileName);
         ResourceStyle.BadgeItem(new Badge(ResourceKinds.Label(node.Kind), Theme.Accent));
         ImGui.SameLine();
@@ -73,7 +156,7 @@ internal sealed class ResourceInspector
         if (node.Pinned)
         {
             ImGui.SameLine();
-            ResourceStyle.BadgeItem(new Badge("from the game", Theme.Accent, "Listed because its item was added to the mod from the game. Drop a file on it to put one of your own here."));
+            ResourceStyle.BadgeItem(new Badge("from the game", Theme.Accent, "Included with an added game item. Drop a file to replace it."));
         }
         ImGui.Separator();
         ImGui.Spacing();
@@ -81,9 +164,7 @@ internal sealed class ResourceInspector
         if (texture && _host.Configuration.ShowThumbnails)
         {
             float side = Math.Min(Theme.S(200), ImGui.GetContentRegionAvail().X);
-            if (node.Replacement is { } r && File.Exists(r.SourcePath))
-                _thumbs.DrawFile(r.SourcePath, side);
-            else if (node.Origin == OriginKind.ModFile)
+            if (node.Origin == OriginKind.ModFile)
                 _thumbs.DrawFile(node.DiskPath, side);
             else if (node.Origin == OriginKind.Vanilla)
                 _thumbs.DrawGame(node.GamePath, side);
@@ -91,33 +172,35 @@ internal sealed class ResourceInspector
         }
 
         // Instant Edit's hand-off: a model or animation to Blender, a texture to the image editor.
-        if (_handoffs.For(node) is { } handoff)
+        foreach (var handoff in new[] { _handoffs.For(node), _handoffs.EffectFor(node) })
         {
-            using (Gui.Disabled(handoff.Block != null))
+            if (handoff == null)
+                continue;
+            using (Lu.Disabled(handoff.Block != null))
             {
-                if (Gui.IconTextButton(handoff.Icon, handoff.Label, handoff.Block))
+                if (Lu.IconTextButton(handoff.Icon, handoff.Label, handoff.Block))
                     handoff.Run();
             }
             ImGui.Spacing();
         }
 
-        Gui.LabeledValue("Game path", node.GamePath, "Where the game loads it from.");
+        Lu.LabeledValue("Game path", node.GamePath, "Where the game loads it from.");
         if (node.Origin == OriginKind.ModFile)
         {
-            Gui.LabeledValue("In the mod", node.RelPath, "The file inside the mod folder that meta.json points this path at.");
+            Lu.LabeledValue("Mod path", node.RelPath, "The file inside the mod folder mapped to this game path.");
             if (File.Exists(node.DiskPath))
             {
-                Gui.Label(string.Empty);
+                Lu.Label(string.Empty);
                 if (ImGui.SmallButton("Show in Explorer"))
                     ResourceTreeView.ShowInExplorer(node.DiskPath);
             }
         }
         if (node.Texture is { } tex)
-            Gui.LabeledValue("Format", $"{tex.FormatName} · {tex.Size} · {tex.MipCount} mip(s)");
+            Lu.LabeledValue("Format", $"{tex.FormatName} · {tex.Size} · {tex.MipCount} mip(s)");
         if (node.Size > 0)
-            Gui.LabeledValue("Size", ResourceTreeView.FormatSize(node.Size));
+            Lu.LabeledValue("Size", ResourceTreeView.FormatSize(node.Size));
         if (node.Origin == OriginKind.Swap)
-            Gui.LabeledValue("Served by", node.SwapTarget, "A file swap: the game loads this other game file here.");
+            Lu.LabeledValue("Swapped to", node.SwapTarget, "File swap: the game loads this file instead.");
         if (node.Note != null)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, node.Origin == OriginKind.Missing ? Theme.Bad : Theme.Muted);
@@ -127,7 +210,7 @@ internal sealed class ResourceInspector
         if (node.Error != null)
         {
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
-            ImGui.TextWrapped($"Could not be read, so what it uses is not known: {node.Error}");
+            ImGui.TextWrapped($"Could not read this file, so its references are unknown: {node.Error}");
             ImGui.PopStyleColor();
         }
 
@@ -138,9 +221,23 @@ internal sealed class ResourceInspector
         {
             ImGui.Spacing();
             ImGui.Spacing();
-            Gui.SectionHeader("Made from", "This texture belongs to a material made here; its image is converted into the mod.");
-            if (_textures.DrawCompact(slot, 0))
+            Lu.SectionHeader("Texture source");
+            Lu.Tooltip("Texture for a material created here. Its image is converted for the mod.");
+            // The builder's texture card; the game path stays editable here.
+            var owner = _session.Graph.ParentsOf(node)
+                .FirstOrDefault(n => n.Replacement?.Authored?.Textures.Contains(slot) == true);
+            if (owner?.Replacement?.Authored is { } ownerMaterial)
+            {
+                bool thumbAbove = node.Origin is OriginKind.ModFile or OriginKind.Vanilla;
+                if (_textures.DrawFull(ownerMaterial, slot, _host.Configuration.ShowThumbnails && !thumbAbove, gamePath: null, variants: false))
+                    _session.TouchReplacements();
+                Lu.Label("Game path", "Game path for this texture in the mod. Leave blank for the default path.");
+                DrawTexturePath(owner.GamePath, slot);
+            }
+            else if (_textures.DrawCompact(slot, 0))
+            {
                 _session.TouchReplacements();
+            }
         }
         else if (ResourceActions.CanReplace(node) && authored == null)
         {
@@ -164,7 +261,7 @@ internal sealed class ResourceInspector
             ImGui.Spacing();
             ImGui.Spacing();
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-            if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove from the mod", "Takes this file out of its option (meta.json is edited right away)."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from mod", "Removes this file from its option."))
                 _actions.AskRemove(node);
             ImGui.PopStyleColor();
         }
@@ -179,7 +276,8 @@ internal sealed class ResourceInspector
     {
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader("In options", "The parts of the mod that use this very file at this game path. Tick another option to use it there too; untick one to stop using it there. meta.json is edited right away.");
+        Lu.SectionHeader("Used in options");
+        Lu.Tooltip("Options that use this file. Tick an option to include it, or untick to remove it.");
 
         bool Has(OptionRef option, out bool other)
         {
@@ -199,17 +297,17 @@ internal sealed class ResourceInspector
             bool yours = _session.FindReplacement(node.GamePath, option) != null;
             bool last = on && linked <= 1;
             ImGui.PushID(option.Serialize());
-            using (Gui.Disabled(yours || last))
+            using (Lu.Disabled(yours || last))
             {
                 if (ImGui.Checkbox(label, ref on))
                     _session.LinkFile(node, option, on);
             }
             if (yours)
-                Gui.Tooltip("A file of your own is set up here at this game path; take it out first.");
+                Lu.Tooltip("A replacement file is set here. Remove it first.");
             else if (last)
-                Gui.Tooltip("The only place that uses this file. To take it out of the mod, use Remove below.");
+                Lu.Tooltip("This is the only option using this file. Use Remove from mod below to remove it.");
             else if (other)
-                Gui.Tooltip("This option has another file at this game path: ticking points it at this one instead.");
+                Lu.Tooltip("This option has another file at this path. Ticking switches it to this file.");
             if (other)
             {
                 ImGui.SameLine();
@@ -256,19 +354,20 @@ internal sealed class ResourceInspector
         ImGui.Spacing();
         if (conflict == null)
         {
-            Gui.SectionHeader("Edited elsewhere");
-            Gui.HintWrapped(ResourceTreeView.EditedElsewhereHelp(node));
+            Lu.SectionHeader("Edited elsewhere");
+            Lu.HintWrapped(ResourceTreeView.EditedElsewhereHelp(node));
             return;
         }
 
-        Gui.SectionHeader("Changed elsewhere", "Changed outside XIV Instant Edit after it was written here, while its replacement here changed too.");
+        Lu.SectionHeader("Changed elsewhere");
+        Lu.Tooltip("This file was changed outside XIV Instant Edit and also modified here.");
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
         ImGui.TextWrapped($"{conflict.Reason}.");
         ImGui.PopStyleColor();
-        if (Gui.IconTextButton(FontAwesomeIcon.Check, "Use mine", "Write what is set up here over the change made elsewhere."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Check, "Use setup here", "Overwrite the external change with your setup here."))
             sync.Resolve(conflict, ConflictChoice.UseMine);
         ImGui.SameLine();
-        if (Gui.IconTextButton(FontAwesomeIcon.Undo, "Keep theirs", "Keep the file as it was changed elsewhere; the replacement here leaves it alone until you change it again."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Keep external", "Keep the external change. The replacement here is ignored until you edit it again."))
             sync.Resolve(conflict, ConflictChoice.KeepTheirs);
     }
 
@@ -277,65 +376,63 @@ internal sealed class ResourceInspector
         bool provides = node.Origin is OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared;
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader(node.Origin == OriginKind.Added ? "Added from" : provides ? "Provide it" : "Replace it",
-            provides
-                ? "Put a file of your own at this game path: it is added to the mod."
-                : "Put a file of your own in its place: it is written beside the mod's own file and the option is pointed at it, so the original is kept.");
+        Lu.SectionHeader(node.Origin == OriginKind.Added ? "Added from" : provides ? "Provide file" : "Replace file");
+        Lu.Tooltip(provides
+                ? "Add your own file at this game path."
+                : "Replace with your own file. You can undo this in the History tab.");
 
         var option = _session.OptionFor(node);
         var replacement = _session.FindReplacement(node.GamePath, option);
         var source = replacement?.SourcePath ?? string.Empty;
 
+        // The box only takes a file: it goes into the mod, and nothing here points at it afterwards.
         if (_typedFor != node.Id)
         {
             _typedFor = node.Id;
-            _typedSource = source;
-        }
-        else if (replacement != null && !string.Equals(_typedSource, source, StringComparison.Ordinal) && !ImGui.IsAnyItemActive())
-        {
-            _typedSource = source;
+            _typedSource = string.Empty;
         }
 
-        Gui.Label("File");
-        if (Gui.PathPicker("replace", ref _typedSource, "a file of your own — or drop one here", PathKind.File,
-                ResourceKinds.DialogFilter(node.GamePath), picked => { _typedSource = picked; _actions.Replace(node, picked); },
+        Lu.Label("File");
+        if (LocalWidgets.PathPicker("replace", ref _typedSource, "Pick a file or drop one here", PathKind.File,
+                ResourceKinds.DialogFilter(node.GamePath), picked => _actions.Replace(node, picked),
                 drop: _actions.DropRuleFor(node)))
         {
-            // Typed: taken once it names a file that can stand in for this one.
+            // Typed: taken once it names a file that can stand in for this one. The box doesn't keep it.
             if (File.Exists(_typedSource) && ResourceKinds.Accepts(node.GamePath, _typedSource))
+            {
                 _actions.Replace(node, _typedSource);
+                ImGuiP.ClearActiveID();
+                _typedSource = string.Empty;
+            }
         }
 
         if (replacement == null || source.Length == 0)
         {
-            Gui.HintWrapped(texture
-                ? "png, jpeg, tga and dds images are converted to the game's format; a .tex is used as it is."
+            Lu.HintWrapped(texture
+                ? "PNG, JPEG, TGA and DDS images are converted to the game's format; .tex files are used as-is."
                 : node.Kind == ResourceKind.Model
-                    ? "A .mdl is copied in as it is — its material slots can be pointed at other materials below."
-                    : $"A {Path.GetExtension(node.GamePath)} file is copied in as it is.");
+                    ? ".mdl files are copied as-is. Assign material slots below."
+                    : $"{Path.GetExtension(node.GamePath)} files are copied as-is.");
             return;
         }
-
-        if (!File.Exists(source))
-            ImGui.TextColored(Theme.Bad, "That file does not exist.");
 
         bool image = texture && Path.GetExtension(source).ToLowerInvariant() is not (".tex" or ".atex");
         if (image)
         {
-            Gui.Label("Format", "What the image is compressed to in the mod.");
+            Lu.Label("Format", "Compression format used for this texture in the mod.");
             int index = TextureCompressionInfo.IndexOf(replacement.Compression);
             ImGui.SetNextItemWidth(Theme.S(140));
-            if (ComboWheel.Combo("##replcompression", ref index, TextureCompressionInfo.Labels))
+            if (Lu.Combo("##replcompression", ref index, TextureCompressionInfo.Labels))
             {
                 replacement.Compression = TextureCompressionInfo.Order[index];
                 _session.TouchReplacements();
             }
-            Gui.Tooltip("Auto — compressed, unless that would visibly change it. Then it stays uncompressed.\nBC7 — the game's own choice, best quality, slow to compress.\nBC3 — far quicker, a little softer.\n" +
-                       "BC5 — red and green only (colour set / index textures).\nNone — uncompressed, four times the size in memory.");
+            Lu.Tooltip("Auto: compressed unless that visibly changes it.\nBC7: the game's choice, best quality, slow.\nBC3: much faster, slightly softer.\nBC5: red and green only (colour set / index " +
+                       "textures).\nNone: uncompressed, four times the memory.");
         }
 
         ImGui.Spacing();
-        if (Gui.IconTextButton(FontAwesomeIcon.Undo, node.Origin == OriginKind.Added ? "Don't add it" : provides ? "Don't provide it" : "Keep the mod's own file"))
+        if (Lu.IconTextButton(FontAwesomeIcon.Undo, node.Origin == OriginKind.Added ? "Don't add this file" : provides ? "Don't provide this file" : "Revert to mod's file"))
         {
             _actions.ClearReplacement(node);
             _typedSource = string.Empty;
@@ -347,112 +444,103 @@ internal sealed class ResourceInspector
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Each material slot of a model, and the material it loads: the file's own, or another material
-    /// of the mod or the game, or a new one made here. The model is written into the mod with only
-    /// those names changed.
+    /// Each mesh of a model and the material it loads, laid out as the builder lays out a model's
+    /// wiring: the file's own, another material of the mod or the game, or a new one made here.
+    /// The model is written into the mod with only those names changed — a material slot that
+    /// meshes share is split when they are given different materials.
     /// </summary>
     private void DrawModelMaterials(ResourceNode node)
     {
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader("Materials",
-            "Which material each of the model's material slots loads. Point a slot at another material of the mod or the game, or at a new one — " +
-            "the model is written into the mod with only those names changed, and the mod's own file is kept.");
+        Lu.SectionHeader("Meshes in this file");
+        Lu.Tooltip("One row per mesh, numbered as in Penumbra and Blender. Meshes sharing a material can be given different ones.");
 
         var replacement = _session.FindReplacement(node.GamePath, _session.OptionFor(node));
         var choices = MaterialChoices(node);
-        float buttonW = ImGui.GetFrameHeight();
-        float spacing = ImGui.GetStyle().ItemInnerSpacing.X;
+        int meshes = node.MeshSlots.Count;
+        int changes = 0;
 
-        for (int slot = 0; slot < node.MaterialSlots.Count; slot++)
+        ImGui.PushID("meshes");
+        if (ImGui.BeginTable("##wiring", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX))
         {
-            ImGui.PushID(slot);
-            var own = node.MaterialSlots[slot];
-            var current = node.EffectiveMaterial(slot);
-            bool changed = !string.Equals(current, own, StringComparison.Ordinal);
+            ImGui.TableSetupColumn("In the file", ImGuiTableColumnFlags.WidthStretch, 1f);
+            ImGui.TableSetupColumn("Uses",        ImGuiTableColumnFlags.WidthStretch, 1.4f);
+            ImGui.TableHeadersRow();
 
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(changed ? Theme.Good : Theme.Muted, $"Slot {slot + 1}");
-            Gui.Tooltip(changed ? $"Reassigned here. The file has {own}." : "As the file has it.");
-            ImGui.SameLine(Theme.S(56));
-
-            // The name, typed: taken once the field is left.
-            var key = $"{node.Id}#{slot}";
-            var text = _slotText.TryGetValue(key, out var typing) ? typing : current;
-            int buttons = changed ? 3 : 2;
-            ImGui.SetNextItemWidth(-(buttonW * buttons + spacing * buttons));
-            ImGui.InputTextWithHint("##name", own.Length > 0 ? own : "/mt_name.mtrl", ref text, 256);
-            if (ImGui.IsItemActive())
-                _slotText[key] = text;
-            if (ImGui.IsItemDeactivatedAfterEdit())
+            for (int mesh = 0; mesh < meshes; mesh++)
             {
-                _slotText.Remove(key);
-                _session.ReassignMaterial(node, slot, text);
-            }
-            else if (!ImGui.IsItemActive())
-            {
-                _slotText.Remove(key);
-            }
+                var own = node.OwnMaterial(mesh);
+                var current = node.EffectiveMaterial(mesh);
+                bool changed = !string.Equals(current, own, StringComparison.Ordinal);
+                if (changed)
+                    changes++;
 
-            // Picked from the materials the model's set has.
-            ImGui.SameLine(0, spacing);
-            if (ImGui.BeginCombo("##pick", string.Empty, ImGuiComboFlags.NoPreview | ImGuiComboFlags.HeightLarge))
-            {
-                if (own.Length > 0 && ImGui.Selectable($"The file's own: {Path.GetFileName(own)}", !changed))
-                    _session.ReassignMaterial(node, slot, string.Empty);
-                ImGui.Separator();
-                foreach (var (name, label, origin) in choices)
-                {
-                    var reference = own.TrimStart('/').Contains('/') ? name : $"/{Path.GetFileName(name)}";
-                    if (ImGui.Selectable($"{label}##{name}", string.Equals(reference, current, StringComparison.OrdinalIgnoreCase)))
-                        _session.ReassignMaterial(node, slot, reference);
-                    Gui.Tooltip($"{name}\n{origin}");
-                }
-                if (choices.Count == 0)
-                    Gui.Hint("No other material in this model's set.");
-                ImGui.EndCombo();
-            }
-            Gui.Tooltip("Pick a material of the model's set");
+                ImGui.TableNextRow();
+                ImGui.PushID(mesh);
 
-            ImGui.SameLine(0, spacing);
-            if (Gui.IconButton(FontAwesomeIcon.Plus, "newmtrl", "Make a new material for this slot"))
-                _actions.BeginNewMaterial(node, slot);
-
-            if (changed)
-            {
-                ImGui.SameLine(0, spacing);
-                if (Gui.IconButton(FontAwesomeIcon.Undo, "own", $"Back to the file's own: {own}"))
-                    _session.ReassignMaterial(node, slot, string.Empty);
-            }
-
-            // Where the name leads.
-            var resolved = ResourceActions.ResolvedMaterial(node, current);
-            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Theme.S(56));
-            if (resolved != null)
-            {
-                Gui.Icon(ResourceStyle.Icon(resolved.Kind), ResourceStyle.OriginColor(resolved.Origin));
+                ImGui.TableNextColumn();
+                ImGui.AlignTextToFramePadding();
+                ImGui.TextColored(Theme.Faint, $"{mesh}");
                 ImGui.SameLine();
-                if (ImGui.Selectable($"{ResourceStyle.OriginLabel(resolved.Origin)} · {resolved.GamePath}##go", false))
-                    _session.Focus(resolved.Target);
+                ImGui.TextColored(Theme.Muted, Short(own));
+                Lu.Tooltip($"Mesh {mesh} references {own}.");
+
+                ImGui.TableNextColumn();
+                ImGui.SetNextItemWidth(-1);
+                var resolved = ResourceActions.ResolvedMaterial(node, current);
+                var preview = changed ? Short(current) : $"Keep original";
+                if (resolved is { Origin: OriginKind.Missing })
+                    preview += " (missing)";
+                if (ImGui.BeginCombo("##uses", preview, ImGuiComboFlags.HeightLarge))
+                {
+                    if (ImGui.Selectable("Keep original", !changed))
+                        _session.ReassignMaterial(node, mesh, string.Empty);
+                    if (choices.Count > 0)
+                        ImGui.Separator();
+                    foreach (var (name, label, origin) in choices)
+                    {
+                        var reference = own.TrimStart('/').Contains('/') ? name : $"/{Path.GetFileName(name)}";
+                        bool isCurrent = changed && string.Equals(reference, current, StringComparison.OrdinalIgnoreCase);
+                        if (ImGui.Selectable($"{label}##{name}", isCurrent))
+                            _session.ReassignMaterial(node, mesh, reference);
+                        Lu.Tooltip($"{name}\n{origin}");
+                    }
+                    ImGui.Separator();
+                    if (ImGui.Selectable("New material"))
+                        _actions.BeginNewMaterial(node, mesh);
+                    ImGui.EndCombo();
+                }
+                Lu.Tooltip(resolved != null
+                    ? $"{ResourceStyle.OriginLabel(resolved.Origin)} · {resolved.GamePath}"
+                    : current.Length > 0 ? $"{current} — not found" : "No material.");
+
+                ImGui.PopID();
             }
-            else if (current.Length > 0)
-            {
-                ImGui.TextColored(Theme.Faint, changed && replacement != null ? "read again in a moment" : "not found");
-            }
-            ImGui.PopID();
+            ImGui.EndTable();
         }
+        ImGui.PopID();
+
+        ImGui.TextColored(changes > 0 ? Theme.Muted : Theme.Faint,
+            changes > 0 ? $"{changes} of {meshes} mesh(es) reassigned" : "Using the file's original materials");
 
         ImGui.Spacing();
-        if (Gui.IconTextButton(FontAwesomeIcon.Plus, "New material", "Make a material of the mod's own for this model, from a preset or as a copy of one it uses."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Plus, "New material", "Create a material for this model from a preset or copy."))
             _actions.BeginNewMaterial(node, -1);
         if (replacement is { ReassignsMaterials: true })
         {
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Undo, "Every slot as the file has it"))
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Reset mesh materials"))
                 _session.ResetMaterials(node);
         }
     }
 
+    /// <summary>A material name without its leading slash and .mtrl, as the builder lists them.</summary>
+    private static string Short(string name)
+    {
+        var file = Path.GetFileName(name.Replace('\\', '/'));
+        return file.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase) ? file[..^5] : file;
+    }
     /// <summary>
     /// The materials a slot of this model could load: what the mod and the game have in the model's
     /// set (any variant folder), and what the model already uses — by game path, with a label.
@@ -506,57 +594,60 @@ internal sealed class ResourceInspector
 
             if (node.Origin is OriginKind.ModFile or OriginKind.Vanilla)
             {
-                Gui.SectionHeader("Edit it here",
-                    "Change this material without leaving the game: its shader, colour table and textures are kept, and you swap the textures you want " +
-                    "for images of your own, add texture slots or take them out. Written beside the original, which is kept.");
-                if (Gui.IconTextButton(FontAwesomeIcon.PencilAlt, "Edit this material",
-                        node.Origin == OriginKind.ModFile ? "Starts from the mod's own file." : "Starts from the game's own material at this path."))
+                Lu.SectionHeader("Edit material");
+                Lu.Tooltip("Edit this material with your own images and texture slots. The original is kept.");
+                if (Lu.IconTextButton(FontAwesomeIcon.PencilAlt, "Edit this material",
+                        node.Origin == OriginKind.ModFile ? "Starts from the mod's material." : "Starts from the game's material at this path."))
                     _session.EditMaterial(node);
                 ImGui.Spacing();
             }
 
-            Gui.SectionHeader(node.Origin is OriginKind.ModFile or OriginKind.Vanilla ? "Or make a new one here" : "Make it here",
-                "Make this material yourself: a shader and texture slots filled with images of your own. The material and its textures are written into the mod.");
-            Gui.Label("From a preset");
-            float buttonW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Magic, "Make");
+            Lu.SectionHeader(node.Origin is OriginKind.ModFile or OriginKind.Vanilla ? "Or create a new material" : "Create material");
+            Lu.Tooltip("Build this material from a shader and your own images.");
+            Lu.Label("From a preset");
+            float buttonW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Magic, "Create");
             ImGui.SetNextItemWidth(-(buttonW + ImGui.GetStyle().ItemSpacing.X));
-            ComboWheel.Combo("##authorpreset", ref _preset, MaterialPresets.Names);
+            Lu.Combo("##authorpreset", ref _preset, MaterialPresets.Names);
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Magic, "Make", "Start from this preset's shader and texture slots."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Magic, "Create", "Start from this preset's shader and texture slots."))
                 _session.AuthorMaterial(node.GamePath, option, MaterialPresets.All[Math.Clamp(_preset, 0, MaterialPresets.All.Count - 1)], isNew: !node.IsModContent);
             return;
         }
 
+        // Laid out as the builder lays out a material: what it starts from, its shader, a preset —
+        // and its texture slots, each set up on its own row of the tree.
         bool clones = replacement.CloneModMaterial || replacement.CloneGameMaterial;
-        Gui.SectionHeader("Made here", "Written into the mod as you set it up: this material, and each slot's image as its texture. Slots that keep a texture point at it again.");
-        Gui.LabeledValue("Starts from", StartsFrom(replacement));
+        Lu.SectionHeader("Made here");
+        Lu.Tooltip("Saved to the mod with your settings.");
+        Lu.LabeledValue("Template", StartsFrom(replacement), "Base material used before filling texture slots.");
 
-        // The shader: another one starts the material from a bundled preset.
-        Gui.Label("Shader", "Which shader the game draws it with.");
         int shader = Math.Max(0, ShaderInfo.All.ToList().FindIndex(d => d.Type == material.ShaderType));
-        ImGui.SetNextItemWidth(-1);
-        if (ComboWheel.Combo("##shader", ref shader, ShaderInfo.Labels))
+        if (Lu.LabeledCombo("Shader", "##shader", ref shader, ShaderInfo.Labels, $"Shader pack: {ShaderInfo.ShaderPackName(material.ShaderType)}"))
         {
             _session.ChangeShader(replacement, ShaderInfo.All[shader].Type);
             if (clones)
-                _session.Notify("It starts from a bundled preset of that shader now — the colour table and settings of the original are not kept.", Severity.Warning);
+                _session.Notify("Switched to a preset for that shader. The original colour table and settings are not kept.", Severity.Warning);
         }
         if (clones)
-            Gui.HintWrapped("Another shader starts it from a bundled preset instead: the colour table and settings of the original are not kept.");
+            Lu.HintWrapped("Changing the shader starts from a preset. The original colour table and settings are not kept.");
 
-        // A preset: its shader and any slots it has that this material lacks; the textures stay.
-        Gui.Label("Preset", "Load a preset's shader and texture slots. Its textures and their paths are kept.");
-        float loadW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.FileImport, "Load");
-        ImGui.SetNextItemWidth(-(loadW + ImGui.GetStyle().ItemSpacing.X));
-        ComboWheel.Combo("##loadpreset", ref _preset, MaterialPresets.Names);
+        ImGui.Spacing();
+        Lu.Label("Preset");
+        float applyW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Redo, "Apply");
+        ImGui.SetNextItemWidth(-(applyW + ImGui.GetStyle().ItemSpacing.X));
+        Lu.Combo("##loadpreset", ref _preset, MaterialPresets.Names);
         ImGui.SameLine();
-        if (Gui.IconTextButton(FontAwesomeIcon.FileImport, "Load", "Switch to this preset. Texture slots and their paths are kept; missing slots are added."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Redo, "Apply", "Switch to this preset. Texture slots and their images are kept; missing slots are added."))
         {
             _session.LoadPreset(replacement, MaterialPresets.All[Math.Clamp(_preset, 0, MaterialPresets.All.Count - 1)]);
             if (clones)
-                _session.Notify("The colour table and settings of the original are not kept.", Severity.Warning);
+                _session.Notify("The original colour table and settings are not kept.", Severity.Warning);
         }
 
+        ImGui.Spacing();
+        ImGui.Spacing();
+        Lu.SectionHeader("Texture slots");
+        Lu.Tooltip("Select a slot's texture in the tree to pick its image.");
         bool edited = false;
         float removeW = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X;
         int remove = -1;
@@ -564,32 +655,30 @@ internal sealed class ResourceInspector
         {
             var tex = material.Textures[i];
             ImGui.PushID(i);
-            ImGui.Spacing();
             if (tex.IsShared)
             {
                 DrawKeptThumb(tex.SharedGamePath, option);
                 ImGui.SameLine();
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(TextureTypeInfo.DisplayName(tex.Type));
+                Lu.Tooltip($"Keeps {tex.SharedGamePath}");
                 ImGui.SameLine();
-                ImGui.TextColored(Theme.Faint, $"keeps {Path.GetFileName(tex.SharedGamePath)}");
-                Gui.Tooltip(tex.SharedGamePath);
                 DrawKeptSlot(node.GamePath, material, tex, removeW);
             }
             else
             {
-                _textures.DrawThumb(tex, _host.Configuration.ShowThumbnails);
+                _textures.DrawThumb(tex, _host.Configuration.ShowThumbnails, material.ShaderType == ShaderType.Hair);
                 ImGui.SameLine();
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextUnformatted(TextureTypeInfo.DisplayName(tex.Type));
-                ImGui.SameLine();
-                ImGui.TextColored(Theme.Faint, Path.GetFileName(ResourceNaming.SlotTexturePath(node.GamePath, tex)));
-                edited |= _textures.DrawCompact(tex, removeW);
+                var texPath = ResourceNaming.SlotTexturePath(node.GamePath, tex);
+                var state = tex.UseWhiteDummy ? "placeholder" : string.IsNullOrWhiteSpace(tex.SourcePath) ? "no image set yet" : Path.GetFileName(tex.SourcePath);
+                if (ImGui.Selectable($"{TextureTypeInfo.DisplayName(tex.Type)}  ·  {state}##slot", false, ImGuiSelectableFlags.None,
+                        new System.Numerics.Vector2(ImGui.GetContentRegionAvail().X - removeW, ImGui.GetFrameHeight())))
+                    _session.Focus(Target.ForResource(string.Empty, texPath, option.Serialize()));
+                Lu.Tooltip($"{texPath}\n\nClick to edit.");
             }
             ImGui.SameLine();
-            if (Gui.IconButton(FontAwesomeIcon.Trash, "removeslot", "Take this texture slot out of the material", danger: true))
+            if (Lu.IconButton("removeslot", FontAwesomeIcon.Trash, "Remove this texture slot", danger: true))
                 remove = i;
-            DrawTexturePath(node.GamePath, tex);
             ImGui.PopID();
         }
         if (remove >= 0)
@@ -604,7 +693,8 @@ internal sealed class ResourceInspector
         DrawAddSlot(node.GamePath, material);
 
         ImGui.Spacing();
-        if (Gui.IconTextButton(FontAwesomeIcon.Undo, node.Origin == OriginKind.ModFile ? "Keep the mod's own material" : "Don't make it here"))
+        ImGui.Spacing();
+        if (Lu.IconTextButton(FontAwesomeIcon.Undo, node.Origin == OriginKind.ModFile ? "Revert to mod's material" : "Discard custom material"))
             _actions.ClearReplacement(node);
     }
 
@@ -619,9 +709,9 @@ internal sealed class ResourceInspector
         ImGui.InputText("##texpath", ref path, 512);
         bool active = ImGui.IsItemActive();
         bool done = ImGui.IsItemDeactivatedAfterEdit();
-        Gui.Tooltip(tex.IsShared
+        Lu.Tooltip(tex.IsShared
             ? "The texture this slot reads. Type another game path to point it there."
-            : "Where this slot's image is written in the mod. Leave it empty for the usual path.");
+            : "Game path for this slot's texture in the mod. Leave blank for the default path.");
         if (active)
         {
             _pathSlot = tex;
@@ -640,10 +730,10 @@ internal sealed class ResourceInspector
         bool own = PathNormalizer.SameGamePath(replacement.TemplateGamePath, replacement.GamePath);
         var other = Path.GetFileName(replacement.TemplateGamePath);
         if (replacement.CloneModMaterial)
-            return own ? "the mod's own material" : $"a copy of {other}";
+            return own ? "Mod's original material" : $"Copy of {other}";
         if (replacement.CloneGameMaterial)
-            return own ? "the game's own material at this path" : $"a copy of the game's {other}";
-        return "a bundled preset";
+            return own ? "Game's material at this path" : $"Copy of game's {other}";
+        return "Bundled preset";
     }
 
     /// <summary>
@@ -660,7 +750,7 @@ internal sealed class ResourceInspector
             if (paths.Files.Count > 0)
                 Take(paths.Files[0]);
         });
-        if (Gui.PathPicker("keep", ref typed, "kept — pick or drop an image to swap it", PathKind.File, ImageFilter, Take,
+        if (LocalWidgets.PathPicker("keep", ref typed, "Kept — pick or drop an image to replace", PathKind.File, ImageFilter, Take,
                 reserveRight: reserveRight, drop: drop)
             && File.Exists(typed) && ResourceKinds.Accepts("x/x.tex", typed))
         {
@@ -672,7 +762,7 @@ internal sealed class ResourceInspector
     {
         if (!_host.Configuration.ShowThumbnails)
         {
-            Gui.Icon(FontAwesomeIcon.Link, Theme.Accent);
+            Lu.Icon(FontAwesomeIcon.Link, Theme.Accent);
             return;
         }
         float side = ImGui.GetFrameHeight();
@@ -709,7 +799,7 @@ internal sealed class ResourceInspector
             {
                 if (ImGui.Selectable($"{TextureTypeInfo.DisplayName(type)}##unusual"))
                     _session.AddTextureSlot(materialPath, material, type);
-                Gui.Tooltip("Added to the material with its own sampler — the shader may ignore it unless it is set up to read it.");
+                Lu.Tooltip("Adds a custom sampler for special effects. The shader may ignore it.");
             }
         }
         ImGui.EndCombo();
@@ -723,19 +813,19 @@ internal sealed class ResourceInspector
 
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader($"{title} ({links.Count})");
+        Lu.SectionHeader($"{title} ({links.Count})");
         var meta = _session.Project?.Meta;
         for (int i = 0; i < links.Count && i < 200; i++)
         {
             var (node, role) = links[i];
             ImGui.PushID(i);
-            Gui.Icon(ResourceStyle.Icon(node.Kind), ResourceStyle.OriginColor(node.Origin));
+            Lu.Icon(ResourceStyle.Icon(node.Kind), ResourceStyle.OriginColor(node.Origin));
             ImGui.SameLine();
             var label = role != null ? $"{role}: {node.FileName}" : node.FileName;
             if (ImGui.Selectable(label, false))
                 _session.Focus(node.Target);
             var where = node.IsModContent && meta != null ? meta.OptionLabel(node.Option) : ResourceStyle.OriginLabel(node.Origin);
-            Gui.Tooltip($"{node.GamePath}\n{where}");
+            Lu.Tooltip($"{node.GamePath}\n{where}");
             ImGui.PopID();
         }
     }

@@ -16,7 +16,7 @@ internal static class BackupFolder
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            problem = $"Nothing was changed: the backup folder couldn't be used ({ex.Message.TrimEnd('.')}).";
+            problem = $"Nothing was changed: could not use the backup folder ({ex.Message.TrimEnd('.')}).";
             return null;
         }
     }

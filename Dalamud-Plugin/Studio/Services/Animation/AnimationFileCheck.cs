@@ -24,7 +24,7 @@ internal static class AnimationFileCheck
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return $"Can't be read: {ex.Message}";
+            return $"Could not read file: {ex.Message}";
         }
     }
 }

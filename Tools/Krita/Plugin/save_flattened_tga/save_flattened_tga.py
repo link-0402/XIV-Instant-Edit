@@ -46,7 +46,7 @@ class SaveFlattenedTGAExtension(Extension):
         filename = doc.fileName()
         if not filename:
             QMessageBox.warning(None, TITLE,
-                                 "This document has never been saved/exported to a file.")
+                                 "This document has not been saved or exported to a file.")
             return
 
         if not filename.lower().endswith(".tga"):
@@ -74,7 +74,7 @@ class SaveFlattenedTGAExtension(Extension):
         filename = doc.fileName()
         if not filename:
             QMessageBox.warning(None, VARIANT_TITLE,
-                                 "This document has never been saved/exported to a file.")
+                                 "This document has not been saved or exported to a file.")
             return
 
         window = app.activeWindow()
@@ -136,5 +136,5 @@ def variant_name_problem(name):
     if lower == "original":
         return "\"Original\" is reserved for the edited texture. Pick another name."
     if lower in ("texture", "snapshot"):
-        return "Instant Edit uses %s.tga itself. Pick another name." % lower
+        return "Instant Edit reserves %s.tga. Pick another name." % lower
     return ""

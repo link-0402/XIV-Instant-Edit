@@ -140,20 +140,19 @@ internal sealed class SkinToneComparison
         {
             var difference = MaxAbs(tc - bc);
             findings.Add(new NeckSeamFinding("Skin colour", Rgb(tc), Rgb(bc), difference > ColourLimit ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"The diffuse texture's colour {where}, the median of the texels there. The largest channel differs by {difference * 255:0} of 255. " +
-                "The fix scales every texel of the target's diffuse by the same amount per channel, so its own shading and detail stay.",
+                $"The diffuse colour {where}. The largest channel differs by {difference * 255:0} out " +
+                "of 255. The fix tints the target's diffuse to match, keeping its shading and detail.",
                 ColourDiffers ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         float[] kt = Target.Skin.Constant(SkinMaterial.DiffuseColor), kb = Base.Skin.Constant(SkinMaterial.DiffuseColor);
         if (kt.Length == kb.Length && kt.Zip(kb).Any(p => MathF.Abs(p.First - p.Second) > 1e-3f))
             findings.Add(new NeckSeamFinding("Colour multiplier", Join(kt), Join(kb), NeckSeamSeverity.Problem,
-                "g_DiffuseColor: skin.shpk multiplies the diffuse texture by it, so different values tint the two parts differently.", NeckSeamFixKind.Material));
+                "Tints the diffuse texture (g_DiffuseColor). Different values cause a colour mismatch.", NeckSeamFixKind.Material));
         if (TargetSample.Influence is { } ti && BaseSample.Influence is { } bi)
             findings.Add(new NeckSeamFinding("Skin tone influence", $"{ti:0.00}", $"{bi:0.00}", InfluenceDiffers ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
                 $"How much the character's skin colour tints the diffuse (normal map blue) {where}: the {t} takes {ti * 100:0}% of it, the {b} {bi * 100:0}%." +
                 (InfluenceDiffers
-                    ? " While they differ, the two only match for one skin colour, and changing the skin colour moves one side only. " +
-                      "The fix gives the target the base's value."
+                    ? " While they differ, the parts only match for one skin colour. The fix copies the base's value to the target."
                     : ""),
                 InfluenceDiffers ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         if (TargetSample.Mask is { } tm && BaseSample.Mask is { } bm)
@@ -174,19 +173,19 @@ internal sealed class SkinToneComparison
                 "How often the skin pore tile repeats per metre (g_TileScale over each part's tile UVs).", NeckSeamFixKind.Material));
         if (settings.TileAlphaOff)
             findings.Add(new NeckSeamFinding("Skin detail tile strength", $"{settings.FaceTileStrength:0.00}", $"{settings.BodyTileStrength:0.00}", NeckSeamSeverity.Warning,
-                "How strongly the pore tile shows (g_TileAlpha; on body skin also times the normal map's alpha).", NeckSeamFixKind.Material));
+                "How strongly the pore tile shows (g_TileAlpha; on body skin, also multiplied by the normal map's alpha).", NeckSeamFixKind.Material));
         if (settings.TileIndexOff)
             findings.Add(new NeckSeamFinding("Skin detail tile pattern", $"{settings.FaceTileIndex:0}", $"{settings.BodyTileIndex:0}", NeckSeamSeverity.Warning,
                 "The pore pattern (g_TileIndex).", NeckSeamFixKind.Material));
         var others = settings.Other.Where(p => p.Key != SkinMaterial.DiffuseColor).ToList();
         if (others.Count > 0)
             findings.Add(new NeckSeamFinding("Other skin settings", $"{others.Count} differ", "", NeckSeamSeverity.Warning,
-                "The fix gives the target the base's: " + string.Join("; ", others.Select(o =>
+                "The fix copies these from the base: " + string.Join("; ", others.Select(o =>
                     $"{SkinMaterial.Names.GetValueOrDefault(o.Key, $"0x{o.Key:X8}")} {Join(o.Value.Item1)} → {Join(o.Value.Item2)}")) + ".",
                 NeckSeamFixKind.Material));
         if (MathF.Abs(TargetSample.VertexColour.Z - BaseSample.VertexColour.Z) > 0.1f)
             findings.Add(new NeckSeamFinding("Vertex colour blue", $"{TargetSample.VertexColour.Z:0.00}", $"{BaseSample.VertexColour.Z:0.00}", NeckSeamSeverity.Info,
-                "Vertex colour blue scales the specular strength. A difference needs a model edit in Blender.", NeckSeamFixKind.None));
+                "Vertex colour blue is specular strength. Fix differences in Blender.", NeckSeamFixKind.None));
         return findings;
     }
 

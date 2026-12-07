@@ -22,6 +22,12 @@ internal interface IModHandoff
 
     void EditModel(ResourceView row, ActorView mod);
 
+    /// <summary>Why model files on disk can't go to Blender now, or null when they can.</summary>
+    string? ModelFilesBlock(IReadOnlyList<string> files);
+
+    /// <summary>Has Blender import model files on disk; files with a matching armature share one.</summary>
+    void SendModelFiles(IReadOnlyList<string> files);
+
     /// <summary>Why the row's texture can't be edited, or null when it can.</summary>
     string? TextureBlock(ResourceView row);
 
@@ -32,6 +38,12 @@ internal interface IModHandoff
 
     /// <summary>Opens the row's material; <paramref name="copies"/> lets the Material window save a copy into an option of the mod.</summary>
     void EditMaterial(ResourceView row, ActorView mod, IModFileCopies copies);
+
+    /// <summary>Why the row's gear model can't open in the Item effects window, or null when it can.</summary>
+    string? ItemEffectsBlock(ResourceView row);
+
+    /// <summary>Opens the row's gear item in the Item effects window; <paramref name="copies"/> saves into an option of the mod.</summary>
+    void EditItemEffects(ResourceView row, ActorView mod, IModFileCopies copies);
 
     /// <summary>Why the row's animation can't go to Blender, or null when it can.</summary>
     string? AnimationBlock(ResourceView row);
@@ -69,6 +81,19 @@ internal interface IModFileCopies
     /// <paramref name="optionKey"/> at them. The files it used before stay in the mod.
     /// </summary>
     ModHandoffCopy SaveCopy(string optionKey, IReadOnlyList<(string GamePath, byte[] Bytes)> files);
+
+    /// <summary>
+    /// Writes an item effect change into the option <paramref name="optionKey"/>: its files as new files of the mod and its IMC edits
+    /// over the option's of the same rows, in one write of meta.json, then reloads the mod.
+    /// </summary>
+    ModHandoffCopy SaveItemEffect(string optionKey, global::InstantEdit.Services.ItemEffects.ItemEffectSave save);
+
+    /// <summary>
+    /// Writes <paramref name="files"/> into the mod as a new variant named <paramref name="name"/> of
+    /// the first file (see <see cref="global::InstantEdit.Services.Materials.MaterialVariants"/>), in one write of meta.json.
+    /// Null, with <paramref name="error"/> saying why, when nothing was written.
+    /// </summary>
+    global::InstantEdit.Services.Materials.MaterialVariants.Written? SaveVariant(string name, IReadOnlyList<(string GamePath, byte[] Bytes)> files, out string error);
 }
 
 /// <summary>
@@ -218,7 +243,7 @@ internal static class ModHandoffCopies
             var rel = string.Empty;
             var has = gamePaths.Count > 0 && meta.TryGetFile(option, gamePaths[0], out rel);
             var source = has && sourceRelPath.Length > 0 && PathNormalizer.SameRel(rel, sourceRelPath);
-            var block = gamePaths.Any(path => replaced(option, path)) ? "A file of your own replaces it here. Undo that in the mod window first." : null;
+            var block = gamePaths.Any(path => replaced(option, path)) ? "You already replaced this file here. Undo that in the mod window first." : null;
             options.Add(new ModHandoffOption(option.Serialize(), Label(meta, option), has, source, block));
         }
         return options;
@@ -249,12 +274,12 @@ internal static class ModHandoffCopies
                 planned.Add(key);
                 rel = candidate;
             }
-            plan.Add((gamePath, rel ?? throw new IOException($"{Path.GetFileName(gamePath)} has no free file name left in the mod.")));
+            plan.Add((gamePath, rel ?? throw new IOException($"No free file name left in the mod for {Path.GetFileName(gamePath)}.")));
         }
         return plan;
     }
 
-    private static string Beside(string rel, string suffix)
+    internal static string Beside(string rel, string suffix)
     {
         var folder = Path.GetDirectoryName(rel) ?? string.Empty;
         var name = $"{Path.GetFileNameWithoutExtension(rel)}{suffix}{Path.GetExtension(rel)}";

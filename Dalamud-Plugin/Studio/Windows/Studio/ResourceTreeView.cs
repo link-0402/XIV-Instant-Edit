@@ -12,6 +12,7 @@ using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
+using LocalWidgets = InstantEdit.Ui.LocalWidgets;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -26,6 +27,7 @@ namespace InstantEdit.Studio.Windows.Studio;
 internal sealed class ResourceTreeView
 {
     private const string NodeMenuId = "##resourcenodemenu";
+    private const string NewMaterialModelMenuId = "##newmaterialmodel";
 
     private readonly StudioHost _host;
     private readonly ModEditor _editor;
@@ -34,6 +36,8 @@ internal sealed class ResourceTreeView
     private readonly TextureSlotEditor _textures;
     private readonly ResourceActions _actions;
     private readonly HandoffActions _handoffs;
+    private readonly PasteActions _paste;
+    private readonly MoveActions _move;
 
     /// <summary>Rows folded away, by their path through the tree (a shared node folds per place it is listed).</summary>
     private readonly HashSet<string> _collapsed = new(StringComparer.OrdinalIgnoreCase);
@@ -49,6 +53,9 @@ internal sealed class ResourceTreeView
     // Popups are opened and drawn outside the virtualised child, in one ID scope.
     private string? _openPopup;
     private ResourceNode? _menuNode;
+
+    /// <summary>The models of an entry a new material could be for, while the menu to pick one is open.</summary>
+    private List<ResourceNode> _newMaterialModels = new();
 
     // The flattened rows, rebuilt only when something they depend on changed: a mod can list tens
     // of thousands of files under one entry.
@@ -68,7 +75,7 @@ internal sealed class ResourceTreeView
     private int _keyboardTo = -1;
 
     public ResourceTreeView(ModEditor editor, ModSession session, TextureThumbnailCache thumbs,
-        TextureSlotEditor textures, ResourceActions actions, HandoffActions handoffs)
+        TextureSlotEditor textures, ResourceActions actions, HandoffActions handoffs, PasteActions paste, MoveActions move)
     {
         _host   = editor.Host;
         _editor = editor;
@@ -77,15 +84,11 @@ internal sealed class ResourceTreeView
         _textures = textures;
         _actions  = actions;
         _handoffs = handoffs;
+        _paste    = paste;
+        _move     = move;
     }
 
     private bool ShowThumbs => _host.Configuration.ShowThumbnails;
-
-    /// <summary>The entry the selection lies in, if it still exists.</summary>
-    public ResourceRoot? CurrentRoot()
-    {
-        return _session.Selection is { Kind: TargetKind.Resource } s ? _session.Graph.FindRoot(s.Root) : null;
-    }
 
     /// <summary>What the selection asks the centre to show, if it still exists.</summary>
     private Scope? CurrentScope()
@@ -210,14 +213,14 @@ internal sealed class ResourceTreeView
     private void DrawEmpty()
     {
         var graph = _session.Graph;
-        Gui.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
+        Lu.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
         ImGui.SameLine();
         if (graph.Roots.Count == 0 && _editor.Graphs.IsBuilding)
-            Gui.HintWrapped("Reading the mod's files");
+            Lu.HintWrapped("Reading mod files");
         else if (graph.Roots.Count == 0 && !_session.ByOption)
-            Gui.HintWrapped("This mod has no files yet. Drop files onto the list on the left to add them.");
+            Lu.HintWrapped("This mod has no files yet. Drop files onto the list on the left to add them.");
         else
-            Gui.HintWrapped("Pick something on the left to see what it is made of — and to replace any of it, drop a file onto its tile.");
+            Lu.HintWrapped("Select an item on the left to inspect its files. Drop a file on a tile to replace it.");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -230,11 +233,11 @@ internal sealed class ResourceTreeView
         if (root.ReplacedCount > 0)
             badges.Add(new Badge($"{root.ReplacedCount} replaced", Theme.Good));
         if (root.MissingCount > 0)
-            badges.Add(new Badge($"{root.MissingCount} missing", Theme.Bad, "Referenced files that neither the mod nor the game has."));
+            badges.Add(new Badge($"{root.MissingCount} missing", Theme.Bad, "Referenced files not found in the mod or game."));
 
         var actions = new List<TileAction>
         {
-            new(FontAwesomeIcon.Plus, "Add files under this entry", () => _actions.BrowseAdd(root)),
+            new(FontAwesomeIcon.Plus, "Add files to this entry", () => _actions.BrowseAdd(root)),
         };
 
         var worst = PortValidator.WorstUnder(_session.Issues, root.Target);
@@ -273,11 +276,11 @@ internal sealed class ResourceTreeView
         var badges = new List<Badge>();
         if (settings.IsOn(option) is { } on)
             badges.Add(new Badge(on ? "in use" : "off", on ? Theme.Good : Theme.Faint,
-                on ? $"In use for you right now, in {settings.Collection}." : $"Not in use for you right now, in {settings.Collection}."));
+                on ? $"Currently active in {settings.Collection}." : $"Not active in {settings.Collection}."));
         if (root is { ReplacedCount: > 0 })
-            badges.Add(new Badge($"{root.ReplacedCount} of yours", Theme.Good));
+            badges.Add(new Badge($"{root.ReplacedCount} replaced", Theme.Good));
         if (root is { MissingCount: > 0 })
-            badges.Add(new Badge($"{root.MissingCount} missing", Theme.Bad, "Referenced files that neither the mod nor the game has."));
+            badges.Add(new Badge($"{root.MissingCount} missing", Theme.Bad, "Referenced files not found in the mod or game."));
 
         bool named = group is { Type: ModGroupType.Single or ModGroupType.Multi };
         var actions = new List<TileAction>
@@ -286,8 +289,8 @@ internal sealed class ResourceTreeView
         };
         if (named)
         {
-            actions.Add(new TileAction(FontAwesomeIcon.Pen, "Rename the option", () => _actions.BeginRenameOption(option)));
-            actions.Add(new TileAction(FontAwesomeIcon.Trash, "Take the option out of the mod", () => _actions.AskRemoveOption(option), Theme.Bad));
+            actions.Add(new TileAction(FontAwesomeIcon.Pen, "Rename option", () => _actions.BeginRenameOption(option)));
+            actions.Add(new TileAction(FontAwesomeIcon.Trash, "Remove option from mod", () => _actions.AskRemoveOption(option), Theme.Bad));
         }
 
         var parts = new List<string> { $"{root?.FileCount ?? 0} file(s)" };
@@ -295,11 +298,13 @@ internal sealed class ResourceTreeView
         if (root is { ManipulationCount: > 0 }) parts.Add($"{root.ManipulationCount} manipulation(s)");
 
         var target = Target.ForRoot(ResourceGraph.OptionRootId(option));
+        var moveTo = new MoveDrop(option, null);
+        var title = option.IsDefault ? "Default files" : meta.OptionName(option);
         var result = Tile.Draw(new TileSpec
         {
             Id        = "optionheader",
-            Title     = option.IsDefault ? "Default files" : meta.OptionName(option),
-            Subtitle  = option.IsDefault ? "Always in use while the mod is enabled" : $"{group?.Name} · {ResourceStyle.GroupTypeLabel(group?.Type ?? ModGroupType.Unknown)}",
+            Title     = title,
+            Subtitle  = option.IsDefault ? "Always active while the mod is enabled" : $"{group?.Name} · {ResourceStyle.GroupTypeLabel(group?.Type ?? ModGroupType.Unknown)}",
             Detail    = string.Join(" · ", parts),
             Icon      = ResourceStyle.OptionIcon(group?.Type),
             IconColor = Theme.Accent,
@@ -309,6 +314,9 @@ internal sealed class ResourceTreeView
             Large     = true,
             Selected  = _session.Selection == target,
             Drop      = new FileDropRule(FileDrop.RejectForAdding, _ => { }),
+            MoveReject = e => _move.Reject(e, moveTo),
+            MoveHint   = e => _move.Hint(e, moveTo),
+            AfterButton = () => _move.Source(new ModEntry(option, null, title), root?.FileCount ?? 0),
             Tooltip   = meta.OptionLabel(option),
         }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
 
@@ -316,6 +324,8 @@ internal sealed class ResourceTreeView
             _session.Selection = target;
         if (result.Dropped is { } dropped)
             _actions.BeginAdd(dropped.Files, root, option);
+        if (result.Moved is { } moved)
+            _move.Drop(moved, moveTo);
     }
 
     /// <summary>The header of a group: its name and kind; files dropped on it become options of it.</summary>
@@ -324,14 +334,15 @@ internal sealed class ResourceTreeView
         bool takes = PenumbraModMeta.TakesOptions(group);
         var actions = new List<TileAction>
         {
-            new(FontAwesomeIcon.Plus, PenumbraModMeta.WhyNoNewOption(group) ?? "Add an option", () => _actions.BeginNewOption(group.Id), Enabled: takes),
-            new(FontAwesomeIcon.FileImport, takes ? "Add files, one new option each" : PenumbraModMeta.WhyNoNewOption(group) ?? string.Empty,
+            new(FontAwesomeIcon.Plus, PenumbraModMeta.WhyNoNewOption(group) ?? "Add option", () => _actions.BeginNewOption(group.Id), Enabled: takes),
+            new(FontAwesomeIcon.FileImport, takes ? "Add files (one option per file)" : PenumbraModMeta.WhyNoNewOption(group) ?? string.Empty,
                 () => _actions.BrowseAddToGroup(group.Id), Enabled: takes),
-            new(FontAwesomeIcon.Pen, "Rename the group", () => _actions.BeginRenameGroup(group.Id)),
-            new(FontAwesomeIcon.Trash, "Take the group out of the mod", () => _actions.AskRemoveGroup(group.Id), Theme.Bad),
+            new(FontAwesomeIcon.Pen, "Rename group", () => _actions.BeginRenameGroup(group.Id)),
+            new(FontAwesomeIcon.Trash, "Remove group from mod", () => _actions.AskRemoveGroup(group.Id), Theme.Bad),
         };
 
         var target = Target.ForRoot(ResourceGraph.GroupRootId(group.Id));
+        var moveTo = new MoveDrop(null, group.Id);
         var result = Tile.Draw(new TileSpec
         {
             Id        = "groupheader",
@@ -346,13 +357,17 @@ internal sealed class ResourceTreeView
             Large     = true,
             Selected  = _session.Selection == target,
             Drop      = new FileDropRule(p => takes ? FileDrop.RejectForAdding(p) : PenumbraModMeta.WhyNoNewOption(group), _ => { }),
-            Tooltip   = "Drop files here to make one new option of each.",
+            MoveReject = e => _move.Reject(e, moveTo),
+            MoveHint   = e => _move.Hint(e, moveTo),
+            Tooltip   = "Drop files here to create one option per file.",
         }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
 
         if (result.Clicked)
             _session.Selection = target;
         if (result.Dropped is { } dropped)
             _actions.BeginAddToGroup(dropped.Files, group.Id);
+        if (result.Moved is { } moved)
+            _move.Drop(moved, moveTo);
     }
 
     private Action<float>? Thumb(ResourceRoot? root)
@@ -495,22 +510,44 @@ internal sealed class ResourceTreeView
             case RowKind.AddFile:
             {
                 var hint = row.Root?.Option is { } into
-                    ? $"Drop files here to add them to {(into.IsDefault ? "the default files" : _session.Project?.Meta.OptionName(into))}, or click to pick them"
-                    : "Drop files here to add them to this entry, or click to pick them";
+                    ? $"Drop files here to add them to {(into.IsDefault ? "the default files" : _session.Project?.Meta.OptionName(into))}, or click to browse"
+                    : "Drop files here to add them to this entry, or click to browse";
+                // Beside it, a new material for one of the entry's models — as the + on a model row does.
+                var models = row.Root?.Nodes.Where(n => n.Kind == ResourceKind.Model && n.MaterialSlots.Count > 0).ToList() ?? new List<ResourceNode>();
+                float spacing = ImGui.GetStyle().ItemSpacing.X;
+                float buttonW = models.Count > 0 ? Theme.S(150) : 0;
                 var zone = DropZone.Draw(row.Key, hint, FontAwesomeIcon.Plus,
-                    new Vector2(width, height), new FileDropRule(FileDrop.RejectForAdding, _ => { }), indent: indent);
+                    new Vector2(width - (buttonW > 0 ? buttonW + spacing : 0), height), new FileDropRule(FileDrop.RejectForAdding, _ => { }), indent: indent);
                 var option = scope.Option;
                 if (zone.Dropped is { } dropped)
                     _actions.BeginAdd(dropped.Files, row.Root, option);
                 else if (zone.Clicked)
                     _actions.BrowseAdd(row.Root, option);
+                if (buttonW > 0)
+                {
+                    ImGui.SameLine(0, spacing);
+                    var make = DropZone.Draw(row.Key + "#mtrl", "New material", FontAwesomeIcon.Palette, new Vector2(buttonW, height), null);
+                    Lu.Tooltip(models.Count == 1
+                        ? $"Create a material for {models[0].FileName} and choose which meshes use it."
+                        : "Create a material for one of these models and choose which meshes use it.");
+                    if (make.Clicked)
+                    {
+                        if (models.Count == 1)
+                            _actions.BeginNewMaterial(models[0], -1);
+                        else
+                        {
+                            _newMaterialModels = models;
+                            _openPopup = NewMaterialModelMenuId;
+                        }
+                    }
+                }
                 break;
             }
 
             case RowKind.AddOptions when scope.Group is { } group:
             {
                 var why = PenumbraModMeta.WhyNoNewOption(group);
-                var zone = DropZone.Draw(row.Key, why ?? "Drop files here to make one new option of each, or click to pick them", FontAwesomeIcon.Plus,
+                var zone = DropZone.Draw(row.Key, why ?? "Drop files here to create one option per file, or click to browse", FontAwesomeIcon.Plus,
                     new Vector2(width, height), new FileDropRule(p => why ?? FileDrop.RejectForAdding(p), _ => { }), indent: indent);
                 if (zone.Dropped is { } dropped)
                     _actions.BeginAddToGroup(dropped.Files, group.Id);
@@ -534,7 +571,7 @@ internal sealed class ResourceTreeView
         if (settings.IsOn(option) is { } on)
             badges.Add(new Badge(on ? "in use" : "off", on ? Theme.Good : Theme.Faint));
         if (root is { ReplacedCount: > 0 })
-            badges.Add(new Badge($"{root.ReplacedCount} of yours", Theme.Good));
+            badges.Add(new Badge($"{root.ReplacedCount} replaced", Theme.Good));
         if (root is { MissingCount: > 0 })
             badges.Add(new Badge($"{root.MissingCount} missing", Theme.Bad));
 
@@ -544,14 +581,16 @@ internal sealed class ResourceTreeView
             new(FontAwesomeIcon.Plus, "Add files to this option", () => _actions.BrowseAdd(root, option)),
         };
         if (named)
-            actions.Add(new TileAction(FontAwesomeIcon.Pen, "Rename the option", () => _actions.BeginRenameOption(option)));
+            actions.Add(new TileAction(FontAwesomeIcon.Pen, "Rename option", () => _actions.BeginRenameOption(option)));
 
         var target = Target.ForResource(scope.Id, string.Empty, option.Serialize());
+        var moveTo = new MoveDrop(option, null);
+        var title = meta.OptionName(option);
         var result = Tile.Draw(new TileSpec
         {
             Id        = row.Key,
             Expanded  = root is { Nodes.Count: > 0 } ? row.Open : null,
-            Title     = meta.OptionName(option),
+            Title     = title,
             Subtitle  = $"{root?.FileCount ?? 0} file(s)" + (root is { SwapCount: > 0 } ? $" · {root.SwapCount} swap(s)" : string.Empty),
             Detail    = meta.OptionDescription(option) is { Length: > 0 } description ? description.Replace('\n', ' ') : null,
             Icon      = ResourceStyle.OptionIcon(group?.Type),
@@ -561,7 +600,10 @@ internal sealed class ResourceTreeView
             Actions   = actions,
             Selected  = _session.Selection == target,
             Drop      = new FileDropRule(FileDrop.RejectForAdding, _ => { }),
-            Tooltip   = $"{meta.OptionLabel(option)}\nDouble-click to open it on its own.",
+            MoveReject = e => _move.Reject(e, moveTo),
+            MoveHint   = e => _move.Hint(e, moveTo),
+            AfterButton = () => _move.Source(new ModEntry(option, null, title), root?.FileCount ?? 0),
+            Tooltip   = $"{meta.OptionLabel(option)}\nDouble-click to view this option alone.",
         }, new Vector2(width, height));
 
         if (result.Toggled)
@@ -580,6 +622,8 @@ internal sealed class ResourceTreeView
         }
         if (result.Dropped is { } dropped)
             _actions.BeginAdd(dropped.Files, root, option);
+        if (result.Moved is { } moved)
+            _move.Drop(moved, moveTo);
     }
 
     private void DrawNode(Row row, Scope scope, float width, float height)
@@ -597,56 +641,62 @@ internal sealed class ResourceTreeView
             badges.Add(new Badge(OptionBadgeText(node), Theme.Muted, _session.Project?.Meta.OptionLabel(node.Option)));
         if (node.IsModContent && _editor.Settings.IsOn(node.Option) == false)
             badges.Add(new Badge("off", Theme.Faint,
-                $"Not in use for you right now — in {_editor.Settings.Collection}, " +
-                (_editor.Settings.Enabled == false ? "the mod is disabled." : "this option is not picked.")));
+                $"Not active in {_editor.Settings.Collection}: " +
+                (_editor.Settings.Enabled == false ? "the mod is disabled." : "this option is not selected.")));
         bool fromFile = replacement is { Authored: null } && !string.IsNullOrWhiteSpace(replacement.SourcePath);
         if (replacement?.Authored != null)
             badges.Add(new Badge(node.Origin == OriginKind.ModFile ? "edited here" : "made here", Theme.Good,
-                "Made here: its shader and texture slots are set up in the inspector, and it is written into the mod as you change them."));
+                "Created here. Edit its shader and texture slots in the inspector."));
         else if (fromFile && node.Origin != OriginKind.Added)
             badges.Add(new Badge(node.Origin is OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared ? "provided" : "replaced", Theme.Good,
-                $"Made from {replacement!.SourcePath}."));
+                "Changed here."));
         if (replacement is { ReassignsMaterials: true })
             badges.Add(new Badge("materials reassigned", Theme.Good,
-                string.Join("\n", replacement.MaterialNames.Select((n, i) => (n, i)).Where(s => !string.IsNullOrWhiteSpace(s.n)).Select(s => $"Slot {s.i + 1} → {s.n}"))));
+                string.Join("\n", replacement.MaterialNames.Select((n, i) => (n, i)).Where(s => !string.IsNullOrWhiteSpace(s.n)).Select(s => replacement.MaterialNamesPerMesh ? $"Mesh {s.i} → {s.n}" : $"Slot {s.i + 1} → {s.n}"))));
         if (node.Pinned)
-            badges.Add(new Badge("from the game", Theme.Accent, "Listed because its item was added to the mod from the game. Drop a file on it to put one of your own here."));
+            badges.Add(new Badge("from the game", Theme.Accent, "Included with an added game item. Drop a file to replace it."));
 
         var conflict = ConflictOf(node);
         if (conflict != null)
             badges.Add(new Badge("changed elsewhere", Theme.Warn,
-                $"{conflict.Reason}.\n\nUse the buttons on the right: write what is set up here over it, or keep the changed file."));
+                $"{conflict.Reason}.\n\nUse the buttons on the right to overwrite or keep the external change."));
         else if (node.EditedElsewhere)
             badges.Add(new Badge("edited elsewhere", Theme.Accent, EditedElsewhereHelp(node)));
 
         var actions = new List<TileAction>();
         if (conflict != null)
         {
-            actions.Add(new TileAction(FontAwesomeIcon.Undo, "Keep the file as it was changed elsewhere",
+            actions.Add(new TileAction(FontAwesomeIcon.Undo, "Keep external change",
                 () => _editor.Sync.Resolve(conflict, ConflictChoice.KeepTheirs), Theme.Warn));
-            actions.Add(new TileAction(FontAwesomeIcon.Check, "Write what is set up here over it",
+            actions.Add(new TileAction(FontAwesomeIcon.Check, "Overwrite with setup here",
                 () => _editor.Sync.Resolve(conflict, ConflictChoice.UseMine)));
         }
         // Instant Edit's hand-off first: a model or animation to Blender, a texture to the image editor.
-        if (_handoffs.For(node) is { } handoff)
-            actions.Add(new TileAction(handoff.Icon, handoff.Block is { } why ? $"{handoff.Label}. {why}" : handoff.Label, handoff.Run,
-                Enabled: handoff.Block == null));
+        foreach (var handoff in new[] { _handoffs.For(node), _handoffs.EffectFor(node) })
+            if (handoff != null)
+                actions.Add(new TileAction(handoff.Icon, handoff.Block is { } why ? $"{handoff.Label}. {why}" : handoff.Label, handoff.Run,
+                    Enabled: handoff.Block == null));
+        // A new material of the mod's own: for a model's meshes, or as a copy of this material.
+        if (node.Kind == ResourceKind.Model && node.MaterialSlots.Count > 0)
+            actions.Add(new TileAction(FontAwesomeIcon.Plus, "New material for this model", () => _actions.BeginNewMaterial(node, -1)));
+        else if (node.Kind == ResourceKind.Material && node.Origin != OriginKind.Missing)
+            actions.Add(new TileAction(FontAwesomeIcon.Plus, "Create material from this", () => _actions.BeginNewMaterialFrom(node)));
         FileDropRule? drop = null;
         if (node.AuthoredSlot is { } slot)
         {
             // A texture of a material made here: dropping or picking sets that slot's image.
             drop = _textures.DropRule(slot);
-            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, "Pick the image this texture is made from", () => BrowseSlot(slot)));
+            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, "Choose source image", () => BrowseSlot(slot)));
         }
         else if (ResourceActions.CanReplace(node))
         {
             drop = _actions.DropRuleFor(node);
             if (replacement is { OnlyReassigns: true })
-                actions.Add(new TileAction(FontAwesomeIcon.Undo, "Give every slot the material its file has", () => _session.ResetMaterials(node), Theme.Warn));
+                actions.Add(new TileAction(FontAwesomeIcon.Undo, "Reset mesh materials to original", () => _session.ResetMaterials(node), Theme.Warn));
             else if (replacement != null)
-                actions.Add(new TileAction(FontAwesomeIcon.Undo, node.Origin == OriginKind.Added ? "Don't add this file" : "Keep the mod's own file",
+                actions.Add(new TileAction(FontAwesomeIcon.Undo, node.Origin == OriginKind.Added ? "Don't add this file" : "Revert to mod's file",
                     () => _actions.ClearReplacement(node), Theme.Warn));
-            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, $"Replace {node.FileName} with a file of your own", () => _actions.BrowseReplacement(node)));
+            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, $"Replace {node.FileName} with your own file", () => _actions.BrowseReplacement(node)));
         }
 
         var worst = WorstFor(node);
@@ -666,8 +716,7 @@ internal sealed class ResourceTreeView
             TitleColor  = node.Origin == OriginKind.Missing ? Theme.Bad : null,
             Subtitle    = Subtitle(node),
             SubtitleColor = node.Error != null ? Theme.Warn : null,
-            Detail      = fromFile ? $"← {replacement!.SourcePath}" : node.GamePath,
-            DetailColor = fromFile ? Theme.Good : null,
+            Detail      = node.GamePath,
             Icon        = ResourceStyle.Icon(node.Kind),
             IconColor   = ResourceStyle.OriginColor(node.Origin),
             DrawThumb   = NodeThumb(node),
@@ -678,6 +727,7 @@ internal sealed class ResourceTreeView
             Issue       = worst,
             IssueText   = issueText,
             Drop        = drop,
+            AfterButton = MoveInputs.Carried(node, node.Option) ? () => _move.Source(new ModEntry(node.Option, node.GamePath, node.FileName)) : null,
             Tooltip     = node.GamePath,
         }, new Vector2(width, height));
 
@@ -710,10 +760,8 @@ internal sealed class ResourceTreeView
 
     internal static string EditedElsewhereHelp(ResourceNode node)
         => node.Kind == ResourceKind.Material
-            ? "Changed outside XIV Instant Edit since it was written here (in Penumbra's material editor, say). It is kept as it is: " +
-              "only a change to its replacement here touches it again, and then only its textures are carried over onto it."
-            : "Changed outside XIV Instant Edit since it was written here. It is kept as it is: only a change to its replacement here " +
-              "touches it again, and then you are asked which to keep.";
+            ? "Edited outside XIV Instant Edit (for example in Penumbra's material editor) and kept as-is."
+            : "Edited outside XIV Instant Edit and kept as-is. Editing it here will ask which version to keep.";
 
     private string OptionBadgeText(ResourceNode node)
     {
@@ -733,7 +781,7 @@ internal sealed class ResourceTreeView
         if (node.Size > 0 && node.Origin == OriginKind.ModFile)
             parts.Add(FormatSize(node.Size));
         if (node.Origin == OriginKind.Swap)
-            parts.Add($"served by {node.SwapTarget}");
+            parts.Add($"swapped to {node.SwapTarget}");
         if (node.Note != null)
             parts.Add(node.Note);
         if (node.Error != null)
@@ -757,10 +805,10 @@ internal sealed class ResourceTreeView
             return null;
 
         if (node.AuthoredSlot is { } slot)
-            return side => _thumbs.Draw(slot, side);
-
-        if (node.Replacement is { } replacement && File.Exists(replacement.SourcePath))
-            return side => _thumbs.DrawFile(replacement.SourcePath, side);
+        {
+            var hair = _session.Project?.Sidecar.Replacements.Any(r => r.Authored is { ShaderType: ShaderType.Hair } m && m.Textures.Contains(slot)) == true;
+            return side => _thumbs.Draw(slot, side, hair);
+        }
 
         switch (node.Origin)
         {
@@ -775,7 +823,7 @@ internal sealed class ResourceTreeView
 
     private void BrowseSlot(TextureSlot slot)
     {
-        Gui.Dialogs.OpenFileDialog("Texture image", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, path) =>
+        LocalWidgets.Dialogs.OpenFileDialog("Texture image", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, path) =>
         {
             if (!ok) return;
             slot.SourcePath = path;
@@ -813,6 +861,25 @@ internal sealed class ResourceTreeView
     // Popups
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// <summary>Which of the entry's models a new material is for, when it has more than one.</summary>
+    private void DrawNewMaterialModelMenu()
+    {
+        if (!ImGui.BeginPopup(NewMaterialModelMenuId))
+            return;
+        ImGui.TextColored(Theme.Muted, "New material for");
+        ImGui.Separator();
+        foreach (var model in _newMaterialModels)
+        {
+            if (ImGui.Selectable($"{model.FileName}##{model.Id}"))
+            {
+                _actions.BeginNewMaterial(model, -1);
+                ImGui.CloseCurrentPopup();
+            }
+            Lu.Tooltip(model.GamePath);
+        }
+        ImGui.EndPopup();
+    }
+
     private void DrawPopups()
     {
         if (_openPopup != null)
@@ -820,6 +887,8 @@ internal sealed class ResourceTreeView
             ImGui.OpenPopup(_openPopup);
             _openPopup = null;
         }
+
+        DrawNewMaterialModelMenu();
 
         if (!ImGui.BeginPopup(NodeMenuId))
             return;
@@ -835,23 +904,29 @@ internal sealed class ResourceTreeView
         ImGui.Separator();
         if (ImGui.MenuItem("Copy game path"))
             ImGui.SetClipboardText(node.GamePath);
+        _paste.CopyFileItems(node);
 
-        if (_handoffs.For(node) is { } handoff)
+        var separated = false;
+        foreach (var handoff in new[] { _handoffs.For(node), _handoffs.EffectFor(node) })
         {
-            ImGui.Separator();
+            if (handoff == null)
+                continue;
+            if (!separated)
+                ImGui.Separator();
+            separated = true;
             if (ImGui.MenuItem(handoff.Label, string.Empty, false, handoff.Block == null))
                 handoff.Run();
             if (handoff.Block != null)
-                Gui.Tooltip(handoff.Block);
+                Lu.Tooltip(handoff.Block);
         }
 
         if (ConflictOf(node) is { } conflict)
         {
             ImGui.Separator();
-            if (ImGui.MenuItem("Use what is set up here"))
+            if (ImGui.MenuItem("Use setup here"))
                 _editor.Sync.Resolve(conflict, ConflictChoice.UseMine);
-            Gui.Tooltip("Writes what is set up here over the change made elsewhere.");
-            if (ImGui.MenuItem("Keep the file as it was changed elsewhere"))
+            Lu.Tooltip("Overwrites the external change with your setup here.");
+            if (ImGui.MenuItem("Keep external change"))
                 _editor.Sync.Resolve(conflict, ConflictChoice.KeepTheirs);
         }
 
@@ -861,9 +936,9 @@ internal sealed class ResourceTreeView
         if (ResourceActions.CanReplace(node) && node.AuthoredSlot == null)
         {
             ImGui.Separator();
-            if (ImGui.MenuItem("Replace with a file of your own"))
+            if (ImGui.MenuItem("Replace with your own file"))
                 _actions.BrowseReplacement(node);
-            if (node.Replacement is { OnlyReassigns: false } && ImGui.MenuItem(node.Origin == OriginKind.Added ? "Don't add this file" : "Keep the mod's own file"))
+            if (node.Replacement is { OnlyReassigns: false } && ImGui.MenuItem(node.Origin == OriginKind.Added ? "Don't add this file" : "Revert to mod's file"))
                 _actions.ClearReplacement(node);
         }
 
@@ -871,28 +946,28 @@ internal sealed class ResourceTreeView
         if (node.Kind == ResourceKind.Model && node.MaterialSlots.Count > 0)
         {
             ImGui.Separator();
-            if (ImGui.MenuItem("New material for it"))
+            if (ImGui.MenuItem("New material for this model"))
                 _actions.BeginNewMaterial(node, -1);
-            Gui.Tooltip("Make a material of the mod's own for this model, from a preset or as a copy of one it uses. Its slots are pointed at materials in the inspector.");
-            if (own is { ReassignsMaterials: true } && ImGui.MenuItem("Every slot as the file has it"))
+            Lu.Tooltip("Create a material for this model from a preset or copy, and choose which meshes use it.");
+            if (own is { ReassignsMaterials: true } && ImGui.MenuItem("Reset mesh materials"))
                 _session.ResetMaterials(node);
         }
         if (node.Kind == ResourceKind.Material && node.Origin is OriginKind.ModFile or OriginKind.Vanilla && own == null)
         {
             ImGui.Separator();
-            if (ImGui.MenuItem("Edit this material here"))
+            if (ImGui.MenuItem("Edit this material"))
             {
                 _session.EditMaterial(node);
                 _session.Selection = node.Target;
             }
-            Gui.Tooltip("Starts from this material — its shader, colour table and textures — so you only swap what you want.");
+            Lu.Tooltip("Starts from this material's shader, colour table and textures; swap what you want.");
         }
 
         if (node.Origin == OriginKind.ModFile)
         {
             ImGui.Separator();
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-            if (ImGui.MenuItem("Remove from the mod"))
+            if (ImGui.MenuItem("Remove from mod"))
                 _actions.AskRemove(node);
             ImGui.PopStyleColor();
         }

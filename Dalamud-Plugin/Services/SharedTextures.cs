@@ -46,9 +46,9 @@ internal static class SharedTextures
     public static string EditBlock(string gamePath, bool vanilla)
     {
         if (IsBlank(gamePath))
-            return $"{Path.GetFileName(Normalize(gamePath))} is a blank texture the game shares between many materials; editing it would change all of them.";
+            return $"{Path.GetFileName(Normalize(gamePath))} is a blank texture shared by many materials. Editing it would change them all.";
         if (vanilla && InSharedFolder(gamePath))
-            return "A game texture shared between many materials; a mod replacing it would change all of them.";
+            return "A game texture shared by many materials. Replacing it would change them all.";
         return "";
     }
 }

@@ -55,13 +55,13 @@ internal static class TextureCleanUp
     public static string? WhyNotSelectable(TexInfo info)
     {
         if (!info.Is2D)
-            return "Only flat 2D textures can be changed (not arrays, cubes or volumes).";
+            return "Only 2D textures can be changed, not arrays, cubes or volumes.";
         if (info.Format == TextureCost.Bc6H || ((info.Format >> 12) & 0xF) == 2)
             return "HDR and floating-point textures can't be changed.";
         if (TextureCost.BitsPerPixel(info.Format) is null)
             return $"Its format ({TextureCost.FormatName(info.Format)}) is unknown.";
         if (Math.Max(info.Width, info.Height) > TextureFiles.MaxDimension)
-            return "It is larger than textures can be.";
+            return "Larger than the maximum texture size.";
         return null;
     }
 
@@ -77,7 +77,7 @@ internal static class TextureCleanUp
         }
         catch (NotSupportedException)
         {
-            return $"Its format ({TextureCost.FormatName(info.Format)}) can't be written again; pick Auto or a BC format.";
+            return $"Its format ({TextureCost.FormatName(info.Format)}) can't be rewritten. Pick Auto or a BC format.";
         }
     }
 
@@ -127,9 +127,9 @@ internal static class TextureCleanUp
             var normal = uses.Any(u => u.Role == TextureRole.Normal);
             var index = uses.Any(u => u.Role == TextureRole.Index);
             var note = why
-                ?? (normal ? "A normal map: compressing it can change cut-outs, so it starts unticked."
-                : index ? "An index map: it starts unticked."
-                : info.IsBlockCompressed ? "Already compressed: it starts unticked."
+                ?? (normal ? "Normal map: compressing it can change cut-outs, so it starts unticked."
+                : index ? "Index map, so it starts unticked."
+                : info.IsBlockCompressed ? "Already compressed, so it starts unticked."
                 : Math.Max(info.Width, info.Height) < PreselectSide ? $"Smaller than {PreselectSide}, so it starts unticked."
                 : null);
             var preselected = why is null && !normal && !index && TextureCost.IsCompressibleColour(info.Format) && Math.Max(info.Width, info.Height) >= PreselectSide;
@@ -197,14 +197,14 @@ internal static class TextureCleanUp
                     original = await File.ReadAllBytesAsync(full, token).ConfigureAwait(false);
                     if (TextureCost.Read(original) != info)
                     {
-                        problems.Add($"{name}: left as it is, it changed since the list was made. Look again.");
+                        problems.Add($"{name}: left unchanged — the file changed since the list was made. Check again.");
                         continue;
                     }
                     operation.Keep(relPath);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {
-                    problems.Add($"{name}: left as it is, it couldn't be backed up ({ex.Message}).");
+                    problems.Add($"{name}: left unchanged — couldn't back it up ({ex.Message}).");
                     continue;
                 }
 
@@ -224,7 +224,7 @@ internal static class TextureCleanUp
                 catch (Exception ex)
                 {
                     operation.Forget(relPath);
-                    problems.Add($"{name}: left as it is, Penumbra couldn't encode it ({ex.Message}).");
+                    problems.Add($"{name}: left unchanged — Penumbra couldn't encode it ({ex.Message}).");
                     continue;
                 }
 
@@ -234,7 +234,7 @@ internal static class TextureCleanUp
                     if (result.Outcome == VerifiedEncodeOutcome.FailedCheck)
                     {
                         kept++;
-                        problems.Add($"{name}: left as it is, {result.Check!.Problem}.");
+                        problems.Add($"{name}: left unchanged — {result.Check!.Problem}.");
                     }
                     continue;
                 }

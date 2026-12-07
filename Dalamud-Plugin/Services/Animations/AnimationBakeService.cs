@@ -28,8 +28,14 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         foreach (var session in active) session.Dispose();
         active.Clear();
     }).GetAwaiter().GetResult();
-    public async Task<byte[]> BakeAsync(byte[] source, byte[] skeleton, AnimationClip clip,
-        AnimationBakeRequest request, string outputDirectory, Action<string> status, CancellationToken token, Action validateRuntime)
+    /// <summary>
+    /// Bakes <paramref name="request"/>'s edit of <paramref name="clip"/> into <paramref name="source"/> and verifies it. With
+    /// <paramref name="races"/> the written motion's body is measured, and its header set to the race it is built for, or the bake
+    /// refused when it would deform the body (see <see cref="AnimationBakeRules.Named"/>).
+    /// </summary>
+    public async Task<BakedPap> BakeAsync(byte[] source, byte[] skeleton, AnimationClip clip,
+        AnimationBakeRequest request, string outputDirectory, Action<string> status, CancellationToken token, Action validateRuntime,
+        RaceRests? races = null)
     {
         native.EnsureAvailable();
         Session? session = null;
@@ -43,7 +49,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 var created = new Session(native, source, skeleton, clip, request, path + ".motion", keepReferenceChannels: true);
                 active.Add(created); return created;
             });
-            status("Checking the original animation round trip");
+            status("Checking original animation");
             await framework.RunOnFrameworkThread(() => { Check(token); session.Save(path); });
             var unchanged = await File.ReadAllBytesAsync(path, token);
             await framework.RunOnFrameworkThread(() => { Check(token); session.ValidateUnchanged(unchanged); });
@@ -65,6 +71,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     session.ApplyMotion(token);
                 }, token);
             }
+            await Task.Run(() => session.ApplyBodyTurn(token), token);
             await framework.RunOnFrameworkThread(() => { Check(token); validateRuntime(); session.Build(); session.Save(path); });
             var baked = await File.ReadAllBytesAsync(path, token);
             await framework.RunOnFrameworkThread(() => { Check(token); session.BeginValidation(baked); });
@@ -75,7 +82,9 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 completed = await framework.RunOnTick(() => { Check(token); validateRuntime(); return session.ValidateBatch(token); }, delayTicks: 1);
                 status($"Verifying {clip.Name}: {session.ValidationProgress:P0}");
             }
-            return new AnimationPap(source).ReplaceHavok(baked);
+            var original = new AnimationPap(source);
+            // A repair onto another race's standard names that race, or the game converts it again; so does a motion built for another race.
+            return AnimationBakeRules.Named(original.ReplaceHavok(baked), original, request, clip, session.OutputLengths(), session.SourceLengths(), races);
         }
         finally
         {
@@ -87,17 +96,19 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
     /// <summary>
     /// Samples the clip's motion on its source skeleton into owned memory, on the grid a bake of it
     /// samples, with its float tracks: the unedited motion the bone panels and the live GPose display
-    /// apply layers to. Nothing is written.
+    /// apply layers to. With <paramref name="rebuild"/>, on that race's standard instead, retargeted as a save
+    /// rebuilds it. Nothing is written.
     /// </summary>
     public async Task<MotionClip> DecodeAsync(byte[] source, byte[] skeleton, AnimationClip clip, AnimationCapture capture,
-        string workDirectory, Action<string> status, CancellationToken token, Action validateRuntime)
+        string workDirectory, Action<string> status, CancellationToken token, Action validateRuntime, RaceRebuild? rebuild = null)
     {
         native.EnsureAvailable();
         Session? session = null;
         var motionPath = Path.Combine(workDirectory, Guid.NewGuid().ToString("N") + ".motion");
-        // A timeline edit with nothing to change: the source's own length on the source's own skeleton.
+        // A timeline edit with nothing to change: the source's own length on the source's own skeleton, or the rebuild's.
         var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "", false,
-            ImmutableHashSet<PoseBoneId>.Empty, PoseComponents.None, AnimationOperation.EditTimeline);
+            AnimationOperation.EditTimeline, RepairTarget: rebuild?.Target.Standard, RepairModel: rebuild?.Model,
+            RepairSkeleton: rebuild?.Target.Skeleton);
         try
         {
             session = await framework.RunOnFrameworkThread(() =>
@@ -125,20 +136,88 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         }
     }
 
+    /// <summary>How many times <see cref="MeasureAsync"/> samples a clip.</summary>
+    private const int MeasuredSamples = 16;
+
+    /// <summary>
+    /// The body bone lengths of the clip's motion as stored (see <see cref="RaceFit"/>), sampled at a few times on its source
+    /// skeleton. Nothing is written.
+    /// </summary>
+    public async Task<ImmutableDictionary<string, float>> MeasureAsync(byte[] source, byte[] skeleton, AnimationClip clip, AnimationCapture capture,
+        string workDirectory, CancellationToken token)
+    {
+        native.EnsureAvailable();
+        Session? session = null;
+        var motionPath = Path.Combine(workDirectory, Guid.NewGuid().ToString("N") + ".motion");
+        var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "", false, AnimationOperation.EditTimeline);
+        try
+        {
+            return await framework.RunOnFrameworkThread(() =>
+            {
+                Check(token);
+                // Channels that follow the skeleton's reference store no length: they are found and left out.
+                session = new Session(native, source, skeleton, clip, request, motionPath, keepReferenceChannels: true);
+                active.Add(session);
+                return session.Measure(MeasuredSamples);
+            });
+        }
+        finally
+        {
+            if (session != null && !disposed) await framework.RunOnFrameworkThread(() => { session.Dispose(); active.Remove(session); });
+            if (File.Exists(motionPath)) File.Delete(motionPath);
+        }
+    }
+
+    /// <summary>How many times <see cref="TurnsBodyAsync"/> samples a clip.</summary>
+    private const int TurnSamples = 16;
+
+    /// <summary>
+    /// Whether a bake of the clip as it is would move a whole-body turn onto n_hara (see <see cref="BodyTurn"/>), from a few samples
+    /// on its source skeleton: a save that changes nothing else bakes then too. Nothing is written.
+    /// </summary>
+    public async Task<bool> TurnsBodyAsync(byte[] source, byte[] skeleton, AnimationClip clip, AnimationCapture capture, string workDirectory,
+        CancellationToken token)
+    {
+        native.EnsureAvailable();
+        Session? session = null;
+        var motionPath = Path.Combine(workDirectory, Guid.NewGuid().ToString("N") + ".motion");
+        var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "", false, AnimationOperation.EditTimeline);
+        try
+        {
+            return await framework.RunOnFrameworkThread(() =>
+            {
+                Check(token);
+                session = new Session(native, source, skeleton, clip, request, motionPath);
+                active.Add(session);
+                return session.TurnsBody(TurnSamples);
+            });
+        }
+        finally
+        {
+            if (session != null && !disposed) await framework.RunOnFrameworkThread(() => { session.Dispose(); active.Remove(session); });
+            if (File.Exists(motionPath)) File.Delete(motionPath);
+        }
+    }
+
     /// <summary>
     /// Writes <paramref name="motion"/>, a motion from Blender on the clip's source skeleton, in place of the
     /// clip's motion in <paramref name="template"/>: compressed as the clip was, every other binding untouched,
-    /// and verified by sampling it back. Returns the whole PAP. Nothing in game changes.
+    /// and verified by sampling it back. Returns the whole PAP. Nothing in game changes. With <paramref name="rebuild"/>
+    /// the motion is on that rebuild's standard skeleton instead: it is written for it as a rebuilding save writes a clip,
+    /// and the header names its race. With <paramref name="races"/> the motion's body is measured as a bake's is, against
+    /// <paramref name="sourceLengths"/>, the body bone lengths of the motion it replaces (null when none was read).
     /// </summary>
-    public async Task<byte[]> ReplaceAsync(byte[] template, byte[] skeleton, AnimationClip clip, AnimationCapture capture, MotionClip motion,
-        string workDirectory, Action<string> status, CancellationToken token)
+    public async Task<BakedPap> ReplaceAsync(byte[] template, byte[] skeleton, AnimationClip clip, AnimationCapture capture, MotionClip motion,
+        string workDirectory, Action<string> status, CancellationToken token, RaceRebuild? rebuild = null, RaceRests? races = null,
+        IReadOnlyDictionary<string, float>? sourceLengths = null)
     {
         native.EnsureAvailable();
         Session? session = null;
         var path = Path.Combine(workDirectory, Guid.NewGuid().ToString("N") + ".hkx");
-        // A timeline edit with nothing to change: the template's own skeleton, no layers, no cuts.
+        // A timeline edit with nothing to change: the template's own skeleton (or the rebuild's), no layers, no cuts.
         var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "", false,
-            ImmutableHashSet<PoseBoneId>.Empty, PoseComponents.None, AnimationOperation.EditTimeline);
+            AnimationOperation.EditTimeline, RepairTarget: rebuild?.Target.Standard, RepairModel: rebuild?.Model,
+            RepairSkeleton: rebuild?.Target.Skeleton);
         try
         {
             session = await framework.RunOnFrameworkThread(() =>
@@ -147,7 +226,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 var created = new Session(native, template, skeleton, clip, request, path + ".motion");
                 active.Add(created); return created;
             });
-            status("Checking the original animation round trip");
+            status("Checking original animation");
             await framework.RunOnFrameworkThread(() => { Check(token); session.Save(path); });
             var unchanged = await File.ReadAllBytesAsync(path, token);
             await framework.RunOnFrameworkThread(() => { Check(token); session.ValidateUnchanged(unchanged); session.PrepareMotion(motion); });
@@ -164,7 +243,8 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 completed = await framework.RunOnTick(() => { Check(token); return session.ValidateBatch(token); }, delayTicks: 1);
                 status($"Verifying {clip.Name}: {session.ValidationProgress:P0}");
             }
-            return new AnimationPap(template).ReplaceHavok(built);
+            var original = new AnimationPap(template);
+            return AnimationBakeRules.Named(original.ReplaceHavok(built), original, request, clip, session.OutputLengths(), sourceLengths, races);
         }
         finally
         {
@@ -185,6 +265,8 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         // predictive clip.
         private AnimationNative.Sampler? referenceSampler;
         private readonly AnimationReferenceChannels? referenceChannels;
+        // Source bones stored with no usable motion, read at rest (see AnimationBrokenTracks).
+        private readonly AnimationBrokenTracks brokenTracks = null!;
         private hkaAnimationBinding* outputMetadata;
         private readonly AnimationRetarget? retarget;
         private readonly SkeletonDescription sourceDescription = null!, targetDescription = null!;
@@ -205,9 +287,19 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         // The edit's bone layers (a timeline edit only), and the source skeleton float slot each
         // float track drives, kept managed so a decode can be read off the framework thread.
         private readonly ImmutableArray<MotionLayer> motion = [];
+        // The partner tracks the edit's link layers follow; null leaves every link out.
+        private readonly MotionLinkSet? links;
         private readonly short[] floatSlots = [];
         private readonly short[] sourceTracks = [];
+        // The source's tracked body bone lengths, sample by sample (see RaceFit), and the bones the build wrote tracks for.
+        private readonly RaceFitSamples sourceBody = null!;
+        private short[] builtTracks = [];
+        // With a retarget, a motion's float tracks: the slot of the output skeleton each drives, and that skeleton's reference floats.
+        private short[] floatTargets = [];
+        private float[] targetFloats = [];
         private readonly sbyte blendHint;
+        // Whether the build moves a whole-body turn onto n_hara (see BodyTurn): a character's whole-body clip, none of those bones left out.
+        private readonly bool turnsBody;
         // How many samples there are: the source's grid while a cut edit samples, the output's after it cuts.
         private int frames;
         // The output's length, and the source's: they differ when a timeline edit changes the
@@ -247,9 +339,9 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 originalBinding = doc.Container->Bindings[clip.BindingIndex].ptr;
                 originalAnimation = originalBinding->Animation.ptr;
                 if (clip.BindingFingerprint.Length > 0 && AnimationNative.Fingerprint(originalBinding) != clip.BindingFingerprint)
-                    throw new InvalidDataException("The selected animation binding changed. Refresh the capture.");
+                    throw new InvalidDataException("The selected animation changed. Refresh the capture.");
                 if (doc.Container->Animations[clip.BindingIndex].ptr != originalAnimation)
-                    throw new InvalidDataException("PAP animation and binding order disagree.");
+                    throw new InvalidDataException("The PAP file's animations and bindings do not match.");
                 // Repair maps source bone names onto a standard skeleton (the game's
                 // own, IVCS or IVCS + YAS), never the live rig: skeleton mods that
                 // pile every group into one rig move bones to indices far beyond what
@@ -258,18 +350,21 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 // save repairs too when it names a standard.
                 var repairing = AnimationBakeRules.Repairs(request);
                 targetDescription = repairing
-                    ? (request.RepairTarget is { } standard ? AnimationBones.Standard(clip, standard)?.Skeleton : null)
-                        ?? throw new InvalidDataException("The skeleton to repair onto was not found. Refresh the capture.")
+                    ? (request.RepairSkeleton ?? (request.RepairTarget is { } standard ? AnimationBones.Standard(clip, standard, request.RepairModel)?.Skeleton : null))
+                        ?? throw new InvalidDataException("The target skeleton for repair was not found. Refresh the capture.")
                     : sourceDescription;
                 AnimationSkeleton.Validate(targetDescription);
                 // Unticked bones are named, so they resolve on whichever skeleton the
                 // output is written against - the source's own, or the standard on repair.
-                excluded = AnimationBones.Indices(targetDescription, request.ExcludedBones);
+                // n_hara_noanim_trans goes too: its index is a finger on other rigs. A character's n_root goes as well, as in the game's files.
+                excluded = AnimationBones.LeftOut(targetDescription, request.ExcludedBones,
+                    clip.GamePath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase));
                 retarget = sourceDescription.Fingerprint == targetDescription.Fingerprint ? null :
                     new AnimationRetarget(sourceDescription, targetDescription, AnimationSkeleton.Channels(originalBinding),
-                        dropMissing: repairing);
+                        dropMissing: repairing, convertsRace: AnimationBakeRules.ConvertsRace(request, clip));
                 skeleton = retarget == null ? sourceSkeleton : AnimationSkeleton.Materialize(targetDescription, arena);
                 sampler = new AnimationNative.Sampler(sourceSkeleton, originalBinding);
+                brokenTracks = new AnimationBrokenTracks(sampler.BoneCount);
                 var rawBinding = arena.BorrowBinding(originalBinding);
                 rawBinding->BlendHint.Storage = 0;
                 rawSampler = new AnimationNative.Sampler(sourceSkeleton, rawBinding);
@@ -286,7 +381,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     outputMetadata->FloatTrackToFloatSlotIndices = arena.Copy<short>(retarget.FloatMap);
                     outputMetadata->PartitionIndices = arena.Copy<short>(retarget.PartitionMap);
                 }
-                // Own a normal, one-frame destination pose/control for the existing offset and IK adapter.
+                // Own a normal, one-frame destination pose/control the mapped values are set on.
                 var poseAnimation = arena.Alloc<AnimationNative.Interleaved>(); native.Initialize(poseAnimation, originalAnimation);
                 poseAnimation->Animation.NumberOfTransformTracks = skeleton->Bones.Length; poseAnimation->Animation.NumberOfFloatTracks = 0;
                 poseAnimation->Transforms = arena.Copy<hkQsTransformf>(new ReadOnlySpan<hkQsTransformf>(skeleton->ReferencePose.Data, skeleton->Bones.Length));
@@ -303,19 +398,19 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     cuts.Validate();
                     // Cuts are made in the clip's own frames; a list made on another clip would cut the wrong motion.
                     if (Math.Abs(cuts.Source - Math.Round(sourceDuration * TimelineDocument.Fps)) > 1)
-                        throw new InvalidDataException("The cuts don't fit the motion.");
+                        throw new InvalidDataException("The cuts don't fit the animation.");
                 }
                 if (duration != sourceDuration || cuts != null)
                 {
-                    if (!AnimationPoseRules.ValidDuration(duration)) throw new InvalidDataException("The new length is outside 1 frame to 10 minutes.");
+                    if (!AnimationPoseRules.ValidDuration(duration)) throw new InvalidDataException("The new length must be between 1 frame and 10 minutes.");
                     if (sourceDuration <= 0) throw new InvalidDataException("This animation has no length to change.");
                     // Root motion and annotations are timed in seconds and have no writer here,
                     // so they would keep the old timing while the motion changes.
                     if (originalAnimation->ExtractedMotion.ptr != null)
-                        throw new InvalidDataException("This animation moves your character, so it can't be cut or change its length yet.");
+                        throw new InvalidDataException("This animation moves your character, so you can't cut it or change its length.");
                     for (var i = 0; i < originalAnimation->AnnotationTracks.Length; i++)
                         if (originalAnimation->AnnotationTracks[i].Annotations.Length > 0)
-                            throw new InvalidDataException("This animation has Havok annotations, so it can't be cut or change its length yet.");
+                            throw new InvalidDataException("This animation has Havok annotations, so you can't cut it or change its length.");
                     // Validation compares against this copy of the source's metadata, so it
                     // must carry the new length too.
                     var metadataAnimation = arena.Alloc<AnimationNative.Interleaved>();
@@ -330,28 +425,32 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     ? MotionCutter.OutputSamples(frames, sourceDuration, (int)Math.Round(duration * TimelineDocument.Fps))
                     : 0;
                 if ((long)(frames + outputFrames) * (skeleton->Bones.Length * sizeof(hkQsTransformf) + (skeleton->FloatSlots.Length + sourceSkeleton->FloatSlots.Length) * 4) > AnimationPap.MaxFileSize)
-                    throw new InvalidDataException("This animation exceeds the bake memory limit.");
+                    throw new InvalidDataException("This animation is too large to bake.");
                 if (cuts != null && (long)(frames + outputFrames) * targetDescription.Bones.Length * MotionClip.Stride * sizeof(float) > MotionClip.MaxBytes)
                     throw new InvalidDataException("This animation is too long to cut.");
                 floatSlots = new ReadOnlySpan<short>(originalBinding->FloatTrackToFloatSlotIndices.Data,
                     originalBinding->FloatTrackToFloatSlotIndices.Length).ToArray();
-                motion = request.Operation == AnimationOperation.EditTimeline && request.Timeline is { } edit ? edit.Motion : [];
-                if (MotionEvaluator.Changes(motion))
+                motion = request.Operation == AnimationOperation.EditTimeline && request.Timeline is { } edit ? AnimationBakeRules.Layers(edit) : [];
+                links = request.Operation == AnimationOperation.EditTimeline ? request.Timeline?.Links : null;
+                if (MotionEvaluator.Changes(motion, links))
                 {
                     // Refuse before sampling: a layer naming a bone this skeleton lacks would fail only at the end.
                     MotionEvaluator.Validate(motion);
                     MotionEvaluator.CheckBones(motion, targetDescription);
                     if ((long)frames * targetDescription.Bones.Length * MotionClip.Stride * sizeof(float) > MotionClip.MaxBytes)
-                        throw new InvalidDataException("This animation is too long to edit its motion.");
+                        throw new InvalidDataException("This animation is too long to edit.");
                 }
                 originalPrints = Enumerable.Range(0, doc.Container->Bindings.Length).Select(i => AnimationNative.Fingerprint(doc.Container->Bindings[i].ptr)).ToArray();
                 originalMotionPrints = Enumerable.Range(0, doc.Container->Bindings.Length).Select(i => AnimationNative.ExtractedMotionFingerprint(doc.Container->Bindings[i].ptr, motionPath)).ToArray();
                 sourceTracks = new ReadOnlySpan<short>(originalBinding->TransformTrackToBoneIndices.Data,
                     originalBinding->TransformTrackToBoneIndices.Length).ToArray();
                 blendHint = originalBinding->BlendHint.Storage;
+                sourceBody = new RaceFitSamples(sourceDescription, sourceTracks);
                 foreach (var bone in retarget?.MapTracks(sourceTracks) ?? sourceTracks) affected.Add(bone);
-                var applicable = request.Capture.Pose.Bones.Where(b => b.Id.Partial == clip.Partial && request.SelectedBones.Contains(b.Id)).ToArray();
-                if (request.Operation == AnimationOperation.BakeOffsets && applicable.Length == 0) throw new InvalidDataException("No selected offsets belong to this animation's partial skeleton.");
+                // Not an additive clip, a face's or hair's partial skeleton, or a binding with partitions n_hara may lie outside of.
+                var turned = BodyTurn.Bones(targetDescription);
+                turnsBody = turned.Length > 0 && !turned.Any(excluded.Contains) && blendHint == 0 && clip.Partial == 0 &&
+                    outputMetadata->PartitionIndices.Length == 0 && clip.GamePath.StartsWith("chara/human/", StringComparison.OrdinalIgnoreCase);
             }
             catch { Dispose(); throw; }
         }
@@ -361,11 +460,11 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         public void ValidateUnchanged(byte[] bytes)
         {
             using var check = new AnimationNative.Document(bytes);
-            if (check.Container->Bindings.Length != originalPrints.Length) throw new InvalidDataException("Havok round trip changed the binding count.");
+            if (check.Container->Bindings.Length != originalPrints.Length) throw new InvalidDataException("Re-saving the original animation changed its binding count.");
             for (var i = 0; i < originalPrints.Length; i++)
                 if (AnimationNative.Fingerprint(check.Container->Bindings[i].ptr) != originalPrints[i] ||
                     AnimationNative.ExtractedMotionFingerprint(check.Container->Bindings[i].ptr, motionPath) != originalMotionPrints[i])
-                    throw new InvalidDataException("Havok no-change round trip altered animation data.");
+                    throw new InvalidDataException("Re-saving the original animation altered its data.");
         }
         public bool SampleBatch(CancellationToken token)
         {
@@ -375,6 +474,8 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 token.ThrowIfCancellationRequested();
                 sampler!.Sample(SourceTime(frame)); rawSampler!.Sample(SourceTime(frame));
                 var sourceValues = new ReadOnlySpan<hkQsTransformf>(sampler.Transforms, sampler.BoneCount).ToArray();
+                brokenTracks.Fill(sourceValues, new(sampler.Skeleton->ReferencePose.Data, sampler.BoneCount));
+                sourceBody.Add(b => AnimationNative.Translation(sourceValues[b]));
                 if (referenceChannels != null)
                 {
                     referenceSampler!.Sample(SourceTime(frame));
@@ -385,8 +486,6 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 var mappedValues = retarget == null ? sourceValues : retarget.Map(sourceValues.Select(AnimationSkeleton.Transform).ToArray())
                     .Select(AnimationSkeleton.Transform).ToArray();
                 targetSampler!.SetPose(mappedValues);
-                if (request.Operation == AnimationOperation.BakeOffsets)
-                    native.Apply(targetSampler, request.Capture.Pose.Bones, clip.Partial, request.Components, request.SelectedBones);
                 var targetValues = new hkQsTransformf[targetSampler.BoneCount];
                 for (var i = 0; i < targetValues.Length; i++)
                 {
@@ -417,10 +516,12 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 rawFloats.Add(sourceFloats);
                 frame++;
             } while (frame < frames && watch.ElapsedMilliseconds < 3);
+            if (frame == frames)
+                brokenTracks.Check();
             return frame == frames;
         }
         /// <summary>Whether the edit's bone layers change the motion, so <see cref="ApplyMotion"/> must run before the build.</summary>
-        public bool EditsMotion => MotionEvaluator.Changes(motion);
+        public bool EditsMotion => MotionEvaluator.Changes(motion, links);
 
         /// <summary>Whether the edit cuts the motion, so <see cref="ApplyCuts"/> must run before the layers and the build.</summary>
         public bool Cuts => cuts != null;
@@ -433,7 +534,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         public void ApplyCuts(CancellationToken token)
         {
             if (cuts == null) return;
-            if (expected.Count != frames) throw new InvalidOperationException("The animation must be sampled before it is cut.");
+            if (expected.Count != frames) throw new InvalidOperationException("Sample the animation before cutting it.");
             // The source's float slots and the output skeleton's go through the cut side by side.
             var sourceSlots = rawFloats.Count > 0 ? rawFloats[0].Length : 0;
             var targetSlots = expectedFloats.Count > 0 ? expectedFloats[0].Length : 0;
@@ -481,21 +582,25 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         public void ApplyMotion(CancellationToken token)
         {
             if (!EditsMotion) return;
-            if (expected.Count != frames) throw new InvalidOperationException("The animation must be sampled before its bone layers apply.");
+            if (expected.Count != frames) throw new InvalidOperationException("Sample the animation before applying bone layers.");
             var clip = AnimationBakeRules.LayerClip(targetDescription, duration, frames, this.clip.IsLoop,
-                retarget == null ? sourceTracks : retarget.MapTracks(sourceTracks));
+                retarget == null ? sourceTracks : retarget.MapTracks(sourceTracks), HipsOnHara);
             for (var f = 0; f < frames; f++)
                 for (var b = 0; b < expected[f].Length; b++)
                     clip.Set(f, b, FromHavok(expected[f][b]));
-            MotionEvaluator.Apply(clip, motion, token);
+            AnimationBakeRules.ApplyLayers(clip, motion, token, links);
+            // A race copy's penetration bones as the edited file has them, rebuilt for this race.
+            if (request.Operation == AnimationOperation.EditTimeline && request.Timeline?.Kept is { } kept)
+                RaceCopies.Keep(clip, kept);
             for (var f = 0; f < frames; f++)
             {
                 token.ThrowIfCancellationRequested();
                 for (var b = 0; b < expected[f].Length; b++)
                 {
-                    var value = ToHavok(clip.Get(f, b));
+                    var layered = clip.Get(f, b);
+                    var value = ToHavok(layered);
                     AnimationNative.CheckTransform(value);
-                    if (AnimationNative.Near(value, expected[f][b], 0.000001f)) continue;
+                    if (!AnimationBakeRules.Changed(FromHavok(expected[f][b]), layered)) continue;
                     affected.Add(b);
                     expected[f][b] = value;
                 }
@@ -508,31 +613,87 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         }
 
         /// <summary>
+        /// Whether the clip has a whole-body turn a bake would move (<see cref="BodyTurn.Turns"/>), from <paramref name="count"/> samples
+        /// spread over it on its source skeleton. Runs on the framework thread.
+        /// </summary>
+        public bool TurnsBody(int count)
+        {
+            if (!turnsBody || retarget != null) return false;
+            var samples = Math.Max(2, count);
+            var motion = new MotionClip(sourceDescription, Math.Max(sourceDuration, 1e-3f), samples);
+            for (var i = 0; i < samples; i++)
+            {
+                sampler!.Sample(sourceDuration * i / (samples - 1));
+                for (var b = 0; b < sampler.BoneCount; b++)
+                    motion.Set(i, b, FromHavok(sampler.Transforms[b]));
+            }
+            return BodyTurn.Turns(motion);
+        }
+
+        /// <summary>
+        /// Moves a whole-body turn the hips carry onto n_hara (<see cref="BodyTurn"/>), after the cuts and layers: every bone keeps
+        /// its place, n_hara and the bones under it get tracks. Touches managed state only, so it may run off the framework thread.
+        /// </summary>
+        public void ApplyBodyTurn(CancellationToken token)
+        {
+            if (!turnsBody) return;
+            if (expected.Count != frames) throw new InvalidOperationException("Sample the animation before moving its turn.");
+            var clip = new MotionClip(targetDescription, duration, frames);
+            for (var f = 0; f < frames; f++)
+                for (var b = 0; b < expected[f].Length; b++)
+                    clip.Set(f, b, FromHavok(expected[f][b]));
+            if (!BodyTurn.Move(clip)) return;
+            var bones = BodyTurn.Bones(targetDescription);
+            for (var f = 0; f < frames; f++)
+            {
+                token.ThrowIfCancellationRequested();
+                foreach (var b in bones)
+                {
+                    var value = ToHavok(clip.Get(f, b));
+                    AnimationNative.CheckTransform(value);
+                    expected[f][b] = value;
+                    // As sampling does: each rotation on its previous sample's hemisphere, so compression takes the short way.
+                    if (f > 0 && Quaternion.Dot(AnimationNative.Rotation(expected[f - 1][b]), AnimationNative.Rotation(expected[f][b])) < 0)
+                        fixed (hkQsTransformf* p = &expected[f][b]) AnimationNative.SetRotation(p, -AnimationNative.Rotation(*p));
+                }
+            }
+            foreach (var b in bones) affected.Add(b);
+        }
+
+        /// <summary>
         /// Readies the session to write <paramref name="motion"/> instead of sampling the source (see
-        /// <see cref="ReplaceAsync"/>): the motion must be on the source skeleton, and a new length is refused
-        /// where a cut or stretch would be. Runs on the framework thread; <see cref="FillMotion"/> follows.
+        /// <see cref="ReplaceAsync"/>): the motion must be on the source skeleton, or on the standard the request rebuilds for,
+        /// and a new length is refused where a cut or stretch would be. Runs on the framework thread; <see cref="FillMotion"/> follows.
         /// </summary>
         public void PrepareMotion(MotionClip motion)
         {
             // Validation samples float tracks with the blend hint applied, which FillMotion can't predict for these yet.
             if (AnimationBakeRules.AdditiveWithFloats(blendHint, floatSlots.Length))
-                throw new InvalidDataException("This animation adds to another and has float tracks, so its motion can't come from Blender yet.");
-            if (retarget != null || motion.Skeleton.Fingerprint != sourceDescription.Fingerprint || motion.Bones != sourceDescription.Bones.Length)
-                throw new InvalidDataException("The motion doesn't fit this animation's skeleton.");
+                throw new InvalidDataException("This additive animation has float tracks, so Blender motion can't be used.");
+            var written = retarget == null ? sourceDescription : targetDescription;
+            if (motion.Skeleton.Fingerprint != written.Fingerprint || motion.Bones != written.Bones.Length)
+                throw new InvalidDataException("The motion doesn't match this animation's skeleton.");
+            if (retarget != null)
+            {
+                // Read here, on the framework thread, for FillMotion's managed work.
+                floatTargets = new ReadOnlySpan<short>(outputMetadata->FloatTrackToFloatSlotIndices.Data,
+                    outputMetadata->FloatTrackToFloatSlotIndices.Length).ToArray();
+                targetFloats = new ReadOnlySpan<float>(skeleton->ReferenceFloats.Data, skeleton->FloatSlots.Length).ToArray();
+            }
             if (floatSlots.Length > 0 && (motion.TrackFloats == null || motion.FloatTracks != floatSlots.Length))
                 throw new InvalidDataException("The motion's float tracks are missing.");
             // Within a microsecond the clip keeps its own length exactly, which the metadata check compares.
             var length = AnimationBakeRules.ReplacementDuration(motion.Duration, sourceDuration);
             if (length != sourceDuration)
             {
-                if (!AnimationPoseRules.ValidDuration(length)) throw new InvalidDataException("The new length is outside 1 frame to 10 minutes.");
+                if (!AnimationPoseRules.ValidDuration(length)) throw new InvalidDataException("The new length must be between 1 frame and 10 minutes.");
                 if (sourceDuration <= 0) throw new InvalidDataException("This animation has no length to change.");
                 // Root motion and annotations are timed in seconds and have no writer here.
                 if (originalAnimation->ExtractedMotion.ptr != null)
-                    throw new InvalidDataException("This animation moves your character, so its length can't change.");
+                    throw new InvalidDataException("This animation moves your character, so its length can't be changed.");
                 for (var i = 0; i < originalAnimation->AnnotationTracks.Length; i++)
                     if (originalAnimation->AnnotationTracks[i].Annotations.Length > 0)
-                        throw new InvalidDataException("This animation has Havok annotations, so it can't change its length yet.");
+                        throw new InvalidDataException("This animation has Havok annotations, so its length can't be changed yet.");
                 // Validation compares against this copy of the source's metadata, so it must carry the new length too.
                 var metadataAnimation = arena.Alloc<AnimationNative.Interleaved>();
                 native.Initialize(metadataAnimation, originalAnimation);
@@ -540,7 +701,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 outputMetadata->Animation = new hkRefPtr<hkaAnimation> { ptr = &metadataAnimation->Animation };
             }
             if ((long)motion.Samples * (skeleton->Bones.Length * sizeof(hkQsTransformf) + skeleton->FloatSlots.Length * 8) > AnimationPap.MaxFileSize)
-                throw new InvalidDataException("This animation exceeds the bake memory limit.");
+                throw new InvalidDataException("This animation is too large to bake.");
             frames = motion.Samples;
             duration = length;
         }
@@ -551,7 +712,7 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
         /// </summary>
         public void FillMotion(MotionClip motion, CancellationToken token)
         {
-            if (motion.Samples != frames) throw new InvalidOperationException("The motion must be prepared before it is filled in.");
+            if (motion.Samples != frames) throw new InvalidOperationException("Prepare the motion before filling it in.");
             expected.Clear();
             expectedFloats.Clear();
             rawFloats.Clear();
@@ -571,21 +732,36 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 for (var t = 0; t < floatSlots.Length; t++)
                     floats[floatSlots[t]] = motion.TrackFloats![f * motion.FloatTracks + t];
                 rawFloats.Add(floats);
-                expectedFloats.Add(floats.ToArray());
+                var written = floats.ToArray();
+                if (retarget != null)
+                {
+                    // As sampling maps them: each track's value onto the slot the rebuild's skeleton gives it.
+                    written = targetFloats.ToArray();
+                    for (var t = 0; t < floatSlots.Length; t++)
+                        written[floatTargets[t]] = AnimationRetarget.MapFloat(floats[floatSlots[t]],
+                            sourceDescription.ReferenceFloats[floatSlots[t]], targetDescription.ReferenceFloats[floatTargets[t]], blendHint);
+                }
+                expectedFloats.Add(written);
             }
-            foreach (var bone in AnimationBakeRules.ReplacementTracks(sourceTracks, motion))
+            foreach (var bone in AnimationBakeRules.ReplacementTracks(retarget?.MapTracks(sourceTracks) ?? sourceTracks, motion))
                 affected.Add(bone);
         }
+
+        /// <summary>
+        /// Whether the layers' moves of the hips go onto n_hara (<see cref="MotionClip.HipsOnHara"/>): a clip rebuilt for another race,
+        /// which Live shows through the game's race conversion. Its save moves the hips that way too, so it plays as Live shows it.
+        /// </summary>
+        private bool HipsOnHara => request.RepairModel != null;
 
         /// <summary>The sampled motion as owned data, with each sample's float track values. Touches managed state only.</summary>
         public MotionClip Decode()
         {
-            if (expected.Count != frames) throw new InvalidOperationException("The animation must be sampled before it can be read.");
+            if (expected.Count != frames) throw new InvalidOperationException("Sample the animation before reading it.");
             var floats = new float[(long)frames * floatSlots.Length];
             for (var f = 0; f < frames; f++)
                 for (var t = 0; t < floatSlots.Length; t++)
                     floats[f * floatSlots.Length + t] = rawFloats[f][floatSlots[t]];
-            // A decode never retargets, so the source's tracks are the decoded skeleton's bones.
+            // Without a rebuild the source's tracks are the decoded skeleton's bones; a rebuild's retarget maps them onto its standard.
             var clip = new MotionClip(targetDescription, duration, frames, floats, floatSlots.Length)
             {
                 SourceTracks = retarget == null ? [.. sourceTracks] : [.. retarget.MapTracks(sourceTracks)],
@@ -593,11 +769,54 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     .Select(b => retarget?.BoneMap[b] ?? b).Where(b => b >= 0).Select(b => (short)b)],
                 BlendHint = blendHint,
                 Loops = this.clip.IsLoop,
+                HipsOnHara = HipsOnHara,
             };
             for (var f = 0; f < frames; f++)
                 for (var b = 0; b < expected[f].Length; b++)
                     clip.Set(f, b, FromHavok(expected[f][b]));
+            AnimationBakeRules.RestRoot(clip);
             return clip;
+        }
+
+        /// <summary>
+        /// The sampled source's body bone lengths (see <see cref="RaceFit"/>): its tracked bones, without those whose translation
+        /// follows the sampling skeleton's reference. None for an additive clip. Touches managed state only.
+        /// </summary>
+        public ImmutableDictionary<string, float> SourceLengths() => blendHint != 0 ? ImmutableDictionary<string, float>.Empty
+            : sourceBody.Lengths(referenceChannels == null ? null
+                : Enumerable.Range(0, sourceDescription.Bones.Length).Where(b => referenceChannels.Components(b).HasFlag(ReferenceComponents.Translation)));
+
+        /// <summary>
+        /// The source's body bone lengths (see <see cref="SourceLengths"/>) from <paramref name="count"/> samples spread over it,
+        /// in place of sampling it whole. Runs on the framework thread.
+        /// </summary>
+        public ImmutableDictionary<string, float> Measure(int count)
+        {
+            var samples = Math.Max(2, Math.Min(count, frames));
+            for (var i = 0; i < samples; i++)
+            {
+                var time = sourceDuration * i / (samples - 1);
+                sampler!.Sample(time);
+                var values = new ReadOnlySpan<hkQsTransformf>(sampler.Transforms, sampler.BoneCount).ToArray();
+                sourceBody.Add(b => AnimationNative.Translation(values[b]));
+                if (referenceChannels == null)
+                    continue;
+                referenceSampler!.Sample(time);
+                referenceChannels.Observe(values, new(sampler.Skeleton->ReferencePose.Data, sampler.BoneCount),
+                    new(referenceSampler.Transforms, referenceSampler.BoneCount), new(referenceSampler.Skeleton->ReferencePose.Data, referenceSampler.BoneCount));
+            }
+            return SourceLengths();
+        }
+
+        /// <summary>The built output's body bone lengths (see <see cref="RaceFit"/>): the bones it has tracks for. None for an additive clip.</summary>
+        public ImmutableDictionary<string, float> OutputLengths()
+        {
+            if (blendHint != 0)
+                return ImmutableDictionary<string, float>.Empty;
+            var output = new RaceFitSamples(targetDescription, builtTracks);
+            foreach (var sample in expected)
+                output.Add(b => AnimationNative.Translation(sample[b]));
+            return output.Lengths();
         }
 
         private static MotionTransform FromHavok(hkQsTransformf t) => new(AnimationNative.Translation(t), AnimationNative.Rotation(t), AnimationNative.Scale(t));
@@ -613,11 +832,11 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
 
         public void Build()
         {
-            // Preserve original track ordering; append only bones actually changed by the pose/IK.
+            // Keep the source's tracks and add only bones the pose/IK changed; they are put in bone order below.
             var sourceTracks = new ReadOnlySpan<short>(originalBinding->TransformTrackToBoneIndices.Data,
                 originalBinding->TransformTrackToBoneIndices.Length).ToArray();
             var tracks = new List<short>(retarget?.MapTracks(sourceTracks) ?? sourceTracks);
-            if (tracks.Distinct().Count() != tracks.Count) throw new InvalidDataException("Duplicate track bindings are unsupported.");
+            if (tracks.Distinct().Count() != tracks.Count) throw new InvalidDataException("Duplicate track bindings are not supported.");
             tracks.AddRange(affected.Order().Where(i => !tracks.Contains((short)i)).Select(i => (short)i));
             // Channels the source left to the skeleton's reference pose stay trackless, so they follow
             // whatever skeleton plays the clip, as the source did, rather than freezing at the rest pose
@@ -631,10 +850,13 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
             // Unticked bones get no track at all, whatever added them above, so nothing
             // in this animation drives them and in-game physics can move them again.
             AnimationBones.Exclude(tracks, expected,
-                new ReadOnlySpan<hkQsTransformf>(skeleton->ReferencePose.Data, skeleton->Bones.Length), excluded);
-            // A reference-only repair still needs a sampled channel for a valid interleaved
+                new ReadOnlySpan<hkQsTransformf>(skeleton->ReferencePose.Data, skeleton->Bones.Length), excluded);            // A reference-only repair still needs a sampled channel for a valid interleaved
             // source. Pin a bone the user kept rather than one they left out.
             if (tracks.Count == 0) tracks.Add((short)Enumerable.Range(0, skeleton->Bones.Length).First(i => !excluded.Contains(i)));
+            // In bone order, as the game's clips are: converting a clip for another race, the game finds the ear nodes it holds at rest
+            // by their rank among the tracked bones, so out of order it holds another bone (AnimationBones.JawAndEars). Partitioned
+            // bindings keep their order.
+            if (outputMetadata->PartitionIndices.Length == 0) tracks.Sort();
             var animation = arena.Alloc<AnimationNative.Interleaved>();
             native.Initialize(animation, originalAnimation);
             animation->Animation.Duration = duration;
@@ -649,7 +871,8 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                     animation->Floats[f * originalAnimation->NumberOfFloatTracks + t] = rawFloats[f][originalBinding->FloatTrackToFloatSlotIndices[t]];
             }
             var binding = arena.BorrowBinding(outputMetadata);
-            binding->TransformTrackToBoneIndices = arena.Copy<short>(tracks.ToArray());
+            builtTracks = [.. tracks];
+            binding->TransformTrackToBoneIndices = arena.Copy<short>(builtTracks);
             hkaAnimation* final = &animation->Animation;
             if (originalAnimation->Type is hkaAnimation.AnimationType.SplineCompressedAnimation or
                 hkaAnimation.AnimationType.PredictiveCompressedAnimation)
@@ -700,10 +923,10 @@ internal sealed class AnimationBakeService(AnimationNative native, IFramework fr
                 verifySampler!.Sample(Time(validationFrame));
                 for (var i = 0; i < verifySampler.BoneCount; i++)
                     if (!AnimationNative.Near(verifySampler.Transforms[i], expected[validationFrame][i], 0.002f))
-                        throw new InvalidDataException($"Baked animation failed pose validation at frame {validationFrame}, bone {skeleton->Bones[i].Name.String}. No files were replaced.");
+                        throw new InvalidDataException($"The baked animation failed the pose check at frame {validationFrame}, bone {skeleton->Bones[i].Name.String}. No files were replaced.");
                 for (var i = 0; i < skeleton->FloatSlots.Length; i++)
                     if (!float.IsFinite(verifySampler.Floats[i]) || Math.Abs(verifySampler.Floats[i] - expectedFloats[validationFrame][i]) > 0.002f)
-                        throw new InvalidDataException("Baking altered a float animation channel.");
+                        throw new InvalidDataException("Baking changed a float animation channel.");
                 validationFrame++;
             } while (validationFrame < frames && watch.ElapsedMilliseconds < 3);
             return validationFrame == frames;

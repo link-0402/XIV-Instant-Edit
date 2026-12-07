@@ -9,6 +9,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Animation;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -36,13 +37,14 @@ internal sealed class AnimationSetupView
         DrawHeader(item, subject, animation);
         ImGui.Spacing();
 
-        Gui.SectionHeader("Races", "The .pap files are written for these races. The game sends some races to another race's file, so " +
-                                   "unticked races sharing that file change too; the inspector lists them.");
+        Lu.SectionHeader("Races");
+        Lu.Tooltip("The .pap files are written for the ticked races, and for races that share their file.");
         if (DrawRaces("item", animation.Races))
             _session.MarkDirty();
         ImGui.Spacing();
 
-        Gui.SectionHeader("Animations", "Drop a .pap on a row, and a .tmb if the timing, sounds or effects change too.");
+        Lu.SectionHeader("Animations");
+        Lu.Tooltip("Drop a .pap on a row. Add a .tmb to change timing, sounds or effects.");
         float width = ImGui.GetContentRegionAvail().X;
         for (int i = 0; i < animation.Timelines.Count; i++)
         {
@@ -59,7 +61,7 @@ internal sealed class AnimationSetupView
             ImGui.TextColored(Theme.Muted, "Not replaceable here");
             foreach (var timeline in locked)
             {
-                Gui.Icon(FontAwesomeIcon.Minus, Theme.Faint);
+                Lu.Icon(FontAwesomeIcon.Minus, Theme.Faint);
                 ImGui.SameLine();
                 ImGui.TextColored(Theme.Faint, $"{timeline.Key}: {timeline.Reason}");
             }
@@ -72,7 +74,7 @@ internal sealed class AnimationSetupView
         int files = animation.Timelines.Sum(t => (string.IsNullOrWhiteSpace(t.PapSource) ? 0 : 1) + (string.IsNullOrWhiteSpace(t.TmbSource) ? 0 : 1));
         var badges = new List<Badge>();
         if (!item.HasWork)
-            badges.Add(new Badge("not set up", Theme.Faint, "Nothing is set for it yet: a build leaves it out."));
+            badges.Add(new Badge("not set up", Theme.Faint, "Not set up yet, so building will skip it."));
         badges.With(PackPlaceUi.PlaceBadge(_session, _session.PlaceOf(item), PackPlace.Default));
 
         var worst = PortValidator.WorstUnder(_session.Issues, target);
@@ -87,7 +89,7 @@ internal sealed class AnimationSetupView
             IconColor = Theme.Accent,
             DrawThumb = icon != 0 ? side => GameIcons.Draw(icon, side) : null,
             Badges    = badges,
-            Actions   = new[] { new TileAction(FontAwesomeIcon.Trash, "Remove from the modpack (its set-up is kept)", () => _editor.AskRemoveItem(item), Theme.Bad) },
+            Actions   = new[] { new TileAction(FontAwesomeIcon.Trash, "Remove from the modpack (keeps its set-up)", () => _editor.AskRemoveItem(item), Theme.Bad) },
             Large     = true,
             Selected  = _session.Selection == target,
             Issue     = worst,
@@ -118,7 +120,7 @@ internal sealed class AnimationSetupView
             {
                 ImGui.TableNextColumn();
                 bool on = races.Contains(race.RaceCode);
-                using (Gui.Disabled(on && races.Count == 1))
+                using (Lu.Disabled(on && races.Count == 1))
                 {
                     if (ImGui.Checkbox($"{race.DisplayName}##{id}{race.RaceCode}", ref on))
                     {
@@ -135,10 +137,10 @@ internal sealed class AnimationSetupView
 
     private void DrawTimeline(AnimationSetup animation, AnimationTimelineSetup timeline, float width)
     {
-        using (Fonts.Title())
+        using (LinkUi.Fonts.Title())
             ImGui.TextUnformatted(timeline.Label);
         ImGui.SameLine();
-        Gui.Hint(timeline.Key);
+        Lu.Hint(timeline.Key);
 
         float half = (width - ImGui.GetStyle().ItemSpacing.X) / 2;
         var size = new Vector2(half, Tile.Height(detail: true));
@@ -146,15 +148,15 @@ internal sealed class AnimationSetupView
         ImGui.SameLine();
         DrawFile(timeline, tmb: true, size);
         if (AnimationSetup.RowHint(animation, timeline) is { } hint)
-            Gui.Hint(hint);
+            Lu.Hint(hint);
 
         bool own = timeline.Races != null;
-        if (ImGui.Checkbox("Races of its own##own", ref own))
+        if (ImGui.Checkbox("Custom races##own", ref own))
         {
             timeline.Races = own ? (animation.Races.Count == 0 ? PortSession.AllRaceCodes.ToList() : animation.Races.ToList()) : null;
             _session.MarkDirty();
         }
-        Gui.Tooltip("Write this animation for other races than the rest of the item.");
+        Lu.Tooltip("Write this animation for different races than the rest of the item.");
         if (timeline.Races != null && DrawRaces("own", timeline.Races))
             _session.MarkDirty();
     }
@@ -166,9 +168,9 @@ internal sealed class AnimationSetupView
         bool set = !string.IsNullOrWhiteSpace(path);
         var problem = set ? Check(path, tmb) : null;
 
-        var actions = new List<TileAction> { new(FontAwesomeIcon.FolderOpen, $"Pick the {kind} file", () => Browse(timeline, tmb)) };
+        var actions = new List<TileAction> { new(FontAwesomeIcon.FolderOpen, $"Choose a {kind} file", () => Browse(timeline, tmb)) };
         if (set)
-            actions.Add(new TileAction(FontAwesomeIcon.Times, "Clear (the file on disk is not touched)", () => Set(timeline, tmb, string.Empty), Theme.Bad));
+            actions.Add(new TileAction(FontAwesomeIcon.Times, "Clear (does not delete the file on disk)", () => Set(timeline, tmb, string.Empty), Theme.Bad));
 
         var drop = new FileDropRule(
             p => p.Files.Count == 1 && p.Folders.Count == 0 && Path.GetExtension(p.Files[0]).Equals(kind, StringComparison.OrdinalIgnoreCase)
@@ -210,7 +212,7 @@ internal sealed class AnimationSetupView
 
     private void Browse(AnimationTimelineSetup timeline, bool tmb)
     {
-        Gui.Dialogs.OpenFileDialog(tmb ? "Timeline file" : "Animation file", tmb ? "Timeline files{.tmb}" : "Animation files{.pap}", (ok, path) =>
+        LocalWidgets.Dialogs.OpenFileDialog(tmb ? "Timeline file" : "Animation file", tmb ? "Timeline files{.tmb}" : "Animation files{.pap}", (ok, path) =>
         {
             if (ok) Set(timeline, tmb, path);
         });
@@ -232,30 +234,31 @@ internal sealed class AnimationSetupView
     {
         if (item.Animation is not { } animation)
             return;
-        Gui.SectionHeader(item.Subject.DisplayName);
+        Lu.SectionHeader(item.Subject.DisplayName);
         if (item.Subject is AnimationSubject { Target.Command.Length: > 0 } subject)
-            Gui.LabeledValue("Command", subject.Target.Command);
+            Lu.LabeledValue("Command", subject.Target.Command);
         PackPlaceUi.Row(_session, "##itemplace", item.Meta.Option ?? PackPlace.Default, null, p => _session.SetPlace(item, p ?? PackPlace.Default),
-            "Where the item goes in the mod. What is in an option is only used while players have it picked.");
+            "Where the item goes in the mod.");
 
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its set-up is kept: adding it again from the browser brings it back."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its setup is kept if you add it again."))
             _editor.AskRemoveItem(item);
         ImGui.PopStyleColor();
 
         ImGui.Spacing();
-        Gui.SectionHeader("Written", "Each file at its game path. The game's PAP load table sends some races to another race's copy, so those share it.");
+        Lu.SectionHeader("Files to write");
+        Lu.Tooltip("Each file at its game path. Some races share another race's file.");
         var plans = _session.AnimationPlan(animation);
         if (plans.Count == 0)
         {
-            Gui.HintWrapped("Nothing yet: drop a .pap on an animation.");
+            Lu.HintWrapped("No files yet. Drop a .pap on an animation.");
             return;
         }
         foreach (var plan in plans)
         {
             ImGui.TextUnformatted(plan.GamePath);
-            Gui.Tooltip(plan.Source);
+            Lu.Tooltip(plan.Source);
             var owner = OwnerOf(plan.GamePath);
             var borrowers = plan.Races.Where(r => owner != null && r != owner).ToList();
             ImGui.TextColored(Theme.Muted, plan.GamePath.EndsWith(".tmb", StringComparison.Ordinal)
@@ -264,7 +267,7 @@ internal sealed class AnimationSetupView
             if (borrowers.Count > 0)
                 ImGui.TextColored(Theme.Faint, $"  {string.Join(", ", borrowers.Select(r => $"c{r}"))} play c{owner}'s file");
             if (plan.AlsoServes.Count > 0)
-                ImGui.TextColored(Theme.Warn, $"  also changes {string.Join(", ", plan.AlsoServes.Select(r => $"c{r}"))}: not ticked, but the game loads this file for them too");
+                ImGui.TextColored(Theme.Warn, $"  also affects {string.Join(", ", plan.AlsoServes.Select(r => $"c{r}"))} (not ticked, but the game loads this file for them too)");
             ImGui.Spacing();
         }
     }

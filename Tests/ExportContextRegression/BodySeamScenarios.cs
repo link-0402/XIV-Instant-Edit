@@ -455,7 +455,7 @@ internal static class BodySeamScenarios
         var halfTop = Top(half: true, y0: WristY + 1f / 1024);
         var halfReport = Analyze(halfTop, Glove(tilt: false));
         var halfSeam = halfReport.Seam(BodySeamKind.Wrists)!;
-        Require(halfSeam.CanWeld && Finding(halfSeam, "Edge fit").Detail.Contains("half floats", StringComparison.Ordinal),
+        Require(halfSeam.CanWeld && Finding(halfSeam, "Edge fit").Detail.Contains("round to", StringComparison.Ordinal),
             "body seam: a gap from half-float positions says so");
         var halfFix = BodySeamFixer.Build(halfReport, new Dictionary<BodySeamKind, BodySeamFixOptions> { [BodySeamKind.Wrists] = new(true, false, false, false) });
         var halfAfter = Analyze(halfFix.Models.SingleOrDefault(m => m.GamePath == TopPath)?.Bytes ?? halfTop, halfFix.Models.Single(m => m.GamePath == GlovePath).Bytes)
@@ -526,7 +526,7 @@ internal static class BodySeamScenarios
         var wrists = report.Seam(BodySeamKind.Wrists)!;
         Require(wrists is { Chains.Count: 1 } && wrists.Chains[0] is { Overlap: true, Closed: true, A.Length: Ring } chain && chain.Outer == wrists.A &&
                 wrists.GapMax < BodySeamAnalyzer.GapFloor && Finding(wrists, "Edge fit") is { Severity: NeckSeamSeverity.Ok } fit &&
-                fit.Detail.Contains("rests on the gloves' skin", StringComparison.Ordinal),
+                fit.Detail.Contains("overlaps the gloves' skin", StringComparison.Ordinal),
             "body seam: an edge lying on the other part's skin is an overlap, not edges 1 cm apart, and no gap can show");
         Require(Finding(wrists, "Vertex normals at the edge").Severity == NeckSeamSeverity.Problem && wrists.NormalsDiffer,
             "body seam: at an overlap the outer edge's normals are compared with the skin under it");
@@ -589,10 +589,10 @@ internal static class BodySeamScenarios
         Require(Finding(notDrawn, "Seam connector") is { Face: "Not drawn", Severity: NeckSeamSeverity.Info } && Finding(notDrawn, "Edge fit").Severity == NeckSeamSeverity.Problem,
             "body seam: a connector the game doesn't draw fills nothing");
         var otherSkin = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius - 0.003f, Radius, "/mt_c0201b0001_b.mtrl"), skin: OtherSkinPath))).Seam(BodySeamKind.Wrists)!;
-        Require(Finding(otherSkin, "Seam connector") is { Severity: NeckSeamSeverity.Warning } other && other.Detail.Contains("differently coloured", StringComparison.Ordinal),
+        Require(Finding(otherSkin, "Seam connector") is { Severity: NeckSeamSeverity.Warning } other && other.Detail.Contains("a different skin colour", StringComparison.Ordinal),
             "body seam: a connector with another skin material shows differently coloured skin in the gap");
         var poking = BodySeamAnalyzer.Analyze(With(ConnectorInput(Connector(Radius + 0.002f, Radius + 0.002f)))).Seam(BodySeamKind.Wrists)!;
-        Require(Finding(poking, "Seam connector") is { Severity: NeckSeamSeverity.Problem } poke && poke.Detail.Contains("sticks out", StringComparison.Ordinal),
+        Require(Finding(poking, "Seam connector") is { Severity: NeckSeamSeverity.Problem } poke && poke.Detail.Contains("pokes out", StringComparison.Ordinal),
             "body seam: a connector sticking 2 mm out of the skin shows as a band of skin");
 
         var sleeved = BodySeamAnalyzer.Analyze(Input(Top(), Glove()) with { Clothing = [new NeckSeamModelInput(ClothPath, Sleeve(), [])] })
@@ -689,6 +689,65 @@ internal static class BodySeamScenarios
         Require(groups.Count == 3 && groups[0].Files.Single().Backup.Name == "later" && groups[1].Files.Single().Backup.Name == "again" &&
                 groups[2].Files.Count == 3 && groups[2].Files.Single(f => f.Source.ModName == "Makeup").Backup.Name == "first" && groups[2].Created == time,
             "backups: backups made together form one group, newest first; a file backed up again, as by a restore right after an apply, starts a new one");
+
+        Require(store.ReadRestoredFrom(first) == null, "backups: a plain backup was made by no restore");
+        store.WriteRestoredFrom(first, time);
+        Require(store.ReadRestoredFrom(first) == time, "backups: a restore's backup keeps when the backups it put back were made");
+
+        // 378e1e97: a restore that fails marks no backup of a file it didn't replace as a restore's
+        var mask = Path.Combine(folder, "strwn_mask.tex");
+        File.WriteAllBytes(mask, [7, 7]);
+        var maskBackup = store.Create(mask, "Makeup Mod", "normal/strwn_mask.tex");
+        File.WriteAllBytes(mask, [8, 8]);
+        var gone = Path.Combine(folder, "gone.tex.bak");
+        bool RestoreFails(params (string File, string ModDirectory, string RelativePath, string Backup)[] targets)
+        {
+            try { InstantEdit.Services.PenumbraMods.PreviewModWriter.RestoreFiles(store, targets, time); }
+            catch (IOException) { return true; }
+            return false;
+        }
+        var targetBackups = store.List("Makeup Mod", "normal/strwn.tex").Count;
+        Require(RestoreFails((target, "Makeup Mod", "normal/strwn.tex", gone)) && File.ReadAllBytes(target).SequenceEqual(new byte[] { 4 })
+                && store.List("Makeup Mod", "normal/strwn.tex").Count == targetBackups,
+            "undo: a restore that fails on its first file leaves no backup to read as a restore");
+        Require(RestoreFails((mask, "Makeup Mod", "normal/strwn_mask.tex", maskBackup), (target, "Makeup Mod", "normal/strwn.tex", gone))
+                && File.ReadAllBytes(mask).SequenceEqual(new byte[] { 7, 7 }) && File.ReadAllBytes(target).SequenceEqual(new byte[] { 4 }),
+            "undo: a restore that fails part way keeps the files it put back");
+        var maskList = store.List("Makeup Mod", "normal/strwn_mask.tex");
+        Require(maskList.Count == 2 && store.ReadRestoredFrom(store.Resolve(maskList[0].TargetId, maskList[0].Name)) is { } stopped && stopped > time
+                && store.List("Makeup Mod", "normal/strwn.tex").Count == targetBackups,
+            "undo: a restore that stopped part way marks the backups of the files it put back with when it stopped, not with the save it put back");
+        InstantEdit.Services.PenumbraMods.PreviewModWriter.RestoreFiles(store, [(mask, "Makeup Mod", "normal/strwn_mask.tex", maskBackup)], time);
+        maskList = store.List("Makeup Mod", "normal/strwn_mask.tex");
+        Require(maskList.Count == 3 && store.ReadRestoredFrom(store.Resolve(maskList[0].TargetId, maskList[0].Name)) == time,
+            "undo: a restore that finishes marks its backups");
+        // A restore whose next backup can't be made (its file is gone) still marks the backups of the files it put back.
+        Require(RestoreFails((mask, "Makeup Mod", "normal/strwn_mask.tex", maskBackup), (Path.Combine(folder, "missing.tex"), "Makeup Mod", "normal/missing.tex", maskBackup)),
+            "undo: a restore stops when a file's backup can't be made");
+        maskList = store.List("Makeup Mod", "normal/strwn_mask.tex");
+        Require(maskList.Count == 4 && store.ReadRestoredFrom(store.Resolve(maskList[0].TargetId, maskList[0].Name)) is { } stoppedAtBackup && stoppedAtBackup > time
+                && store.List("Makeup Mod", "normal/missing.tex").Count == 0,
+            "undo: a restore stopped by a backup marks the backups of the files it put back with when it stopped");
+
+        // Undo last save: saves at t1 to t3 (each group holds the file from before that save), undone and saved again
+        PreviewBackupGroup Save(int minute) => new(time.AddMinutes(minute), [new PreviewBackupFile(Source("Mat", "a.mtrl"), new ManagedBackup("m", $"s{minute}", time.AddMinutes(minute)))]);
+        PreviewBackupGroup Undo(int minute, int restored) => new(time.AddMinutes(minute),
+            [new PreviewBackupFile(Source("Mat", "a.mtrl"), new ManagedBackup("m", $"u{minute}", time.AddMinutes(minute)), time.AddMinutes(restored))]);
+        var history = new List<PreviewBackupGroup> { Save(3), Save(2), Save(1) };
+        Require(PreviewBackups.UndoTarget(history)?.Created == time.AddMinutes(3), "undo: the newest save goes first");
+        Require(PreviewBackups.UndoTarget([Undo(4, 4), .. history])?.Created == time.AddMinutes(3),
+            "undo: after an undo that stopped part way, the next undo puts the same save back, not the files it already put back");
+        history.Insert(0, Undo(4, 3));
+        Require(PreviewBackups.UndoTarget(history)?.Created == time.AddMinutes(2), "undo: undoing again goes to the save before, not back to the undone one");
+        history.Insert(0, Undo(5, 2));
+        Require(PreviewBackups.UndoTarget(history)?.Created == time.AddMinutes(1), "undo: a third undo goes further back still");
+        history.Insert(0, Undo(6, 1));
+        Require(PreviewBackups.UndoTarget(history) == null, "undo: past the oldest save there is nothing to undo");
+        // after the first undo (back to t2's file) the user saves at t7, then undoes it and once more
+        var resaved = new List<PreviewBackupGroup> { Save(7), Undo(4, 3), Save(3), Save(2), Save(1) };
+        Require(PreviewBackups.UndoTarget(resaved)?.Created == time.AddMinutes(7), "undo: a save after an undo is undone first");
+        resaved.Insert(0, Undo(8, 7));
+        Require(PreviewBackups.UndoTarget(resaved)?.Created == time.AddMinutes(2), "undo: then past the earlier undo to the save before it");
     }
 
     // ---- Capture and text ------------------------------------------------------------------------------

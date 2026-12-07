@@ -40,9 +40,9 @@ internal sealed class BuildView
     {
         if (_session.Items.Count == 0)
         {
-            Gui.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
+            Lu.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
             ImGui.SameLine();
-            Gui.HintWrapped("Add at least one item to the modpack first — find one with \"Add from the game\".");
+            Lu.HintWrapped("Add an item first with \"Add from the game\".");
             return;
         }
 
@@ -55,11 +55,9 @@ internal sealed class BuildView
         var report = _builds.LastReport;
         if (report == null)
         {
-            Gui.HintWrapped("No build yet. Building converts every texture, writes the materials and models for every item in the modpack, " +
-                           "and adds the new mod to Penumbra.");
+            Lu.HintWrapped("No build yet. Building writes the modpack as a new Penumbra mod.");
             ImGui.Spacing();
-            Gui.HintWrapped("The mod it makes is a plain Penumbra mod: none of this set-up goes into it. A build only makes new mods. " +
-                           "To change one later, open it from the library.");
+            Lu.HintWrapped("Each build creates a standard Penumbra mod. To edit it later, open it from the library.");
             return;
         }
 
@@ -79,12 +77,12 @@ internal sealed class BuildView
             Id          = "target",
             Title       = name,
             Subtitle    = $"{_session.Items.Count} item(s): {string.Join(", ", _session.Items.Select(i => i.Subject.DisplayName))}",
-            Detail      = known ? Path.Combine(root!, name) : "Penumbra not available — the mod folder cannot be resolved.",
+            Detail      = known ? Path.Combine(root!, name) : "Penumbra is not available, so the mod folder is unknown.",
             DetailColor = known ? null : Theme.Bad,
             Icon        = FontAwesomeIcon.BoxOpen,
             IconColor   = Theme.Accent,
-            Actions     = new[] { new TileAction(FontAwesomeIcon.Pen, "Change the mod's name and details", () => _session.GoToStage(StageId.ModInfo)) },
-            Tooltip     = "Every item in the modpack is written into this one mod folder.",
+            Actions     = new[] { new TileAction(FontAwesomeIcon.Pen, "Edit mod name and details", () => _session.GoToStage(StageId.ModInfo)) },
+            Tooltip     = "All items are built into this mod folder.",
         }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(detail: true)));
         if (result.Clicked)
             _session.GoToStage(StageId.ModInfo);
@@ -99,16 +97,16 @@ internal sealed class BuildView
             ImGui.ProgressBar(p.Fraction, new Vector2(-(Theme.S(90) + ImGui.GetStyle().ItemSpacing.X), 0),
                 p.Total > 0 ? $"{p.Done}/{p.Total}" : "");
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Stop, "Cancel", "Stops after the current file.", Theme.S(90)))
+            if (Lu.IconTextButton(FontAwesomeIcon.Stop, "Cancel", "Stops after the current file.", Theme.S(90)))
                 job.Cancel();
             ImGui.TextColored(Theme.Muted, p.Current);
             return;
         }
 
         bool can = _builds.CanBuild(out var reason);
-        using (Gui.Disabled(!can))
+        using (Lu.Disabled(!can))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.Hammer, "Build mod", Theme.S(160)))
+            if (Lu.PrimaryButton("Build mod", FontAwesomeIcon.Hammer, width: Theme.S(160)))
                 _builds.Start();
         }
         if (!can)
@@ -125,7 +123,7 @@ internal sealed class BuildView
         {
             ImGui.SameLine();
             ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(Theme.Bad, $"{errors} problem(s) will make parts of the build fail — see the checklist.");
+            ImGui.TextColored(Theme.Bad, $"{errors} problem(s) will break the build. See the checklist.");
         }
     }
 
@@ -138,7 +136,7 @@ internal sealed class BuildView
                   : color == Theme.Warn ? FontAwesomeIcon.ExclamationTriangle
                   : FontAwesomeIcon.TimesCircle;
 
-        Gui.Icon(icon, color);
+        Lu.Icon(icon, color);
         ImGui.SameLine();
         ImGui.PushStyleColor(ImGuiCol.Text, color);
         ImGui.TextWrapped(report.Summary());
@@ -147,42 +145,42 @@ internal sealed class BuildView
         if (report.AddModResult != null)
         {
             if (report.RegisteredWithPenumbra)
-                ImGui.TextColored(Theme.Muted, "Registered with Penumbra — enable it in your collection and redraw.");
+                ImGui.TextColored(Theme.Muted, "Added to Penumbra. Enable it in your collection and redraw.");
             else
-                ImGui.TextColored(Theme.Warn, $"Penumbra did not pick it up automatically ({report.AddModResult}) — run a mod rediscovery.");
+                ImGui.TextColored(Theme.Warn, $"Penumbra did not add it ({report.AddModResult}). Rediscover mods in Penumbra.");
         }
 
         ImGui.Spacing();
-        if (Gui.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
+        if (Lu.IconTextButton(FontAwesomeIcon.Clipboard, "Copy report"))
         {
             ImGui.SetClipboardText(report.ToClipboardText());
             _session.Notify("Build report copied to the clipboard.", Severity.Info);
         }
         ImGui.SameLine();
-        using (Gui.Disabled(!Directory.Exists(report.ModPath)))
+        using (Lu.Disabled(!Directory.Exists(report.ModPath)))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.FolderOpen, "Open mod folder"))
+            if (Lu.IconTextButton(FontAwesomeIcon.FolderOpen, "Open mod folder"))
                 OpenFolder(report.ModPath);
         }
         ImGui.SameLine();
-        using (Gui.Disabled(report.FatalError != null || report.Cancelled || !Directory.Exists(report.ModPath)))
+        using (Lu.Disabled(report.FatalError != null || report.Cancelled || !Directory.Exists(report.ModPath)))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Edit, "Edit the built mod",
-                    "Opens the mod as it is now in Penumbra's folder in a window of its own, to change any of its files. The modpack stays here."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Edit, "Edit built mod",
+                    "Opens the built mod in its own window to edit its files."))
             {
                 if (!_host.OpenMod(report.ModPath, out var error))
-                    _session.Notify($"It could not be opened: {error}", Severity.Error);
+                    _session.Notify($"Could not open the mod: {error}", Severity.Error);
             }
         }
         ImGui.SameLine();
-        Gui.AlignRight(ImGui.GetFrameHeight() + ImGui.CalcTextSize("Problems only").X + ImGui.GetStyle().ItemInnerSpacing.X);
+        Lu.AlignRight(ImGui.GetFrameHeight() + ImGui.CalcTextSize("Problems only").X + ImGui.GetStyle().ItemInnerSpacing.X);
         ImGui.Checkbox("Problems only", ref _problemsOnly);
 
         ImGui.Spacing();
         var entries = _problemsOnly ? report.Entries.Where(e => e.Outcome != BuildOutcome.Ok).ToList() : report.Entries;
         if (entries.Count == 0)
         {
-            Gui.Hint(_problemsOnly ? "Nothing was skipped or failed." : "The build produced no files.");
+            Lu.Hint(_problemsOnly ? "No skipped or failed files." : "The build produced no files.");
             return;
         }
 
@@ -282,7 +280,8 @@ internal sealed class BuildView
 
     public void DrawInspector()
     {
-        Gui.SectionHeader("Pre-flight", "Checked continuously against every item's set-up and the files on disk. Click a line to go to it.");
+        Lu.SectionHeader("Checklist");
+        Lu.Tooltip("Checked against your set-up and the files on disk. Click a line to go to it.");
 
         int errors   = _session.Issues.Count(i => i.Severity == Severity.Error);
         int warnings = _session.Issues.Count(i => i.Severity == Severity.Warning);
@@ -296,7 +295,7 @@ internal sealed class BuildView
 
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader("What gets built");
+        Lu.SectionHeader("What gets built");
         var items = _session.Items;
         int models    = items.Sum(i => i.Models.Count);
         int materials = items.Sum(i => i.Materials.Count);
@@ -309,13 +308,13 @@ internal sealed class BuildView
         Row(FontAwesomeIcon.Image,   $"{textures} texture slot(s){(variants > 0 ? $", {variants} with variants" : "")}");
         var groups = _session.Groups.Where(g => g.Options.Count > 0).ToList();
         Row(FontAwesomeIcon.ListUl,  groups.Count == 0
-            ? "Everything in the default files — no groups of options"
+            ? "Default files only, no option groups"
             : $"{groups.Count} group(s) with {groups.Sum(g => g.Options.Count)} option(s): {string.Join(", ", groups.Select(g => g.Name))}");
     }
 
     private static void Row(FontAwesomeIcon icon, string text)
     {
-        Gui.Icon(icon, Theme.Muted);
+        Lu.Icon(icon, Theme.Muted);
         ImGui.SameLine(Theme.S(28));
         ImGui.TextUnformatted(text);
     }

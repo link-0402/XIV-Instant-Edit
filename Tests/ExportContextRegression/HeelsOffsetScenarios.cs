@@ -275,7 +275,7 @@ internal static class HeelsOffsetScenarios
                 HeelsFix.Plan(Measured(-0.0833f, ["heels_offset_a_bd"]), HeelsSlot.Feet) is { Action: HeelsFixAction.Write, Attribute: "heels_offset=0.0833" },
             "heels: a model without an offset, or with a wrong one, gets the measured offset");
         Require(HeelsFix.Plan(Measured(-0.1192f, ["heels_offset_a_bbj"]), HeelsSlot.Feet).Action == HeelsFixAction.None &&
-                HeelsFix.Plan(Measured(-0.0004f, ["atr_sv_a"]), HeelsSlot.Feet) is { Action: HeelsFixAction.None, Reason: var flat } && flat.Contains("stands on the ground"),
+                HeelsFix.Plan(Measured(-0.0004f, ["atr_sv_a"]), HeelsSlot.Feet) is { Action: HeelsFixAction.None, Reason: var flat } && flat.Contains("already on the ground"),
             "heels: an offset within a millimetre is right, and a model on the ground without one needs none");
         Require(HeelsFix.Plan(Measured(-0.1192f, ["heels_offset=0.1192", "heels_offset=0.14"]), HeelsSlot.Feet).Action == HeelsFixAction.Write &&
                 HeelsFix.Plan(Measured(-0.05f, ["heels_offset=high"]), HeelsSlot.Feet).Action == HeelsFixAction.Write,
@@ -382,14 +382,14 @@ internal static class HeelsOffsetScenarios
 
     private static void CheckResolve()
     {
-        const string modFile = @"G:\Penumbra\Heels\chara\equipment\e6012\model\c0201e6012_sho.mdl";
-        const string legsFile = @"G:\Penumbra\Heels\legs.mdl";
+        const string modFile = @"D:\Mods\Heels\chara\equipment\e6012\model\c0201e6012_sho.mdl";
+        const string legsFile = @"D:\Mods\Heels\legs.mdl";
         var resolved = new Dictionary<string, HashSet<string>>
         {
             [legsFile] = ["chara/equipment/e6012/model/c0201e6012_dwn.mdl"],
             [modFile] = ["chara/equipment/e6012/model/c0201e6012_sho.mdl", "chara/equipment/e6012/model/c0201e6012_top.mdl"],
             ["chara/equipment/e0000/model/c0201e0000_sho.mdl"] = ["chara/equipment/e0000/model/c0201e0000_sho.mdl"],
-            [@"G:\Penumbra\Heels\x.tex"] = ["chara/equipment/e6012/texture/x.tex"],
+            [@"D:\Mods\Heels\x.tex"] = ["chara/equipment/e6012/texture/x.tex"],
         };
         Require(HeelsMeasure.Resolve(resolved, PainterVisibility.NormalizePath("|abc_def|" + modFile), HeelsSlot.Feet) ==
                 (modFile, "chara/equipment/e6012/model/c0201e6012_sho.mdl"),

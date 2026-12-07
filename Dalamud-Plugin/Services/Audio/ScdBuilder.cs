@@ -81,7 +81,7 @@ internal static class ScdBuilder
         }
         catch (InvalidDataException e)
         {
-            throw new InvalidDataException("The sound template could not be read: " + e.Message, e);
+            throw new InvalidDataException("Couldn't read the sound template: " + e.Message, e);
         }
         if (file.Sounds.Length != 1 || file.TrackOffsets.Length != 1 || file.Audio.Length != 1)
             throw new InvalidDataException("The sound template must have exactly one sound, track and audio entry.");

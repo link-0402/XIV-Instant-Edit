@@ -140,7 +140,7 @@ internal sealed partial class ModCheck
                     : name.TrimStart('/').Contains('/')
                         ? new MaterialRequest(MaterialRequestKind.Path, PathNormalizer.GamePath(name))
                         : new MaterialRequest(MaterialRequestKind.Invalid, null,
-                            Reason: "The model's game path is not one the check knows, so its material folder is unknown.", Approximate: true);
+                            Reason: "This model's game path isn't recognised, so its material folder is unknown.", Approximate: true);
                 if (request.Approximate)
                     walk.Approximate = true;
                 if (request.Kind == MaterialRequestKind.Skin)
@@ -206,12 +206,12 @@ internal sealed partial class ModCheck
                 if (table.Entry(part, variant) is { } entry)
                     rows[variant] = entry;
             if (imcSource.IsModFile)
-                walk.RowNote = $"Uses the IMC file this mod ships ({imcSource.RelPath}).";
+                walk.RowNote = $"Uses this mod's IMC file ({imcSource.RelPath}).";
         }
         if (rows.Count == 0)
         {
             rows[1] = new ImcEntry(1, 0, 0x3FF, 0, 0, 0);
-            walk.RowNote = $"No IMC data for {imcPath}; material set 1 is assumed.";
+            walk.RowNote = $"No IMC data for {imcPath}; assuming material set 1.";
         }
 
         // The mod's own IMC manipulations and IMC groups; the asking option wins over the default files.
@@ -291,7 +291,7 @@ internal sealed partial class ModCheck
         }
         catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentOutOfRangeException or EndOfStreamException)
         {
-            check.Error = $"The material could not be read: {ex.Message}";
+            check.Error = $"Could not read the material: {ex.Message}";
             return check;
         }
 
@@ -303,14 +303,14 @@ internal sealed partial class ModCheck
         check.Shader = AddRequest(RequestKind.Shader, root, ModelNaming.ShaderPath(mtrl.ShaderPackageName), target, name, via: via,
             from: source.RelPath, material: ShortName(path), namesTarget: named);
         if (mtrl.LegacyColorTable)
-            check.Problems.Add(("C009", Severity.Info, "Uses a colour table from before Dawntrail with character.shpk. It may look wrong until it is updated in Penumbra's material editor."));
+            check.Problems.Add(("C009", Severity.Info, "Uses a pre-Dawntrail colour table with character.shpk, so it may look wrong. Update it in Penumbra's material editor."));
         for (var index = 0; index < mtrl.TextureOffsets.Length; ++index)
         {
             var texture = mtrl.TextureOffsets[index];
             var slot = SamplerName(mtrl, index);
             if (!ResourceNaming.HasValidRoot(texture.Path))
             {
-                check.Problems.Add(("C003", Severity.Error, $"Texture slot {slot} holds '{texture.Path}', which is not a game path."));
+                check.Problems.Add(("C003", Severity.Error, $"Texture slot {slot} uses '{texture.Path}', which isn't a valid game path."));
                 continue;
             }
             check.Textures.Add(AddRequest(RequestKind.Texture, root, MaterialNaming.TexturePath(texture.Path, texture.Dx11), target,
@@ -333,15 +333,15 @@ internal sealed partial class ModCheck
                 AddFinding($"F002:{walk.Container.Option.Serialize()}:{walk.Path}", "F002", CheckCategory.Materials, Severity.Error, "Model can't be read",
                     $"{walk.Path}: {walk.Error}", walk.Path, walk.Container, "Export the model again, or replace the file.");
             else if (walk.Layout is { MeshesWithInvalidMaterial.Count: > 0 } layout)
-                AddFinding($"C008:{walk.Path}", "C008", CheckCategory.Materials, Severity.Error, "A mesh uses a material the model doesn't list",
+                AddFinding($"C008:{walk.Path}", "C008", CheckCategory.Materials, Severity.Error, "Mesh uses an unlisted material",
                     $"{walk.Path}: mesh {string.Join(", ", layout.MeshesWithInvalidMaterial)} uses a material slot past the model's {layout.Materials.Count} materials.",
-                    walk.Path, walk.Container, "Give every mesh a material that exists in your model editor, and export it again.");
+                    walk.Path, walk.Container, "Assign each mesh a valid material in your model editor, then export again.");
             if (walk.Info is null)
-                _notes.Add($"{walk.Path} is not a model path the check knows, so its material folders were not checked.");
+                _notes.Add($"{walk.Path} isn't a recognised model path, so its material folders weren't checked.");
             else if (walk.Layout is { Structured: false } unstructured)
-                _notes.Add($"{walk.Path}: the model's layout could not be followed ({unstructured.StructureError}); its material names were read from its string table.");
+                _notes.Add($"{walk.Path}: couldn't read the model's layout ({unstructured.StructureError}); material names were read from its string table.");
             if (walk.Info?.Kind == GameModelKind.Weapon)
-                _notes.Add($"{walk.Path}: off-hand weapon mirroring is not followed, so its material paths are approximate and nothing in it is offered for removal.");
+                _notes.Add($"{walk.Path}: off-hand mirroring isn't tracked, so material paths are approximate.");
         }
     }
 
@@ -354,7 +354,7 @@ internal sealed partial class ModCheck
                     $"{check.Path}: {check.Error}", check.Path, check.Root, "Export the material again, or replace the file.");
             foreach (var (code, severity, message) in check.Problems)
                 AddFinding($"{code}:{check.Path}:{message}", code, CheckCategory.Materials, severity,
-                    code switch { "C003" => "Material has a texture path that isn't one", "C004" => "Material sampler has no texture", _ => "Material is from before Dawntrail" },
+                    code switch { "C003" => "Material has an invalid texture path", "C004" => "Material sampler has no texture", _ => "Pre-Dawntrail material" },
                     $"{check.Path}: {message}", check.Path, check.Root,
                     code == "C009" ? null : "Fix the material in Penumbra's material editor (Advanced Editing, Materials).");
         }

@@ -143,7 +143,7 @@ internal sealed class BlenderConnection
         if (blenderStatus.Classify(ComponentVersions.BlenderAddonMinimum) != BlenderConnectionState.Online)
             throw new InvalidOperationException(BlenderClient.VersionMismatchMessage(blenderStatus.AddonVersion, ComponentVersions.BlenderAddonMinimum));
         if (!await SynchronizeCacheAsync(blenderStatus, blenderPort, cancellationToken).ConfigureAwait(false))
-            throw new InvalidOperationException("Blender's cache could not be synchronized. Update and restart the XIV Instant Edit add-on, then retry.");
+            throw new InvalidOperationException("Could not sync Blender's cache. Update the XIV Instant Edit add-on and restart Blender.");
         if (importOptions.ArmatureMode == BlenderImportOptions.ExistingMode &&
             !await _blender.SupportsImportOptionsAsync(blenderPort, cancellationToken).ConfigureAwait(false))
             throw new InvalidOperationException("The XIV Instant Edit add-on is too old for custom import options. Update the add-on and restart Blender.");
@@ -151,6 +151,6 @@ internal sealed class BlenderConnection
             !await _blender.SupportsMaterialPreviewAsync(blenderPort, cancellationToken).ConfigureAwait(false))
             throw new InvalidOperationException("The XIV Instant Edit add-on is too old for texture and material previews. Update the add-on and restart Blender.");
         if (gameData && !await _blender.SupportsVanillaContextAsync(blenderPort, cancellationToken).ConfigureAwait(false))
-            throw new InvalidOperationException("The XIV Instant Edit add-on is too old for vanilla model contexts. Update the add-on and restart Blender.");
+            throw new InvalidOperationException("The XIV Instant Edit add-on is too old to import vanilla models. Update the add-on and restart Blender.");
     }
 }

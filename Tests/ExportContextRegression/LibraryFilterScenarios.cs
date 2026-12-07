@@ -182,7 +182,7 @@ internal static class LibraryFilterScenarios
     private static void NameAuthorTagAndFolderAreSearchedApart()
     {
         var mod = new InstalledMod("disk_folder", @"C:\mods\disk_folder", "Bunny Ears", "Kitsune", new[] { "Accessory" }, string.Empty,
-            new DateTime(2026, 9, 1), false, Folder: "Gear/Head");
+            new DateTime(2026, 9, 1), Folder: "Gear/Head");
         Require(ChangesIndex.MatchesListing(mod, SearchIn.Name, "bunny") && !ChangesIndex.MatchesListing(mod, SearchIn.Name, "kitsune"), "Name searches the name only");
         Require(ChangesIndex.MatchesListing(mod, SearchIn.Author, "kitsune") && !ChangesIndex.MatchesListing(mod, SearchIn.Author, "bunny"), "Author searches the author only");
         Require(ChangesIndex.MatchesListing(mod, SearchIn.Tag, "access") && !ChangesIndex.MatchesListing(mod, SearchIn.Tag, "bunny"), "Tag searches the tags only");
@@ -447,7 +447,7 @@ internal static class LibraryFilterScenarios
     }
 
     private static InstalledMod Installed(TestModFolder mod, string name, DateTime? lastWrite = null)
-        => new(Path.GetFileName(mod.Path), mod.Path, name, "Author", Array.Empty<string>(), string.Empty, lastWrite ?? new DateTime(2026, 9, 1), false);
+        => new(Path.GetFileName(mod.Path), mod.Path, name, "Author", Array.Empty<string>(), string.Empty, lastWrite ?? new DateTime(2026, 9, 1));
 
     private static void DuplicateFinderMatchesIdenticalInstallsDespiteDifferentGuids()
     {

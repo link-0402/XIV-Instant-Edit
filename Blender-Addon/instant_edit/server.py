@@ -1,8 +1,10 @@
 # Modified for XIV Instant Edit, 2026.
 import json
+import os
 import re
 import socket
 import threading
+import time
 import tomllib
 import uuid
 from pathlib import Path
@@ -15,6 +17,7 @@ import bpy
 from .context import (CONTEXT_FIELDS, SCHEMA as CONTEXT_SCHEMA, SUPPORTED_VERSIONS as SUPPORTED_CONTEXT_VERSIONS,
                       context_default, is_safe_game_model_path)
 from .cache import CacheStagingError, STALE_SECONDS, cache_root, finish_job, valid_backup_retention_days
+from . import character as character_send
 from .character import parse_request as parse_character, to_property as character_property
 from .diagnostics import BridgeRequestError, record_failure, sanitize_text
 from .plugin_http import post_json
@@ -44,6 +47,15 @@ IMPORT_SKELETON_CAPABILITY = "instant-edit.import-skeleton.v1"
 CHARACTER_IMPORT_CAPABILITY = "instant-edit.character-import.v1"
 # The plugin may read an armature's motion back (see animation_read.py).
 ANIMATION_READ_CAPABILITY = "instant-edit.animation-read.v1"
+# The plugin may list the armature's actions for its picker and read a named one.
+ANIMATION_ACTIONS_CAPABILITY = "instant-edit.animation-actions.v1"
+# The plugin may send loose model files (.mdl, .fbx, .gltf, .glb, .dae) for Simple Import, such as the
+# models of an extracted package.
+IMPORT_FILES_CAPABILITY = "instant-edit.import-files.v1"
+MAX_IMPORT_FILES = 64
+IMPORT_FILE_SUFFIXES = (".mdl", ".fbx", ".gltf", ".glb", ".dae")
+# How long a file import waits for Blender's main thread before the plugin hears it is queued.
+IMPORT_FILES_WAIT_SECONDS = 60
 MAX_ANIMATION_QUEUE_SIZE = 4
 # How long an animation request waits for Blender's main thread to key it, so the plugin
 # can report the result. Blender busy with a modal tool keeps the request queued instead.
@@ -103,6 +115,8 @@ def _status_payload() -> dict:
             IMPORT_SKELETON_CAPABILITY,
             CHARACTER_IMPORT_CAPABILITY,
             ANIMATION_READ_CAPABILITY,
+            ANIMATION_ACTIONS_CAPABILITY,
+            IMPORT_FILES_CAPABILITY,
         ],
         # Imports queued or running: a character send waits for its models before its pose.
         "pendingImports": _import_queue.unfinished_tasks,
@@ -112,7 +126,7 @@ def _status_payload() -> dict:
 def _string(data: dict, *names: str, required: bool = False, max_length: int = 1024) -> str:
     value = next((data.get(name) for name in names if name in data), "")
     label = names[0]
-    message = f"{label} must be a non-empty string" if required else f"{label} must be a string"
+    message = f"{label} must be non-empty text" if required else f"{label} must be text"
     try:
         return validate_string(value, message, max_length=max_length, allow_none=not required, require_non_empty=required)
     except ValidationError as error:
@@ -120,7 +134,7 @@ def _string(data: dict, *names: str, required: bool = False, max_length: int = 1
             "request_validation",
             f"invalid_{_snake_case(label)}",
             str(error),
-            "Update both XIV Instant Edit components and retry the import.",
+            "Update the XIV Instant Edit plugin and Blender add-on, then retry the import.",
         ) from error
 
 
@@ -140,15 +154,15 @@ def _normalise_import_options(value) -> dict:
     if not isinstance(value, dict):
         raise BridgeRequestError(
             "request_validation", "invalid_import_options",
-            "The import options payload is not an object.",
-            "Reset the import options or update both XIV Instant Edit components.")
+            "The import options data is invalid.",
+            "Reset the import options or update the XIV Instant Edit plugin and Blender add-on.")
 
     mode = value.get("armatureMode", "generated")
     target = value.get("targetObject", "Skeleton")
     if not isinstance(mode, str) or mode not in {"generated", "existing"}:
         raise BridgeRequestError(
             "request_validation", "invalid_armature_mode",
-            "The requested armature mode is invalid.",
+            "The armature mode is invalid.",
             "Choose Generated or Existing Skeleton and retry.")
     if not isinstance(target, str) or not target.strip() or len(target) > 128:
         raise BridgeRequestError(
@@ -159,14 +173,14 @@ def _normalise_import_options(value) -> dict:
     if not isinstance(apply_preview, bool):
         raise BridgeRequestError(
             "request_validation", "invalid_material_preview_option",
-            "The material-preview option is not a boolean.",
-            "Reset the import options or update both XIV Instant Edit components.")
+            "The material preview option is invalid.",
+            "Reset the import options or update the XIV Instant Edit plugin and Blender add-on.")
     exclude_body = value.get("excludeBodyAndGeneralMaterials", False)
     if not isinstance(exclude_body, bool):
         raise BridgeRequestError(
             "request_validation", "invalid_material_exclusion_option",
-            "The body-material exclusion option is not a boolean.",
-            "Reset the import options or update both XIV Instant Edit components.")
+            "The body-material exclusion option is invalid.",
+            "Reset the import options or update the XIV Instant Edit plugin and Blender add-on.")
     if exclude_body and not apply_preview:
         raise BridgeRequestError(
             "request_validation", "material_exclusion_requires_preview",
@@ -267,8 +281,8 @@ def _stage_import_skeleton(data: dict) -> dict:
         remove_job(data.get("cacheJobDirectory", ""))
         raise CacheStagingError(
             "file_staging", "skeleton_staging_failed",
-            "Blender could not write the model's skeleton into its cache.",
-            "Verify the configured cache directory is writable, then retry the import.") from error
+            "Blender could not save the model's skeleton to the cache.",
+            "Check that the cache folder is writable, then retry the import.") from error
 
 
 def _host_allowed(host_header: str | None, port: int) -> bool:
@@ -340,17 +354,17 @@ class _ImportHandler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") is not None or self.headers.get("Sec-Fetch-Site") is not None:
             self._respond_rejected(
                 403, "origin_not_allowed",
-                "The Blender listener does not accept requests from web pages (Origin or Sec-Fetch-Site header).")
+                "The Blender listener does not accept requests from web pages.")
             return False
         if not _host_allowed(self.headers.get("Host"), self.server.server_address[1]):
             self._respond_rejected(
                 403, "host_not_allowed",
-                "The Blender listener only accepts requests addressed to its loopback address.")
+                "The Blender listener only accepts requests sent to its local address.")
             return False
         if body_type is not None and self.headers.get_content_type() != body_type:
             self._respond_rejected(
                 415, "unsupported_media_type",
-                f"This Blender listener endpoint only accepts {body_type} request bodies.")
+                f"This Blender listener endpoint only accepts {body_type} data.")
             return False
         return True
 
@@ -363,7 +377,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             "stage": "request_authorization",
             "code": code,
             "cause": cause,
-            "remedy": "Send requests from the XIV Instant Edit plugin directly to Blender's loopback address.",
+            "remedy": "Send requests from the XIV Instant Edit plugin directly to Blender's local address.",
         })
 
     def do_GET(self) -> None:
@@ -374,8 +388,8 @@ class _ImportHandler(BaseHTTPRequestHandler):
         else:
             self._respond(404, _failure(
                 404, "http_request", "routing", "endpoint_not_found",
-                "The requested Blender bridge endpoint does not exist.",
-                "Update both XIV Instant Edit components and verify the configured Blender port.",
+                "The Blender add-on does not recognise this request.",
+                "Update the XIV Instant Edit plugin and Blender add-on, and check the Blender port.",
                 endpoint=self.path,
             ))
 
@@ -392,12 +406,18 @@ class _ImportHandler(BaseHTTPRequestHandler):
         if endpoint == "/animation/read":
             self._handle_animation_read()
             return
+        if endpoint == "/animation/actions":
+            self._handle_animation_read(actions=True)
+            return
+        if endpoint == "/import/files":
+            self._handle_import_files()
+            return
         is_cache_settings = endpoint == "/settings/cache"
         if endpoint != "/import" and not is_cache_settings:
             self._respond(404, _failure(
                 404, "http_request", "routing", "endpoint_not_found",
-                "The requested Blender bridge endpoint does not exist.",
-                "Update both XIV Instant Edit components and verify the configured Blender port.",
+                "The Blender add-on does not recognise this request.",
+                "Update the XIV Instant Edit plugin and Blender add-on, and check the Blender port.",
                 endpoint=self.path,
             ))
             return
@@ -408,7 +428,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             if length_header is None:
                 self._respond(411, _failure(
                     411, "import", "request_receipt", "content_length_missing",
-                    "The import request did not include a Content-Length header.",
+                    "The import request is missing its content length.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path,
                 ))
@@ -419,7 +439,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self._respond(400, _failure(
                     400, "import", "request_receipt", "content_length_invalid",
-                    "The import request contains an invalid Content-Length header.",
+                    "The import request has an invalid content length.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path, exception=error,
                 ))
@@ -427,7 +447,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             if length < 0:
                 self._respond(400, _failure(
                     400, "import", "request_receipt", "content_length_invalid",
-                    "The import request contains a negative Content-Length value.",
+                    "The import request has a negative content length.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path,
                 ))
@@ -435,8 +455,8 @@ class _ImportHandler(BaseHTTPRequestHandler):
             if length > MAX_IMPORT_BODY_SIZE:
                 self._respond(413, _failure(
                     413, "import", "request_receipt", "request_body_too_large",
-                    "The import request metadata exceeds the 1 MiB limit.",
-                    "Disable material previews or update both XIV Instant Edit components.",
+                    "The import request exceeds the 1 MiB limit.",
+                    "Disable material previews or update the XIV Instant Edit plugin and Blender add-on.",
                     endpoint=self.path,
                 ))
                 return
@@ -456,7 +476,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             except UnicodeDecodeError as error:
                 self._respond(400, _failure(
                     400, "import", "request_parsing", "invalid_utf8",
-                    "The import request body is not valid UTF-8.",
+                    "The import request text could not be decoded.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path, exception=error,
                 ))
@@ -464,7 +484,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             except json.JSONDecodeError as error:
                 self._respond(400, _failure(
                     400, "import", "request_parsing", "invalid_json",
-                    "The import request body is not valid JSON.",
+                    "The import request data could not be read.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path, exception=error,
                 ))
@@ -477,8 +497,8 @@ class _ImportHandler(BaseHTTPRequestHandler):
                 except Exception as error:
                     raise BridgeRequestError(
                         "cache_configuration", "cache_configuration_failed",
-                        "Blender could not apply the cache directory from the in-game plugin.",
-                        "Set a writable local cache directory in XIV Instant Edit's in-game settings, then retry.") from error
+                        "Blender could not use the cache folder from the in-game plugin.",
+                        "Set a writable local cache folder in XIV Instant Edit's in-game settings, then retry.") from error
                 if data["automaticCleanup"]:
                     try:
                         clean_cache(STALE_SECONDS)
@@ -516,8 +536,8 @@ class _ImportHandler(BaseHTTPRequestHandler):
             self._respond(400, _failure(
                 400, operation, "cache_configuration" if is_cache_settings else "file_staging",
                 "cache_configuration_failed" if is_cache_settings else "handoff_staging_failed",
-                "Blender could not apply the cache directory from the in-game plugin." if is_cache_settings else "Blender could not validate or copy the import handoff.",
-                "Set a writable local cache directory in XIV Instant Edit's in-game settings, then retry." if is_cache_settings else "Verify the configured cache directory is writable and retry the import.",
+                "Blender could not use the cache folder from the in-game plugin." if is_cache_settings else "Blender could not check or copy the import files.",
+                "Set a writable local cache folder in XIV Instant Edit's in-game settings, then retry." if is_cache_settings else "Check that the cache folder is writable and retry the import.",
                 endpoint=self.path, exception=e,
                 metadata=_request_metadata(data),
             ))
@@ -554,7 +574,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
                 status = 411 if length_header is None else 400
                 self._respond(status, _failure(
                     status, "animation_import", "request_receipt", "content_length_invalid",
-                    "The animation request has no valid Content-Length header.",
+                    "The animation request has an invalid content length.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path,
                 ))
@@ -611,10 +631,12 @@ class _ImportHandler(BaseHTTPRequestHandler):
             return
         self._respond(200, {"ok": True, "queued": False, "applied": True, **job["result"]})
 
-    def _handle_animation_read(self) -> None:
-        """Have Blender's main thread read the armature's motion for the plugin, and return it."""
-        from .animation_read import MAX_REQUEST_SIZE, parse_read_request
+    def _handle_animation_read(self, actions: bool = False) -> None:
+        """Have Blender's main thread read the armature's motion for the plugin, and return it; with
+        ``actions``, list the animations the plugin's picker offers instead."""
+        from .animation_read import MAX_REQUEST_SIZE, parse_actions_request, parse_read_request
 
+        operation = "animation_actions" if actions else "animation_read"
         try:
             length_header = self.headers.get("Content-Length")
             try:
@@ -624,15 +646,15 @@ class _ImportHandler(BaseHTTPRequestHandler):
             if length < 0:
                 status = 411 if length_header is None else 400
                 self._respond(status, _failure(
-                    status, "animation_read", "request_receipt", "content_length_invalid",
-                    "The read request has no valid Content-Length header.",
+                    status, operation, "request_receipt", "content_length_invalid",
+                    "The read request has an invalid content length.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path,
                 ))
                 return
             if length > MAX_REQUEST_SIZE:
                 self._respond(413, _failure(
-                    413, "animation_read", "request_receipt", "request_body_too_large",
+                    413, operation, "request_receipt", "request_body_too_large",
                     f"The read request exceeds Blender's {MAX_REQUEST_SIZE // (1024 * 1024)} MiB limit.",
                     "Update both XIV Instant Edit components and retry.",
                     endpoint=self.path,
@@ -641,16 +663,16 @@ class _ImportHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(length)
             if len(body) != length:
                 self._respond(400, _failure(
-                    400, "animation_read", "request_receipt", "request_body_incomplete",
+                    400, operation, "request_receipt", "request_body_incomplete",
                     "The connection ended before Blender received the complete read request.",
                     "Read the animation again and check local security software if it happens repeatedly.",
                     endpoint=self.path,
                 ))
                 return
-            request = parse_read_request(body)
+            request = (parse_actions_request if actions else parse_read_request)(body)
         except (socket.timeout, TimeoutError):
             self._respond(408, _failure(
-                408, "animation_read", "request_receipt", "request_body_timeout",
+                408, operation, "request_receipt", "request_body_timeout",
                 "Blender timed out while receiving the read request.",
                 "Read the animation again and check for heavy system load or local filtering software.",
                 endpoint=self.path,
@@ -658,27 +680,27 @@ class _ImportHandler(BaseHTTPRequestHandler):
             return
         except BridgeRequestError as error:
             self._respond(400, _failure(
-                400, "animation_read", error.stage, error.code, error.cause, error.remedy,
+                400, operation, error.stage, error.code, error.cause, error.remedy,
                 endpoint=self.path, exception=error,
             ))
             return
 
-        job = {"read": request, "done": threading.Event(), "result": None, "body": None, "failure": None,
+        job = {"actions" if actions else "read": request, "done": threading.Event(), "result": None, "body": None, "failure": None,
                "abandoned": False}
         try:
             _animation_queue.put_nowait(job)
         except Full:
             self._respond(503, _failure(
-                503, "animation_read", "queueing", "animation_queue_full",
+                503, operation, "queueing", "animation_queue_full",
                 "Blender is still keying or reading earlier animations.",
                 "Wait until they finish, then read the animation again.",
                 endpoint=self.path,
             ))
             return
-        if not job["done"].wait(ANIMATION_READ_WAIT_SECONDS):
+        if not job["done"].wait(ANIMATION_APPLY_WAIT_SECONDS if actions else ANIMATION_READ_WAIT_SECONDS):
             job["abandoned"] = True
             self._respond(503, _failure(
-                503, "animation_read", "animation_processing", "animation_read_timeout",
+                503, operation, "animation_processing", "animation_read_timeout",
                 "Blender took too long to read the animation.",
                 "Shorten the scene range or close heavy scenes, then try again.",
                 endpoint=self.path,
@@ -686,38 +708,102 @@ class _ImportHandler(BaseHTTPRequestHandler):
             return
         if job["failure"] is not None:
             self._respond(422, job["failure"])
+        elif actions:
+            self._respond(200, {"ok": True, **job["result"]})
+        else:
+            self._respond_bytes(200, job["body"])
+
+    def _handle_import_files(self) -> None:
+        """Have Blender's main thread import loose model files with Simple Import, and report the result."""
+        try:
+            length_header = self.headers.get("Content-Length")
+            try:
+                length = int(length_header) if length_header is not None else -1
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_IMPORT_BODY_SIZE:
+                status = 411 if length_header is None else 413 if length > 0 else 400
+                self._respond(status, _failure(
+                    status, "import_files", "request_receipt", "content_length_invalid",
+                    "The file import request has an invalid content length.",
+                    "Update both XIV Instant Edit components and retry.",
+                    endpoint=self.path,
+                ))
+                return
+            body = self.rfile.read(length)
+            if len(body) != length:
+                self._respond(400, _failure(
+                    400, "import_files", "request_receipt", "request_body_incomplete",
+                    "The connection ended before Blender received the complete file import request.",
+                    "Send the files again.",
+                    endpoint=self.path,
+                ))
+                return
+            files = parse_import_files(body)
+        except (socket.timeout, TimeoutError):
+            self._respond(408, _failure(
+                408, "import_files", "request_receipt", "request_body_timeout",
+                "Blender timed out while receiving the file import request.",
+                "Send the files again.",
+                endpoint=self.path,
+            ))
             return
-        self._respond_bytes(200, job["body"])
+        except BridgeRequestError as error:
+            self._respond(400, _failure(
+                400, "import_files", error.stage, error.code, error.cause, error.remedy,
+                endpoint=self.path, exception=error,
+            ))
+            return
+
+        # Runs with the animations, once no Instant Edit import is pending.
+        job = {"files": files, "done": threading.Event(), "result": None, "failure": None}
+        try:
+            _animation_queue.put_nowait(job)
+        except Full:
+            self._respond(503, _failure(
+                503, "import_files", "queueing", "import_queue_full",
+                "Blender is still busy with earlier requests.",
+                "Wait a moment, then send the files again.",
+                endpoint=self.path,
+            ))
+            return
+        if not job["done"].wait(IMPORT_FILES_WAIT_SECONDS):
+            self._respond(202, {"ok": True, "queued": True, "imported": False})
+            return
+        if job["failure"] is not None:
+            self._respond(422, job["failure"])
+            return
+        self._respond(200, {"ok": True, "queued": False, "imported": True, **job["result"]})
 
     @staticmethod
     def _validate_cache_settings(data) -> dict:
         if not isinstance(data, dict):
             raise BridgeRequestError(
                 "request_validation", "request_not_object",
-                "The cache settings JSON root is not an object.",
+                "The cache settings data is invalid.",
                 "Update both XIV Instant Edit components and retry.")
         if data.get("schema") != "instant-edit.cache-settings":
             raise BridgeRequestError(
                 "request_validation", "unsupported_schema",
-                "The cache settings request uses an unsupported schema.",
+                "The cache settings request uses an unsupported format.",
                 "Update both XIV Instant Edit components and retry.")
         if data.get("version") != 1:
             raise BridgeRequestError(
                 "request_validation", "unsupported_version",
-                "The cache settings request uses an unsupported protocol version.",
+                "The cache settings request uses an unsupported version.",
                 "Update both XIV Instant Edit components and retry.")
         directory = _string(data, "cacheDirectory", required=True, max_length=4096).strip()
         if (directory.startswith(("\\\\", "//")) or
                 not (Path(directory).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", directory))):
             raise BridgeRequestError(
                 "request_validation", "invalid_cache_directory",
-                "The cache directory must be a local absolute path.",
-                "Set a local absolute cache directory in XIV Instant Edit's in-game settings.")
+                "The cache folder must be a full local path.",
+                "Set a full local path for the cache folder in XIV Instant Edit's in-game settings.")
         automatic_cleanup = data.get("automaticCleanup", True)
         if not isinstance(automatic_cleanup, bool):
             raise BridgeRequestError(
                 "request_validation", "invalid_automatic_cleanup",
-                "automaticCleanup must be a boolean.",
+                "automaticCleanup must be true or false.",
                 "Update both XIV Instant Edit components and retry.")
         # Older plugins don't send it; the add-on then keeps its current backup days.
         retention = data.get("backupRetentionDays")
@@ -734,20 +820,20 @@ class _ImportHandler(BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise BridgeRequestError(
                 "request_validation", "request_not_object",
-                "The import request JSON root is not an object.",
+                "The import request data is invalid.",
                 "Update both XIV Instant Edit components and retry.")
 
         import_options = _normalise_import_options(data.get("importOptions"))
         if data.get("schema") != CONTEXT_SCHEMA:
             raise BridgeRequestError(
                 "request_validation", "unsupported_schema",
-                "The import request uses an unsupported schema.",
+                "The import request uses an unsupported format.",
                 "Install matching versions of the Dalamud plugin and Blender add-on.")
         version = data.get("version")
         if isinstance(version, bool) or version not in SUPPORTED_CONTEXT_VERSIONS:
             raise BridgeRequestError(
                 "request_validation", "unsupported_version",
-                "The import request uses an unsupported protocol version.",
+                "The import request uses an unsupported version.",
                 "Install matching versions of the Dalamud plugin and Blender add-on.")
 
         # The context's text fields, by wire name; schema was checked above and the numbers below.
@@ -777,17 +863,17 @@ class _ImportHandler(BaseHTTPRequestHandler):
         if import_options["applyTexturesAndMaterials"] and not preview_manifest_path:
             raise BridgeRequestError(
                 "request_validation", "preview_manifest_required",
-                "Material previews were requested without a preview manifest.",
+                "Material previews were requested without preview data.",
                 "Regenerate the import preview or disable material previews and retry.")
         if source_kind not in {"mod", "game"} or destination_state not in {"ready", "new_mod_required"}:
             raise BridgeRequestError(
                 "request_validation", "invalid_context_state",
-                "The import source or destination state is invalid.",
+                "The import source or destination is invalid.",
                 "Refresh the model list and retry with matching plugin and add-on versions.")
         if version == 1 and (source_kind != "mod" or destination_state != "ready"):
             raise BridgeRequestError(
                 "request_validation", "unsupported_context_state",
-                "This protocol version cannot represent the requested import context.",
+                "This version does not support the requested import context.",
                 "Update both XIV Instant Edit components and retry.")
         if source_mod_stable_id:
             try:
@@ -796,12 +882,12 @@ class _ImportHandler(BaseHTTPRequestHandler):
             except (ValueError, AttributeError, TypeError) as error:
                 raise BridgeRequestError(
                     "request_validation", "invalid_mod_identity",
-                    "The Penumbra mod identity is invalid.",
+                    "The Penumbra mod ID is invalid.",
                     "Refresh the model list and retry the import.") from error
         if source_kind == "game" and source_mod_stable_id:
             raise BridgeRequestError(
                 "request_validation", "unexpected_mod_identity",
-                "Game-data imports cannot contain a Penumbra mod identity.",
+                "Game-data imports cannot include a Penumbra mod ID.",
                 "Refresh the model list and retry the import.")
         if source_kind == "game" and (
             not is_safe_game_model_path(source_game_path) or
@@ -825,8 +911,8 @@ class _ImportHandler(BaseHTTPRequestHandler):
         ):
             raise BridgeRequestError(
                 "request_validation", "invalid_backup_target",
-                "The import context is missing its managed backup target.",
-                "Update both XIV Instant Edit components and re-import the model.")
+                "The import context is missing its backup target.",
+                "Update the XIV Instant Edit plugin and Blender add-on, then re-import the model.")
         if destination_state == "new_mod_required" and (
             source_kind != "game" or any((managed_destination, target_file_path,
                                           source_mod_directory, source_mod_name,
@@ -843,14 +929,14 @@ class _ImportHandler(BaseHTTPRequestHandler):
             except (ValueError, AttributeError) as error:
                 raise BridgeRequestError(
                     "request_validation", "invalid_collection_id",
-                    "The target Penumbra collection identifier is invalid.",
+                    "The target Penumbra collection ID is invalid.",
                     "Refresh the model list and select the target again.") from error
 
         callback_port = data.get("callbackPort")
         if isinstance(callback_port, bool) or not isinstance(callback_port, int) or not 1 <= callback_port <= 65535:
             raise BridgeRequestError(
                 "request_validation", "invalid_callback_port",
-                "The plugin callback port is outside the valid range.",
+                "The plugin listener port is outside the valid range.",
                 "Correct the listener port in XIV Instant Edit settings and retry.")
         object_index = data.get("objectIndex")
         if isinstance(object_index, bool) or not isinstance(object_index, int) or not 0 <= object_index <= 65535:
@@ -862,19 +948,19 @@ class _ImportHandler(BaseHTTPRequestHandler):
         if isinstance(resource_manifest_version, bool) or not isinstance(resource_manifest_version, int):
             raise BridgeRequestError(
                 "request_validation", "invalid_resource_manifest_version",
-                "The resource manifest version is invalid.",
+                "The resource data version is invalid.",
                 "Update both XIV Instant Edit components and retry.")
         resource_manifest_status = data.get("resourceManifestStatus")
         if resource_manifest_status not in {"capture_failed", "ready"}:
             raise BridgeRequestError(
                 "request_validation", "invalid_resource_manifest_status",
-                "The resource manifest status is invalid.",
+                "The resource data status is invalid.",
                 "Update both XIV Instant Edit components and retry.")
         expected_manifest_version = 2 if resource_manifest_status == "ready" else 0
         if resource_manifest_version != expected_manifest_version:
             raise BridgeRequestError(
                 "request_validation", "resource_manifest_mismatch",
-                "The resource manifest version and status do not agree.",
+                "The resource data version and status do not match.",
                 "Update both XIV Instant Edit components and retry.")
         # Optional: the model's game skeleton. Without it the armature gets placeholder bones.
         skeleton = data.get("skeleton")
@@ -896,11 +982,13 @@ class _ImportHandler(BaseHTTPRequestHandler):
         except ValueError as error:
             raise BridgeRequestError(
                 "request_validation", "invalid_character",
-                f"The import's character send is invalid: {error}.",
+                f"The character import data is invalid: {error}.",
                 "Update both XIV Instant Edit components and retry.") from error
 
         return {
-            **data,
+            # skeletonPath is written by stage_skeleton inside the cache job, after this validation; one
+            # that arrives in the request would make the queued import read a file the plugin never staged.
+            **{key: value for key, value in data.items() if key != "skeletonPath"},
             **context,
             "pluginVersion": plugin_version,
             "filePath": file_path,
@@ -966,7 +1054,7 @@ def start_server(port: int = 42424) -> bool:
             "listener_startup",
             "listener_unavailable",
             "Blender could not start the XIV Instant Edit listener.",
-            "Close other applications using the configured port or choose a different Blender listen port.",
+            "Close other programs using that port or choose a different Blender port.",
             endpoint="/startup",
             exception=e,
         )
@@ -1063,6 +1151,12 @@ def process_animation_queue() -> None:
         if "read" in job:
             _process_animation_read(job)
             continue
+        if "actions" in job:
+            _process_animation_actions(job)
+            continue
+        if "files" in job:
+            _process_import_files(job)
+            continue
         # Imported per job, not per poll: the animation module needs numpy.
         from .animation import AnimationApplyError, apply_take, summary
 
@@ -1086,12 +1180,98 @@ def process_animation_queue() -> None:
             job["failure"] = _failure(
                 500, "animation_import", "animation_processing", "animation_processing_failed",
                 "Blender encountered an unexpected error while keying the animation.",
-                "Review the diagnostic report, then send the animation again.",
+                "Check the diagnostic report, then send the animation again.",
                 endpoint="/animation", exception=error, metadata=metadata,
             )
             _set_last_status("Animation failed: Blender encountered an unexpected error.")
         finally:
             job["done"].set()
+
+
+def parse_import_files(body: bytes) -> list[Path]:
+    """The files of a /import/files request: local absolute paths of existing model files."""
+    def refuse(code: str, cause: str) -> BridgeRequestError:
+        return BridgeRequestError("request_validation", code, cause, "Update both XIV Instant Edit components and retry.")
+
+    try:
+        data = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+        raise refuse("invalid_json", "The file import request data could not be read.") from error
+    if not isinstance(data, dict) or data.get("schema") != "instant-edit.import-files" or data.get("version") != 1:
+        raise refuse("unsupported_schema", "The file import request uses an unsupported format.")
+    names = data.get("files")
+    if not isinstance(names, list) or not names or len(names) > MAX_IMPORT_FILES:
+        raise refuse("invalid_files", f"files must list 1 to {MAX_IMPORT_FILES} paths.")
+    files = []
+    for name in names:
+        if not isinstance(name, str) or not name or len(name) > 4096 or name.replace("/", "\\").startswith("\\\\"):
+            raise refuse("invalid_file_path", "Each file must use a full local path.")
+        path = Path(name)
+        if not path.is_absolute():
+            raise refuse("invalid_file_path", "Each file must use a full local path.")
+        if path.suffix.casefold() not in IMPORT_FILE_SUFFIXES:
+            raise BridgeRequestError(
+                "request_validation", "unsupported_file_type", f"{path.name} is not an MDL, FBX, glTF or COLLADA file.",
+                "Send only .mdl, .fbx, .gltf, .glb or .dae files.")
+        if not path.is_file():
+            raise BridgeRequestError(
+                "request_validation", "file_not_found", f"{path.name} no longer exists.",
+                "Extract the package again, then send the files.")
+        files.append(path)
+    return files
+
+
+def _process_import_files(job: dict) -> None:
+    """Import loose model files with Simple Import. Runs on Blender's main thread.
+
+    Files of one drive go in one import, so their matching armatures are combined."""
+    from ..operators import XIVIE_OT_simple_import
+
+    try:
+        if bpy.context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        by_drive: dict[str, list[Path]] = {}
+        for path in job["files"]:
+            by_drive.setdefault(path.drive.casefold(), []).append(path)
+        messages = []
+        warning = False
+        imported = False
+        for paths in by_drive.values():
+            directory = Path(os.path.commonpath([str(path.parent) for path in paths]))
+            XIVIE_OT_simple_import.last_report = ("INFO", "")
+            try:
+                result = bpy.ops.xiv_ie.simple_import(
+                    "EXEC_DEFAULT", directory=str(directory), keep_export_directory=True,
+                    files=[{"name": str(path.relative_to(directory))} for path in paths])
+            except RuntimeError:
+                # bpy.ops raises when the operator reports an error; its reason is in last_report.
+                if XIVIE_OT_simple_import.last_report[0] != "ERROR":
+                    raise
+                result = {"CANCELLED"}
+            level, message = XIVIE_OT_simple_import.last_report
+            imported = imported or result == {"FINISHED"}
+            warning = warning or level != "INFO" or result != {"FINISHED"}
+            if message:
+                messages.append(message)
+        message = "; ".join(messages) or "Blender did not import the files."
+        if not imported:
+            job["failure"] = _failure(
+                422, "import_files", "import_processing", "import_cancelled", message,
+                "Fix the reported file or scene issue, then send the files again.",
+                endpoint="/import/files",
+            )
+        else:
+            job["result"] = {"message": message, "warning": warning}
+        _set_last_status(message)
+    except Exception as error:
+        job["failure"] = _failure(
+            500, "import_files", "import_processing", "import_processing_failed",
+            "Blender encountered an unexpected error while importing the files.",
+            "Check the diagnostic report, then send the files again.",
+            endpoint="/import/files", exception=error,
+        )
+    finally:
+        job["done"].set()
 
 
 def _process_animation_read(job: dict) -> None:
@@ -1123,10 +1303,38 @@ def _process_animation_read(job: dict) -> None:
         job["failure"] = _failure(
             500, "animation_read", "animation_processing", "animation_read_failed",
             "Blender encountered an unexpected error while reading the animation.",
-            "Review the diagnostic report, then read the animation again.",
+            "Check the diagnostic report, then read the animation again.",
             endpoint="/animation/read", exception=error, metadata=metadata,
         )
         _set_last_status("Motion read failed: Blender encountered an unexpected error.")
+    finally:
+        job["done"].set()
+
+
+def _process_animation_actions(job: dict) -> None:
+    """List the armature's actions for the plugin's picker. Runs on Blender's main thread."""
+    if job["abandoned"]:
+        job["done"].set()
+        return
+    from .animation import AnimationApplyError
+    from .animation_read import list_actions
+
+    request = job["actions"]
+    metadata = {"pluginVersion": request.plugin_version or "unknown"}
+    try:
+        job["result"] = list_actions(request)
+    except AnimationApplyError as error:
+        job["failure"] = _failure(
+            422, "animation_actions", "animation_processing", error.code, error.cause, error.remedy,
+            endpoint="/animation/actions", metadata=metadata,
+        )
+    except Exception as error:
+        job["failure"] = _failure(
+            500, "animation_actions", "animation_processing", "animation_actions_failed",
+            "Blender encountered an unexpected error while listing the animations.",
+            "Check the diagnostic report, then try again.",
+            endpoint="/animation/actions", exception=error, metadata=metadata,
+        )
     finally:
         job["done"].set()
 
@@ -1167,11 +1375,11 @@ def _run_queued_import(data: dict) -> None:
             props = getattr(bpy.context.scene, "xiv_ie_instant_edit_props", None)
             reported = getattr(props, "last_status", "") if props is not None else ""
             cause = reported.removeprefix("Import failed:").strip() or \
-                "Blender cancelled the queued model import."
+                "Blender cancelled the model import."
             failure = _failure(
                 None, "import", "import_processing", "import_cancelled",
                 cause,
-                "Correct the reported Blender scene or model issue, then retry the import.",
+                "Fix the reported Blender scene or model issue, then retry the import.",
                 endpoint="/import/status",
                 metadata={
                     **_request_metadata(data),
@@ -1182,12 +1390,80 @@ def _run_queued_import(data: dict) -> None:
     except Exception as e:
         failure = _failure(
             None, "import", "import_processing", "import_processing_failed",
-            "Blender encountered an unexpected error while processing the queued import.",
-            "Review the diagnostic report, correct the model or scene issue, and retry.",
+            "Blender encountered an unexpected error while importing the model.",
+            "Check the diagnostic report, fix the model or scene issue, and retry.",
             endpoint="/import/status", exception=e,
             metadata=_request_metadata(data),
         )
         _notify_import_failure(data, failure)
+    finally:
+        _release_import_job(data)
+        _import_queue.task_done()
+
+
+# An import of a character send waiting for the user's answer, with when it started waiting.
+_held_import: tuple[dict, float] | None = None
+# Sends the user was asked about; the question is asked once per send.
+_asked_sends: set[str] = set()
+REPLACE_ANSWER_SECONDS = 300
+
+
+def _ask_replace(send_id: str) -> bool:
+    """Open the confirmation; False when there is no window to open it in."""
+    windows = list(bpy.context.window_manager.windows)
+    if not windows:
+        return False
+    try:
+        with bpy.context.temp_override(window=windows[0], screen=windows[0].screen):
+            bpy.ops.xiv_ie.confirm_replace_send("INVOKE_DEFAULT", send_id=send_id)
+    except Exception as error:
+        print(f"XIV Instant Edit: could not ask whether to replace the previous send: {sanitize_text(error)}")
+        return False
+    return True
+
+
+def _replace_answer(data: dict) -> bool | None:
+    """Whether a queued import may run: True to run, False to refuse it (the user kept the
+    previous send of the character), None to wait for the user's answer. A new send of a character
+    whose previous send has edited meshes asks first (see character.edited_in_previous). No answer
+    within REPLACE_ANSWER_SECONDS (the popup closed or left alone) keeps the previous send: that
+    counts as the send's answer, so all of its models are refused. No window to ask in replaces it
+    as sends always did."""
+    if not data.get("character"):
+        return True
+    send_id = data["character"].get("sendId", "")
+    decision = character_send.replace_decision(send_id)
+    if decision is not None:
+        return decision
+    held = _held_import
+    if held is not None and held[0] is data:
+        if time.monotonic() - held[1] < REPLACE_ANSWER_SECONDS:
+            return None
+        character_send.decide_replace(send_id, False)
+        return False
+    if send_id in _asked_sends:
+        return True
+    try:
+        character = character_send.from_property(character_property(data["character"]))
+        edited = character_send.edited_in_previous(bpy.context.scene, character)
+    except Exception as error:
+        print(f"XIV Instant Edit: could not compare the previous send with its import: {sanitize_text(error)}")
+        return True
+    if not edited:
+        return True
+    _asked_sends.add(send_id)
+    return None if _ask_replace(send_id) else True
+
+
+def _refuse_queued_import(data: dict) -> None:
+    """Drop a queued import because the user kept the character's previous send."""
+    try:
+        cause = "The previous send of this character was kept."
+        _set_last_status(f"Import cancelled: {cause}")
+        _notify_import_failure(data, _failure(
+            None, "import", "import_processing", "import_cancelled", cause,
+            "Send the character again and choose Replace to discard the edits.",
+            endpoint="/import/status", metadata=_request_metadata(data)))
     finally:
         _release_import_job(data)
         _import_queue.task_done()
@@ -1200,13 +1476,26 @@ def poll_import_queue() -> float:
     send appear one by one instead of after one long freeze. Animations are keyed once no import
     is left, so an animation sent after its models, such as a character send's pose, finds their
     armature."""
+    global _held_import
     try:
-        try:
-            data = _import_queue.get_nowait()
-        except Empty:
-            process_animation_queue()
+        if _held_import is not None:
+            data = _held_import[0]
+        else:
+            try:
+                data = _import_queue.get_nowait()
+            except Empty:
+                process_animation_queue()
+                return IMPORT_POLL_SECONDS
+        answer = _replace_answer(data)
+        if answer is None:
+            if _held_import is None:
+                _held_import = (data, time.monotonic())
             return IMPORT_POLL_SECONDS
-        _run_queued_import(data)
+        _held_import = None
+        if answer:
+            _run_queued_import(data)
+        else:
+            _refuse_queued_import(data)
         return NEXT_IMPORT_SECONDS
     except Exception as e:
         _failure(

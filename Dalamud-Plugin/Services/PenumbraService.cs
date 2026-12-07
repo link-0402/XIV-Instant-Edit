@@ -52,7 +52,8 @@ public sealed record MashupMaterialAssignment(
     string ModelMaterial,
     string Alias,
     string GamePath,
-    string? Slot);
+    string? Slot,
+    bool PassThrough = false);
 public sealed record MashupPlanResult(
     bool Success,
     ResultCode Code,
@@ -73,8 +74,8 @@ public sealed record MaterialCoverageResult(
     IReadOnlyList<MaterialCoverageMissing> Missing);
 public sealed record SourceOptionCapture(SourceOptionLocator? Locator, string Status, string? Warning = null);
 
-/// <summary>A size's exported model: its option name and the staged file.</summary>
-public sealed record SizeExportFile(string Name, string ExportedFile);
+/// <summary>A size's exported model: its option name, the staged file and its body (see SizesExportService.PlanSizeGroup).</summary>
+public sealed record SizeExportFile(string Name, string ExportedFile, string? Section = null);
 
 public sealed record PenumbraMod(string Directory, string Name, Guid? StableId = null);
 
@@ -119,14 +120,17 @@ public sealed class PenumbraService : IDisposable
     /// <summary> One mod write at a time, across every service that writes into Penumbra's mods. </summary>
     private readonly SemaphoreSlim _exportGate = new(1, 1);
 
-    public PenumbraService(
+    internal PenumbraService(
         IDalamudPluginInterface pi,
         IFramework framework,
         IPluginLog log,
         IObjectTable objects,
         IDataManager data,
         ModelBackupStore backups,
-        EstEntryStore estEntries)
+        EstEntryStore estEntries,
+        HairSkeletonStore hairSkeletons,
+        Func<string?>? newModAuthor = null,
+        History.HistoryLog? history = null)
     {
         // The services no longer check for these on each call, as the old optional ones were: a
         // missing one fails here, not halfway through an export.
@@ -134,37 +138,50 @@ public sealed class PenumbraService : IDisposable
         ArgumentNullException.ThrowIfNull(data);
         ArgumentNullException.ThrowIfNull(backups);
         ArgumentNullException.ThrowIfNull(estEntries);
+        ArgumentNullException.ThrowIfNull(hairSkeletons);
         Ipc = new PenumbraIpc(pi, framework, log);
-        var activation = new ModActivation(Ipc, framework, log, objects);
+        var activation = Activation = new ModActivation(Ipc, framework, log, objects);
         Sources = new SourceMods(Ipc, framework, log);
         var writer = new ModelFileWriter(backups);
         var attributes = new AttributeGroupService(data, log);
         var est = new EstEntryService(estEntries, log);
-        RaceExports = new RaceExportService(framework, log, _exportGate, data, backups, Sources, activation, writer, attributes, est);
-        SizesExports = new SizesExportService(framework, log, _exportGate, Sources, activation, writer, attributes, est);
+        var hair = HairSkeletons = new HairSkeletonService(framework, log, data, Ipc, estEntries, hairSkeletons);
+        RaceExports = new RaceExportService(framework, log, _exportGate, data, backups, Sources, activation, writer, attributes, est,
+            history);
+        SizesExports = new SizesExportService(framework, log, _exportGate, Sources, activation, writer, attributes, est,
+            RaceExports, history);
         ModelExports = new ModelExportService(Ipc, framework, log, _exportGate, backups, Sources, activation, writer, attributes,
-            est, RaceExports);
-        ModelBackups = new ModelBackupService(framework, log, _exportGate, backups, Sources, activation, writer, est, RaceExports);
-        Mashups = new MashupService(Ipc, framework, log, _exportGate, data, Sources, activation, attributes, est);
+            est, RaceExports, hair, newModAuthor, history);
+        ModelBackups = new ModelBackupService(framework, log, _exportGate, backups, Sources, activation, writer, est, RaceExports,
+            hair);
+        Mashups = new MashupService(Ipc, framework, log, _exportGate, data, Sources, activation, attributes, est, hair,
+            newModAuthor);
         Scanner = new ModResourceScanner(framework, log, Sources);
-        Textures = new TextureModBackend(Ipc, framework, objects, data, backups, _exportGate, Sources, activation);
+        Textures = new TextureModBackend(Ipc, framework, objects, data, backups, _exportGate, Sources, activation, newModAuthor);
         ModFiles = new ModFileService(framework, _exportGate, Sources, activation);
         Previews = new PreviewModWriter(Ipc, framework, log, objects, backups, _exportGate, Sources, activation);
         Animations = new AnimationModService(Ipc, framework, objects, _exportGate, activation);
-        Physics = new PhysicsModService(Ipc, framework, log, _exportGate, activation);
+        Physics = new PhysicsModService(Ipc, framework, log, _exportGate, activation, newModAuthor);
     }
 
     internal PenumbraIpc Ipc { get; }
+
+    /// <summary>Redraws the local player and what they own, for code outside these services.</summary>
+    internal ModActivation Activation { get; }
     internal SourceMods Sources { get; }
     internal ModelExportService ModelExports { get; }
     internal RaceExportService RaceExports { get; }
     internal SizesExportService SizesExports { get; }
     internal ModelBackupService ModelBackups { get; }
+    internal HairSkeletonService HairSkeletons { get; }
     internal MashupService Mashups { get; }
     internal ModResourceScanner Scanner { get; }
     internal TextureModBackend Textures { get; }
     internal ModFileService ModFiles { get; }
     internal PreviewModWriter Previews { get; }
+
+    /// <summary>The gate every writer into Penumbra's mod folder takes, for writers outside these services.</summary>
+    internal SemaphoreSlim ExportGate => _exportGate;
     internal AnimationModService Animations { get; }
     internal PhysicsModService Physics { get; }
 

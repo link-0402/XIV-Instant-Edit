@@ -8,7 +8,8 @@ using InstantEdit.Ui.Timeline;
 internal static class MotionReplacementFixture
 {
     private static MotionReplacement Replacement(int frames) =>
-        new([1, 2, 3], "blender-print", "blender-hash", frames, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false));
+        new([1, 2, 3], "blender-print", "blender-hash", frames, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false), ReplacementKind.Blender);
+
 
     private static TimelineEvent Find(TimelineDocument doc, string key) => doc.Events.First(ev => ev.Key == key);
 
@@ -41,6 +42,12 @@ internal static class MotionReplacementFixture
               editor.Document.MotionLength == 100 && !editor.Document.Stretched,
             "Use the clip's motion goes back to the file's");
 
+        // Live over a built preview shows a motion brought in at the clip's length itself; a new length still needs Preview.
+        var same = TimelineEdits.ReplaceMotion(loaded, Replacement(100), false, loaded);
+        check(PreviewContent.PreviewShows(same, loaded, live: true) && !PreviewContent.PreviewShows(same, loaded, live: false) &&
+              !PreviewContent.PreviewShows(TimelineEdits.ReplaceMotion(loaded, Replacement(150), false, loaded), loaded, live: true),
+            "with Live over the preview, a motion from Blender doesn't make the preview stale unless its length changed");
+
         var longer = TimelineEdits.SetLength(kept, 200, false);
         check(Find(longer, "t1").Duration == 200 && longer.Stretched && longer.Replacement != null,
             "a later length change still stretches the replaced motion");
@@ -62,7 +69,29 @@ internal static class MotionReplacementFixture
               !BlenderMotion.ChangesNothing(Moved(0), 1, 1, TimelineEdits.SetLength(plain, 120, false)),
             "a motion from Blender that changes nothing builds nothing, unless layers, cuts or a stretch go with it");
 
+        // Unedited: a read that finishes meanwhile and amends the timeline is no edit; an edit or a load is.
+        var waiting = new TimelineEditor(doc);
+        var built = waiting.Document;
+        var amended = waiting.Amend(built with { NextKey = built.NextKey + 1 }) && waiting.Unedited(built) && !ReferenceEquals(waiting.Document, built);
+        var edited = waiting.Commit(TimelineEdits.Move(waiting.Document, ["t2"], 3)) && !waiting.Unedited(built) && waiting.Unedited(waiting.Document);
+        waiting.Reset(loaded);
+        check(amended && edited && !waiting.Unedited(built) && waiting.Unedited(loaded),
+            "an amend from a read leaves the timeline unedited; an edit or a load doesn't");
+
+        Kinds(check, doc);
         Session(check);
+    }
+
+    /// <summary>The kinds of motion: only a still pose is still, and only it grounds pose keys.</summary>
+    private static void Kinds(Action<bool, string> check, TimelineDocument doc)
+    {
+
+        var still = new MotionReplacement([1], "p", "h", 90, AnimationEditService.StillPoseFrame(0), "", null, ReplacementKind.Still);
+        check(still.Still && !Replacement(90).Still, "a still pose is still by kind");
+
+        check(PoseKeyOptions.Grounds(doc with { Replacement = still }) &&
+              !PoseKeyOptions.Grounds(doc with { Replacement = Replacement(90) }) && !PoseKeyOptions.Grounds(doc),
+            "only a still pose grounds pose keys");
     }
 
     /// <summary>The window keeps the clip's skeleton match every frame; the motion from Blender must stay the document's alone.</summary>
@@ -87,6 +116,50 @@ internal static class MotionReplacementFixture
             "bone layers wrap at the end of the motion from Blender");
 
         Live(check);
+        FileMatch(check);
+    }
+
+    /// <summary>
+    /// After a save the file loaded isn't the one captured: its own skeleton match, which names the bones the saved file
+    /// tracks, stays the clip's every frame and goes into the capture too.
+    /// </summary>
+    private static void FileMatch(Action<bool, string> check)
+    {
+        var captured = new InstantEdit.Models.SkeletonResolution(InstantEdit.Models.SkeletonResolutionState.Searching, [], Reason: "captured");
+        var saved = new InstantEdit.Models.SkeletonResolution(InstantEdit.Models.SkeletonResolutionState.Searching, [], Reason: "saved");
+        var source = BlenderMotionFixture.Source();
+        var capture = source.Capture with { Clip = source.Capture.Clip with { Resolution = captured } };
+        var session = new TimelineSession(null, null!, null!, null!, null, null!, null!, null!)
+        {
+            Source = source with { Capture = capture, Clip = source.Clip with { Resolution = saved }, FileMatched = true },
+        };
+        session.KeepMatch();
+        var kept = session.Source!;
+        session.KeepMatch();
+        check(ReferenceEquals(kept.Clip.Resolution, saved) && ReferenceEquals(kept.Capture.Clip.Resolution, saved) &&
+              ReferenceEquals(session.Source, kept) && ReferenceEquals(session.Fresh(kept), kept),
+            "a saved file's own skeleton match stays the clip's and goes into its capture, without churn every frame");
+    }
+
+    /// <summary>The layer rows' saved marks: only after a save with layers, a layer as saved is in the file, one changed or added since isn't.</summary>
+    private static void SavedMarks(Action<bool, string> check, TimelineDocument doc)
+    {
+        var editor = new TimelineEditor(doc);
+        var layer = doc.Motion[0];
+        check(MotionEdits.InSavedFile(layer, editor.History.Saved, layersSaved: false) == null &&
+              MotionEdits.InSavedFile(layer, editor.History.Saved, layersSaved: true) == true,
+            "no marks without a save with layers; a layer as saved is in the file");
+        editor.Commit(doc with { Motion = [layer with { Enabled = false }] });
+        var changed = editor.Document.Motion[0];
+        check(MotionEdits.InSavedFile(changed, editor.History.Saved, true) == false, "a layer turned off since the save isn't in the file");
+        editor.Undo();
+        check(MotionEdits.InSavedFile(editor.Document.Motion[0], editor.History.Saved, true) == true, "undoing the change marks it saved again");
+        var added = layer with { Key = "m2", Name = "Offset 2" };
+        editor.Commit(editor.Document with { Motion = editor.Document.Motion.Add(added) });
+        check(MotionEdits.InSavedFile(added, editor.History.Saved, true) == false, "a layer added since the save isn't in the file");
+        editor.MarkSaved();
+        check(MotionEdits.InSavedFile(added, editor.History.Saved, true) == true && MotionEdits.InSavedFile(changed, editor.History.Saved, true) == false,
+            "saving again puts the added layer in the file, and the undone change stays out");
     }
 
     /// <summary>Live in GPose: the game still plays the clip's own file, so a motion from Blender is always swapped in.</summary>
@@ -95,6 +168,12 @@ internal static class MotionReplacementFixture
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.Copies([], [], null, 0, baseDiffers: true) &&
               !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.Copies([], [], null, 0, baseDiffers: false),
             "Live shows a motion from Blender even without layers or cuts");
+        var layered = CutEditsFixture.Doc(100);
+        var off = layered.Motion[0] with { Enabled = false };
+        check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.Copies([off], [], null, 0, baseDiffers: true) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.Copies([off], [], null, 0, baseDiffers: false),
+            "after a save with layers, Live shows the motion from before with every layer turned off");
+        SavedMarks(check, layered);
         short[] original = [0, 3, 5];
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit(original, [0, 3, 5, 7]) &&
               InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 5, 7, 9], [0, 3, 5]) &&
@@ -103,5 +182,15 @@ internal static class MotionReplacementFixture
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 5, 9], [0, 3, 5]) &&
               !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 9, 5], [0, 3, 5]),
             "Live takes a save that left out a track (unticked, or still at the reference) and added its own after");
+        // A motion put in the clip's place leaves a bone the clip tracks at rest, so its bake has no track for it, mid-list.
+        short[] own = [3, 1, 7, 0, 4];
+        short[] placed = [3, 1, 0, 4, 9];
+        check(!InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit(own, placed) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksMatch(own, placed, own) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksMatch(own, placed, []) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksMatch([3, 7, 1], placed, own),
+            "Live takes the clip's own file under a motion put in its place that left out one of its tracks");
+        check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.WeightSources(placed, own).SequenceEqual([0, 1, 3, 4, -1]),
+            "a copy's tracks take the playing binding's weights by bone");
     }
 }

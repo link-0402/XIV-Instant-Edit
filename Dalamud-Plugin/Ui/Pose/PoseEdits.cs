@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Numerics;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
@@ -9,6 +10,9 @@ namespace InstantEdit.Ui.Pose;
 /// <summary>A selected bone with its value in the layer at the playhead and whether its key there sets its position.</summary>
 internal readonly record struct PoseTarget(string Bone, MotionTransform Value, bool Moved);
 
+/// <summary>Bones copied from a layer of <paramref name="Kind"/> at the playhead, each as Key would key it, for Paste pose.</summary>
+internal sealed record PoseCopy(MotionLayerKind Kind, IReadOnlyList<PoseTarget> Bones);
+
 /// <summary>
 /// The Bones window's edits of a layer's keys at the playhead, for every selected bone at once:
 /// values, changes made to all of them, keying, resetting and mirroring to the other side. Pure
@@ -19,11 +23,11 @@ internal static class PoseEdits
     /// <summary>
     /// A bone's value in <paramref name="layer"/> at <paramref name="frame"/>, as the panels show it: its
     /// keys' (between keys the layer's way, held outside them or round a <paramref name="loop"/> the layer
-    /// covers), else no change for an offset, else <paramref name="motion"/>, the clip's own transform, for
-    /// a pose. Null while that is unknown.
+    /// covers), else no change for an offset, else <paramref name="motion"/>: the transform the layers before it leave
+    /// for a pose, the spot the bone is at in its pin's space for a pin. Null while that is unknown.
     /// </summary>
     public static MotionTransform? Value(MotionLayer layer, string bone, int frame, MotionTransform? motion, float loop = 0) =>
-        MotionEvaluator.KeyValue(layer, bone, frame, loop) ?? (layer.Kind == MotionLayerKind.Pose ? motion : MotionTransform.Identity);
+        MotionEvaluator.KeyValue(layer, bone, frame, loop) ?? (layer.Kind is MotionLayerKind.Pose or MotionLayerKind.Pin ? motion : MotionTransform.Identity);
 
     /// <summary>Whether the key at <paramref name="frame"/> sets <paramref name="bone"/>'s position: a pose key otherwise only turns it.</summary>
     public static bool Moved(MotionLayer layer, string bone, int frame) =>
@@ -33,12 +37,22 @@ internal static class PoseEdits
     public static bool Keyed(MotionLayer layer, string bone, int frame) =>
         MotionEdits.KeyIndex(layer, frame) is var at and >= 0 && layer.Keys[at].Bones.ContainsKey(bone);
 
-    /// <summary>Whether any key of the layer has <paramref name="bone"/>, or for an amplitude whether it is limited to it.</summary>
-    public static bool Changes(MotionLayer layer, string bone, IReadOnlySet<string>? symmetryTargets = null) => layer.Kind switch
+    /// <summary>
+    /// Whether any key of the layer has <paramref name="bone"/>, or for an amplitude or a fix whether it is limited to
+    /// it; a repeat limited to none changes every bone, a balance the hips and the legs. A symmetry's, a pin's, a link's or a penetration's bones come from the skeleton, an idle's from what it
+    /// moves (<paramref name="changed"/>, see BonePosing.BonesOf).
+    /// </summary>
+    public static bool Changes(MotionLayer layer, string bone, IReadOnlySet<string>? changed = null) => layer.Kind switch
     {
-        MotionLayerKind.Amplitude => layer.Bones.Contains(bone),
-        // A symmetry layer's bones come from the skeleton (BonePosing.SymmetryTargets).
-        MotionLayerKind.Symmetry => symmetryTargets?.Contains(bone) == true,
+        MotionLayerKind.Repeat => layer.Bones.IsEmpty || layer.Bones.Contains(bone),
+        MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Swing or MotionLayerKind.Smooth or MotionLayerKind.Noise or
+            MotionLayerKind.LookAt => layer.Bones.Contains(bone),
+        MotionLayerKind.Balance => MotionBalances.Moved.Contains(bone),
+        MotionLayerKind.Symmetry or MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.Penetration => changed?.Contains(bone) == true,
+        MotionLayerKind.Idle => changed?.Contains(bone) ?? MotionIdles.Moved(layer).Contains(bone),
+        MotionLayerKind.CopyMotion => changed?.Contains(bone) ?? MotionCopies.Moved(layer).Contains(bone),
+        MotionLayerKind.ExpressionMix => changed?.Contains(bone) ?? MotionExpressionMixes.Moved(layer).Contains(bone),
+        MotionLayerKind.MouthShapes => changed?.Contains(bone) ?? MotionMouths.Moved(layer).Contains(bone),
         _ => layer.Keys.Any(key => key.Bones.ContainsKey(bone)),
     };
 
@@ -160,6 +174,238 @@ internal static class PoseEdits
         return doc;
     }
 
+    /// <summary>
+    /// Keys the chain above <paramref name="bone"/> in <paramref name="layer"/> at <paramref name="frame"/> so the
+    /// layer, at <paramref name="weight"/>, bends it to put the bone at <paramref name="aim"/> (character space).
+    /// <paramref name="before"/> is the pose as the layers before leave it, <paramref name="through"/> as the layers
+    /// through this one leave it (both local, the clip skeleton's order). The bone's own rotation is not keyed.
+    /// Returns <paramref name="doc"/> unchanged when nothing can bend, the weight is under MinFollowWeight, or no rotation changes.
+    /// <paramref name="layer"/> must be the layer as <paramref name="doc"/> holds it: values are read from it, keys written to the doc.
+    /// A key never turns a bone a half turn or more, so a layer at a low weight bends the chain only as far as it can carry it.
+    /// A drag passes <paramref name="start"/>, <paramref name="through"/> as it began: every frame solves from there, so where the
+    /// chain ends up depends only on the aim, and turns can't build up in its bones over a long drag.
+    /// It may also pass <paramref name="limb"/>, <see cref="Limb"/> for <paramref name="bone"/>, so its frames don't
+    /// find the chain and its rest again. A limb's knee or elbow goes the way the limb naturally bends for the line to the aim, near
+    /// the start's own spot the way the start has it (<see cref="PinSolver.Reach"/>).
+    /// <paramref name="bend"/> turns a limb about the line from its upper bone to the aim, in degrees, as a pin's Bend does.
+    /// </summary>
+    public static TimelineDocument Reach(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, string bone, Vector3 aim, float weight, float loop = 0,
+        MotionTransform[]? start = null, (PinChain Chain, LimbRest LimbRest)? limb = null, float bend = 0)
+    {
+        var (chain, rest) = limb ?? Limb(skeleton, bone);
+        if (chain.Shape == PinChainShape.None || !(weight >= MinFollowWeight))
+            return doc;
+        var local = start?.ToArray() ?? through.ToArray();
+        var model = MotionEvaluator.ModelSpace(skeleton, local);
+        PinSolver.Reach(skeleton, local, model, chain, aim, rest, 1, bend);
+        return KeyTurns(doc, layer, frame, skeleton, before, through, local, chain.Bones, weight, loop);
+    }
+
+    /// <summary>
+    /// Keys a tongue's drag (<see cref="PinChains.Tongue"/>) as <see cref="Reach"/> keys a chain's, from <paramref name="start"/>: the chain
+    /// bends to <paramref name="aim"/> and its top bone slides by what the bend can't reach (<see cref="PinSolver.ReachSliding"/>). Returns the
+    /// keyed document and the top bone's move from the start (model space), which <see cref="Move"/> keys, not here. The document comes back
+    /// unchanged, with no move, when nothing can bend or the weight is under MinFollowWeight.
+    /// </summary>
+    public static (TimelineDocument Doc, Vector3 Slide) ReachSliding(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, PinChain chain, Vector3 aim,
+        float weight, float loop = 0)
+    {
+        if (chain.Shape != PinChainShape.Chain || !(weight >= MinFollowWeight))
+            return (doc, Vector3.Zero);
+        var local = start.ToArray();
+        var model = MotionEvaluator.ModelSpace(skeleton, local);
+        var slide = PinSolver.ReachSliding(skeleton, local, model, chain, aim);
+        return (KeyTurns(doc, layer, frame, skeleton, before, through, local, chain.Bones, weight, loop), slide);
+    }
+
+    /// <summary>
+    /// Keys the turns a hip drag makes in <paramref name="layer"/> at <paramref name="frame"/>: from <paramref name="start"/> (the pose the
+    /// layers through this one gave when the drag began) the hips are moved so their model position is <paramref name="aim"/> and the
+    /// <paramref name="anchors"/> held (<see cref="HipSolver.Solve"/>); every bone the solve turned is keyed as <see cref="Reach"/> keys a
+    /// chain, against <paramref name="before"/> and <paramref name="through"/>. The hips' own position is keyed by <see cref="Move"/>, not here.
+    /// Returns <paramref name="doc"/> unchanged when the weight is under MinFollowWeight or no rotation changes.
+    /// </summary>
+    public static TimelineDocument DragHips(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, Vector3 aim,
+        ReadOnlySpan<HipAnchor> anchors, float weight, float loop = 0)
+    {
+        if (!MotionEvaluator.Index(skeleton).TryGetValue(PinChains.Hips, out var hips))
+            throw MotionEvaluator.Missing(PinChains.Hips);
+        var turned = HipSolver.Turned(anchors);
+        if (!(weight >= MinFollowWeight) || turned.IsEmpty)
+            return doc;
+        var local = start.ToArray();
+        var startModel = MotionEvaluator.ModelSpace(skeleton, start);
+        var model = startModel.ToArray();
+        HipSolver.Solve(skeleton, local, model, hips, aim, anchors, startModel);
+        return KeyTurns(doc, layer, frame, skeleton, before, through, local, turned, weight, loop);
+    }
+
+    /// <summary>
+    /// Keys the turns a head drag makes in <paramref name="layer"/> at <paramref name="frame"/>, as <see cref="DragHips"/> keys a hip drag's:
+    /// from <paramref name="start"/> the head is put at <paramref name="aim"/>, <paramref name="back"/> leaning and the hips moving, with the
+    /// <paramref name="anchors"/> held (<see cref="HeadSolver.Solve"/>). Returns the keyed document and the hips' move from the start (model
+    /// space), which <see cref="Move"/> keys for the hips and the back they carry, not here. The document comes back unchanged, with no move,
+    /// when the weight is under MinFollowWeight, and unchanged when no rotation changes.
+    /// </summary>
+    public static (TimelineDocument Doc, Vector3 HipsMove) DragHead(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, Vector3 aim, PinChain back,
+        ReadOnlySpan<HipAnchor> anchors, float weight, float loop = 0)
+    {
+        if (!MotionEvaluator.Index(skeleton).TryGetValue(PinChains.Hips, out var hips))
+            throw MotionEvaluator.Missing(PinChains.Hips);
+        if (!(weight >= MinFollowWeight))
+            return (doc, Vector3.Zero);
+        var local = start.ToArray();
+        var startModel = MotionEvaluator.ModelSpace(skeleton, start);
+        var model = startModel.ToArray();
+        var move = HeadSolver.Solve(skeleton, local, model, hips, back, aim, anchors, startModel);
+        return (KeyTurns(doc, layer, frame, skeleton, before, through, local, HeadSolver.Turned(back, anchors), weight, loop), move);
+    }
+
+    /// <summary>
+    /// Keys a Turn with IK in <paramref name="layer"/> at <paramref name="frame"/>: from <paramref name="start"/> (the pose the layers through
+    /// this one gave when the turn began) each of <paramref name="turned"/> is turned by <paramref name="turn"/> (character space, the whole
+    /// turn since it began) as far as its joints allow (<see cref="TurnSolver"/>). One bone solves its limb or carries down the back; several
+    /// each turn as asked, unlimited. A turned hand's wrist helper follows half its roll. Every changed bone is keyed as <see cref="Reach"/>
+    /// keys a chain, against <paramref name="before"/> and <paramref name="through"/>. Returns <paramref name="doc"/> unchanged when the
+    /// weight is under MinFollowWeight or no rotation changes.
+    /// </summary>
+    internal static TimelineDocument TurnIk(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, IReadOnlyList<string> turned,
+        Quaternion turn, float weight, float loop, TurnIkState state)
+    {
+        if (!(weight >= MinFollowWeight) || turned.Count == 0)
+            return doc;
+        var index = MotionEvaluator.Index(skeleton);
+        var bones = turned.Select(name => index.TryGetValue(name, out var b) ? b : throw MotionEvaluator.Missing(name)).Distinct().Order().ToArray();
+        var local = start.ToArray();
+        var startModel = MotionEvaluator.ModelSpace(skeleton, start);
+        var model = startModel.ToArray();
+        turn = Quaternion.Normalize(turn);
+        var changed = new SortedSet<int>();
+        if (bones.Length == 1)
+            changed.UnionWith(TurnSolver.Solve(skeleton, local, model, bones[0], turn * startModel[bones[0]].Rotation, start, state));
+        else
+        {
+            foreach (var b in bones)
+                PinSolver.HoldTurn(skeleton, local, model, b, Quaternion.Normalize(turn * startModel[b].Rotation));
+            changed.UnionWith(bones);
+        }
+        var names = turned.ToHashSet(StringComparer.Ordinal);
+        foreach (var (handName, helperName) in WristHelpers)
+            if (index.TryGetValue(handName, out var hand) && changed.Contains(hand) && !names.Contains(helperName) &&
+                index.TryGetValue(helperName, out var helper) && skeleton.Bones[helper].Parent == skeleton.Bones[hand].Parent)
+            {
+                local[helper] = local[helper] with { Rotation = HelperTurn(skeleton, hand, start[hand].Rotation, local[hand].Rotation, start[helper].Rotation) };
+                changed.Add(helper);
+            }
+        // A bone an earlier frame of this turn keyed, which this one leaves at the start, keys back.
+        var keyed = changed.ToArray();
+        changed.UnionWith(state.Keyed);
+        state.Keyed.UnionWith(keyed);
+        return KeyTurns(doc, layer, frame, skeleton, before, through, local, changed, weight, loop);
+    }
+
+    /// <summary>
+    /// Keys each of <paramref name="bones"/> in <paramref name="layer"/> at <paramref name="frame"/> so the layer, at
+    /// <paramref name="weight"/>, turns it as in <paramref name="solved"/> (local): the turn from <paramref name="before"/> scaled
+    /// by the weight's inverse, never a half turn or more. A bone already turned so in <paramref name="through"/> is left as it is.
+    /// </summary>
+    internal static TimelineDocument KeyTurns(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] solved, IEnumerable<int> bones,
+        float weight, float loop)
+    {
+        // A key past a half turn reads back the short way round, the opposite turn.
+        var most = weight * 179 * MathF.PI / 180;
+        foreach (var b in bones)
+        {
+            var rotation = Quaternion.Normalize(solved[b].Rotation);
+            // Float noise only: |dot| > 1 - 1e-8 (about 0.016 degrees), read off the turn's sine, as a float can't hold 1 - 1e-8.
+            var moved = Quaternion.Inverse(Quaternion.Normalize(through[b].Rotation)) * rotation;
+            if (new Vector3(moved.X, moved.Y, moved.Z).LengthSquared() < 2e-8f)
+                continue;
+            // The turn the layer makes from the pose before it, scaled so that at its weight it gives the solved one.
+            var from = Quaternion.Normalize(before[b].Rotation);
+            var change = Quaternion.Normalize(Quaternion.Inverse(from) * rotation);
+            var angle = 2 * MathF.Acos(Math.Clamp(Math.Abs(change.W), 0, 1));
+            if (angle > most)
+                change = MotionEvaluator.Pow(change, most / angle);
+            var turn = MotionEvaluator.Pow(change, 1 / weight);
+            var name = skeleton.Bones[b].Name;
+            var value = Value(layer, name, frame, through[b], loop)!.Value;
+            value = value with { Rotation = layer.Kind == MotionLayerKind.Pose ? Quaternion.Normalize(from * turn) : turn };
+            doc = MotionEdits.SetKey(doc, layer.Key, frame, name, value.ToBone());
+        }
+        return doc;
+    }
+
+    /// <summary>The hands and the wrist helpers that follow their roll.</summary>
+    private static readonly (string Hand, string Helper)[] WristHelpers = [("j_te_l", "n_hte_l"), ("j_te_r", "n_hte_r")];
+
+    /// <summary>
+    /// Keys the wrist helper (n_hte) of each hand among <paramref name="turned"/> that an edit of <paramref name="layerKey"/> at
+    /// <paramref name="frame"/> just turned: half the hand's roll about the forearm since <paramref name="start"/> (the layers through this
+    /// one as they were when the turn began), none of its bend, keyed at <paramref name="weight"/> as <see cref="KeyTurns"/> keys it against
+    /// <paramref name="through"/> (as they were before this edit), so the skin at the wrist doesn't wrap. Only offset and pose layers. A
+    /// helper that is among <paramref name="turned"/> turned as selected; a skeleton without it, or a layer under MinFollowWeight, has
+    /// nothing to key, and the document comes back unchanged.
+    /// </summary>
+    public static TimelineDocument WristFollow(TimelineDocument doc, string layerKey, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, ReadOnlySpan<MotionTransform> start, IEnumerable<string> turned,
+        float weight, float loop = 0)
+    {
+        if (!(weight >= MinFollowWeight) || MotionEdits.Find(doc, layerKey) is not { Kind: MotionLayerKind.Offset or MotionLayerKind.Pose } layer)
+            return doc;
+        var names = turned.ToHashSet(StringComparer.Ordinal);
+        var index = MotionEvaluator.Index(skeleton);
+        MotionTransform[]? now = null, solved = null;
+        var helpers = new List<int>(2);
+        foreach (var (handName, helperName) in WristHelpers)
+        {
+            if (!names.Contains(handName) || names.Contains(helperName) || !index.TryGetValue(handName, out var hand) ||
+                !index.TryGetValue(helperName, out var helper) || skeleton.Bones[helper].Parent != skeleton.Bones[hand].Parent)
+                continue;
+            now ??= MotionEvaluator.ApplyAt(skeleton, before, [layer], frame, loop);
+            solved ??= through.ToArray();
+            solved[helper] = solved[helper] with { Rotation = HelperTurn(skeleton, hand, start[hand].Rotation, now[hand].Rotation, start[helper].Rotation) };
+            helpers.Add(helper);
+        }
+        return helpers.Count == 0 ? doc : KeyTurns(doc, layer, frame, skeleton, before, through, solved!, helpers, weight, loop);
+    }
+
+    /// <summary>
+    /// The wrist helper's local turn <paramref name="helper"/> rolled by half the hand's roll about the forearm as the hand
+    /// <paramref name="hand"/> turns from <paramref name="from"/> to <paramref name="to"/> (both local, under the forearm). The forearm's
+    /// axis is the hand's rest offset from it.
+    /// </summary>
+    internal static Quaternion HelperTurn(SkeletonDescription skeleton, int hand, Quaternion from, Quaternion to, Quaternion helper)
+    {
+        var axis = skeleton.Bones[hand].Reference.Position;
+        if (axis.Length() < 1e-6f)
+            return helper;
+        axis = Vector3.Normalize(axis);
+        var change = Quaternion.Normalize(Quaternion.Normalize(to) * Quaternion.Inverse(Quaternion.Normalize(from)));
+        if (change.W < 0)
+            change = -change;
+        // The change's twist about the forearm: its part along the axis.
+        var along = Vector3.Dot(new Vector3(change.X, change.Y, change.Z), axis);
+        var length = MathF.Sqrt(along * along + change.W * change.W);
+        if (length < 1e-6f)
+            return helper;
+        var roll = new Quaternion(axis * (along / length), change.W / length);
+        return Quaternion.Normalize(MotionEvaluator.Pow(roll, .5f) * Quaternion.Normalize(helper));
+    }
+
+    /// <summary>The chain <see cref="Reach"/> bends to move <paramref name="bone"/> (<see cref="PinChains.DragChain"/>), and its limb's rest (<see cref="PinSolver.Rest"/>).</summary>
+    public static (PinChain Chain, LimbRest LimbRest) Limb(SkeletonDescription skeleton, string bone)
+    {
+        var chain = PinChains.DragChain(skeleton, MotionEvaluator.Index(skeleton), bone);
+        return (chain, PinSolver.Rest(skeleton, chain));
+    }
+
     /// <summary>The least weight a layer needs at the playhead for the gizmo to change its keys: below it the bone barely moves.</summary>
     public const float MinFollowWeight = .05f;
 
@@ -174,7 +420,7 @@ internal static class PoseEdits
     /// <summary>
     /// Keys <paramref name="pose"/> at <paramref name="frame"/> in a pose layer for each of <paramref name="bones"/> it
     /// has: the bone's rotation, and with <paramref name="positions"/> its position where the pose moves it. The
-    /// scale and the other positions stay the clip's own (<paramref name="own"/>), so a pose never reshapes the body.
+    /// scale and the other positions stay as the layers before leave them (<paramref name="own"/>), so a pose never reshapes the body.
     /// </summary>
     public static TimelineDocument KeyPose(TimelineDocument doc, string layer, int frame, PoseImport pose, IEnumerable<string> bones, bool positions,
         Func<string, MotionTransform?> own)
@@ -183,23 +429,51 @@ internal static class PoseEdits
         {
             if (!pose.Local.TryGetValue(bone, out var value))
                 continue;
-            var clip = own(bone);
             var moved = positions && pose.Moved.Contains(bone);
-            var key = new MotionTransform(moved || clip is not { } kept ? value.Position : kept.Position, value.Rotation, clip?.Scale ?? Vector3.One);
-            doc = MotionEdits.SetKey(doc, layer, frame, bone, key.ToBone(), moved);
+            doc = MotionEdits.SetKey(doc, layer, frame, bone, PoseKey(value, own(bone), moved).ToBone(), moved);
         }
         return doc;
     }
 
-    /// <summary>Bones a whole-body pose never keys: the skeleton's root nodes, and the face, which a body clip doesn't move.</summary>
-    public static bool Unposed(string bone) =>
-        bone is "n_root" or "n_throw" or "n_hara_noanim_trans" || bone.StartsWith("j_f_", StringComparison.Ordinal);
+    /// <summary>A pose's bone as <see cref="KeyPose"/> keys it: its rotation, its position when it moves, the scale the layers before leave.</summary>
+    private static MotionTransform PoseKey(MotionTransform value, MotionTransform? clip, bool moved) =>
+        new(moved || clip is not { } kept ? value.Position : kept.Position, value.Rotation, clip?.Scale ?? Vector3.One);
+
+    /// <summary>
+    /// The body's key that stands the pose <see cref="KeyPose"/> keys on the ground: its feet as low as in the
+    /// pose the layers before leave there (<paramref name="own"/>, one local transform per bone of <paramref name="skeleton"/>).
+    /// Null on a skeleton without a body bone or feet.
+    /// </summary>
+    public static MotionTransform? Grounded(SkeletonDescription skeleton, MotionTransform[] own, PoseImport pose, IEnumerable<string> bones, bool positions)
+    {
+        var posed = (MotionTransform[])own.Clone();
+        var index = MotionEvaluator.Index(skeleton);
+        foreach (var bone in bones)
+            if (pose.Local.TryGetValue(bone, out var value) && index.TryGetValue(bone, out var at))
+                posed[at] = PoseKey(value, own[at], positions && pose.Moved.Contains(bone));
+        if (!index.TryGetValue(MotionHold.Body, out var body) || MotionHold.OnGround(skeleton, posed, own) is not { } place)
+            return null;
+        return posed[body] with { Position = place };
+    }
+
+    /// <summary>
+    /// Bones a whole-body pose never keys: the skeleton's root nodes, and the face, which a body clip doesn't move. A
+    /// face's own pose (<paramref name="face"/>, on a face skeleton) keys its face bones.
+    /// </summary>
+    public static bool Unposed(string bone, bool face = false) =>
+        bone is "n_root" or "n_throw" or "n_hara_noanim_trans" || !face && bone.StartsWith("j_f_", StringComparison.Ordinal);
+
+    /// <summary>Whether <paramref name="skeleton"/> is a face's: face bones and no body.</summary>
+    public static bool FaceSkeleton(SkeletonDescription skeleton) =>
+        skeleton.Bones.All(bone => bone.Name != MotionHold.Body) && skeleton.Bones.Any(bone => bone.Name.StartsWith("j_f_", StringComparison.Ordinal));
 
     /// <summary>
     /// The bones a pose keys, of the ones it has (<paramref name="available"/>): the <paramref name="selected"/> ones, or
-    /// with none given the whole body but its root nodes, the face and the groups in <paramref name="leftOut"/>.
+    /// with none given the whole body but its root nodes, the face and the groups in <paramref name="leftOut"/>; on a
+    /// <paramref name="face"/>, the whole face.
     /// </summary>
-    public static List<string> PoseBones(IEnumerable<string> available, IReadOnlyCollection<string>? selected, IEnumerable<PoseGroup> leftOut)
+    public static List<string> PoseBones(IEnumerable<string> available, IReadOnlyCollection<string>? selected, IEnumerable<PoseGroup> leftOut,
+        bool face = false)
     {
         if (selected != null)
         {
@@ -207,7 +481,7 @@ internal static class PoseEdits
             return [.. available.Where(chosen.Contains)];
         }
         var groups = leftOut.ToArray();
-        return [.. available.Where(bone => !Unposed(bone) && !groups.Any(group => group.Contains(bone)))];
+        return [.. available.Where(bone => !Unposed(bone, face) && !groups.Any(group => group.Contains(bone)))];
     }
 
     /// <summary>Keys every target at <paramref name="frame"/> with the value it has there now.</summary>
@@ -219,8 +493,48 @@ internal static class PoseEdits
     }
 
     /// <summary>
-    /// Keys every bone at <paramref name="frame"/> back to the motion's own: no change for an offset, the
-    /// clip's own transform (<paramref name="motion"/>) for a pose, which then leaves the position to the clip.
+    /// Breaks down <paramref name="bones"/> at <paramref name="frame"/> in an offset or pose layer against each bone's keys
+    /// before and after (<see cref="MotionBreakdown"/>), into the key there or a new one with the layer's ease. Bones
+    /// missing a key either side are skipped, and for Push / pull and Relax bones not keyed at the playhead too, as
+    /// nothing would change. A pose's position changes only where both keys either side set it (and for Push / pull and
+    /// Relax the key at the playhead too); its key then sets it. <paramref name="status"/> says why nothing changed.
+    /// </summary>
+    public static TimelineDocument Breakdown(TimelineDocument doc, string layerKey, int frame, IEnumerable<string> bones, BreakdownMode mode,
+        float amount, out string? status)
+    {
+        status = null;
+        if (MotionEdits.Find(doc, layerKey) is not { Kind: MotionLayerKind.Offset or MotionLayerKind.Pose } layer)
+            return doc;
+        var pose = layer.Kind == MotionLayerKind.Pose;
+        var at = MotionEdits.KeyIndex(layer, frame);
+        var spanned = false;
+        var written = false;
+        foreach (var bone in bones)
+        {
+            if (MotionBreakdown.Span(layer, bone, frame) is not { } span)
+                continue;
+            spanned = true;
+            var inter = MotionBreakdown.Inter(span, frame);
+            var keyed = at >= 0 && layer.Keys[at].Bones.ContainsKey(bone);
+            if (!keyed && mode != BreakdownMode.Tween)
+                continue;
+            var current = keyed ? MotionTransform.From(layer.Keys[at].Bones[bone]) : inter;
+            var parts = layer.Components;
+            var moves = pose && span.BeforeMoved && span.AfterMoved && (mode == BreakdownMode.Tween || layer.Keys[at].Moved.Contains(bone));
+            if (pose && !moves)
+                parts &= ~PoseComponents.Position;
+            var value = MotionBreakdown.Blend(mode, amount, span, inter, current, parts);
+            doc = MotionEdits.SetKey(doc, layerKey, frame, bone, value.ToBone(), moves && parts.HasFlag(PoseComponents.Position) ? true : null);
+            written = true;
+        }
+        if (!written)
+            status = spanned ? "Key this frame first." : "No keys on either side.";
+        return doc;
+    }
+
+    /// <summary>
+    /// Keys every bone at <paramref name="frame"/> back to the motion under the layer: no change for an offset, the
+    /// transform the layers before leave (<paramref name="motion"/>) for a pose, which then leaves the position to them.
     /// Bones whose motion is unknown are left as they are.
     /// </summary>
     public static TimelineDocument Reset(TimelineDocument doc, string layer, int frame, IEnumerable<string> bones, bool pose,
@@ -232,6 +546,45 @@ internal static class PoseEdits
                 doc = MotionEdits.SetKey(doc, layer, frame, bone, MotionTransform.Identity.ToBone());
             else if (motion(bone) is { } own)
                 doc = MotionEdits.SetKey(doc, layer, frame, bone, own.ToBone(), false);
+        }
+        return doc;
+    }
+
+    /// <summary>
+    /// Keys every bone at <paramref name="frame"/> back to its rest transform under its parent, in the parts the layer changes: a pose
+    /// keys the skeleton's rest transform, setting the position where the layer moves bones; an offset keys the change from
+    /// <paramref name="before"/> (local, as the layers before leave it) to rest, its move in character space under the parent as the
+    /// layers through this one leave it (<paramref name="through"/>, local) with these bones at rest. At the layer's full weight.
+    /// </summary>
+    public static TimelineDocument ResetToRest(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton, IEnumerable<string> bones,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through)
+    {
+        var index = MotionEvaluator.Index(skeleton);
+        var at = bones.Where(index.ContainsKey).Select(bone => index[bone]).Distinct().Order().ToArray();
+        if (layer.Kind == MotionLayerKind.Pose)
+        {
+            var moves = layer.Components.HasFlag(PoseComponents.Position);
+            foreach (var b in at)
+                doc = MotionEdits.SetKey(doc, layer.Key, frame, skeleton.Bones[b].Name, skeleton.Bones[b].Reference, moves);
+            return doc;
+        }
+        // The parents' turns with these bones at rest, which an offset's move turns with.
+        var rested = through.ToArray();
+        foreach (var b in at)
+            rested[b] = MotionTransform.From(skeleton.Bones[b].Reference);
+        var model = MotionEvaluator.ModelSpace(skeleton, rested);
+        foreach (var b in at)
+        {
+            var rest = MotionTransform.From(skeleton.Bones[b].Reference);
+            var own = before[b];
+            var turn = Quaternion.Normalize(Quaternion.Inverse(Quaternion.Normalize(own.Rotation)) * Quaternion.Normalize(rest.Rotation));
+            if (turn.W < 0)
+                turn = -turn;
+            var change = new MotionTransform(
+                Vector3.Transform(rest.Position - own.Position, ParentRotation(skeleton, model, b)),
+                turn,
+                ClampScale(Ratio(rest.Scale, own.Scale)));
+            doc = MotionEdits.SetKey(doc, layer.Key, frame, skeleton.Bones[b].Name, change.ToBone());
         }
         return doc;
     }
@@ -283,23 +636,23 @@ internal static class PoseEdits
     /// Gives each pair's other side the same edits, mirrored across the character's middle: every key
     /// of the bone in the layer, each read against the motion at its frame, replaces the twin's keys in
     /// the layer. The middle turns with the body: it is the skeleton's at rest, carried along by the
-    /// nearest bone above both sides. <paramref name="localAt"/> gives the clip's own pose at a frame;
-    /// null while it is unknown, which makes the result null too. Amplitude layers have no keys to mirror.
+    /// nearest bone above both sides. <paramref name="localAt"/> gives the pose the layers before leave at a frame;
+    /// null while it is unknown, which makes the result null too. Only offset and pose keys mirror: an
+    /// amplitude has none, and a pin's hold spots, not turns.
     /// </summary>
     public static TimelineDocument? Mirror(TimelineDocument doc, string layerKey, IReadOnlyList<(string From, string To)> pairs,
         SkeletonDescription skeleton, Func<int, MotionTransform[]?> localAt)
     {
-        if (MotionEdits.Find(doc, layerKey) is not { Kind: not MotionLayerKind.Amplitude } layer)
+        if (MotionEdits.Find(doc, layerKey) is not { Kind: MotionLayerKind.Offset or MotionLayerKind.Pose } layer)
             return doc;
         var index = MotionEvaluator.Index(skeleton);
-        var rest = MotionEvaluator.ModelSpace(skeleton, skeleton.Bones.Select(bone => MotionTransform.From(bone.Reference)).ToArray());
+        var rest = RestModel(skeleton);
         var poses = new Dictionary<int, (MotionTransform[] Local, MotionTransform[] Model)>();
         var mirrored = new List<(string Twin, List<(int Frame, MotionTransform Value, bool Moved)> Keys)>();
         foreach (var (from, to) in pairs)
         {
             if (!index.TryGetValue(from, out var bone) || !index.TryGetValue(to, out var twin))
                 continue;
-            var middle = CommonAncestor(skeleton, bone, twin);
             var keys = new List<(int, MotionTransform, bool)>();
             foreach (var key in layer.Keys)
             {
@@ -311,9 +664,7 @@ internal static class PoseEdits
                         return null;
                     poses[key.Frame] = pose = (local, MotionEvaluator.ModelSpace(skeleton, local));
                 }
-                // How the bone above both sides is turned from rest: the body's middle turns with it.
-                var body = middle < 0 ? Quaternion.Identity
-                    : Quaternion.Normalize(pose.Model[middle].Rotation * Quaternion.Inverse(Quaternion.Normalize(rest[middle].Rotation)));
+                var body = Body(skeleton, pose.Model, rest, bone, twin);
                 var value = MotionTransform.From(stored);
                 var result = layer.Kind == MotionLayerKind.Offset
                     ? MirrorOffset(value, pose.Model[bone].Rotation, pose.Model[twin].Rotation, body)
@@ -333,6 +684,78 @@ internal static class PoseEdits
         }
         return doc;
     }
+
+    /// <summary>
+    /// Keys <paramref name="copy"/>'s bones at <paramref name="frame"/> in a layer of the kind they were copied from,
+    /// as one edit. With <paramref name="mirrored"/> each goes to its twin (a middle bone onto itself), mirrored. A pose
+    /// key becomes the copied pose's mirror image: its change from the skeleton at rest, mirrored onto the twin at rest,
+    /// whatever the motion does here. An offset is read against the pose the layers before leave here
+    /// (<paramref name="local"/>), as <see cref="Mirror"/> does; null when that pose is unknown. Bones the skeleton lacks,
+    /// or for a mirrored paste whose twin it lacks, are left out and counted in <paramref name="skipped"/>.
+    /// </summary>
+    public static TimelineDocument? Paste(TimelineDocument doc, string layerKey, int frame, PoseCopy copy, bool mirrored,
+        SkeletonDescription skeleton, MotionTransform[]? local, out int skipped)
+    {
+        skipped = 0;
+        if (MotionEdits.Find(doc, layerKey) is not { Kind: MotionLayerKind.Offset or MotionLayerKind.Pose } layer || layer.Kind != copy.Kind)
+            return doc;
+        var pose = layer.Kind == MotionLayerKind.Pose;
+        if (mirrored && !pose && (local == null || local.Length != skeleton.Bones.Length))
+            return null;
+        var index = MotionEvaluator.Index(skeleton);
+        MotionTransform[] restLocal = mirrored ? RestLocal(skeleton) : [], rest = mirrored ? MotionEvaluator.ModelSpace(skeleton, restLocal) : [];
+        MotionTransform[] model = mirrored && !pose ? MotionEvaluator.ModelSpace(skeleton, local!) : [];
+        foreach (var (bone, value, moved) in copy.Bones)
+        {
+            var to = mirrored ? MotionMirror.Twin(bone) ?? bone : bone;
+            var from = -1;
+            if (!index.TryGetValue(to, out var twin) || mirrored && !index.TryGetValue(bone, out from))
+            {
+                skipped++;
+                continue;
+            }
+            var result = value;
+            if (mirrored)
+                result = pose
+                    ? MirrorPose(value, restLocal[from], ParentRotation(skeleton, rest, from), restLocal[twin], ParentRotation(skeleton, rest, twin),
+                        Quaternion.Identity)
+                    : MirrorOffset(value, model[from].Rotation, model[twin].Rotation, Body(skeleton, model, rest, from, twin));
+            doc = MotionEdits.SetKey(doc, layerKey, frame, to, result.ToBone(), pose ? moved : null);
+        }
+        return doc;
+    }
+
+    /// <summary>The lowest pose layer that is on: it applies last, so a pose pasted into it shows as copied.</summary>
+    public static MotionLayer? LowestPose(TimelineDocument doc) =>
+        doc.Motion.LastOrDefault(layer => layer.Kind == MotionLayerKind.Pose && layer.Enabled);
+
+    /// <summary>
+    /// Every bone a whole-body pose keys as <paramref name="through"/> leaves it (one local transform per bone of
+    /// <paramref name="skeleton"/>, the frames through the lowest pose <paramref name="layer"/>), for Paste pose.
+    /// Only the bones in <paramref name="moving"/> (the clip's tracks and what the layers move, see
+    /// <see cref="MotionSymmetry.Animated"/>), so a big skeleton's still and physics bones stay unkeyed; null takes every bone.
+    /// Each sets its position where that layer's key at <paramref name="frame"/> does.
+    /// </summary>
+    public static PoseCopy Shown(MotionLayer layer, int frame, SkeletonDescription skeleton, MotionTransform[] through, IReadOnlySet<int>? moving) =>
+        new(MotionLayerKind.Pose, [.. skeleton.Bones.Select((bone, at) => (bone.Name, at))
+            .Where(bone => !Unposed(bone.Name, FaceSkeleton(skeleton)) && (moving == null || moving.Contains(bone.at)))
+            .Select(bone => new PoseTarget(bone.Name, through[bone.at], Moved(layer, bone.Name, frame)))]);
+
+    /// <summary><paramref name="copy"/> as one key for Paste keys (Ctrl+V): each bone's value, its position set where the copy moves it.</summary>
+    public static KeyCopy AsKeys(PoseCopy copy) =>
+        new(copy.Kind, [new MotionKey(0, copy.Bones.ToImmutableDictionary(bone => bone.Bone, bone => bone.Value.ToBone(), StringComparer.Ordinal),
+            [.. copy.Bones.Where(bone => bone.Moved).Select(bone => bone.Bone)])]);
+
+    private static MotionTransform[] RestLocal(SkeletonDescription skeleton) =>
+        [.. skeleton.Bones.Select(bone => MotionTransform.From(bone.Reference))];
+
+    private static MotionTransform[] RestModel(SkeletonDescription skeleton) => MotionEvaluator.ModelSpace(skeleton, RestLocal(skeleton));
+
+    /// <summary>How the bone above both sides is turned from rest in <paramref name="model"/>: the body's middle turns with it.</summary>
+    private static Quaternion Body(SkeletonDescription skeleton, MotionTransform[] model, MotionTransform[] rest, int bone, int twin) =>
+        CommonAncestor(skeleton, bone, twin) is var middle and >= 0
+            ? Quaternion.Normalize(model[middle].Rotation * Quaternion.Inverse(Quaternion.Normalize(rest[middle].Rotation)))
+            : Quaternion.Identity;
 
     /// <summary>The nearest bone above both <paramref name="a"/> and <paramref name="b"/>; -1 when they share none.</summary>
     public static int CommonAncestor(SkeletonDescription skeleton, int a, int b) => MotionMirror.CommonAncestor(skeleton, a, b);
@@ -365,7 +788,7 @@ internal static class PoseEdits
     }
 
     /// <summary>
-    /// A pose key for the twin of a bone: the key's change from the clip's own transform
+    /// A pose key for the twin of a bone: the key's change from the transform under the layer
     /// (<paramref name="motion"/>, under a parent turned <paramref name="parent"/>), as the character makes
     /// it, mirrored across the middle of the body and made to the twin's own transform.
     /// </summary>

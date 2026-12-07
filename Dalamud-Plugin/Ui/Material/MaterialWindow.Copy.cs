@@ -3,6 +3,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Models;
 using InstantEdit.Services.Materials;
+using InstantEdit.Services.PreviewMods;
 using InstantEdit.Studio;
 
 namespace InstantEdit.Ui.Material;
@@ -30,11 +31,11 @@ internal sealed partial class MaterialWindow
         var block = target.Block;
         using (ImRaii.Disabled(Busy || block != null))
         {
-            if (ImGui.MenuItem("Save as copy into an option"))
+            if (ImGui.MenuItem("Save a copy into an option"))
                 StartCopy(current, target);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(block ?? $"Saves the material into an option of {target.ModName} as a new file. The original stays as it is.");
+            ImGui.SetTooltip(block ?? $"Saves the material as a new file in an option of {target.ModName}. The original is unchanged.");
     }
 
     private void StartCopy(MaterialSession current, IModFileCopies target)
@@ -61,13 +62,13 @@ internal sealed partial class MaterialWindow
             ImGui.EndPopup();
             return;
         }
-        Widgets.SectionHeader("Save a copy into an option");
-        Widgets.HintWrapped($"The edited material goes into the option you pick as a new file of {target.ModName}. The original file stays as it is.");
+        Lu.SectionHeader("Save a copy into an option");
+        Lu.HintWrapped($"Saves the edited material as a new file in the chosen option. The original is unchanged.");
         ImGui.Spacing();
         DrawCopyOptions();
         var chosen = copyOptions.FirstOrDefault(option => option.Key == copyChoice);
         if (chosen != null)
-            Widgets.HintWrapped(chosen.HasFile ? "This option uses the copy from now on. The file it used stays in the mod." : "Adds the material to this option.");
+            Lu.HintWrapped(chosen.HasFile ? "This option will use the copy instead. Its previous file stays in the mod." : "Adds the material to this option.");
         var block = target.Block;
         if (block != null)
         {
@@ -120,17 +121,21 @@ internal sealed partial class MaterialWindow
         {
             ImGui.TableNextRow();
             ImGui.TableNextColumn();
-            ImGui.TextColored(Theme.Muted, "The mod has no options to show.");
+            ImGui.TextColored(Theme.Muted, "This mod has no options.");
         }
     }
 
-    /// <summary>Writes the edited material, with the textures a preset made for it, into the option through the mod window.</summary>
+    /// <summary>
+    /// Writes the edited material, with the textures a preset made for it, into the option through the
+    /// mod window. A model's new second UV map goes over the model's own file, as Save writes it.
+    /// </summary>
     private void SaveCopy(MaterialSession current, IModFileCopies target, string optionKey)
     {
         var doc = current.Current;
-        if (current.ModelChangesFor(doc).Count > 0)
+        var models = current.ModelChangesFor(doc);
+        if (models.Any(model => !model.Model.IsModFile))
         {
-            Say(FeedbackSeverity.Warning, "A copy can't carry the model's new second UV map. Save writes both, or apply Scrolling pattern again without it.");
+            Say(FeedbackSeverity.Warning, "A copy can't include a game model's new second UV map. Use Save.");
             return;
         }
         // Saves and restores of other windows may be writing the same mod's option files right now.
@@ -151,13 +156,46 @@ internal sealed partial class MaterialWindow
             }
             var material = result.Files.First(file => string.Equals(file.GamePath, current.Source.GamePath, StringComparison.OrdinalIgnoreCase));
             current.SavedAsCopy(doc, material.DiskPath, material.RelPath, bytes);
-            Say(FeedbackSeverity.Success, $"Saved a copy into {result.OptionLabel}. The original is as it was. Save now writes the copy.");
+            var saved = $"Saved a copy into {result.OptionLabel}. The original is unchanged, and Save now updates the copy.";
+            if (models.Count == 0)
+                Say(FeedbackSeverity.Success, saved);
+            else
+                SaveCopyModels(current, models, saved);
         }
         catch (Exception e)
         {
             log.Warning(e, "Could not save a copy of the material into an option.");
-            Say(FeedbackSeverity.Error, $"The copy could not be saved: {e.Message}");
+            Say(FeedbackSeverity.Error, $"Could not save the copy: {e.Message}");
         }
         finally { ModWrites.Release(); }
+    }
+
+    /// <summary>After a copy: writes the model's new second UV map over the model's own file, then says how both went.</summary>
+    private void SaveCopyModels(MaterialSession current, IReadOnlyList<(PreviewSource Model, byte[] Bytes)> models, string saved)
+    {
+        var objectIndex = current.Source.ObjectIndex;
+        Action? modelsSaved = null;
+        Run(async () =>
+        {
+            // Waits for the copy's own hold on the mod's files to end.
+            await ModWrites.WaitAsync(life.Token).ConfigureAwait(false);
+            try
+            {
+                (var result, modelsSaved) = await current.SaveModelsAsync(models, previewMods, objectIndex, "Saved copy").ConfigureAwait(false);
+                return result.Warnings.Count == 0 ? null : $"{saved} {string.Join(" ", result.Warnings)}";
+            }
+            catch (Exception e)
+            {
+                log.Warning(e, "Could not save the model's second UV map with the material copy.");
+                return $"{saved} The model's second UV map wasn't saved: {e.Message}";
+            }
+            finally { ModWrites.Release(); }
+        }, warning =>
+        {
+            modelsSaved?.Invoke();
+            if (modelsSaved != null)
+                ForgetModels();
+            return warning ?? saved;
+        });
     }
 }

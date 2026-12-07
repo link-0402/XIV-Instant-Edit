@@ -1,6 +1,8 @@
 ﻿using System.Collections.Immutable;
 using System.Globalization;
 using System.Numerics;
+using InstantEdit.Models;
+using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Ui.Timeline;
 
@@ -50,6 +52,50 @@ internal static class TimelineEditorFixture
         editor.Select(faces[1].Key);
         check(editor.DeleteSelection() && editor.Document.FacePack == null && editor.Undo() && editor.Document.FacePack == "emot/laugh",
             "deleting the last face in the editor drops the library in the same undo step");
+
+        // Smile is in smile and smile_st, Grin only in smile_st, Wink only in smile.
+        var sets = new Dictionary<string, ImmutableArray<string>>(StringComparer.Ordinal)
+        {
+            ["cfxf_smile"] = ["smile", "smile_st"], ["cfxf_smile_st"] = ["smile_st"], ["cfxf_wink"] = ["smile"],
+        };
+        var smiling = Doc(100, Ev("t1", TimelineLane.Expression, 0, 30, true, magic: "C010", path: "cfxf_smile")) with { FacePack = "smile" };
+        var grin = Ev("", TimelineLane.Expression, 50, 30, true, magic: "C010", path: "cfxf_smile_st");
+        var switching = new TimelineEditor(smiling) { ResidentMotions = resident, MotionPacks = sets };
+        var choice = switching.ChoosePack(["smile_st"]);
+        check(switching.Add([grin], "smile_st") && switching.LastError == null &&
+              switching.LastNotice == TimelineEdits.PacksMixed(FaceLibraryMod.AutoLibraryName) && switching.Document.FacePack == "smile" &&
+              switching.Document.Events[^1] is { Path: "cfxf_smile_st", Pack: "smile_st" } && switching.Document.Events[0].Pack == null &&
+              switching.Undo() && ReferenceEquals(switching.Document, smiling),
+            "an add from another set without the switch keeps its own set, saying the save copies the faces");
+        check(choice.Switches && switching.Add([grin], choice.Pack, choice.Switches) && switching.Document.FacePack == "smile_st" &&
+              switching.Document.Events.Length == 2 && switching.LastError == null && switching.LastNotice == TimelineEdits.PackSwitched("smile_st") &&
+              switching.Undo() && ReferenceEquals(switching.Document, smiling) && switching.Redo() && switching.Document.FacePack == "smile_st",
+            "Grin switches a Smile timeline to smile_st and comes in, as one undo step, saying so");
+        switching.Press(TimelineHit.None());
+        switching.Release();
+        check(switching.LastNotice == null, "the note goes with the next click");
+
+        var winking = Doc(100, Ev("t1", TimelineLane.Expression, 0, 30, true, magic: "C010", path: "cfxf_smile"),
+            Ev("t2", TimelineLane.Expression, 40, 30, true, magic: "C010", path: "cfxf_wink")) with { FacePack = "smile" };
+        var replacing = new TimelineEditor(winking) { ResidentMotions = resident, MotionPacks = sets };
+        var wink = winking.Events[1];
+        var mixing = replacing.ChoosePack(["smile_st"]);
+        check(mixing.Mixes && replacing.ReplaceFace(winking.Events[0] with { Path = "cfxf_smile_st" }, mixing) &&
+              replacing.Document.FacePack == "smile" && replacing.Document.Events[0] is { Path: "cfxf_smile_st", Pack: "smile_st" } &&
+              replacing.LastNotice == TimelineEdits.PacksMixed(FaceLibraryMod.AutoLibraryName) && replacing.Undo() && ReferenceEquals(replacing.Document, winking),
+            "a face no set can hold beside the others keeps its own set");
+        var named = new TimelineEditor(winking) { ResidentMotions = resident, MotionPacks = sets, MixedLibraryName = () => "Ring Faces" };
+        check(named.ReplaceFace(winking.Events[0] with { Path = "cfxf_smile_st" }, named.ChoosePack(["smile_st"])) &&
+              named.LastNotice == TimelineEdits.PacksMixed("Ring Faces"),
+            "the notice names the expression library Settings chooses");
+        var swap = replacing.ChoosePack(["smile_st"], except: "t2");
+        check(swap.Switches && replacing.ReplaceFace(wink with { Path = "cfxf_smile_st" }, swap) && replacing.Document.FacePack == "smile_st" &&
+              replacing.Document.Events[1].Path == "cfxf_smile_st" && replacing.LastNotice == TimelineEdits.PackSwitched("smile_st") &&
+              replacing.Undo() && ReferenceEquals(replacing.Document, winking),
+            "replacing Wink with Grin switches to smile_st, which still has Smile, as one undo step");
+        check(replacing.ReplaceFace(wink with { Path = "cfxf_smile" }, replacing.ChoosePack(["smile", "smile_st"], except: "t2")) &&
+              replacing.Document.FacePack == "smile" && replacing.LastNotice == null,
+            "a face the timeline's set has keeps the set");
     }
 
     /// <summary>
@@ -80,8 +126,234 @@ internal static class TimelineEditorFixture
         History(check);
         Gestures(check);
         Keys(check);
+        GroupEnd(check);
         Panel(check);
+        Copies(check);
         Holding(check);
+        PropGroups(check);
+        PropLayers(check);
+    }
+
+    /// <summary>A bending prop's own motion goes with its prop in the same undo step, and stays through a swap that keeps the slot.</summary>
+    private static void PropLayers(Action<bool, string> check)
+    {
+        const ushort set = 1912;
+        var summon = PropMotionFixture.Summon("n1");
+        var doc = PropMotions.With(Doc(100, Ev("t1", TimelineLane.Motion, 0, 100, true, TimelineAccess.Locked, magic: "C009", path: "cbem_sp01"), summon), set,
+            new PropMotion(PropBase.Still, [PropMotionFixture.Layer("m1")]));
+        var editor = Editor(doc);
+        check(editor.Commit(TimelineEdits.Delete(editor.Document, ["n1"])) && editor.Document.PropMotion.IsEmpty && TimelineEdits.Find(editor.Document, "n1") == null &&
+              editor.History.UndoCount == 1, "deleting a bending prop takes its motion with it, in one undo step");
+        check(editor.Undo() && PropMotions.Of(editor.Document, set) is { Base: PropBase.Still, Layers: [{ Key: "m1" }] } && TimelineEdits.Find(editor.Document, "n1") != null,
+            "undo brings the prop and its motion back");
+        check(editor.Redo() && editor.Document.PropMotion.IsEmpty && editor.Undo(), "redo takes both again");
+
+        var moved = summon with { Values = summon.Values.SetItem("Model", 9901).SetItem("Body", 26) };
+        check(editor.Commit(TimelineEdits.Replace(editor.Document, moved)) && editor.Document.PropMotion.IsEmpty && TimelineEdits.Find(editor.Document, "n1") != null,
+            "a prop moved off its game prop slot loses its motion");
+        editor.Undo();
+        var index = editor.Document.Events.IndexOf(TimelineEdits.Find(editor.Document, "n1")!);
+        var swapped = summon with { Source = summon.Source! with { SourceModel = "chara/accessory/a0132/model/c0101a0132_ril.mdl" } };
+        check(editor.Commit(editor.Document with { Events = editor.Document.Events.SetItem(index, swapped) }) &&
+              PropMotions.Of(editor.Document, set) is { Layers: [{ Key: "m1" }] }, "another model on the same slot keeps the motion");
+        check(editor.Commit(editor.Document with { Events = editor.Document.Events.SetItem(index, swapped with { Source = null }) }) &&
+              PropMotions.Of(editor.Document, set) is { Layers: [{ Key: "m1" }] }, "so does a summon left on the slot without its source");
+
+        // An entry for a prop that isn't there never gets in: the edit that made it is no edit.
+        var bare = Editor(Doc(100, Ev("t1", TimelineLane.Motion, 0, 100, true, TimelineAccess.Locked, magic: "C009", path: "cbem_sp01")));
+        bare.Commit(PropMotions.SetBase(bare.Document, set, PropBase.Still));
+        check(bare.Document.PropMotion.IsEmpty && bare.History.UndoCount == 0 && !bare.Dirty, "a base for a prop the clip doesn't hold changes nothing");
+    }
+
+    /// <summary>Sound and effect copies follow their original: everything but their start comes from it.</summary>
+    private static void Copies(Action<bool, string> check)
+    {
+        var editor = Editor();
+        editor.Select("t2");
+        editor.Select("t3", ctrl: true);
+        editor.Select("t5", ctrl: true);
+        check(editor.DuplicateSelection() && editor.Selected.Count == 3, "three events duplicate together");
+        string CopyOf(string key) => editor.Document.Events.Single(ev => ev.Follows == key).Key;
+        var sound = CopyOf("t3");
+        var effect = CopyOf("t5");
+        check(editor.Document.Events.Single(ev => ev.Lane == TimelineLane.Expression && ev.Key != "t2").Follows == null &&
+              Event(editor, sound) is { Path: "sound/a.scd", CloneOf: "t3" } && Event(editor, effect) is { Path: "vfx/a.avfx", Duration: 30 } &&
+              !TimelineEdits.CanResize(Event(editor, effect)) && TimelineEdits.CanResize(Event(editor, "t5")),
+            "a duplicated sound or effect follows its original and can't be resized on its own; a face copy is on its own");
+
+        var start = Event(editor, effect).Start;
+        var steps = editor.History.UndoCount;
+        check(editor.Replace(Event(editor, "t5") with { Path = "vfx/b.avfx", Duration = 40 }) && editor.History.UndoCount == steps + 1 &&
+              Event(editor, effect) is { Path: "vfx/b.avfx", Duration: 40 } changed && changed.Start == start,
+            "an edit to the original changes its copy in the same undo step, and the copy keeps its start");
+        editor.Replace(Event(editor, effect) with { Path = "vfx/c.avfx", Duration = 5 });
+        check(Event(editor, effect) is { Path: "vfx/b.avfx", Duration: 40 } && editor.History.UndoCount == steps + 1,
+            "a copy doesn't change what it plays on its own");
+        check(editor.Replace(Event(editor, effect) with { Start = 3 }) && Event(editor, effect) is { Start: 3, Path: "vfx/b.avfx" },
+            "a copy moves on its own");
+
+        editor.Select(sound);
+        check(editor.DuplicateSelection() && Event(editor, editor.Primary!).Follows == "t3", "a copy of a copy follows the original");
+        var second = editor.Primary!;
+        check(TimelineCopies.LinkedWith(editor.Document, Event(editor, "t3")) == 2 && TimelineCopies.LinkedWith(editor.Document, Event(editor, second)) == 2 &&
+              TimelineCopies.LinkedWith(editor.Document, Event(editor, "t2")) == 0,
+            "an original and each of its copies count the two other linked entries");
+        check(editor.Replace(Event(editor, "t3") with { Path = "sound/c.scd" }) &&
+              Event(editor, sound).Path == "sound/c.scd" && Event(editor, second).Path == "sound/c.scd" && editor.Undo() &&
+              Event(editor, sound).Path == "sound/a.scd",
+            "choosing another sound for the original replaces it in every linked entry, as one undo step");
+        editor.Select("t3");
+        check(editor.DeleteSelection() && Event(editor, sound).Follows == null && Event(editor, second).Follows == sound &&
+              editor.Undo() && Event(editor, second).Follows == "t3" && Event(editor, sound).Follows == "t3",
+            "deleting the original makes its earliest copy the original, which the others follow; undo links them back");
+        check(editor.Unlink(second) && Event(editor, second).Follows == null &&
+              editor.Replace(Event(editor, second) with { Path = "sound/b.scd" }) && Event(editor, second).Path == "sound/b.scd" &&
+              Event(editor, sound).Path == "sound/a.scd" && !editor.Unlink("t3"),
+            "an unlinked copy changes on its own; unlinking an event that follows nothing does nothing");
+
+        var paster = Editor();
+        paster.Select("t3");
+        paster.Copy();
+        check(paster.Paste() && Event(paster, paster.Primary!).Follows == "t3", "a sound pasted into the clip it was copied from follows it");
+        paster.Reset(Sample());
+        check(paster.Paste() && Event(paster, paster.Primary!).Follows == null, "pasted after a reload, it is on its own");
+        var partner = Editor();
+        partner.Playhead = 20;
+        check(partner.CanPaste && partner.Paste() && Event(partner, partner.Primary!) is { Follows: null, Start: 20, Path: "sound/a.scd" } pastedOver &&
+              pastedOver.Key != "t3",
+            "a sound copied in one actor's timeline pastes into another's, on its own, even where that clip has the same entry");
+
+        // A sound imported in one actor's timeline comes with its copy into another's, which keeps an import it already has.
+        var imported = new TimelineImport("sound/a.scd", ImmutableDictionary<string, byte[]>.Empty.Add("sound/a.scd", [1, 2]), 1f);
+        var other = new TimelineImport("vfx/a.avfx", ImmutableDictionary<string, byte[]>.Empty.Add("vfx/a.avfx", [3]), 0f);
+        var copying = Editor();
+        copying.Imports = new(StringComparer.OrdinalIgnoreCase) { ["sound/a.scd"] = imported, ["vfx/a.avfx"] = other };
+        copying.Select("t3");
+        copying.Copy();
+        var receiving = Editor();
+        var ownImport = imported with { Seconds = 2f };
+        receiving.Imports = new(StringComparer.OrdinalIgnoreCase);
+        check(receiving.Paste() && receiving.Imports.Count == 1 && ReferenceEquals(receiving.Imports["sound/a.scd"], imported),
+            "a pasted sound brings the import it plays from the actor it was copied from, and only that one");
+        receiving.Imports["sound/a.scd"] = ownImport;
+        check(receiving.Paste() && ReferenceEquals(receiving.Imports["sound/a.scd"], ownImport), "a paste keeps an import the actor already has");
+
+        // An undo brings back the next key, so a later event can take the copied one's key: the paste follows it only while it plays the same.
+        var reused = Editor();
+        var addedOnce = reused.Add([Ev("", TimelineLane.Sound, 20, path: "sound/new.scd")], null);
+        var added = reused.Primary;
+        check(addedOnce && added != null && reused.Copy() && reused.Paste() && Event(reused, reused.Primary!).Follows == added,
+            "a new sound pasted while it is there follows it");
+        reused.Undo();
+        reused.Undo();
+        check(reused.Add([Ev("", TimelineLane.Sound, 20, path: "sound/other.scd")], null) && reused.Primary == added &&
+              reused.Paste() && Event(reused, reused.Primary!) is { Follows: null, Path: "sound/new.scd" },
+            "after an undo, a paste doesn't follow another sound that took the copied one's key");
+
+        var grouped = TimelineEdits.Duplicate(Doc(100, Ev("t1", TimelineLane.Effect, 10, 20, true, group: "g1", magic: "C012", path: "vfx/a.avfx")),
+            ["t1"], 30, out _);
+        check(grouped.Events[^1].Follows == null && TimelineEdits.CanResize(grouped.Events[^1]), "a prop's part copies on its own and keeps its length");
+
+        // A file's entries each hold their own fields: equal, not shared.
+        var louder = NoValues.Add("Volume", 2);
+        var read = Doc(100, Ev("t1", TimelineLane.Sound, 40, path: "sound/x.scd") with { Values = NoValues.Add("Volume", 1) },
+            Ev("t2", TimelineLane.Sound, 10, path: "sound/x.scd") with { Values = NoValues.Add("Volume", 1) },
+            Ev("t3", TimelineLane.Sound, 60, path: "sound/x.scd") with { Values = louder },
+            Ev("t4", TimelineLane.Sound, 70, path: "sound/x.scd") with { Conditional = true },
+            Ev("t5", TimelineLane.Sound, 90, access: TimelineAccess.Locked, path: "sound/x.scd"),
+            Ev("t6", TimelineLane.Effect, 80, 30, true, magic: "C012", path: "vfx/a.avfx"));
+        var relinked = TimelineCopies.Relink(read);
+        var sample = Sample();
+        check(relinked.Events.Select(ev => ev.Follows).SequenceEqual(["t2", null, null, null, null, null]) &&
+              ReferenceEquals(TimelineCopies.Relink(sample), sample) && ReferenceEquals(TimelineCopies.Settle(relinked), relinked) &&
+              ReferenceEquals(TimelineCopies.Settle(sample), sample) && ReferenceEquals(relinked.Events[0].Values, relinked.Events[1].Values),
+            "an opened clip links entries with the same file and fields to the earliest, already settled; other fields, conditions and locked entries stay apart");
+        var opened = Editor(relinked);
+        opened.Press(Hit(opened, At(80, 4)));
+        opened.Release();
+        check(opened.History.UndoCount == 0 && !opened.History.Dirty, "a click that moves nothing on an opened clip with copies is no edit");
+    }
+
+    /// <summary>
+    /// A prop's length drags and types as one: the fade-out follows the summon's end and the hold after it, the left
+    /// edge moves every part, and typing a length works from the length the field edit began with.
+    /// </summary>
+    private static void PropGroups(Action<bool, string> check)
+    {
+        static ImmutableDictionary<string, double> Fade(double from, double to) =>
+            NoValues.Add("StartVisibility", from).Add("EndVisibility", to);
+        var doc = Doc(100,
+            Ev("s", TimelineLane.Prop, 0, 81, true, group: "p1", magic: "C198"),
+            Ev("f", TimelineLane.Prop, 72, 9, true, group: "p1", magic: "C094") with { Values = Fade(1, 0) },
+            Ev("h", TimelineLane.Prop, 81, 5, true, group: "p1", magic: "C094") with { Values = Fade(0, 0) },
+            Ev("x", TimelineLane.Sound, 50));
+        var editor = Editor(doc);
+        var row = editor.Layout.RowOf(editor.Layout.IndexOf("s"));
+        var edge = Hit(editor, At(81, row, -1));
+        editor.Press(edge);
+        check(edge is { Part: TimelinePart.RightEdge, Key: "s" } && editor.Gesture == TimelineGesture.ResizeRight, "a prop's summon has a right edge to drag");
+        editor.Drag(edge.Frame + 10);
+        editor.Release();
+        check(Event(editor, "s").Duration == 91 && Event(editor, "f") is { Start: 82, Duration: 9 } && Event(editor, "h") is { Start: 91, Duration: 5 } &&
+              Event(editor, "x").Start == 50 && editor.History.UndoCount == 1,
+            "dragging a prop's end takes its fade-out and hold along, as one step");
+
+        var left = Hit(editor, At(0, row, 1));
+        editor.Press(left);
+        editor.Drag(left.Frame + 5);
+        editor.Release();
+        check(left.Part == TimelinePart.LeftEdge && Event(editor, "s") is { Start: 5, Duration: 91 } && Event(editor, "f").Start == 87 && Event(editor, "h").Start == 96,
+            "dragging a prop's start moves every part");
+
+        var typed = Editor(doc);
+        typed.BeginFieldEdit();
+        typed.Replace(Event(typed, "s") with { Duration = 1 });
+        var squeezed = Event(typed, "f");
+        typed.Replace(Event(typed, "s") with { Duration = 61 });
+        typed.EndFieldEdit();
+        check(squeezed is { Start: 0, Duration: 1 } && Event(typed, "s").Duration == 61 && Event(typed, "f") is { Start: 52, Duration: 9 } &&
+              Event(typed, "h") is { Start: 61, Duration: 5 } && typed.History.UndoCount == 1,
+            "typing a prop's length moves its fade-out from where the edit began, as one step");
+        var started = Editor(doc);
+        started.BeginFieldEdit();
+        started.Replace(Event(started, "s") with { Start = 3 });
+        started.Replace(Event(started, "s") with { Start = 10 });
+        started.EndFieldEdit();
+        check(Event(started, "s") is { Start: 10, Duration: 81 } && Event(started, "f").Start == 82 && Event(started, "h").Start == 91 &&
+              Event(started, "x").Start == 50 && started.History.UndoCount == 1,
+            "typing a prop's start moves every part from where the edit began, as one step");
+
+        // Ruling R16: no fade-out or hold after a prop that lasts to the clip's end, so the Add isn't pulled back for it and a
+        // looping clip doesn't hide it (2026-10-30).
+        TimelineEvent[] AddProp(int start)
+        {
+            var adding = Editor(Doc(100, Ev("x", TimelineLane.Sound, 50)));
+            adding.Add(TimelineTemplates.Create(new(TimelineAddKind.Prop, start, "", 60, Prop: new TimelinePropModel(1922, 1, 1, 235), ClipLength: 100)), null);
+            return [.. adding.Document.Events.Where(e => e.Magic != "C063")];
+        }
+        var ending = AddProp(40);
+        static bool FadesOut(TimelineEvent e) => e.Magic == "C094" && e.Values["StartVisibility"] == 1 && e.Values["EndVisibility"] == 0;
+        check(ending.Single(e => e.Magic == "C198").Start == 40 && ending.All(e => e.Start < 100) && !ending.Any(FadesOut) &&
+              ending.Count(e => e.Magic == "C094") == 2,
+            "a prop added to end with the clip lands where it was added, with no fade-out or hold");
+        var past = AddProp(50);
+        check(past.Single(e => e.Magic == "C198").Start == 50 && past.Count(e => e.Magic == "C094") == 2 && !past.Any(FadesOut),
+            "a prop added to outlast the clip lands where it was added, keeping only its opening hide and fade-in");
+
+        // A prop place is an edit like any other: it lands, undoes in one step and Reset takes it off, on a C043 too.
+        var place = new TimelinePropPlace(0, false, null, new Vector3(0, .05f, 0), Vector3.Zero, 1);
+        var placing = Editor(Doc(100, Ev("s", TimelineLane.Prop, 0, 60, true, group: "p1", magic: "C198"),
+            Ev("w", TimelineLane.Prop, 0, 0, access: TimelineAccess.Movable, group: "p2", magic: "C043"),
+            Ev("c", TimelineLane.Prop, 1, access: TimelineAccess.Movable, group: "p2", magic: "C014")));
+        var unplaced = placing.Document;
+        check(placing.Replace(Event(placing, "s") with { Place = place }) && Event(placing, "s").Place == place && placing.History.UndoCount == 1 &&
+              placing.Undo() && ReferenceEquals(placing.Document, unplaced),
+            "a C198's place lands and undoes in one step");
+        check(placing.Replace(Event(placing, "w") with { Place = place }) && Event(placing, "w").Place == place &&
+              placing.Replace(Event(placing, "w") with { Place = null }) && Event(placing, "w").Place == null,
+            "a C043, which only moves, takes a place and Reset takes it off");
+        check(!placing.Replace(Event(placing, "c") with { Place = place }) && Event(placing, "c").Place == null,
+            "a prop control takes no place");
     }
 
     /// <summary>
@@ -140,6 +412,30 @@ internal static class TimelineEditorFixture
         var off = TimelineEdits.Replace(doc, doc.Events[3] with { Values = free });
         check(off.Events[3].Duration == 20 && TimelineDocument.Holds(off.Events[3]) && TimelineLayout.Build(off).EndOf(3) == 85,
             "turning it off keeps the stored length, which the face then ignores");
+
+        // A face over the whole of a looping clip plays on its first loop only, timed or held (seen in game 2026-11-28).
+        var kept = Face("kept", 0, TimelineDocument.KeptDuration, timed);
+        check(doc.FirstLoopOnly(Face("whole", 0, 100, timed), true) && doc.FirstLoopOnly(Face("past", 0, 120, timed), true) &&
+              doc.FirstLoopOnly(doc.Events[1], true) && !doc.FirstLoopOnly(Face("whole", 0, 100, timed), false) &&
+              !doc.FirstLoopOnly(Face("short", 0, 99, timed), true) && !doc.FirstLoopOnly(Face("late", 5, 100, timed), true) &&
+              !doc.FirstLoopOnly(doc.Events[3], true) && !doc.FirstLoopOnly(doc.Events[5], true) &&
+              !doc.FirstLoopOnly(Face("blink", 0, 100, timed, "cfxb_blink1"), true) && TimelineDocument.Kept(kept) && !doc.FirstLoopOnly(kept, true),
+            "only a face from frame 0 to the end of a looping clip, timed or held, plays on the first loop only; kept faces, lips and blinks don't");
+
+        // A timed face that starts while another plays fades in over the frames the other has left; the other never comes back
+        // (measured in game 2026-11-28).
+        var faces = Doc(144, Face("smile", 0, 143, timed), Face("wink", 73, 50, timed, "cfxf_wink"), Face("frown", 130, 14, timed, "cfxf_angry"),
+            Face("held", 5, 10, free), Face("blink", 80, 8, timed, "cfxb_blink1"));
+        check(faces.FadeOut(faces.Events[0]) is { From: 73, To: 143, By.Key: "wink" } && faces.FadeIn(faces.Events[1]) is { From: 73, To: 143, Over.Key: "smile" } &&
+              faces.FadeOut(faces.Events[1]) == null && faces.FadeIn(faces.Events[2]) is { From: 130, To: 143, Over.Key: "smile" } &&
+              faces.FadeOut(faces.Events[3]) == null && faces.FadeIn(faces.Events[3]) == null && faces.FadeIn(faces.Events[4]) == null,
+            "a timed face fades out from the first face that starts while it plays to its own end, and that face fades in over the same frames");
+        var touching = Doc(300, Face("a", 30, 120, timed), Face("b", 150, 120, timed, "cfxf_wink"));
+        check(touching.FadeOut(touching.Events[0]) == null && touching.FadeIn(touching.Events[1]) == null,
+            "faces back to back don't fade into each other");
+        check(TimelineDocument.FadeWeight(0) == 0 && TimelineDocument.FadeWeight(1) == 1 && TimelineDocument.FadeWeight(.5f) == .5f &&
+              Math.Abs(TimelineDocument.FadeWeight(.2f) - .104f) < .001f && TimelineDocument.FadeWeight(2) == 1 && TimelineDocument.FadeWeight(-1) == 0,
+            "a face fade follows a smooth step, 0.10 at a fifth of the way and 0.90 at four fifths");
 
         // Lip sync and blinks without time control play their own length (lip shapes: 40 or 10 frames in every
         // vanilla face), which only the face's animation files know.
@@ -315,9 +611,23 @@ internal static class TimelineEditorFixture
               layout.EndOf(layout.IndexOf("s1")) == 6,
             "an event's visible length takes room in its row; a bare marker takes one frame");
         check(layout.RowAt(23, 20, 24) == -1 && layout.RowAt(24, 20, 24) == 0 && layout.RowAt(24 + 20 * 3 + 1, 20, 24) == 3 &&
-              layout.RowAt(24 + 20 * 8, 20, 24) == 8 && layout.RowAt(24 + 20 * 9, 20, 24) == -1 && TimelineLayout.RowTop(2, 20, 24) == 64 && layout.Height(20, 24) == 204 &&
+              layout.RowAt(24 + 20 * 8, 20, 24) == 8 && layout.RowAt(24 + 20 * 9, 20, 24) == -1 && layout.RowTop(2, 20, 24) == 64 && layout.Height(20, 24) == 204 &&
               layout.RowAt(30, 20, 24, scrollY: 40) == 2 && layout.LaneSpan(TimelineLane.Sound, 20, 24) == (104, 144),
             "rows map to y and back below the ruler, with vertical scrolling");
+        // Two layers, the first unfolded into one bone row: layers 6 and 8 are as tall as the clip band, the bone row 7 and the add row 9 are not.
+        var layered = TimelineLayout.Build(doc with
+        {
+            Events = [],
+            Motion = [new("m1", MotionLayerKind.Offset, "One", 0, 10, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth, [],
+                          [new MotionKey(5, ImmutableDictionary<string, BoneTransform>.Empty.Add("j_te_r", new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)))]),
+                      new("m2", MotionLayerKind.Offset, "Two", 0, 10, 0, 0, 1, PoseComponents.All, MotionInterpolation.Smooth)],
+        }, unfolded: new HashSet<string> { "m1" });
+        check(layered.LayerRow(0) == 6 && layered.BoneAt(7) is (0, "j_te_r") && layered.LayerRow(1) == 8 &&
+              layered.RowHeight(6, 20) == 20 * TimelineLayout.TallRow && layered.RowHeight(7, 20) == 20 && layered.RowHeight(8, 20) == 30 && layered.RowHeight(9, 20) == 20 &&
+              layered.RowTop(7, 20, 24) == 24 + 6 * 20 + 30 && layered.RowTop(9, 20, 24) == 24 + 7 * 20 + 60 && layered.Height(20, 24) == 24 + 8 * 20 + 60 &&
+              layered.RowAt(24 + 6 * 20 + 29, 20, 24) == 6 && layered.RowAt(24 + 6 * 20 + 30, 20, 24) == 7 && layered.RowAt(24 + 7 * 20 + 59, 20, 24) == 8 &&
+              layered.RowAt(24 + 8 * 20 + 59, 20, 24) == 9 && layered.RowAt(24 + 8 * 20 + 60, 20, 24) == -1,
+            "a layer's own row is as tall as the clip band; its bone rows and the add row stay one row tall");
         check(layout.IndexOf("missing") == -1 && TimelineLayout.Build(new TimelineDocument(10, 10, null, default, 0)).RowCount == 7,
             "an empty document still lays out its fixed lanes");
     }
@@ -343,8 +653,8 @@ internal static class TimelineEditorFixture
             "the length handle sits on the ruler and the motion lane, not on other lanes");
         check(Hit(new(150, 10)) is { Part: TimelinePart.Ruler, Frame: 12.5f, Lane: null } && Hit(At(20, 1) with { X = 50 }) is
               { Part: TimelinePart.Legend, Lane: TimelineLane.Expression } && Hit(new(50, 10)).Part == TimelinePart.None &&
-              Hit(At(10, 7)).Part == TimelinePart.MotionLane && Hit(At(10, 8)).Part == TimelinePart.None && Hit(At(200, 1)).Part == TimelinePart.None,
-            "the ruler, the legend and the space outside the rows are told apart");
+              Hit(At(10, 7)).Part == TimelinePart.MotionLane && Hit(At(10, 8)) is { Part: TimelinePart.MotionLane, Row: 7 } && Hit(At(200, 1)).Part == TimelinePart.None,
+            "the ruler, the legend and the space outside the rows are told apart; the space under the rows adds a layer");
 
         var crowded = Doc(100, Ev("a", TimelineLane.Sound, 50), Ev("b", TimelineLane.Sound, 51));
         var crowdedLayout = TimelineLayout.Build(crowded);
@@ -466,8 +776,8 @@ internal static class TimelineEditorFixture
         var same = TimelineEdits.Add(face, [Ev("", TimelineLane.Expression, 40, 30, true, magic: "C010", path: "cfxf_smile")], "EMOT/LAUGH", out var sameError);
         var other = TimelineEdits.Add(same, [Ev("", TimelineLane.Expression, 60, 30, true, magic: "C010", path: "cfxf_sad")], "bad", out var otherError);
         check(faceError == null && face.FacePack == "emot/laugh" && sameError == null && same.Events.Length == 3 && same.FacePack == "emot/laugh" &&
-              ReferenceEquals(other, same) && otherError is { Length: > 0 } && !otherError.Contains('…') && !otherError.Contains("..."),
-            "an expression library is set by the first Add that needs one and a different one is refused");
+              same.Events.All(ev => ev.Pack == null) && otherError == null && other.FacePack == "emot/laugh" && other.Events[^1] is { Path: "cfxf_sad", Pack: "bad" },
+            "an expression library is set by the first Add that needs one, and a face from a different one keeps its own");
         Libraries(check, same);
         check(TimelineEdits.Add(face, [Ev("", TimelineLane.Sound, 1)], null, out _).FacePack == "emot/laugh" &&
               ReferenceEquals(TimelineEdits.Add(props, [], "bad", out var emptyError), props) && emptyError == null &&
@@ -747,6 +1057,36 @@ internal static class TimelineEditorFixture
             "events added together select and move together");
     }
 
+    /// <summary>
+    /// Another actor's longer clip plays on one playhead with this one: the ruler goes on to the group's end, and a step or
+    /// scrub past this clip's end moves the shared frame while this clip stands on its last frame.
+    /// </summary>
+    private static void GroupEnd(Action<bool, string> check)
+    {
+        var editor = new TimelineEditor(Sample());
+        var own = editor.ViewExtent;
+        editor.GroupEnd = 220;
+        check(editor.ViewExtent == 220 && own == TimelineEdits.Extent(editor.Document), "group end: the view reaches the longest clip's end");
+        editor.MoveTo(150);
+        check(editor.Playhead == 100 && editor.GroupFrame == 150 && editor.PastEnd, "group end: past this clip's end the playhead stands on its last frame");
+        editor.MoveTo(300);
+        check(editor.GroupFrame == 220, "group end: the shared frame stops at the group's end");
+        editor.MoveTo(40);
+        check(editor.Playhead == 40 && editor.GroupFrame == null && !editor.PastEnd, "group end: back inside the clip the playhead is its own again");
+        editor.Playhead = 100;
+        check(editor.Key(TimelineKey.Right) && editor.Playhead == 100 && editor.GroupFrame == 101 &&
+              editor.Key(TimelineKey.Right, shift: true) && editor.GroupFrame == 111 &&
+              editor.Key(TimelineKey.Left, shift: true) && editor.GroupFrame == 101 && editor.Key(TimelineKey.Left) && editor.GroupFrame == null &&
+              editor.Playhead == 100,
+            "group end: steps past the end move the shared frame by the usual amounts");
+        editor.MoveTo(150);
+        check(editor.Key(TimelineKey.End) && editor.Playhead == 100 && editor.GroupFrame == null,
+            "group end: End from past the end goes to this clip's end");
+        editor.GroupEnd = null;
+        editor.MoveTo(150);
+        check(editor.Playhead == 100 && editor.GroupFrame == null, "group end: alone a clip's playhead stops at its end, as before");
+    }
+
     private static void Keys(Action<bool, string> check)
     {
         var editor = Editor();
@@ -791,11 +1131,12 @@ internal static class TimelineEditorFixture
         faces.Select("t2");
         faces.Key(TimelineKey.Copy);
         faces.Commit(faces.Document with { FacePack = "bad" });
-        check(!faces.Key(TimelineKey.Paste) && faces.LastError != null && faces.Document.FacePack == "bad",
-            "pasting an expression into a timeline using another library is refused with a reason");
+        check(faces.Key(TimelineKey.Paste) && faces.LastError == null && faces.Document.FacePack == "bad" &&
+              faces.Selected.Count == 1 && Event(faces, faces.Selected.First()).Pack == "emot/laugh",
+            "pasting an expression into a timeline using another library keeps the library it was copied from");
         check(faces.Add([Ev("", TimelineLane.Sound, 3)], null) && faces.Selected.Count == 1 && faces.LastError == null &&
-              !faces.Add([Ev("", TimelineLane.Expression, 3, 10, true)], "emot/laugh") && faces.LastError != null,
-            "adding through the editor selects the new events or explains the refusal");
+              faces.Add([Ev("", TimelineLane.Expression, 3, 10, true)], "emot/laugh") && faces.LastError == null,
+            "adding through the editor selects the new events");
 
         check(editor.Key(TimelineKey.SelectAll) && editor.Selected.Count == editor.Document.Events.Length && editor.Primary != null, "select all");
         check(editor.Key(TimelineKey.Escape) && editor.Selected.Count == 0 && !editor.Key(TimelineKey.Escape), "escape clears the selection");

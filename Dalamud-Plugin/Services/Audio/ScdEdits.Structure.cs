@@ -8,14 +8,14 @@ internal sealed record ScdClip(ScdModelAudio Audio, ScdModelTrack? Track);
 internal static partial class ScdEdits
 {
     // Track commands that name audio entries or sounds of their own bank by index.
-    private const int ExternalAudio = 0x0F, MidiExternalAudio = 0x2C, PlayInnerSound = 0x3C;
+    internal const int ExternalAudio = 0x0F, MidiExternalAudio = 0x2C, PlayInnerSound = 0x3C;
 
     /// <summary>The audio each entry of <paramref name="sound"/> plays, with its track; refused when an entry plays no audio.</summary>
     public static ImmutableArray<ScdClip> Clips(byte[] scd, int sound = 0)
     {
         var m = ScdModel.Read(scd);
         if (sound < 0 || sound >= m.Sounds.Count)
-            throw new InvalidDataException("The sound file has no such sound.");
+            throw new InvalidDataException("The sound file doesn't have that sound.");
         var entries = m.Sounds[sound].Entries;
         if (entries.Count == 0 || entries.Any(e => e.Audio < 0 || e.Audio >= m.Audio.Count || m.Audio[e.Audio] is { Null: true } or { Data.Length: 0 }))
             throw new InvalidDataException("Every sound in the file must play audio.");
@@ -51,13 +51,15 @@ internal static partial class ScdEdits
     /// the new one gets playing/(n+1), the others shrink to fit, rounded down, and the remainder goes
     /// to the new one ([50, 50] becomes [33, 33, 34]; [30] with 70 playing nothing becomes [15, 15]).
     /// Everything is worked out before the model changes, so a refused Add leaves it as it was.
+    /// <paramref name="template"/> names the track to copy instead (one the set played before its removals);
+    /// <paramref name="maxSounds"/> above <see cref="MaxPlayedSounds"/> is only for showing an edit made past it.
     /// </summary>
-    public static void Add(ScdModel m, int sound, ScdClip clip)
+    public static void Add(ScdModel m, int sound, ScdClip clip, int? template = null, int maxSounds = MaxPlayedSounds)
     {
         var target = RequireSound(m, sound);
         RequireRandomSet(target);
-        if (target.Entries.Count >= byte.MaxValue)
-            throw new InvalidDataException("A random set can hold at most 255 sounds.");
+        if (target.Entries.Count >= maxSounds)
+            throw new InvalidDataException("The game plays at most 16 sounds in a set.");
         var shares = Shares(target);
         int[]? next = null;
         if (shares != null)
@@ -66,10 +68,11 @@ internal static partial class ScdEdits
             var others = Scale(shares.Shares, playing - playing / (shares.Shares.Length + 1));
             next = [.. others, playing - others.Sum()];
             if (next.Any(s => s < 0) || next.Sum() > 100)
-                throw new InvalidDataException("The chances can't make room for another sound.");
+                throw new InvalidDataException("Can't adjust the chances to fit another sound.");
         }
-        var first = target.Entries.FindIndex(e => e.Track >= 0 && e.Track < m.Tracks.Count);
-        var track = first >= 0 ? Fresh(m.Tracks[target.Entries[first].Track])
+        var first = template is >= 0 and var t && t < m.Tracks.Count ? t
+            : target.Entries.FindIndex(e => e.Track >= 0 && e.Track < m.Tracks.Count) is >= 0 and var e ? target.Entries[e].Track : -1;
+        var track = first >= 0 ? Fresh(m.Tracks[first])
             : clip.Track is { } own ? Fresh(own) : throw new InvalidDataException("The new sound has no track to play it.");
         MatchWait(track.Commands, clip.Audio);
         m.Tracks.Add(track);
@@ -85,7 +88,7 @@ internal static partial class ScdEdits
         RequireEntry(m, sound, entry);
         var target = m.Sounds[sound];
         if (target.Type is not (ScdSound.Normal or ScdSound.GroupRandom))
-            throw new InvalidDataException("Only a one-shot or a random set can change its sounds.");
+            throw new InvalidDataException("You can only change sounds in a one-shot or random set.");
         m.Audio.Add(Fresh(clip.Audio));
         target.Entries[entry] = target.Entries[entry] with { Audio = m.Audio.Count - 1 };
         if (target.Entries[entry].Track >= 0 && target.Entries[entry].Track < m.Tracks.Count)
@@ -108,7 +111,7 @@ internal static partial class ScdEdits
         var copy = m.Clone();
         var target = copy.Sounds[sound];
         if (target.Entries.Any(e => e.Track >= 0 && e.Track < copy.Tracks.Count && copy.Tracks[e.Track].Commands.Any(c => c.Type == PlayInnerSound)))
-            throw new InvalidDataException("This sound plays other sounds, so it can't be cut out.");
+            throw new InvalidDataException("This sound plays other sounds, so it can't be separated.");
         copy.Sounds = [target];
         copy.Layouts = [copy.Layouts[sound]];
         Compact(copy);
@@ -179,6 +182,9 @@ internal static partial class ScdEdits
         {
         }
     }
+
+    /// <summary><see cref="MatchWait"/> on the entry's own track, copied first when other entries share it.</summary>
+    internal static void MatchWaitOf(ScdModel m, int sound, int entry, ScdModelAudio audio) => MatchWait(m.Tracks[OwnTrack(m, sound, entry)].Commands, audio);
 
     /// <summary>The audio's length in whole milliseconds, rounded up; 0 when it is unknown.</summary>
     private static int Milliseconds(ScdModelAudio audio) => audio.Seconds > 0 ? (int)Math.Ceiling(audio.Seconds * 1000) : 0;

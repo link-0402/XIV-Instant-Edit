@@ -60,7 +60,7 @@ internal static class OggReader
         }
         catch (Exception e) when (e is not InvalidDataException)
         {
-            throw new InvalidDataException("This Ogg file could not be read as Ogg Vorbis: " + e.Message, e);
+            throw new InvalidDataException("Couldn't read this Ogg file as Ogg Vorbis: " + e.Message, e);
         }
         AudioClip.CheckLength(samples.Length / channels, rate, channels);
         var speakers = channels < VorbisSpeakers.Length ? VorbisSpeakers[channels] : [];

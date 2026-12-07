@@ -1,0 +1,692 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using InstantEdit.Services.Materials.Presets;
+using InstantEdit.Studio.Models.Project;
+using InstantEdit.Studio.Models.Resources;
+using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Live;
+using InstantEdit.Studio.Services.Project;
+using Newtonsoft.Json.Linq;
+
+namespace InstantEdit.Studio.Models;
+
+/// <summary>
+/// An open mod as a builder session's document: its files read back as items (see
+/// <see cref="ModItemReader"/>), again whenever its files, its meta.json or what was set up for it
+/// here changes. An edit is saved as recipes (see <see cref="LiveCompiler"/>): what differs from the
+/// item as read goes into the mod's replacements, and the editor's sync writes it. Until the write has
+/// been read back, <see cref="Hold"/> keeps the item as the user has it. A recipe made from a file
+/// outside the mod is let go of once written: the item then reads back from the mod's copy.
+/// </summary>
+internal sealed class ModStore : IPackStore
+{
+    private readonly ModEditor _editor;
+    private readonly IItemCatalog _catalog;
+    private List<PackGroup> _groups = new();
+    private List<PackGroup> _readGroups = new();
+
+    // What the last read was made from.
+    private ResourceGraph? _readGraph;
+    private PenumbraModMeta? _readMeta;
+    private int _readSession = -1;
+    private int _readMetaRevision = -1;
+
+    // The last frame the sync had a write waiting or running.
+    private DateTime _busyAt = DateTime.MinValue;
+
+    // The compile of each item as last read, made when first needed.
+    private ModItems? _baselinesOf;
+    private readonly Dictionary<uint, LiveCompile?> _baselines = new();
+
+    // The replacement the mod had at each key when this window first came to it (null: none).
+    private readonly Dictionary<string, ResourceReplacement?> _before = new(StringComparer.Ordinal);
+
+    // What each item's saves have set or cleared.
+    private readonly Dictionary<uint, Touched> _touched = new();
+
+    private readonly Dictionary<string, MtrlInfo?> _presetTemplates = new(StringComparer.OrdinalIgnoreCase);
+
+    // The sidecar's edit of each metadata entry and group when this window first came to it (null: none).
+    private readonly Dictionary<string, LiveManipulation?> _metaBefore = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, OwnedGroup?> _groupsBefore = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The keys an item's saves set or cleared, and what the item as read had at each before the first of them.</summary>
+    private sealed class Touched
+    {
+        public Dictionary<string, (OptionRef Option, string GamePath)> Applied { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, ResourceReplacement?> Original { get; } = new(StringComparer.Ordinal);
+
+        public Dictionary<string, (OptionRef Option, string Identity)> MetaApplied { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, LiveManipulation?> MetaOriginal { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> GroupsApplied { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, ModGroupOut?> GroupOriginal { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    public ModStore(ModEditor editor, IItemCatalog catalog)
+    {
+        _editor  = editor;
+        _catalog = catalog;
+        editor.Session.Adopted += ForgetAdopted;
+        editor.Session.Readdressed += Readdress;
+    }
+
+    /// <summary>
+    /// Options left the mod or changed address (on a mod without ids a reorder, removal, move or merge moves
+    /// others): what this window kept by option follows them, so a save never compares with, or puts back, what
+    /// was kept of another option at that address. What it kept of the options that went goes, as their set-ups did.
+    /// </summary>
+    private void Readdress(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    {
+        if (gone.Count == 0 && moved.Count == 0)
+            return;
+        var went = gone.ToHashSet();
+        Readdress(_before, went, moved, Retargeted);
+        Readdress(_metaBefore, went, moved, (edit, to) => edit == null ? null : edit with { Option = to });
+        foreach (var touched in _touched.Values)
+        {
+            Readdress(touched.Applied, went, moved, (place, to) => (to, place.GamePath));
+            Readdress(touched.Original, went, moved, Retargeted);
+            Readdress(touched.MetaApplied, went, moved, (place, to) => (to, place.Identity));
+            Readdress(touched.MetaOriginal, went, moved, (entry, to) => entry == null ? null : entry with { Option = to });
+        }
+
+        static ResourceReplacement? Retargeted(ResourceReplacement? recipe, OptionRef to)
+        {
+            if (recipe == null)
+                return null;
+            var copy = recipe.Clone();
+            copy.Option = to.Serialize();
+            return copy;
+        }
+    }
+
+    /// <summary>
+    /// One memory keyed as <see cref="WriteConflict.KeyFor"/> keys it ("option|path"), after <see cref="Readdress(IReadOnlyCollection{OptionRef}, IReadOnlyDictionary{OptionRef, OptionRef})"/>:
+    /// each key is looked up once, so two options that traded addresses trade what was kept of them.
+    /// </summary>
+    private static void Readdress<T>(Dictionary<string, T> memory, HashSet<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved,
+        Func<T, OptionRef, T> follow)
+    {
+        var now = new List<KeyValuePair<string, T>>(memory.Count);
+        bool changed = false;
+        foreach (var (key, kept) in memory)
+        {
+            int bar = key.IndexOf('|');
+            var option = bar < 0 ? OptionRef.Default : OptionRef.Parse(key[..bar]);
+            if (option.IsDefault)
+                now.Add(new(key, kept));
+            else if (gone.Contains(option))
+                changed = true;
+            else if (moved.TryGetValue(option, out var to))
+            {
+                now.Add(new(to.Serialize().ToLowerInvariant() + key[bar..], follow(kept, to)));
+                changed = true;
+            }
+            else
+                now.Add(new(key, kept));
+        }
+        if (!changed)
+            return;
+        memory.Clear();
+        foreach (var (key, kept) in now)
+            memory[key] = kept;
+    }
+
+    /// <summary>
+    /// The files a write made the mod's own (their replacements let go of): what this window kept of
+    /// them (the replacement before, what the item as read had there) goes, so the next save compares
+    /// with the mod as it is now and never puts back a replacement made from a file outside the mod.
+    /// </summary>
+    private void ForgetAdopted(IReadOnlyList<string> keys)
+    {
+        foreach (var key in keys)
+        {
+            _before.Remove(key);
+            foreach (var touched in _touched.Values)
+            {
+                touched.Applied.Remove(key);
+                touched.Original.Remove(key);
+            }
+        }
+    }
+
+    public bool Keeps => true;
+
+    /// <summary>What a build needs for one item, from the session showing this mod (set once it exists).</summary>
+    public Func<PortItem, ItemBuildRequest?>? Requests { get; set; }
+
+    /// <summary>The problems of the session's items (see <c>PortValidator</c>): a part with an error is held back from saving.</summary>
+    public Func<IReadOnlyList<PortIssue>>? Issues { get; set; }
+
+    /// <summary>The items with parts held back at their last save, each with why (the first held part's problem).</summary>
+    public IReadOnlyDictionary<uint, string> NotSaved => _notSaved;
+    private readonly Dictionary<uint, string> _notSaved = new();
+
+    // Items removed here, until a read made after the removal is in.
+    private readonly Dictionary<uint, DateTime> _removed = new();
+
+    /// <summary>Which items are shown as the user has them rather than as last read.</summary>
+    public LiveHold Hold { get; } = new();
+
+    /// <summary>The mod's items and the files no item takes, as last read; empty until the first read.</summary>
+    public ModItems Read { get; private set; } = ModItems.Empty;
+
+    /// <summary>The game's item and emote lists are not read yet, so the mod's files can't be told apart into items.</summary>
+    public bool Reading => !_catalog.Ready;
+
+    /// <summary>Reads the mod again when it changed since the last read. True when it did.</summary>
+    public bool Refresh()
+    {
+        bool busy = _editor.Sync.State is SyncState.Waiting or SyncState.Writing;
+        if (busy)
+            _busyAt = DateTime.UtcNow;
+
+        var session = _editor.Session;
+        if (Reading || session.Project is not { } project || ReferenceEquals(session.Graph, ResourceGraph.Empty))
+            return false;
+
+        var graph = session.Graph;
+        var meta  = project.Meta;
+        if (ReferenceEquals(graph, _readGraph) && ReferenceEquals(meta, _readMeta)
+            && session.Revision == _readSession && meta.Revision == _readMetaRevision)
+            return false;
+
+        _readGraph        = graph;
+        _readMeta         = meta;
+        _readSession      = session.Revision;
+        _readMetaRevision = meta.Revision;
+        try
+        {
+            Read = ModItemReader.Read(graph, meta, project.Sidecar.AddedItems, _catalog);
+        }
+        catch (Exception ex)
+        {
+            // Every entry stays listed as it is, under Other files.
+            StudioServices.Log.Warning(ex, "[Studio] Could not read {0} as builder items", project.FolderPath);
+            Read = ModItems.Empty with { OtherRoots = graph.Roots.Select(r => r.Id).ToList() };
+        }
+
+        // A save is read back once the sync has gone still and the graph was taken after that.
+        if (!busy && graph.BuiltAt > _busyAt)
+            Hold.Settled();
+        foreach (var (key, at) in _removed.ToList())
+            if (graph.BuiltAt > at || Read.Items.All(i => i.Key != key))
+                _removed.Remove(key);
+
+        // The groups follow the mod, unless they were changed here and that is not saved yet.
+        if (SameGroups(_groups, _readGroups) || SameGroups(_groups, Read.Groups))
+            _groups = Read.Groups.Select(g => g.Clone()).ToList();
+        _readGroups = Read.Groups.Select(g => g.Clone()).ToList();
+        return true;
+    }
+
+    /// <summary>The mod's Single and Multi groups as last read, in a list of this store's own.</summary>
+    public List<PackGroup> Groups => _groups;
+
+    public string ModName => _editor.Project.Meta.Name;
+    public string ModDescription => _editor.Project.Meta.Description;
+
+    /// <summary>
+    /// The items to show after a read: each item as read, or the session's own while the hold keeps it
+    /// (and one the read does not have yet). Items read are copied, so an edit never changes the read.
+    /// </summary>
+    public List<PortItem> Merge(IReadOnlyList<PortItem> session)
+    {
+        var mine = new Dictionary<uint, PortItem>();
+        foreach (var item in session)
+            mine.TryAdd(item.Key, item);
+        var mineRefs = MaterialRefs(session);
+        var readRefs = MaterialRefs(Read.Items);
+
+        var merged = new List<PortItem>();
+        var read = new HashSet<uint>();
+        foreach (var item in Read.Items)
+        {
+            if (_removed.ContainsKey(item.Key))
+                continue;
+            read.Add(item.Key);
+            var readPrint = Fingerprint(item, readRefs);
+            if (mine.TryGetValue(item.Key, out var kept))
+            {
+                var keptPrint = Fingerprint(kept, mineRefs);
+                if (keptPrint == readPrint || Hold.Keeps(item.Key, keptPrint, readPrint))
+                {
+                    if (keptPrint == readPrint)
+                        Hold.Accept(item.Key, readPrint);
+                    merged.Add(kept);
+                    continue;
+                }
+            }
+            merged.Add(Copy(item));
+            Hold.Accept(item.Key, readPrint);
+        }
+        foreach (var item in session)
+            if (!read.Contains(item.Key) && Hold.Keeps(item.Key, Fingerprint(item, mineRefs), string.Empty))
+                merged.Add(item);
+        return merged;
+    }
+
+    /// <summary>
+    /// Saves into the mod what changed: the options and groups made or renamed here, then each item
+    /// that moved since its last save, as the difference between its compile and the compile of the
+    /// item as read. <paramref name="modName"/> and <paramref name="modDescription"/> are not saved (see below).
+    /// </summary>
+    public void Save(IReadOnlyList<PortItem> items, string modName, string modDescription)
+    {
+        var session = _editor.Session;
+        if (session.Project is not { } project || Requests is not { } requests)
+            return;
+
+        // The name and description are not saved here: the Overview writes them into meta.json as they
+        // are typed, and a save queued before a rename would put the old name back.
+        SaveGroups(session, project, items);
+
+        var problems = Problems();
+        var inputs = Inputs(new PackIds(project.Meta.Groups), problems);
+        var refs = MaterialRefs(items);
+        var sidecar = project.Sidecar;
+        foreach (var item in items)
+        {
+            var print = Fingerprint(item, refs);
+            if (!Hold.Moved(item.Key, print) || requests(item) is not { } request)
+                continue;
+
+            var edited = LiveCompiler.Compile(request, inputs);
+            var latest = Baseline(item.Key) ?? new LiveCompile();
+            if (!_touched.TryGetValue(item.Key, out var touched))
+                _touched[item.Key] = touched = new Touched();
+            var baseline = Effective(latest, touched);
+            Remember(session, edited.Files.Values.Concat(baseline.Files.Values));
+            RememberMeta(sidecar, edited, baseline);
+
+            var holds = Read.ManipulationsByItem.TryGetValue(item.Key, out var held)
+                ? held.Select(h => ModMetaMerger.ManipulationKey(h.Option, h.Identity)).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            var meta = new LiveMetaState
+            {
+                Holds         = holds,
+                Applied       = touched.MetaApplied,
+                AppliedGroups = touched.GroupsApplied,
+                Before        = _metaBefore,
+                GroupsBefore  = _groupsBefore,
+            };
+            var plan = LiveReconciler.Plan(baseline, edited, _before, touched.Applied, SharedKeys(item.Key), meta);
+            foreach (var recipe in plan.Set)
+                Touch(touched, latest, OptionRef.Parse(recipe.Option), recipe.GamePath);
+            foreach (var (option, gamePath) in plan.Clear)
+                Touch(touched, latest, option, gamePath);
+            foreach (var manipulation in plan.Write)
+                TouchMeta(touched, latest, manipulation.Option, manipulation.Identity);
+            foreach (var (option, identity) in plan.Unwrite)
+                TouchMeta(touched, latest, option, identity);
+            foreach (var group in plan.SetGroups)
+                TouchGroup(touched, latest, group.Id);
+            foreach (var id in plan.ClearGroups)
+                TouchGroup(touched, latest, id);
+
+            if (session.ApplyLive(plan))
+                Hold.Saved(item.Key, print);
+            else
+                Hold.Accept(item.Key, print);
+            Hold.Pending(item.Key, edited.Unplaced.Count > 0 || edited.Held.Count > 0, ProblemsOf(problems, item.Key));
+            if (edited.Held.Count > 0)
+                _notSaved[item.Key] = edited.Held[0];
+            else
+                _notSaved.Remove(item.Key);
+        }
+    }
+
+    /// <summary>
+    /// After the session's items are checked again: an item with parts held back whose problems changed
+    /// is compiled again by the next save, edited or not. True when any is (the caller marks the pack dirty).
+    /// </summary>
+    public bool Recheck()
+    {
+        var problems = Problems();
+        bool changed = false;
+        foreach (var key in Hold.PendingItems.ToList())
+            changed |= Hold.Recheck(key, ProblemsOf(problems, key));
+        return changed;
+    }
+
+    /// <summary>The first error of each part of the session's items.</summary>
+    private Dictionary<Target, string> Problems()
+    {
+        var problems = new Dictionary<Target, string>();
+        foreach (var issue in Issues?.Invoke() ?? [])
+            if (issue.Severity == Severity.Error)
+                problems.TryAdd(issue.Target, issue.Message);
+        return problems;
+    }
+
+    /// <summary>One item's problems as one string, the same for the same problems.</summary>
+    private static string ProblemsOf(Dictionary<Target, string> problems, uint key)
+        => string.Join("\n", problems.Where(p => p.Key.Item == key)
+            .Select(p => $"{p.Key.Kind}/{p.Key.Index}/{p.Key.SubIndex}: {p.Value}").Order(StringComparer.Ordinal));
+
+    /// <summary>
+    /// Takes an item out of the mod: the files only it has (the keys of its compile as read and those
+    /// its saves set, but none another item uses), its metadata entries and its part toggle group.
+    /// </summary>
+    public bool RemoveItem(PortItem item)
+    {
+        var session = _editor.Session;
+        if (session.Project is not { } project)
+            return false;
+        var key = item.Key;
+        _touched.TryGetValue(key, out var touched);
+
+        var others = Read.Items.Where(o => o.Key != key).Select(o => Baseline(o.Key)).OfType<LiveCompile>().ToList();
+        var files = ItemRemoval.FilesOf(Baseline(key), touched?.Applied.Values ?? Enumerable.Empty<(OptionRef Option, string GamePath)>(), others);
+
+        var manipulations = (Read.ManipulationsByItem.GetValueOrDefault(key) ?? [])
+            .Concat(touched?.MetaApplied.Values ?? Enumerable.Empty<(OptionRef Option, string Identity)>())
+            .Distinct().ToList();
+        var groups = (touched?.GroupsApplied ?? Enumerable.Empty<string>()).ToList();
+        if (Read.PartToggles.TryGetValue(key, out var own))
+            groups.Add(own);
+        var added = project.Sidecar.AddedItems.FirstOrDefault(a => a.Key == key);
+
+        if (!session.RemoveItemFiles(item.Subject.DisplayName, files, manipulations, groups, added))
+            return false;
+        _touched.Remove(key);
+        _notSaved.Remove(key);
+        Hold.Forget(key);
+        _removed[key] = DateTime.UtcNow;
+        return true;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Baselines
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The compile of an item as last read; null when the read has no such item.</summary>
+    private LiveCompile? Baseline(uint key)
+    {
+        if (!ReferenceEquals(_baselinesOf, Read))
+        {
+            _baselines.Clear();
+            _baselinesOf = Read;
+        }
+        if (_baselines.TryGetValue(key, out var cached))
+            return cached;
+
+        LiveCompile? compile = null;
+        if (Read.Items.FirstOrDefault(i => i.Key == key) is { } read && Requests?.Invoke(read) is { } request)
+            compile = LiveCompiler.Compile(request, Inputs(Read.Ids));
+        _baselines[key] = compile;
+        return compile;
+    }
+
+    /// <summary>The item as read, with what it had at each key its saves touched before the first of them.</summary>
+    private static LiveCompile Effective(LiveCompile latest, Touched touched)
+    {
+        var baseline = new LiveCompile { Label = latest.Label };
+        foreach (var (key, recipe) in latest.Files)
+            if (!touched.Applied.ContainsKey(key))
+                baseline.Files[key] = recipe;
+        foreach (var (key, original) in touched.Original)
+            if (original != null)
+                baseline.Files[key] = original;
+
+        foreach (var manipulation in latest.Manipulations)
+            if (!touched.MetaApplied.ContainsKey(ModMetaMerger.ManipulationKey(manipulation.Option, manipulation.Identity)))
+                baseline.Manipulations.Add(manipulation);
+        baseline.Manipulations.AddRange(touched.MetaOriginal.Values.OfType<LiveManipulation>());
+        foreach (var group in latest.Groups)
+            if (!touched.GroupsApplied.Contains(group.Id.ToString()))
+                baseline.Groups.Add(group);
+        baseline.Groups.AddRange(touched.GroupOriginal.Values.OfType<ModGroupOut>());
+        return baseline;
+    }
+
+    /// <summary>The keys another item as read makes a file at.</summary>
+    private HashSet<string> SharedKeys(uint key)
+    {
+        var shared = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var other in Read.Items)
+            if (other.Key != key && Baseline(other.Key) is { } compile)
+                shared.UnionWith(compile.Files.Keys);
+        return shared;
+    }
+
+    /// <summary>Keeps the replacement the mod has at each recipe's key, the first time this window comes to it.</summary>
+    private void Remember(ModSession session, IEnumerable<ResourceReplacement> recipes)
+    {
+        foreach (var recipe in recipes)
+        {
+            var option = OptionRef.Parse(recipe.Option);
+            var key = WriteConflict.KeyFor(option, PathNormalizer.GamePath(recipe.GamePath));
+            if (!_before.ContainsKey(key))
+                _before[key] = session.FindReplacement(recipe.GamePath, option)?.Clone();
+        }
+    }
+
+    /// <summary>Keeps the sidecar's edit of each metadata entry and group of the compiles, the first time this window comes to it.</summary>
+    private void RememberMeta(StudioProject sidecar, LiveCompile edited, LiveCompile baseline)
+    {
+        foreach (var manipulation in edited.Manipulations.Concat(baseline.Manipulations))
+        {
+            var key = ModMetaMerger.ManipulationKey(manipulation.Option, manipulation.Identity);
+            if (_metaBefore.ContainsKey(key))
+                continue;
+            var edit = sidecar.Manipulations.FirstOrDefault(e => OptionRef.Parse(e.Option) == manipulation.Option && e.Identity == manipulation.Identity);
+            _metaBefore[key] = edit == null ? null : new LiveManipulation(manipulation.Option, edit.Identity,
+                edit.Removes ? new JObject() : JObject.Parse(edit.Json), edit.Removes, edit.Label);
+        }
+        foreach (var group in edited.Groups.Concat(baseline.Groups))
+        {
+            var id = group.Id.ToString();
+            if (!_groupsBefore.ContainsKey(id))
+                _groupsBefore[id] = sidecar.OwnedGroups.FirstOrDefault(g => string.Equals(g.Id, id, StringComparison.OrdinalIgnoreCase))?.Clone();
+        }
+    }
+
+    private static void TouchMeta(Touched touched, LiveCompile latest, OptionRef option, string identity)
+    {
+        var key = ModMetaMerger.ManipulationKey(option, identity);
+        if (touched.MetaApplied.ContainsKey(key))
+            return;
+        touched.MetaApplied[key] = (option, identity);
+        touched.MetaOriginal[key] = latest.Manipulations.FirstOrDefault(m => m.Option == option && m.Identity == identity);
+    }
+
+    private static void TouchGroup(Touched touched, LiveCompile latest, string id)
+    {
+        if (!touched.GroupsApplied.Add(id))
+            return;
+        touched.GroupOriginal[id] = latest.Groups.FirstOrDefault(g => string.Equals(g.Id.ToString(), id, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static void Touch(Touched touched, LiveCompile latest, OptionRef option, string gamePath)
+    {
+        var path = PathNormalizer.GamePath(gamePath);
+        var key = WriteConflict.KeyFor(option, path);
+        if (touched.Applied.ContainsKey(key))
+            return;
+        touched.Applied[key] = (option, path);
+        touched.Original[key] = latest.Files.GetValueOrDefault(key);
+    }
+
+    private LiveCompileInputs Inputs(PackIds ids, IReadOnlyDictionary<Target, string>? held = null) => new()
+    {
+        Held           = held ?? new Dictionary<Target, string>(),
+        OptionOf       = ids.OptionOf,
+        PresetPath     = MaterialPresetLibrary.FindPresetPath,
+        OpacityScale   = OpacityScale,
+        Groups         = _groups,
+        VariantOptions = Read.VariantOptions,
+        PartToggles    = Read.PartToggles,
+        GroupPriority  = GroupPriority(),
+    };
+
+    /// <summary>One above the highest priority of the mod's groups, as a build sets its part toggle groups.</summary>
+    private int GroupPriority()
+    {
+        if (_editor.Session.Project is not { } project)
+            return 1;
+        var meta = project.Meta;
+        return meta.Groups.Select(g => Services.Check.JsonNumbers.GetInt(meta.CopyGroup(g.Id)?["Priority"], 0)).DefaultIfEmpty(0).Max() + 1;
+    }
+
+    /// <summary>As a build scales it: by the alpha cutoff of the material's bundled preset when it is translucent.</summary>
+    private float OpacityScale(MaterialSetup mat)
+    {
+        if (!mat.Translucent || MaterialPresetLibrary.FindPresetPath(mat) is not { } preset)
+            return PresetChecks.OpacityScale(mat.Translucent, null);
+        if (!_presetTemplates.TryGetValue(preset, out var template))
+        {
+            var full = Path.Combine(_editor.Host.PluginDirectory, preset);
+            try
+            {
+                template = File.Exists(full) ? MtrlReader.Read(File.ReadAllBytes(full)) : null;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or EndOfStreamException or ArgumentException)
+            {
+                template = null;
+            }
+            _presetTemplates[preset] = template;
+        }
+        return PresetChecks.OpacityScale(true, template);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Groups
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Makes the groups and options made here, renames those renamed and sets changed option
+    /// descriptions. What the mod gives each new one for an id replaces the one it had here, on the
+    /// groups and wherever the items put things. Removed and reordered ones are left as the mod has them.
+    /// </summary>
+    private void SaveGroups(ModSession session, ModProject project, IReadOnlyList<PortItem> items)
+    {
+        var ids = Read.Ids;
+        var groups = new Dictionary<Guid, Guid>();
+        var places = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var group in _groups)
+        {
+            var read = Read.Groups.FirstOrDefault(g => g.Id == group.Id);
+            var modGroup = read == null ? null : project.Meta.Groups.FirstOrDefault(g => ids.Group(g.Id) == group.Id);
+            if (read == null || modGroup == null)
+            {
+                var type = group.Multi ? ModGroupType.Multi : ModGroupType.Single;
+                var names = group.Options.Select(o => o.Name).ToList();
+                string? madeId;
+                List<OptionRef>? madeOptions = null;
+                if (names.Count == 0)
+                    madeId = session.AddGroup(group.Name, type);
+                else
+                {
+                    madeOptions = session.MakeOptions(null, (group.Name, type), names);
+                    madeId = madeOptions is { Count: > 0 } ? madeOptions[0].Group : null;
+                }
+                if (madeId == null)
+                    continue;
+                var newId = ids.Group(madeId);
+                groups[group.Id] = newId;
+                if (madeOptions != null)
+                    Renumber(session, ids, group, newId, group.Options, madeOptions, places);
+                group.Id = newId;
+                continue;
+            }
+
+            if (group.Name.Trim().Length > 0 && group.Name.Trim() != read.Name)
+                session.RenameGroup(modGroup.Id, group.Name);
+
+            foreach (var option in group.Options)
+            {
+                if (read.Find(option.Id) is not { } was || ids.OptionOf(PackPlace.Of(group.Id, option.Id)) is not { } where)
+                    continue;
+                if (option.Name.Trim().Length > 0 && option.Name.Trim() != was.Name)
+                    session.RenameOption(where, option.Name);
+                if (option.Description != was.Description)
+                    session.SetOptionDescription(where, option.Description);
+            }
+
+            var added = group.Options.Where(o => read.Find(o.Id) == null).ToList();
+            if (added.Count > 0 && session.MakeOptions(modGroup.Id, null, added.Select(o => o.Name).ToList()) is { } made)
+                Renumber(session, ids, group, group.Id, added, made, places);
+        }
+
+        if (groups.Count == 0 && places.Count == 0)
+            return;
+        foreach (var item in items)
+        {
+            item.Meta.Option = Moved(item.Meta.Option);
+            foreach (var model in item.Models)
+            {
+                model.Option = Moved(model.Option);
+                if (model.VariantGroup is { } g && groups.TryGetValue(g, out var to))
+                    model.VariantGroup = to;
+            }
+            foreach (var material in item.Materials)
+            {
+                material.Option = Moved(material.Option);
+                foreach (var tex in material.Textures)
+                {
+                    tex.Option = Moved(tex.Option);
+                    if (tex.VariantGroup is { } g && groups.TryGetValue(g, out var to))
+                        tex.VariantGroup = to;
+                }
+            }
+        }
+
+        string? Moved(string? place) => place != null && places.TryGetValue(place, out var to) ? to : place;
+    }
+
+    /// <summary>Gives options made in the mod the ids the mod has for them, and sets their descriptions.</summary>
+    private static void Renumber(ModSession session, PackIds ids, PackGroup group, Guid newGroupId, IReadOnlyList<PackOption> options,
+        IReadOnlyList<OptionRef> made, Dictionary<string, string> places)
+    {
+        for (int i = 0; i < options.Count && i < made.Count; i++)
+        {
+            var option = options[i];
+            var newId = ids.Option(made[i].Group, made[i].Option);
+            places[PackPlace.Of(group.Id, option.Id)] = PackPlace.Of(newGroupId, newId);
+            option.Id = newId;
+            if (option.Description.Length > 0)
+                session.SetOptionDescription(made[i], option.Description);
+        }
+    }
+
+    /// <summary>Whether two lists of groups are the same as far as what is saved of them goes.</summary>
+    private static bool SameGroups(IReadOnlyList<PackGroup> a, IReadOnlyList<PackGroup> b)
+        => a.Count == b.Count && a.Zip(b).All(p => p.First.Id == p.Second.Id && p.First.Name == p.Second.Name
+            && p.First.Options.Count == p.Second.Options.Count
+            && p.First.Options.Zip(p.Second.Options).All(o => o.First.Id == o.Second.Id && o.First.Name == o.Second.Name
+                                                             && o.First.Description == o.Second.Description));
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Items
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private static string Fingerprint(PortItem item, (Func<Guid, string?> Linked, Func<MaterialSetup, string?> Pasted) refs)
+        => ItemFingerprint.Of(item, item.IdentitySlots(), refs.Linked, refs.Pasted);
+
+    /// <summary>
+    /// Each material of the items by its item and position (see <see cref="ItemFingerprint.MaterialRef"/>), for a mesh part set to
+    /// another item's material, and what a material pasted from a dyeable one is made dyeable from (<see cref="ItemFingerprint.PastedDyeables"/>).
+    /// </summary>
+    private static (Func<Guid, string?> Linked, Func<MaterialSetup, string?> Pasted) MaterialRefs(IReadOnlyList<PortItem> items)
+    {
+        var pasted = ItemFingerprint.PastedDyeables(items);
+        var refs = new Dictionary<Guid, string>();
+        foreach (var item in items)
+            for (int m = 0; m < item.Materials.Count; m++)
+                refs.TryAdd(item.Materials[m].Id, pasted(item.Materials[m]) is { } dyeable
+                    ? $"{item.Key}:{m}:dyeable:{dyeable}" : ItemFingerprint.MaterialRef(item, m));
+        return (id => refs.GetValueOrDefault(id), pasted);
+    }
+
+    private static PortItem Copy(PortItem item) => new(item.Subject)
+    {
+        Models    = item.Models.Select(m => m.Clone()).ToList(),
+        Materials = item.Materials.Select(m => m.Clone()).ToList(),
+        Meta      = item.Meta.Clone(),
+        Animation = item.Animation?.Clone(),
+    };
+}

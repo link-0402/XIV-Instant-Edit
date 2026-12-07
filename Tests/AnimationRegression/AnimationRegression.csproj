@@ -11,5 +11,8 @@
     <Reference Include="FFXIVClientStructs"><HintPath>$(DalamudDevPath)\FFXIVClientStructs.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="InteropGenerator.Runtime"><HintPath>$(DalamudDevPath)\InteropGenerator.Runtime.dll</HintPath><Private>true</Private></Reference>
     <Reference Include="Newtonsoft.Json"><HintPath>$(DalamudDevPath)\Newtonsoft.Json.dll</HintPath><Private>true</Private></Reference>
+    <None Include="Fixtures\Traces\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Traces2\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Fixtures\Traces3\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -24,24 +24,44 @@ internal static class ModCleanup
     /// <summary>
     /// Normalize and deduplicate a committed mod without relying on a
     /// Penumbra-version-specific IPC endpoint. The complete directory is
-    /// snapshotted before mutation so failures leave the committed mashup
-    /// exactly as it was before cleanup started.
+    /// snapshotted before mutation so a failure puts back every file cleanup
+    /// wrote and leaves the rest of the folder alone. Once meta.json is written the
+    /// mod is complete: old files that can't be deleted are warnings.
+    /// With <paramref name="onlyGroupName"/> only that group's mappings are moved and merged: a mashup into
+    /// a mod the user already has leaves every other mapping and file where it is, so what is keyed by path
+    /// (restore points, the Studio ledger, hair skeleton physics) stays valid.
     /// </summary>
-    internal static ModCleanupResult NormalizeAndDeduplicateMod(string modRoot, string modDirectory)
+    internal static ModCleanupResult NormalizeAndDeduplicateMod(
+        string modRoot, string modDirectory, string? onlyGroupName = null)
     {
         try
         {
             var root = NormalizePhysicalPath(modRoot)
-                ?? throw new InvalidDataException("The Penumbra mod root is invalid.");
+                ?? throw new InvalidDataException("The Penumbra mod folder is invalid.");
             if (!Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException("The Penumbra mod root is unavailable or unsafe.");
+                throw new InvalidDataException("The Penumbra mod folder is unavailable or unsafe.");
 
             var mappings = new List<CleanupMapping>();
+            // With onlyGroupName, the files the rest of the mod maps: the group's new paths must not land on one.
+            var mappedOutside = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddOutside(JsonNode? container)
+            {
+                if (container is JsonObject value && value["Files"] is JsonObject files)
+                    foreach (var pair in files)
+                        if (TryNormalizeModContentPath(JsonString(pair.Value), out var path))
+                            mappedOutside.Add(path);
+            }
 
             void AddContainer(JsonNode? container, string? groupName, string? optionName, string jsonPath)
             {
                 if (container is not JsonObject value || value["Files"] is not JsonObject files)
                     return;
+                if (onlyGroupName is not null && groupName is null)
+                {
+                    AddOutside(value);
+                    return;
+                }
 
                 var group = SafeModPathSegment(groupName);
                 var option = SafeModPathSegment(optionName);
@@ -51,11 +71,11 @@ internal static class ModCleanup
                     if (string.IsNullOrWhiteSpace(oldRelative))
                         continue;
                     if (!TryNormalizeModContentPath(oldRelative, out var normalizedOld))
-                        throw new InvalidDataException($"The mapping {jsonPath}:{pair.Key} has an unsafe content path.");
+                        throw new InvalidDataException($"The mapping {jsonPath}:{pair.Key} has a file path that isn't allowed.");
 
                     var gamePath = NormalizeCanonicalGamePath(pair.Key);
                     if (!TryNormalizeModContentPath(gamePath, out gamePath))
-                        throw new InvalidDataException($"The mapping {jsonPath}:{pair.Key} has an unsafe game path.");
+                        throw new InvalidDataException($"The mapping {jsonPath}:{pair.Key} has a game path that isn't allowed.");
 
                     var canonical = BuildCanonicalModPath(group, option, gamePath);
                     mappings.Add(new CleanupMapping(files, pair.Key, normalizedOld, canonical));
@@ -69,6 +89,15 @@ internal static class ModCleanup
                 var groupName = JsonString(value["Name"]);
                 if (string.IsNullOrWhiteSpace(groupName))
                     groupName = "Unnamed group";
+                if (onlyGroupName is not null && !string.Equals(groupName, onlyGroupName, StringComparison.Ordinal))
+                {
+                    AddOutside(value);
+                    foreach (var key in new[] { "Options", "Containers" })
+                        if (value[key] is JsonArray entries)
+                            foreach (var entry in entries)
+                                AddOutside(entry);
+                    return;
+                }
 
                 if (value["Files"] is JsonObject)
                     AddContainer(value, groupName, "None", jsonPath);
@@ -89,6 +118,7 @@ internal static class ModCleanup
             }
 
             var meta = LoadV4ModMetadata(root);
+            var loadedMeta = meta.ToJsonString();
             AddContainer(meta["DefaultData"], null, null, "meta.json.DefaultData");
             if (meta["Groups"] is JsonArray groups)
                 for (var index = 0; index < groups.Count; ++index)
@@ -99,28 +129,36 @@ internal static class ModCleanup
             if (mappings.Count == 0)
                 return new ModCleanupResult([], null);
 
-            var contentByHash = new Dictionary<string, List<(CleanupMapping Mapping, byte[] Bytes)>>(
-                StringComparer.OrdinalIgnoreCase);
+            // A file that many options map is read and held once: the bytes are kept per distinct content,
+            // not per mapping, so a 40 MB texture shared by thirty options is 40 MB in memory, not 1.2 GB.
+            var contentByHash = new Dictionary<string, List<CleanupMapping>>(StringComparer.OrdinalIgnoreCase);
+            var bytesByHash = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+            var hashBySource = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var pathHash = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var mapping in mappings)
             {
                 var source = SafeContentPath(root, mapping.OldRelativePath);
                 if (!File.Exists(source) || !IsSafeModResourceFile(root, source))
-                    throw new InvalidDataException($"The referenced content file is missing or unsafe: {mapping.OldRelativePath}");
-                var bytes = File.ReadAllBytes(source);
-                var hash = Convert.ToHexString(SHA256.HashData(bytes));
+                    throw new InvalidDataException($"A referenced file is missing or not allowed: {mapping.OldRelativePath}");
+                if (!hashBySource.TryGetValue(source, out var hash))
+                {
+                    var bytes = File.ReadAllBytes(source);
+                    hash = Convert.ToHexString(SHA256.HashData(bytes));
+                    hashBySource[source] = hash;
+                    bytesByHash.TryAdd(hash, bytes);   // identical files under different names are kept once too
+                }
                 if (pathHash.TryGetValue(mapping.CanonicalPath, out var existingHash) &&
                     !string.Equals(existingHash, hash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"Different files map to the same canonical path: {mapping.CanonicalPath}");
+                    throw new InvalidDataException($"Different files map to the same destination path: {mapping.CanonicalPath}");
                 pathHash[mapping.CanonicalPath] = hash;
                 if (!contentByHash.TryGetValue(hash, out var sameContent))
                     contentByHash[hash] = sameContent = [];
-                sameContent.Add((mapping, bytes));
+                sameContent.Add(mapping);
             }
 
             var keeperByHash = contentByHash.ToDictionary(
                 pair => pair.Key,
-                pair => pair.Value.Select(item => item.Mapping.CanonicalPath)
+                pair => pair.Value.Select(mapping => mapping.CanonicalPath)
                     .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
                     .ThenBy(path => path, StringComparer.Ordinal)
                     .First(),
@@ -130,15 +168,25 @@ internal static class ModCleanup
             foreach (var content in contentByHash)
             {
                 var keeper = keeperByHash[content.Key];
-                desiredFiles[keeper] = content.Value[0].Bytes;
-                foreach (var item in content.Value)
+                desiredFiles[keeper] = bytesByHash[content.Key];
+                foreach (var mapping in content.Value)
                 {
-                    item.Mapping.Files[item.Mapping.GamePath] = keeper;
-                    AddPathRemap(remappedPaths, item.Mapping.OldRelativePath, keeper);
+                    mapping.Files[mapping.GamePath] = keeper;
+                    AddPathRemap(remappedPaths, mapping.OldRelativePath, keeper);
                 }
             }
+            // Another group can map the path this group's file goes to (an earlier mashup group renamed in Penumbra keeps
+            // its files where they are); writing there would change that group too.
+            foreach (var (keeper, bytes) in desiredFiles)
+            {
+                if (!mappedOutside.Contains(keeper))
+                    continue;
+                var existing = SafeContentPath(root, keeper);
+                if (File.Exists(existing) && !File.ReadAllBytes(existing).AsSpan().SequenceEqual(bytes))
+                    throw new InvalidDataException($"Another group in this mod already uses {keeper}.");
+            }
 
-            var image = JsonString(meta["Image"]);
+            var image = onlyGroupName is null ? JsonString(meta["Image"]) : null;
             if (!string.IsNullOrWhiteSpace(image))
             {
                 if (!TryNormalizeModContentPath(image, out var imagePath))
@@ -149,55 +197,84 @@ internal static class ModCleanup
                     var imageBytes = File.ReadAllBytes(imagePhysical);
                     if (desiredFiles.TryGetValue(imagePath, out var mappedBytes) &&
                         !mappedBytes.AsSpan().SequenceEqual(imageBytes))
-                        throw new InvalidDataException($"The linked mod image collides with mapped content: {imagePath}");
+                        throw new InvalidDataException($"The mod image uses the same path as a mapped file: {imagePath}");
                     desiredFiles[imagePath] = imageBytes;
                 }
             }
 
             EnsureNoReparsePoints(root);
-            var snapshot = CreateCleanupSnapshot(root);
+            var snapshot = CreateCleanupSnapshot(root, desiredFiles.Keys);
             try
             {
                 foreach (var file in desiredFiles)
                     WriteModContentAtomic(root, file.Key, file.Value);
-                TouchV4ModMetadata(meta);
-                WriteJsonAtomic(Path.Combine(root, "meta.json"), meta);
+                lock (Studio.Services.Project.ModFiles.Gate)
+                {
+                    // A Studio save in the meantime would be lost by writing the copy read above.
+                    if (LoadV4ModMetadata(root).ToJsonString() != loadedMeta)
+                        throw new IOException("meta.json changed while the mod was being cleaned up.");
+                    TouchV4ModMetadata(meta);
+                    WriteJsonAtomic(Path.Combine(root, "meta.json"), meta);
+                }
+            }
+            catch
+            {
+                RestoreCleanupSnapshot(root, snapshot, desiredFiles.Keys);
+                throw;
+            }
 
-                // Only files an old mapping pointed at can have become redundant; readmes,
-                // images and unmapped extras belong to the mod and stay.
-                var previouslyMapped = mappings.Select(mapping => mapping.OldRelativePath)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // The mod is complete from here; an old file that can't be deleted is only left over.
+            var warnings = new List<string>();
+            // Only files an old mapping pointed at can have become redundant; readmes,
+            // images and unmapped extras belong to the mod and stay.
+            var previouslyMapped = mappings.Select(mapping => mapping.OldRelativePath)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var emptied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
                 foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories).ToArray())
                 {
                     var relative = Path.GetRelativePath(root, file).Replace('\\', '/');
                     if (IsModMetadataFile(relative) || desiredFiles.ContainsKey(relative) ||
-                        !previouslyMapped.Contains(relative))
+                        !previouslyMapped.Contains(relative) || mappedOutside.Contains(relative))
                         continue;
-                    File.Delete(file);
+                    try
+                    {
+                        File.Delete(file);
+                        emptied.Add(Path.GetDirectoryName(file)!);
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                    {
+                        warnings.Add($"Mashup cleanup could not delete the unused file {relative}: {e.Message}");
+                    }
                 }
-                DeleteEmptyDirectories(root);
-                TryDeleteCleanupSnapshot(snapshot);
+                // A mod of its own is laid out whole; in someone's mod only the folders this cleanup emptied go.
+                if (onlyGroupName is null)
+                    DeleteEmptyDirectories(root);
+                else
+                    DeleteEmptiedDirectories(root, emptied);
             }
-            catch
+            catch (Exception e)
             {
-                RestoreCleanupSnapshot(root, snapshot);
-                throw;
+                // meta.json already maps the new paths, so the remap still goes back to the caller.
+                warnings.Add($"Mashup cleanup couldn't remove the old files: {e.Message}");
             }
+            TryDeleteCleanupSnapshot(snapshot);
 
-            return new ModCleanupResult([], new ModPathRemap(modDirectory, root, remappedPaths));
+            return new ModCleanupResult(warnings, new ModPathRemap(modDirectory, root, remappedPaths));
         }
         catch (Exception e)
         {
             return new ModCleanupResult(
-                [$"Mashup cleanup failed; the mashup was retained without normalization or deduplication: {e.Message}"],
+                [$"Mashup cleanup failed, so the mashup was kept as is: {e.Message}"],
                 null);
         }
     }
 
     internal static (IReadOnlyList<string> Warnings, ModPathRemap? PathRemap)
-        NormalizeAndDeduplicateModForRegression(string modRoot, string modDirectory)
+        NormalizeAndDeduplicateModForRegression(string modRoot, string modDirectory, string? onlyGroupName = null)
     {
-        var result = NormalizeAndDeduplicateMod(modRoot, modDirectory);
+        var result = NormalizeAndDeduplicateMod(modRoot, modDirectory, onlyGroupName);
         return (result.Warnings, result.PathRemap);
     }
 
@@ -209,7 +286,7 @@ internal static class ModCleanup
         if (trimmed is "." or ".." || trimmed.EndsWith(".", StringComparison.Ordinal) ||
             trimmed.EndsWith(" ", StringComparison.Ordinal) || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
             trimmed.Any(char.IsControl) || trimmed.Contains('/') || trimmed.Contains('\\'))
-            throw new InvalidDataException($"The Penumbra group or option name is not a safe path segment: {value}");
+            throw new InvalidDataException($"The Penumbra group or option name can't be used as a folder name: {value}");
         return trimmed;
     }
 
@@ -240,7 +317,7 @@ internal static class ModCleanup
     {
         var path = Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
         if (!IsPathWithin(path, root) || HasReparsePointInPath(root, path))
-            throw new InvalidDataException($"The content path is outside the mod root: {relative}");
+            throw new InvalidDataException($"The file path is outside the mod folder: {relative}");
         return path;
     }
 
@@ -268,15 +345,33 @@ internal static class ModCleanup
                 throw new InvalidDataException($"The mod contains an unsupported linked path: {entry}");
     }
 
-    private static string CreateCleanupSnapshot(string root)
+    /// <summary>
+    /// Keeps what a rollback needs, beside the mod: a copy of each file this run is about to write over, and
+    /// the folders the mod already has above the files it writes. Never the whole mod. The folder is hidden
+    /// and has no meta.json, so Penumbra doesn't take it for a mod.
+    /// </summary>
+    private static string CreateCleanupSnapshot(string root, IEnumerable<string> filesToWrite)
     {
         var parent = Path.GetDirectoryName(root)
-            ?? throw new InvalidDataException("The mod root has no parent directory.");
+            ?? throw new InvalidDataException("The mod folder has no parent folder.");
         var snapshot = Path.Combine(parent, $".instant-edit-cleanup-{Guid.NewGuid():N}.tmp");
         try
         {
-            Directory.CreateDirectory(snapshot);
-            CopyDirectoryContents(root, snapshot);
+            Directory.CreateDirectory(snapshot).Attributes |= FileAttributes.Hidden;
+            foreach (var relative in filesToWrite)
+            {
+                var native = relative.Replace('/', Path.DirectorySeparatorChar);
+                var source = SafeContentPath(root, relative);
+                for (var folder = Path.GetDirectoryName(native); !string.IsNullOrEmpty(folder); folder = Path.GetDirectoryName(folder))
+                {
+                    if (!Directory.Exists(Path.Combine(root, folder)))
+                        continue;
+                    Directory.CreateDirectory(Path.Combine(snapshot, folder));
+                    break;
+                }
+                if (File.Exists(source))
+                    File.Copy(source, Path.Combine(snapshot, native), false);
+            }
             return snapshot;
         }
         catch
@@ -286,41 +381,38 @@ internal static class ModCleanup
         }
     }
 
-    private static void CopyDirectoryContents(string source, string destination)
-    {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(source))
-        {
-            var target = Path.Combine(destination, Path.GetFileName(entry));
-            var attributes = File.GetAttributes(entry);
-            if ((attributes & FileAttributes.ReparsePoint) != 0)
-                throw new InvalidDataException($"The mod contains an unsupported linked path: {entry}");
-            if ((attributes & FileAttributes.Directory) != 0)
-            {
-                Directory.CreateDirectory(target);
-                CopyDirectoryContents(entry, target);
-            }
-            else
-            {
-                File.Copy(entry, target, false);
-            }
-        }
-    }
-
-    private static void RestoreCleanupSnapshot(string root, string snapshot)
+    private static void RestoreCleanupSnapshot(string root, string snapshot, IEnumerable<string> writtenFiles)
     {
         try
         {
-            foreach (var entry in Directory.EnumerateFileSystemEntries(root).ToArray())
+            // A rollback always comes before this run writes meta.json, and only the files this run wrote go
+            // back: meta.json and anything else in the folder may be a Studio save made meanwhile.
+            foreach (var relative in writtenFiles)
             {
-                var attributes = File.GetAttributes(entry);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                var native = relative.Replace('/', Path.DirectorySeparatorChar);
+                var target = SafeContentPath(root, relative);
+                var saved = Path.Combine(snapshot, native);
+                if (File.Exists(saved))
+                {
+                    // A read-only file can't be copied over; the copy brings its attributes back.
+                    if (File.Exists(target))
+                        File.SetAttributes(target, FileAttributes.Normal);
+                    File.Copy(saved, target, true);
                     continue;
-                if ((attributes & FileAttributes.Directory) != 0)
-                    Directory.Delete(entry, true);
-                else
-                    File.Delete(entry);
+                }
+                if (File.Exists(target))
+                    File.Delete(target);
+                // Folders this run made for the file go once empty; folders the mod already had stay.
+                for (var parent = Path.GetDirectoryName(native); !string.IsNullOrEmpty(parent);
+                     parent = Path.GetDirectoryName(parent))
+                {
+                    var directory = Path.Combine(root, parent);
+                    if (Directory.Exists(Path.Combine(snapshot, parent)) || !Directory.Exists(directory) ||
+                        Directory.EnumerateFileSystemEntries(directory).Any())
+                        break;
+                    Directory.Delete(directory);
+                }
             }
-            CopyDirectoryContents(snapshot, root);
         }
         catch (Exception e)
         {
@@ -334,22 +426,26 @@ internal static class ModCleanup
     {
         try
         {
-            if (Directory.Exists(snapshot))
-                Directory.Delete(snapshot, true);
+            if (!Directory.Exists(snapshot))
+                return;
+            // A copy of a read-only file would stop the delete.
+            foreach (var file in Directory.EnumerateFiles(snapshot, "*", SearchOption.AllDirectories))
+                File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(snapshot, true);
         }
         catch
         {
-            // A stale snapshot is harmless and can be removed on a later run.
+            // Nothing sweeps it later. What stays is hidden, has no meta.json and holds only the files this run wrote over.
         }
     }
 
     private static void WriteModContentAtomic(string root, string relative, byte[] bytes)
     {
         if (!TryNormalizeModContentPath(relative, out var normalized))
-            throw new InvalidDataException("A normalized content path is unsafe.");
+            throw new InvalidDataException("A normalised content path is unsafe.");
         var target = SafeContentPath(root, normalized);
         var parent = Path.GetDirectoryName(target)
-            ?? throw new InvalidDataException("A normalized content path has no parent.");
+            ?? throw new InvalidDataException("A normalised content path has no parent.");
         Directory.CreateDirectory(parent);
         var temporary = Path.Combine(parent, $".instant-edit-cleanup-{Guid.NewGuid():N}.tmp");
         try
@@ -368,7 +464,38 @@ internal static class ModCleanup
     {
         foreach (var directory in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories)
                      .OrderByDescending(path => path.Length))
-            if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any())
-                Directory.Delete(directory);
+        {
+            try
+            {
+                if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any())
+                    Directory.Delete(directory);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // An empty folder left behind is harmless.
+            }
+        }
+    }
+
+    /// <summary> Deletes each of <paramref name="folders"/> and then its parents, below <paramref name="root"/>, while they are empty. </summary>
+    private static void DeleteEmptiedDirectories(string root, IEnumerable<string> folders)
+    {
+        var top = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
+        foreach (var start in folders.OrderByDescending(path => path.Length))
+            for (var folder = Path.GetFullPath(start).TrimEnd(Path.DirectorySeparatorChar);
+                 folder.Length > top.Length && IsPathWithin(folder, top);
+                 folder = Path.GetDirectoryName(folder)!)
+            {
+                try
+                {
+                    if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
+                        break;
+                    Directory.Delete(folder);
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    break;
+                }
+            }
     }
 }

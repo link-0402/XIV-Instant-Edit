@@ -11,7 +11,7 @@ internal static class PainterRules
     /// </summary>
     public static string SkippedShaderReason(string shaderPackage)
         => shaderPackage.Equals("characterocclusion.shpk", StringComparison.OrdinalIgnoreCase)
-            ? "Eye occlusion shading; Painter can't show it, so it stays out of the project."
+            ? "Eye occlusion shading; Painter can't display it, so it's left out of the project."
             : "";
 
     /// <summary> Why a planned texture can't be sent back; empty when it can. </summary>
@@ -20,7 +20,7 @@ internal static class PainterRules
         if (!OfferedUsages.Contains(texture.Usage))
             return "Not a per-model texture.";
         if (texture.UvSet != 0)
-            return "Uses the second UV set, which the Painter mesh doesn't carry.";
+            return "Uses the second UV map, which the Painter mesh doesn't have.";
         if (SharedTextures.IsBlank(texture.GamePath))
             return SharedTextures.EditBlock(texture.GamePath, texture.IsVanilla);
         if (SharedTextures.InSharedFolder(texture.GamePath))
@@ -31,14 +31,10 @@ internal static class PainterRules
         catch (NotSupportedException) { return "Its TEX format can't be saved back."; }
         if (texture.Width is < 1 or > TextureFiles.MaxDimension || texture.Height is < 1 or > TextureFiles.MaxDimension)
             return "Its size is not supported.";
-        if (TextureFiles.IsBlockCompressed(texture.Format) && (texture.Width % 4 != 0 || texture.Height % 4 != 0))
-            return "Its size isn't a multiple of 4, which its compression needs.";
+        if (TextureFiles.SizeProblem(texture.Width, texture.Height).Length > 0)
+            return "Its sides aren't a multiple of 4.";
         return "";
     }
-
-    /// <summary> The files the materials' textures are read from, as the plan's texture source paths. </summary>
-    public static IEnumerable<string> TextureSources(IEnumerable<TexturePlanMaterial> materials)
-        => materials.SelectMany(material => material.Textures).Select(texture => texture.SourcePath).Where(source => source.Length > 0);
 
     /// <summary> A file- and Painter-safe name from a file stem, unique within <paramref name="used"/>. </summary>
     public static string UniqueName(string stem, ISet<string> used, string fallback)

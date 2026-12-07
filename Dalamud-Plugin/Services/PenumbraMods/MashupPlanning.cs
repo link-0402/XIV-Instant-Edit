@@ -34,7 +34,7 @@ internal static class MashupPlanning
             if (!names.Contains(value))
                 return value;
         }
-        throw new InvalidDataException("Could not allocate a unique Penumbra group name.");
+        throw new InvalidDataException("Could not find a unique Penumbra group name.");
     }
 
     internal static string? WriteMashupGroup(
@@ -44,6 +44,19 @@ internal static class MashupPlanning
         string? description = null,
         JsonArray? manipulations = null,
         IReadOnlyDictionary<string, string>? fileSwaps = null)
+    {
+        // meta.json is read and written as one step under the gate Studio's writers take too.
+        lock (Studio.Services.Project.ModFiles.Gate)
+            return WriteMashupGroupLocked(modFolder, name, mappings, description, manipulations, fileSwaps);
+    }
+
+    private static string? WriteMashupGroupLocked(
+        string modFolder,
+        string name,
+        IReadOnlyDictionary<string, string> mappings,
+        string? description,
+        JsonArray? manipulations,
+        IReadOnlyDictionary<string, string>? fileSwaps)
     {
         try
         {
@@ -102,7 +115,7 @@ internal static class MashupPlanning
         expectedFileSwaps ??= new Dictionary<string, string>();
         ValidateMashupMappingsAndSwaps(mappings, expectedFileSwaps);
         if ((File.GetAttributes(staging) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidDataException("The mashup staging directory is unsafe.");
+            throw new InvalidDataException("The mashup staging folder is unsafe.");
         var meta = LoadV4ModMetadata(staging);
         if (!string.Equals(JsonString(meta["Name"]), modName, StringComparison.Ordinal) ||
             ReadGuid(meta["Identifier"]) is null ||
@@ -112,12 +125,12 @@ internal static class MashupPlanning
             defaultData["Files"] is not JsonObject files || files.Count != mappings.Count)
             throw new InvalidDataException("The mashup default mappings are incomplete.");
         if (defaultData["FileSwaps"] is not JsonObject fileSwaps || fileSwaps.Count != expectedFileSwaps.Count)
-            throw new InvalidDataException("The mashup default FileSwaps are incomplete.");
+            throw new InvalidDataException("The mashup default file swaps are incomplete.");
         var actualManipulations = defaultData["Manipulations"] as JsonArray;
         var expected = CloneManipulations(expectedManipulations);
         if ((expectedManipulations is not null && actualManipulations is null) ||
             !JsonNode.DeepEquals(actualManipulations ?? new JsonArray(), expected))
-            throw new InvalidDataException("The mashup Meta Manipulations are incomplete.");
+            throw new InvalidDataException("The mashup meta manipulations are incomplete.");
         foreach (var mapping in mappings)
         {
             if (!string.Equals(JsonString(files[mapping.Key]), mapping.Value, StringComparison.Ordinal) ||
@@ -127,11 +140,11 @@ internal static class MashupPlanning
                 staging, mapping.Value.Replace('/', Path.DirectorySeparatorChar)));
             if (!IsPathWithin(physical, staging) || !File.Exists(physical) ||
                 HasReparsePointInPath(staging, physical))
-                throw new InvalidDataException("A staged mashup resource is missing or unsafe.");
+                throw new InvalidDataException("A staged mashup file is missing or unsafe.");
         }
         foreach (var swap in expectedFileSwaps)
             if (!string.Equals(JsonString(fileSwaps[swap.Key]), swap.Value, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("A mashup default FileSwap is invalid.");
+                throw new InvalidDataException("A mashup default file swap is invalid.");
     }
 
     internal static JsonObject CreateMashupDefaultData(
@@ -163,14 +176,15 @@ internal static class MashupPlanning
             if (!IsSafeGameResourcePath(NormalizeGamePath(swap.Key), ".mtrl") ||
                 !IsSafeGameResourcePath(NormalizeGamePath(swap.Value), ".mtrl") ||
                 mappings.ContainsKey(swap.Key))
-                throw new InvalidDataException("A generated mashup FileSwap is unsafe or conflicts with a file mapping.");
+                throw new InvalidDataException("A generated mashup file swap is unsafe or conflicts with a file mapping.");
     }
 
     internal static string StageGameModelMod(
         string staging,
         string modName,
         string consumerGamePath,
-        byte[] modelBytes)
+        byte[] modelBytes,
+        string? author = null)
     {
         if (!Directory.Exists(staging) || !IsSafeNewModName(modName) ||
             !IsSafeGamePath(consumerGamePath) ||
@@ -186,7 +200,7 @@ internal static class MashupPlanning
         WriteBytesAtomic(staging, relativeModel, modelBytes);
         WriteJsonAtomic(Path.Combine(staging, "meta.json"), CreateV4ModMetadata(
             modName,
-            "XIV Instant Edit",
+            AuthorOrDefault(author),
             $"Vanilla model edit for {gamePath}",
             "",
             new JsonObject
@@ -207,14 +221,15 @@ internal static class MashupPlanning
         if (contributors.Count is < 1 or > 16 ||
             contributors.All(item => !string.Equals(
                 item.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal)))
-            return MashupPlanFailure(ResultCode.InvalidMashup, "The active Context and at least one contributor are required.");
+            return MashupPlanFailure(ResultCode.InvalidMashup, "The active model and at least one contributing model are required.");
         if (contributors.Any(item => item.Context.ResourceManifest?.Version != ResourceDependencyManifest.CurrentVersion))
-            return MashupPlanFailure(ResultCode.MashupReimportRequired, "Re-import every contributing Context before creating a mashup.");
+            return MashupPlanFailure(ResultCode.MashupReimportRequired, "Re-import every contributing model before creating a mashup.");
 
         var ordered = contributors
             .OrderBy(item => string.Equals(item.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal) ? 0 : 1)
             .ToArray();
         var resolved = new List<(MashupContributor Contributor, string ModelMaterial, MaterialDependency Dependency)>();
+        var passThrough = new List<(MashupContributor Contributor, string ModelMaterial)>();
         foreach (var contributor in ordered)
         {
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -226,14 +241,24 @@ internal static class MashupPlanning
                 var dependency = contributor.Context.ResourceManifest!.Materials.FirstOrDefault(material =>
                     string.Equals(NormalizeModelMaterial(material.ModelMaterial), normalized,
                         StringComparison.OrdinalIgnoreCase));
+                // A shared body material (bibo, pubes, piercings) the game didn't load at import comes
+                // from the wearer's body mod; the model keeps naming it and nothing is copied. Only a b0001
+                // name resolves to the body folder: a gear material named "piercing" is the item's own.
+                if (dependency is null && IsSafeModelMaterialAlias(normalized) &&
+                    Regex.IsMatch(normalized, @"^/mt_c\d{4}b0001(?:_[a-z0-9_]+)?\.mtrl$",
+                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                {
+                    passThrough.Add((contributor, normalized));
+                    continue;
+                }
                 if (dependency is null)
                     return MashupPlanFailure(ResultCode.MashupReimportRequired,
-                        $"Material {normalized} is absent from the captured dependency manifest for {contributor.Context.SourceModName ?? contributor.Context.ContextId}; re-import that Context.");
+                        $"Material {normalized} is missing from the saved dependencies of {contributor.Context.SourceModName ?? contributor.Context.ContextId}. Re-import that model.");
                 if (!IsValidMashupLocator(dependency.Resource, ".mtrl") ||
                     !string.Equals(NormalizeGamePath(dependency.GamePath),
                         NormalizeGamePath(dependency.Resource.GamePath), StringComparison.OrdinalIgnoreCase))
                     return MashupPlanFailure(ResultCode.MashupReimportRequired,
-                        $"Material {normalized} has invalid captured source metadata; re-import that Context.");
+                        $"Material {normalized} has invalid source data. Re-import that model.");
                 resolved.Add((contributor, normalized, dependency));
             }
         }
@@ -241,7 +266,7 @@ internal static class MashupPlanning
         var activeMaterials = resolved.Where(item => string.Equals(
             item.Contributor.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal)).ToArray();
         if (activeMaterials.Length == 0)
-            return MashupPlanFailure(ResultCode.MashupMaterialMissing, "The active Context contributes no captured material.");
+            return MashupPlanFailure(ResultCode.MashupMaterialMissing, "The active model has no saved materials.");
         var assignments = new List<MashupMaterialAssignment>(resolved.Count);
         var usedAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -252,7 +277,9 @@ internal static class MashupPlanning
                 return MashupPlanFailure(ResultCode.MashupMaterialPathUnsafe,
                     $"Active material path is unsafe: {item.Dependency.GamePath}.");
             var alias = item.ModelMaterial;
-            if (!IsSafeModelMaterialAlias(alias))
+            // Some converted models name a material as "/" plus its full game path; the game loads that path.
+            var namesItsPath = string.Equals(alias, "/" + gamePath, StringComparison.OrdinalIgnoreCase);
+            if (!namesItsPath && !IsSafeModelMaterialAlias(alias))
                 return MashupPlanFailure(ResultCode.MashupMaterialAliasUnsafe,
                     $"Active material alias is unsafe: {alias}.");
             var parsed = ParseCanonicalMaterialFamily(Path.GetFileName(gamePath));
@@ -275,17 +302,17 @@ internal static class MashupPlanning
                 activeContext.GamePath, activeMaterials.Select(item => item.Dependency));
             if (target.Ambiguous)
                 return MashupPlanFailure(ResultCode.MashupTargetMaterialDirectoryAmbiguous,
-                    "Multiple equally likely model-local material directories are active.");
+                    "Several material folders for this model match equally well.");
             if (target.Directory is null || !IsSafeGameResourcePath(
                     $"{target.Directory}/placeholder.mtrl", ".mtrl"))
                 return MashupPlanFailure(ResultCode.MashupTargetMaterialDirectoryInvalid,
-                    "A safe model-local material directory could not be derived from the active model.");
+                    "Couldn't find a safe material folder for the active model.");
             var targetDirectory = target.Directory;
             var modelStem = CanonicalTargetModelStem(activeContext.GamePath, targetDirectory);
             if (!Regex.IsMatch(modelStem, @"^[a-z]\d{4}[a-z]\d{4}.*$",
                     RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
                 return MashupPlanFailure(ResultCode.MashupTargetMaterialFamilyAmbiguous,
-                    "A canonical incoming material family could not be derived from the active model.");
+                    "Couldn't work out the material naming pattern for the active model.");
             var prefix = $"mt_{modelStem}";
             var suffix = CanonicalTargetRaceSuffix(activeContext.GamePath, targetDirectory);
             var usedSlots = new HashSet<char> { 'a' };
@@ -320,7 +347,7 @@ internal static class MashupPlanning
                 }
                 if (allocated is null || gamePath is null || alias is null)
                     return MashupPlanFailure(ResultCode.MashupMaterialSlotsExhausted,
-                        "No canonical material slots remain between b and z.");
+                        "No material slots remain between b and z.");
                 usedSlots.Add(allocated.Value);
                 usedAliases.Add(alias);
                 usedPaths.Add(gamePath);
@@ -333,9 +360,14 @@ internal static class MashupPlanning
             }
         }
 
+        foreach (var item in passThrough)
+            assignments.Add(new MashupMaterialAssignment(
+                item.Contributor.Context.ContextId, item.ModelMaterial, item.ModelMaterial, string.Empty, null,
+                PassThrough: true));
+
         var fingerprintSource = $"bundleExternalDependencies={bundleExternalDependencies}\n" +
             string.Join("\n", assignments.Select(item =>
-                $"{item.ContextId}\0{item.ModelMaterial.ToLowerInvariant()}\0{item.Alias.ToLowerInvariant()}\0{item.GamePath.ToLowerInvariant()}"));
+                $"{item.ContextId}\0{item.ModelMaterial.ToLowerInvariant()}\0{item.Alias.ToLowerInvariant()}\0{item.GamePath.ToLowerInvariant()}\0{item.PassThrough}"));
         var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintSource)))
             .ToLowerInvariant();
         return new MashupPlanResult(true, ResultCode.MashupPlanReady, "Mashup material plan is ready.", assignments, fingerprint);
@@ -483,7 +515,7 @@ internal static class MashupPlanning
         var modelPath = NormalizeGamePath(activeModelGamePath);
         var marker = modelPath.LastIndexOf("/model/", StringComparison.OrdinalIgnoreCase);
         if (marker <= 0)
-            throw new InvalidDataException("The active model has no canonical texture directory.");
+            throw new InvalidDataException("The active model has no standard texture folder.");
         var directory = modelPath[..marker] + "/texture";
         var stem = Path.GetFileNameWithoutExtension(modelPath);
         var role = usage switch
@@ -507,7 +539,7 @@ internal static class MashupPlanning
                 reserved?.ContainsKey(candidate) != true && reserved?.ContainsKey(dx11Candidate) != true)
                 return candidate;
         }
-        throw new InvalidDataException("No canonical texture collision name is available.");
+        throw new InvalidDataException("No unused texture name is available.");
     }
 
     internal static string RetargetMashupTexturePath(
@@ -520,9 +552,9 @@ internal static class MashupPlanning
         var texturePath = NormalizeGamePath(storedTexturePath);
         var modelMarker = targetModelPath.LastIndexOf("/model/", StringComparison.OrdinalIgnoreCase);
         if (modelMarker <= 0)
-            throw new InvalidDataException("The active model has no canonical texture directory.");
+            throw new InvalidDataException("The active model has no standard texture folder.");
         if (!IsSafeGameResourcePath(texturePath, ".tex"))
-            throw new InvalidDataException("The captured texture path is unsafe.");
+            throw new InvalidDataException("The saved texture path is unsafe.");
 
         var separator = texturePath.LastIndexOf('/');
         var fileName = separator >= 0 ? texturePath[(separator + 1)..] : texturePath;
@@ -572,7 +604,7 @@ internal static class MashupPlanning
         IReadOnlyDictionary<string, string> mappings)
     {
         if (textures.Count == 0)
-            throw new InvalidDataException("The captured texture group is empty.");
+            throw new InvalidDataException("The texture group is empty.");
 
         var target = RetargetMashupTexturePath(activeModelGamePath, sourceModelGamePath, storedTexturePath);
         if (MashupTexturePathConflicts(target, textures, textureHashByGamePath))
@@ -586,7 +618,7 @@ internal static class MashupPlanning
         }
 
         if (MashupTexturePathConflicts(target, textures, textureHashByGamePath))
-            throw new InvalidDataException("Generated texture path still conflicts.");
+            throw new InvalidDataException("The generated texture path still conflicts.");
         return target;
     }
 

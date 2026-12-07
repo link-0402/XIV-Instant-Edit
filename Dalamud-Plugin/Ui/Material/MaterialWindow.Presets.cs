@@ -60,14 +60,21 @@ internal sealed partial class MaterialWindow
         var doc = current.Current;
         if (ShaderPackages.Get(doc.ShaderPackage) is not { } facts)
         {
-            ImGui.TextColored(Theme.Muted, "Presets need a character shader.");
+            ImGui.TextColored(Theme.Muted, "Presets require a character shader.");
             return;
         }
-        var context = new PresetContext(doc, facts, usage, selectedPair, mask, current.Source.GamePath)
+        var source = current.Source;
+        var context = new PresetContext(doc, facts, usage, selectedPair, mask, source.GamePath)
         {
             DyeTemplate = stains?.Templates.FirstOrDefault() ?? 0,
+            PathTaken = path => TextureTaken(current, source, path),
         };
-        Widgets.SectionHeader("Presets");
+        Lu.SectionHeader("Shader setups", "new shader, missing textures added");
+        foreach (var preset in EffectPresets.All.Where(preset => preset.Kind == PresetKind.Setup))
+            DrawPresetCard(current, preset, context, null);
+        ImGui.Spacing();
+        ImGui.Separator();
+        Lu.SectionHeader("Looks", "keep this shader");
         if (doc.Table is { Kind: ColorTableKind.Dawntrail })
         {
             ImGui.AlignTextToFramePadding();
@@ -83,39 +90,44 @@ internal sealed partial class MaterialWindow
                 4 => $"Pair {pair}/2",
                 _ => label,
             }).ToArray();
-            if (ComboWheel.Combo("##preset-target", ref target, labels))
+            if (Lu.Combo("##preset-target", ref target, labels))
                 presetTarget = (RowTarget)target;
-            Tip((usage == null ? "Used rows needs the index texture; without it every row changes." : "Used rows are the ones the index texture picks.") +
-                $"\nPair {pair}/1 is its top row (row {pair * 2 - 1}), {pair}/2 its bottom row (row {pair * 2}).");
+            Tip((usage == null ? "Used rows needs an index texture; without one, every row changes." : "Used rows are the ones the index texture picks.") +
+                $"\nPair {pair}/1 is the top row (row {pair * 2 - 1}), {pair}/2 is the bottom row (row {pair * 2}).");
         }
         var maskProblem = MaskAdjustProblem(doc);
-        foreach (var preset in EffectPresets.All)
+        foreach (var preset in EffectPresets.All.Where(preset => preset.Kind == PresetKind.Look))
+            DrawPresetCard(current, preset, context, maskProblem);
+    }
+
+    /// <summary>One preset: its name and Apply button, what it does, and why it can't apply when it can't.</summary>
+    private void DrawPresetCard(MaterialSession current, MaterialEffectPreset preset, PresetContext context, string? maskProblem)
+    {
+        using var id = ImRaii.PushId(preset.Name);
+        ImGui.Separator();
+        var presetContext = preset.MaskEdit != null ? context with { AdjustsMask = adjustMask && maskProblem == null } : context;
+        var applies = preset.Applies(presetContext);
+        ImGui.TextColored(applies ? Theme.Text : Theme.Muted, preset.Name);
+        ImGui.SameLine();
+        ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - Theme.Scaled(70)));
+        using (ImRaii.Disabled(!applies || working != null))
         {
-            using var id = ImRaii.PushId(preset.Name);
-            ImGui.Separator();
-            var presetContext = preset.MaskEdit != null ? context with { AdjustsMask = adjustMask && maskProblem == null } : context;
-            var applies = preset.Applies(presetContext);
-            ImGui.TextColored(applies ? Theme.Text : Theme.Muted, preset.Name);
-            ImGui.SameLine();
-            ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetWindowContentRegionMax().X - Theme.Scaled(70)));
-            using (ImRaii.Disabled(!applies || working != null))
+            if (ImGui.Button("Apply", Theme.Scaled(70, 0)))
             {
-                if (ImGui.Button("Apply", Theme.Scaled(70, 0)))
-                {
-                    ApplyPreset(current, preset, presetContext);
-                    ImGui.CloseCurrentPopup();
-                }
+                ApplyPreset(current, preset, presetContext);
+                ImGui.CloseCurrentPopup();
             }
-            if (!applies)
-                Tip(preset.Requirement);
-            else if (preset.Name == "Clean up" && ImGui.IsItemHovered())
-                Tip(string.Join("\n", preset.Apply(presetContext, presetTarget).Changes));
-            ImGui.TextColored(Theme.Hint, preset.Description);
-            if (preset.Name == ScrollingPattern)
-                DrawUv2Option(current);
-            if (preset.MaskEdit != null && doc.Table is { Kind: ColorTableKind.Dawntrail })
-                DrawAdjustMask(maskProblem);
         }
+        ImGui.TextColored(Theme.Hint, preset.Description);
+        if (!applies)
+        {
+            ImGui.TextColored(Theme.Warning, preset.Requirement);
+            return;
+        }
+        if (preset.Name == ScrollingPattern)
+            DrawUv2Option(current);
+        if (preset.MaskEdit != null && context.Doc.Table is { Kind: ColorTableKind.Dawntrail })
+            DrawAdjustMask(maskProblem);
     }
 
     private void DrawAdjustMask(string? problem)
@@ -126,14 +138,13 @@ internal sealed partial class MaterialWindow
             if (ImGui.Checkbox("Adjust mask", ref on))
                 adjustMask = on;
         }
-        Tip(problem ?? "Also paints the mask where these rows show: full shine (red) and the rows' own roughness (green at 50%).\n" +
-            "The mask is copied beside the old one, which stays as it is.");
+        Tip(problem ?? "Also paints the mask where these rows show.\nThe mask is saved as a copy; the old one stays.");
     }
 
     /// <summary>Why the mask can't be painted for this material, or null.</summary>
     private static string? MaskAdjustProblem(MaterialDocument doc)
         => !doc.Slots.Any(slot => slot.SamplerId == MaskSampler && slot.Path.Length > 0) ? "Needs a mask texture."
-            : !doc.Slots.Any(slot => slot.SamplerId == IndexSampler && slot.Path.Length > 0) ? "Needs an index texture, which says where the rows show."
+            : !doc.Slots.Any(slot => slot.SamplerId == IndexSampler && slot.Path.Length > 0) ? "Needs an index texture to know where the rows appear."
             : null;
 
     /// <summary>
@@ -150,7 +161,11 @@ internal sealed partial class MaterialWindow
         var indexPath = doc.Slots.First(slot => slot.SamplerId == IndexSampler && slot.Path.Length > 0).Path;
         var (rows, _) = PresetChecks.Rows(context, target);
         var source = current.Source;
-        string? Resolved(string path) => OwnTextureFile(source, path) ?? (resolvedTextures.TryGetValue(path, out var found) ? found : path);
+        string? Resolved(string path)
+        {
+            var loaded = resolvedTextures.TryGetValue(path, out var found) ? found : path;
+            return OwnTextureFile(source, path, loaded) ?? loaded;
+        }
         var (maskFile, indexFile) = (Resolved(maskPath), Resolved(indexPath));
         byte[]? painted = null;
         var paintedPath = maskPath;
@@ -172,7 +187,7 @@ internal sealed partial class MaterialWindow
             }
             catch (Exception e) when (e is InvalidDataException or NotSupportedException or ArgumentException)
             {
-                return "The mask or index texture has a format that can't be read, so the mask wasn't changed.";
+                return "The mask or index texture format isn't supported, so the mask wasn't changed.";
             }
             paintedPath = MaterialSession.FreeTexturePath(maskPath, path => TextureTaken(current, source, path));
             return null;
@@ -192,7 +207,7 @@ internal sealed partial class MaterialWindow
             _ = current.Apply(_ => painted == null ? result.Doc : PresetChecks.WithSamplerPath(result.Doc, MaskSampler, paintedPath), preset.Name);
             var parts = new List<string> { $"{preset.Name}:" };
             parts.AddRange(result.Changes);
-            parts.Add(painted != null ? $"The mask is painted where they show ({paintedPath})."
+            parts.Add(painted != null ? $"Painted the mask where the rows appear ({paintedPath})."
                 : warning == null ? "The mask already had these values there." : "");
             parts.AddRange(result.Warnings);
             if (warning != null)
@@ -212,7 +227,7 @@ internal sealed partial class MaterialWindow
         if (ShaderPackages.Get(doc.ShaderPackage) is not { } facts)
             return;
         var context = new PresetContext(doc, facts, usage, selectedPair, mask, current.Source.GamePath);
-        pendingCleanUp = EffectPresets.All.Single(preset => preset is { Name: "Clean up" }).Apply(context, RowTarget.All);
+        pendingCleanUp = EffectPresets.CleanUp.Apply(context, RowTarget.All);
         openCleanUp = true;
     }
 
@@ -228,7 +243,7 @@ internal sealed partial class MaterialWindow
             return;
         var result = pendingCleanUp;
         var nothing = result == null || ReferenceEquals(result.Doc, current.Current) || MaterialDocument.Same(result.Doc, current.Current);
-        Widgets.SectionHeader(nothing ? "Nothing to clean up" : "Clean up");
+        Lu.SectionHeader(nothing ? "Nothing to clean up" : "Clean up");
         if (result != null && !nothing)
             foreach (var change in result.Changes)
                 ImGui.BulletText(change);
@@ -238,7 +253,7 @@ internal sealed partial class MaterialWindow
             if (ImGui.Button("Clean up##cleanup-apply") && result != null)
             {
                 _ = current.Apply(_ => result.Doc, "Clean up");
-                Say(FeedbackSeverity.Success, $"Cleaned up: {result.Changes.Count} setting{(result.Changes.Count == 1 ? "" : "s")}. Undo takes it back.");
+                Say(FeedbackSeverity.Success, $"Cleaned up {result.Changes.Count} setting{(result.Changes.Count == 1 ? "" : "s")}. You can undo this.");
                 pendingCleanUp = null;
                 ImGui.CloseCurrentPopup();
             }
@@ -262,7 +277,8 @@ internal sealed partial class MaterialWindow
         PresetResult result;
         try
         {
-            result = preset.Apply(context, preset.NeedsRows ? presetTarget : RowTarget.All);
+            // Rows to change belongs to the looks; a setup changes the rows the index uses.
+            result = preset.Apply(context, !preset.NeedsRows ? RowTarget.All : preset.Kind == PresetKind.Setup ? RowTarget.Used : presetTarget);
         }
         catch (Exception e) when (e is InvalidOperationException or ArgumentException or InvalidDataException)
         {
@@ -273,6 +289,8 @@ internal sealed partial class MaterialWindow
             current.AddNewFile(texture.GamePath, texture.Bytes);
         List<string> changes = [.. result.Changes];
         List<string> warnings = [.. result.Warnings];
+        _ = current.Apply(_ => result.Doc, preset.Name);
+        // After the step, so the second UV map goes with the preset's own document and undoing the preset drops it.
         if (preset.Name == ScrollingPattern)
         {
             try
@@ -286,7 +304,6 @@ internal sealed partial class MaterialWindow
                 warnings.Add($"The second UV map couldn't be added: {e.Message}");
             }
         }
-        _ = current.Apply(_ => result.Doc, preset.Name);
         var text = $"{preset.Name}: " + string.Join(" ", changes);
         if (warnings.Count > 0)
             text += " " + string.Join(" ", warnings);

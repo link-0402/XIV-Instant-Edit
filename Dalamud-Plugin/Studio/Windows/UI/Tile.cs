@@ -5,6 +5,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.UI;
 
@@ -51,6 +52,18 @@ internal sealed class TileSpec
     /// <summary>Files dropped onto the tile from Explorer or the Sims importer.</summary>
     public FileDropRule? Drop { get; init; }
 
+    /// <summary>An option or a file of the mod dropped onto the tile to move it there: why it can't go here, or null when it can.</summary>
+    public Func<ModEntry, string?>? MoveReject { get; init; }
+
+    /// <summary>The tooltip while an option or a file the tile takes is held over it.</summary>
+    public Func<ModEntry, string>? MoveHint { get; init; }
+
+    /// <summary>An option or a group of the modpack dropped onto the tile to move it there: why it can't go here, or null when it can.</summary>
+    public Func<PackEntry, string?>? PackMoveReject { get; init; }
+
+    /// <summary>The tooltip while an option or a group of the modpack the tile takes is held over it.</summary>
+    public Func<PackEntry, string>? PackMoveHint { get; init; }
+
     /// <summary>Called right after the tile's button, while it is still the last item: a drag source goes here.</summary>
     public Action? AfterButton { get; init; }
 
@@ -66,6 +79,8 @@ internal struct TileResult
     public bool Toggled;
     public bool Hovered;
     public DroppedPaths? Dropped;
+    public ModEntry? Moved;
+    public PackEntry? PackMoved;
 }
 
 /// <summary>
@@ -95,7 +110,14 @@ internal static class Tile
 
         // ── The card itself: one item for clicks, hover and drops ──────────
         ImGui.SetCursorScreenPos(min);
-        result.Clicked = ImGui.InvisibleButton("##tile", Vector2.Max(tileSize, Vector2.One));
+        // The card stops where the action buttons begin, so the two never overlap and a click on a
+        // button can't be taken by the card (or its drag source). A read-only tile has none.
+        var tileActions = ReadOnlyUi.Active ? null : spec.Actions;
+        float actionsWidth = tileActions is { Count: > 0 } acts
+            ? acts.Count * (ImGui.GetFrameHeight() + Theme.S(2)) + Theme.S(4) + pad
+            : 0f;
+        var buttonSize = new Vector2(Math.Max(1f, tileSize.X - actionsWidth), Math.Max(1f, tileSize.Y));
+        result.Clicked = ImGui.InvisibleButton("##tile", buttonSize);
         result.Hovered = ImGui.IsItemHovered();
         result.DoubleClicked = result.Hovered && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left);
         result.RightClicked = ImGui.IsItemClicked(ImGuiMouseButton.Right);
@@ -104,8 +126,14 @@ internal static class Tile
 
         if (spec.Drop != null && FileDrop.Target(spec.Drop.Reject, out var dropped))
             result.Dropped = dropped;
+        // Its own target, after the file one: ImGui targets don't nest.
+        if (spec.MoveReject != null)
+            result.Moved = ModEntryDrop.Target(spec.MoveReject, spec.MoveHint);
+        if (spec.PackMoveReject != null)
+            result.PackMoved = PackEntryDrop.Target(spec.PackMoveReject, spec.PackMoveHint);
 
-        var bg = spec.Selected ? Theme.TileSelected : result.Hovered ? Theme.TileHovered : Theme.Tile;
+        bool cardHot = result.Hovered || (actionsWidth > 0 && ImGui.IsWindowHovered() && ImGui.IsMouseHoveringRect(min, max));
+        var bg = spec.Selected ? Theme.TileSelected : cardHot ? Theme.TileHovered : Theme.Tile;
         draw.AddRectFilled(min, max, ImGui.GetColorU32(bg), rounding);
         draw.AddRect(min, max, ImGui.GetColorU32(spec.Selected ? Theme.Accent with { W = 0.55f } : Theme.TileBorder), rounding, ImDrawFlags.None,
             spec.Selected ? Theme.S(1.5f) : 1f);
@@ -143,7 +171,7 @@ internal static class Tile
 
         // ── Actions and the issue marker on the right ───────────────────────
         float right = max.X - pad;
-        if (spec.Actions is { Count: > 0 } actions)
+        if (tileActions is { Count: > 0 } actions)
         {
             float button = ImGui.GetFrameHeight();
             for (int i = actions.Count - 1; i >= 0; i--)
@@ -151,13 +179,13 @@ internal static class Tile
                 var action = actions[i];
                 right -= button;
                 ImGui.SetCursorScreenPos(new Vector2(right, min.Y + (tileSize.Y - button) * 0.5f));
-                using (Gui.Disabled(!action.Enabled))
+                using (Lu.Disabled(!action.Enabled))
                 {
                     if (action.Color is { } c) ImGui.PushStyleColor(ImGuiCol.Text, c);
                     ImGui.PushStyleColor(ImGuiCol.Button, Vector4.Zero);
                     bool clicked = Dalamud.Interface.Components.ImGuiComponents.IconButton($"##act{i}", action.Icon);
                     ImGui.PopStyleColor(action.Color != null ? 2 : 1);
-                    Gui.Tooltip(action.Tooltip);
+                    Lu.Tooltip(action.Tooltip);
                     if (clicked)
                         action.OnClick();
                 }
@@ -170,7 +198,7 @@ internal static class Tile
         {
             var glyphSize = IconSize(Panels.IssueList.IconFor(severity));
             var pos = new Vector2(right - glyphSize.X, min.Y + pad);
-            DrawIcon(draw, Panels.IssueList.IconFor(severity), pos, glyphSize, Gui.SeverityColor(severity));
+            DrawIcon(draw, Panels.IssueList.IconFor(severity), pos, glyphSize, LocalWidgets.SeverityColor(severity));
             if (spec.IssueText != null && ImGui.IsMouseHoveringRect(pos, pos + glyphSize))
                 ImGui.SetTooltip(spec.IssueText);
             right -= glyphSize.X + Theme.S(6);
@@ -182,7 +210,7 @@ internal static class Tile
         float y = min.Y + pad - Theme.S(1);
         float badgesW = BadgesWidth(spec.Badges, textWidth * 0.55f);   // measured in the body font they are drawn in
         float lineH, titleEnd;
-        using (spec.Large ? Fonts.Heading() : Fonts.Title())
+        using (spec.Large ? LinkUi.Fonts.Heading() : LinkUi.Fonts.Title())
         {
             lineH = ImGui.GetTextLineHeight();
             var title = ResourceStyle.Fit(spec.Title, textWidth - badgesW - (badgesW > 0 ? Theme.S(6) : 0));
@@ -255,29 +283,26 @@ internal static class Tile
 
     private static Vector2 IconSize(FontAwesomeIcon icon)
     {
-        ImGui.PushFont(UiBuilder.IconFont);
-        var size = ImGui.CalcTextSize(icon.ToIconString());
-        ImGui.PopFont();
-        return size;
+        using var _ = LinkUi.Fonts.Icons();
+        return ImGui.CalcTextSize(icon.ToIconString());
     }
 
     /// <summary>Draws a FontAwesome glyph centred in a box, without adding an item; at <paramref name="fontSize"/> pixels when given.</summary>
     public static void DrawIcon(ImDrawListPtr draw, FontAwesomeIcon icon, Vector2 pos, Vector2 box, Vector4 color, float? fontSize = null)
     {
-        ImGui.PushFont(UiBuilder.IconFont);
+        using var _ = LinkUi.Fonts.Icons();
         var glyph = icon.ToIconString();
         var size = ImGui.CalcTextSize(glyph);
         if (fontSize is { } wanted && wanted > 0)
         {
             float baseSize = ImGui.GetFontSize();
             var scaled = size * (wanted / baseSize);
-            draw.AddText(UiBuilder.IconFont, wanted, pos + (box - scaled) * 0.5f, ImGui.GetColorU32(color), glyph);
+            draw.AddText(ImGui.GetFont(), wanted, pos + (box - scaled) * 0.5f, ImGui.GetColorU32(color), glyph);
         }
         else
         {
             draw.AddText(pos + (box - size) * 0.5f, ImGui.GetColorU32(color), glyph);
         }
-        ImGui.PopFont();
     }
 }
 
@@ -307,16 +332,15 @@ internal static class DropZone
             draw.AddRectFilled(min, max, ImGui.GetColorU32(Theme.Accent with { W = 0.06f }), Theme.TileRounding);
         DashedRect(draw, min, max, ImGui.GetColorU32(color with { W = 0.8f }));
 
-        ImGui.PushFont(UiBuilder.IconFont);
         var glyph = icon.ToIconString();
-        var glyphSize = ImGui.CalcTextSize(glyph);
-        ImGui.PopFont();
+        Vector2 glyphSize;
+        using (LinkUi.Fonts.Icons())
+            glyphSize = ImGui.CalcTextSize(glyph);
         var textSize = ImGui.CalcTextSize(hint);
         float total = glyphSize.X + Theme.S(8) + textSize.X;
         var origin = new Vector2(min.X + Math.Max(Theme.S(10), ((max.X - min.X) - total) * 0.5f), min.Y + ((max.Y - min.Y) - textSize.Y) * 0.5f);
-        ImGui.PushFont(UiBuilder.IconFont);
-        draw.AddText(origin + new Vector2(0, (textSize.Y - glyphSize.Y) * 0.5f), ImGui.GetColorU32(color), glyph);
-        ImGui.PopFont();
+        using (LinkUi.Fonts.Icons())
+            draw.AddText(origin + new Vector2(0, (textSize.Y - glyphSize.Y) * 0.5f), ImGui.GetColorU32(color), glyph);
         draw.AddText(origin + new Vector2(glyphSize.X + Theme.S(8), 0), ImGui.GetColorU32(color),
             ResourceStyle.Fit(hint, max.X - origin.X - glyphSize.X - Theme.S(18)));
 

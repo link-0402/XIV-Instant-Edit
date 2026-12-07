@@ -1,0 +1,19 @@
+# playback trace 1
+start | idle
+0 QueuePreview | available actor=202 drawn shown target clip(match=Matched key=Same decoded newmotion playhead=27 sought=27 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+1 Poll | available actor=202 drawn shown target building clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+16 Worker | - | - | ShowMod@StartPreview(202 1files)
+17 Poll | available actor=202 drawn shown target modbusy building clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+34 Poll | available actor=202 drawn shown target mod modbusy building clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+49 Worker | - | - | Redraw@StartPreview(202)
+50 Poll | actor=202 mod building redrawn clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+133 Poll | available actor=202 drawn target mod building redrawn clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | actor=202 job | 
+165 Job.BuildPlay | available actor=202 drawn shown target mod building redrawn clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop job started | Play@StartPreview(3124 A 202 body)
+167 Poll | available actor=202 drawn shown target active timeline=3124 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop started | 
+167 Group.TakeStarted | available actor=202 drawn shown target active timeline=3124 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop | 
+217 Poll | available actor=202 drawn shown target active timeline=3124 control end=0 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=27 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop | 
+367 Poll | available actor=202 drawn shown target active timeline=3124 control end=0 mod redrawn built clip(match=Searching key=Other decoded newmotion playhead=4 sought=4 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop | 
+502 Poll | available actor=202 drawn shown target active timeline=3124 control end=0 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=8 sought=8 clipline=3124 bound=A clipbound=A filebound=A) | print=A timeline=3124 actor=202 loop | 
+1707 ActorGone | active timeline=3124 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=44 sought=44 clipline=3124 bound=A clipbound=A filebound=A) | timeline=3124 loop | StopPlayback@Stop(); StopMod@StopTemporaryMod()
+1707 Poll | mod modbusy stopping clip(match=Matched key=Same decoded newmotion playhead=44 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | timeline=3124 loop | 
+1718 Poll | clip(match=Matched key=Same decoded newmotion playhead=44 sought=-1 clipline=3124 bound=A clipbound=A filebound=A) | timeline=3124 loop | 

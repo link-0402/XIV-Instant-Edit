@@ -8,9 +8,40 @@ namespace InstantEdit.Models;
 /// For a vanilla texture edited without an actor (from Game Files): the object whose collection
 /// gets the new mod. The session keeps no actor, so the texture needn't be one the object renders.
 /// </param>
+/// <param name="Copy">
+/// Set to edit a copy of the texture that only this material uses: the session's first save writes the
+/// copy into the material's mod under a new game path and points the material at it.
+/// </param>
 public sealed record TextureEditRequest(string GamePath, string ActualPath, string ModDirectory,
     string ModRoot, string RelativePath, int? ObjectIndex, long ActorAddress, string NewModName = "", Guid? JobId = null,
-    int? CollectionObjectIndex = null);
+    int? CollectionObjectIndex = null, TextureCopyMaterial? Copy = null);
+
+/// <summary>The material a texture copy is made for, as the mod file the actor draws it from.</summary>
+public sealed record TextureCopyMaterial(string GamePath, string ModDirectory, string ModRoot, string RelativePath);
+
+/// <summary>
+/// A texture copy that the session's first save makes. Until then the session already carries the copy's
+/// game path and mod file; this keeps the texture it was copied from and the material that will use it.
+/// </summary>
+public sealed record TextureCopyPlan
+{
+    /// <summary>The texture's game path as the actor requested it before the copy.</summary>
+    public string SourceGamePath { get; init; } = "";
+    /// <summary>The copied texture's file: a mod file on disk, or a game path for a game texture.</summary>
+    public string SourceFile { get; init; } = "";
+    public string MaterialGamePath { get; init; } = "";
+    public string MaterialRelativePath { get; init; } = "";
+    /// <summary>
+    /// The material file's hash when the session opened. Not checked any more: the first save only needs the
+    /// material to still name <see cref="MaterialTexture"/>, so a second copy from one material can be saved too.
+    /// </summary>
+    public string MaterialHash { get; init; } = "";
+    /// <summary>The texture path the material names, and the one it names after the copy.</summary>
+    public string MaterialTexture { get; init; } = "";
+    public string CopyTexture { get; init; } = "";
+    /// <summary>The game paths the copy is mapped to: the material's new path, and its DirectX 11 form when the material asks for it.</summary>
+    public List<string> CopyGamePaths { get; init; } = [];
+}
 
 public sealed record TextureEditSession
 {
@@ -51,6 +82,12 @@ public sealed record TextureEditSession
     public string LastCommittedHash { get; set; } = "";
     public string PixelHash { get; set; } = "";
     public string WorkingHash { get; set; } = "";
+    /// <summary>
+    /// Set by a Restore, which keeps the working TGA: the destination holds an earlier file, while <see cref="PixelHash"/> and
+    /// <see cref="WorkingHash"/> still describe the save it replaced, so that image counts as a change again. The value is the
+    /// working TGA's write time then: Resume leaves the TGA alone, and a later save of it goes through even unedited. Null otherwise.
+    /// </summary>
+    public long? RestoredWorkingWrite { get; set; }
     public bool Paused { get; set; }
     public bool Conflict { get; set; }
     /// <summary>The last save could not go through yet and is tried again; Status says why.</summary>
@@ -59,6 +96,13 @@ public sealed record TextureEditSession
     public string Status { get; set; } = "Watching for saves";
     public string LastBackup { get; set; } = "";
     public DateTimeOffset? LastSaved { get; set; }
+    /// <summary>
+    /// The texture's earlier saves that Restore offers besides the captured original, newest first. Each
+    /// commit swaps in a new list, so the UI can read it while a save runs.
+    /// </summary>
+    public List<TextureVersion> Versions { get; set; } = [];
+    /// <summary>The destination holds the file a reconnect took as it was, not a save of this session.</summary>
+    public bool ExternalBaseline { get; set; }
     /// <summary>The Single group holding this texture's variants, once the first variant is saved.</summary>
     public Guid? VariantGroupId { get; set; }
     /// <summary>The group's option that maps nothing, so the edited texture itself shows.</summary>
@@ -66,6 +110,8 @@ public sealed record TextureEditSession
     public List<TextureVariant> Variants { get; set; } = [];
     /// <summary>The image last dropped over this texture, kept until it is undone.</summary>
     public TextureReplacement? Replacement { get; set; }
+    /// <summary>The copy the first save makes, while that save is pending; null for every other session.</summary>
+    public TextureCopyPlan? PendingCopy { get; set; }
     public string Directory => Path.Combine(CacheRoot, "texture-edits", Id.ToString("N"));
     public string WorkingFile => Path.Combine(Directory, Path.ChangeExtension(Path.GetFileName(GamePath), ".tga"));
     public string TargetFile => Path.Combine(ModRoot, RelativePath.Replace('/', Path.DirectorySeparatorChar));
@@ -92,12 +138,24 @@ public sealed record TextureVariant
 }
 
 /// <summary>
-/// An image file dropped over a texture in On Screen. Undo puts back what it replaced while the
-/// destination still holds what the drop committed (<see cref="Hash"/>); any later save ends that.
+/// An earlier save of a session's texture: the managed backup the next commit took of the file it replaced.
+/// </summary>
+public sealed record TextureVersion
+{
+    public string Backup { get; init; } = "";
+    /// <summary>When the session saved it; null for a file a reconnect took as it was.</summary>
+    public DateTimeOffset? Saved { get; init; }
+    /// <summary>When the next commit replaced it.</summary>
+    public DateTimeOffset Replaced { get; init; }
+}
+
+/// <summary>
+/// An image file dropped over a texture in On Screen, or a resize or dummy from its menu. Undo puts back
+/// what it replaced while the destination still holds what the drop committed (<see cref="Hash"/>); any later save ends that.
 /// </summary>
 public sealed record TextureReplacement
 {
-    /// <summary>The dropped file's name.</summary>
+    /// <summary>The dropped file's name, or what replaced the texture ("a white dummy").</summary>
     public string File { get; init; } = "";
     /// <summary>The backup of the texture the drop replaced; empty when the drop created the mod, so the captured original was there.</summary>
     public string Backup { get; init; } = "";
@@ -106,7 +164,10 @@ public sealed record TextureReplacement
 }
 
 internal sealed record TextureSource(byte[] Bytes, TextureEditSession Session);
-internal sealed record TextureCommit(string Hash, string Backup, string Message);
+/// <param name="CopyBackup">For a save that made the session's copy: the backup of the material it pointed at the copy.</param>
+/// <param name="CopyMaterialRelativePath">That material's mod file, and its hashes before and after the copy.</param>
+internal sealed record TextureCommit(string Hash, string Backup, string Message, string CopyBackup = "", string CopyMaterialRelativePath = "",
+    string CopyBeforeHash = "", string CopyAfterHash = "");
 /// <summary>The destination as it is now, which a conflicted session takes as its last save when it reconnects.</summary>
 /// <param name="VariantHashes">The hash of each variant's file by variant name; a variant whose file is gone is left out.</param>
 internal sealed record TextureRebase(string Hash, string MappingFingerprint, uint Format, int Width, int Height,

@@ -118,10 +118,13 @@ internal static class FileDrop
     /// <summary>
     /// A drop target on the last drawn item. <paramref name="reject"/> returns why the paths
     /// cannot be used here, or null when they can. Returns true on the frame an accepted drop lands.
+    /// None inside a <see cref="ReadOnlyUi"/> scope.
     /// </summary>
     public static bool Target(Func<DroppedPaths, string?> reject, out DroppedPaths dropped)
     {
         dropped = DroppedPaths.Empty;
+        if (ReadOnlyUi.Active)
+            return false;
         var hovering = Dragging();
         if (hovering == null)
             return false;
@@ -274,8 +277,21 @@ internal static class FileDrop
         if (p.Files.Count == 1 && p.Folders.Count == 0)
             return IsImage(p.Files[0]) ? null : $"{Path.GetFileName(p.Files[0])} is not a png, jpeg, tga, dds or .tex image.";
         if (p.Folders.Count == 1 && p.Files.Count == 0)
-            return SafeFiles(p.Folders[0]).Any(IsImage) ? null : "That folder has no images in it.";
+            return SafeFiles(p.Folders[0]).Any(IsImage) ? null : "No images in that folder.";
         return "Drop one image, or one folder of images for variants.";
+    }
+
+    /// <summary>
+    /// Why paths cannot fill a texture slot that can take variants: one image is its file, and
+    /// several images, folders of images, or both are its variants.
+    /// </summary>
+    public static string? RejectForTextureSlot(DroppedPaths p)
+    {
+        if (p.Files.FirstOrDefault(f => !IsImage(f)) is { } foreign)
+            return $"{Path.GetFileName(foreign)} is not a png, jpeg, tga, dds or .tex image.";
+        if (p.Files.Count == 0 && !p.Folders.Any(f => SafeFiles(f).Any(IsImage)))
+            return p.Folders.Count == 1 ? "No images in that folder." : "No images in those folders.";
+        return null;
     }
 
     /// <summary>Why paths cannot replace the file at <paramref name="gamePath"/>: one file of a type that can stand in for it.</summary>
@@ -289,7 +305,7 @@ internal static class FileDrop
         var accepted = Models.Resources.ResourceKinds.AcceptedSources(gamePath);
         return accepted.Count == 0
             ? "This file cannot be replaced from here."
-            : $"{Path.GetFileName(file)} cannot stand in for a {Path.GetExtension(gamePath)} file — drop a {string.Join(" / ", accepted)} file.";
+            : $"{Path.GetFileName(file)} cannot replace a {Path.GetExtension(gamePath)} file — drop a {string.Join(" / ", accepted)} file.";
     }
 
     /// <summary>Why paths cannot be added to a mod: files only (folders are not added whole).</summary>
@@ -308,7 +324,7 @@ internal static class FileDrop
         {
             var ext = Path.GetExtension(foreign).ToLowerInvariant();
             return ext is ".glb" or ".gltf" or ".fbx" or ".obj"
-                ? $"{Path.GetFileName(foreign)} is a {ext} mesh — convert it to .mdl first (Blender with the Meddle / TexTools plugins, or TexTools)."
+                ? $"{Path.GetFileName(foreign)} is a {ext} mesh. Convert it to .mdl first, for example with Blender and Meddle or TexTools."
                 : $"{Path.GetFileName(foreign)} is not a .mdl model.";
         }
         return p.Folders.Count > 0 ? "No .mdl files in that folder." : "Drop a .mdl file.";

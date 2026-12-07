@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations;
+using InstantEdit.Services.History;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.Skeletons;
 using static InstantEdit.Services.PenumbraMods.AttributeGroupService;
@@ -31,11 +32,13 @@ internal sealed class RaceExportService
     private readonly ModelFileWriter _writer;
     private readonly AttributeGroupService _attributes;
     private readonly EstEntryService _est;
+    private readonly HistoryLog? _history;
 
     public RaceExportService(IFramework framework, IPluginLog log, SemaphoreSlim exportGate, IDataManager data,
         ModelBackupStore backups, SourceMods sources, ModActivation activation, ModelFileWriter writer,
-        AttributeGroupService attributes, EstEntryService est)
+        AttributeGroupService attributes, EstEntryService est, HistoryLog? history = null)
     {
+        _history = history;
         _framework = framework;
         _log = log;
         _exportGate = exportGate;
@@ -55,10 +58,11 @@ internal sealed class RaceExportService
     /// <summary>
     /// Where a race export writes: the race's game path, the file the mod maps there (new or the one it
     /// already mapped), the updated metadata and the options it went into. <paramref name="Undo"/> holds
-    /// what each of those options had before (see <see cref="RestoreRaceExportMeta"/>).
+    /// what each of those options had before (see <see cref="RestoreRaceExportMeta"/>). <paramref name="LoadedMeta"/>
+    /// is meta.json as the plan read it, so a change made since is never written over.
     /// </summary>
     internal sealed record RaceModelPlan(string GamePath, string RelativePath, JsonObject Meta, IReadOnlyList<string> Containers,
-        JsonArray Undo);
+        JsonArray Undo, string LoadedMeta);
 
     private const string RaceStateSchema = "instant-edit.race-export";
 
@@ -163,6 +167,7 @@ internal sealed class RaceExportService
         if (!TryNormalizeRelativeModPath(modelRelativePath.TrimStart('/', '\\'), out var model))
             return "The imported model is outside its mod.";
         var meta = LoadV4ModMetadata(modFolder);
+        var loadedMeta = meta.ToJsonString();
         var containers = new List<EstContainer>();
         var mapped = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var container in EstContainers(meta))
@@ -235,7 +240,7 @@ internal sealed class RaceExportService
             SetEqdpModel(container.Data, identity, race, gameEqdpBits);
         }
         TouchV4ModMetadata(meta);
-        plan = new RaceModelPlan(racePath, relative, meta, containers.Select(container => container.Label).ToArray(), undo);
+        plan = new RaceModelPlan(racePath, relative, meta, containers.Select(container => container.Label).ToArray(), undo, loadedMeta);
         return null;
     }
 
@@ -245,6 +250,13 @@ internal sealed class RaceExportService
     /// for the set and slot go back to what they were. Returns the warnings, such as an option that's gone.
     /// </summary>
     internal static List<string> RestoreRaceExportMeta(string modFolder, JsonObject state)
+    {
+        // meta.json is read and written as one step under the gate Studio's writers take too.
+        lock (Studio.Services.Project.ModFiles.Gate)
+            return RestoreRaceExportMetaLocked(modFolder, state);
+    }
+
+    private static List<string> RestoreRaceExportMetaLocked(string modFolder, JsonObject state)
     {
         if (!string.Equals(JsonString(state["schema"]), RaceStateSchema, StringComparison.Ordinal) || JsonInt(state["version"]) != 1 ||
             JsonString(state["racePath"]) is not { } racePath || !IsSafeGamePath(racePath) ||
@@ -337,7 +349,6 @@ internal sealed class RaceExportService
         string sourceGamePath,
         int race,
         string exportedFile,
-        bool backupExisting = false,
         Guid? sourceModStableId = null,
         bool createAttributeGroups = false,
         IReadOnlyList<string>? attributeTags = null,
@@ -348,7 +359,7 @@ internal sealed class RaceExportService
     {
         resolvedGamePath ??= sourceGamePath;
         if (!IsSafeLocalModelPath(sourceFilePath))
-            return new ExportResult(false, ResultCode.DestinationUnsafe, "The original Penumbra model destination is invalid.");
+            return new ExportResult(false, ResultCode.DestinationUnsafe, "The original Penumbra model path is invalid.");
         var validationError = ValidateExportRequest(sourceModDirectory, sourceGamePath, exportedFile);
         if (validationError is not null)
             return new ExportResult(false, ResultCode.InvalidExportFile, validationError);
@@ -359,19 +370,17 @@ internal sealed class RaceExportService
         string? committedTarget = null;
         try
         {
-            var resolved = await _framework.RunOnFrameworkThread(
-                () => _sources.ResolveSourceModTargetOnFramework(
-                    sourceModDirectory,
-                    sourceFilePath,
-                    sourceModRootPath,
-                    targetRelativePath,
-                    sourceModStableId)).ConfigureAwait(false);
+            var resolved = await _sources.ResolveSourceModTargetAsync(
+                sourceModDirectory,
+                sourceFilePath,
+                sourceModRootPath,
+                targetRelativePath,
+                sourceModStableId).ConfigureAwait(false);
             if (resolved.Target is null)
                 return new ExportResult(
                     false,
                     resolved.Code,
                     resolved.Error ?? "The original Penumbra mod is no longer available.");
-            await LeaveFrameworkThread();
             if (createAttributeGroups && attributeTags is { Count: > 0 })
             {
                 var attributeError = ValidateAttributeGroups(
@@ -388,35 +397,40 @@ internal sealed class RaceExportService
 
             var targetFile = Path.Combine(resolved.Target.Folder, plan!.RelativePath.Replace('/', Path.DirectorySeparatorChar));
             // The backup keeps the model's EST entries too, so restoring it undoes this export's EST change.
-            var estState = backupExisting && File.Exists(targetFile)
+            var estState = File.Exists(targetFile)
                 ? _est.CaptureEstState(resolved.Target.Folder, resolved.Target.Directory, plan.RelativePath)
                 : null;
-            if (backupExisting)
-            {
-                var backupError = CreateRaceRestorePoint(resolved.Target.Folder, resolved.Target.Directory,
-                    resolved.Target.FilePath, plan, targetFile, exportedFile, estState);
-                if (backupError is not null)
-                    return new ExportResult(false, ResultCode.WriteFailed, backupError);
-            }
-            // The restore point already backed up the race's file.
-            var writeError = _writer.WriteModelToOriginalLocation(
-                resolved.Target.Folder, targetFile, exportedFile, false,
-                resolved.Target.Directory, plan.RelativePath);
+            var backupError = CreateRaceRestorePoint(_backups, resolved.Target.Folder, resolved.Target.Directory,
+                resolved.Target.FilePath, plan, targetFile, exportedFile, estState, out var restorePoint, out var raceWritten);
+            if (backupError is not null)
+                return new ExportResult(false, ResultCode.WriteFailed, backupError);
+            // The restore point already backed up the race's file, so the writer takes no backup of its own.
+            var writeError = _writer.WriteModelToOriginalLocation(resolved.Target.Folder, targetFile, exportedFile);
             if (writeError is not null)
                 return new ExportResult(false, ResultCode.WriteFailed, writeError);
             committedTarget = targetFile;
+            ModelFileWriter.AddToHistory(_history, HistorySource.RaceExport, "Race export",
+                raceWritten is null ? [restorePoint!] : [restorePoint!, raceWritten], resolved.Target.Folder,
+                sourceGamePath, sourceModStableId, e => _log.Warning(e, "A race export couldn't be added to the save history."));
 
             var warnings = new List<string>();
             try
             {
-                WriteJsonAtomic(Path.Combine(resolved.Target.Folder, "meta.json"), plan.Meta);
+                // The plan was read before the model write; a Studio save since then would be lost by writing it.
+                lock (Studio.Services.Project.ModFiles.Gate)
+                {
+                    if (LoadV4ModMetadata(resolved.Target.Folder).ToJsonString() != plan.LoadedMeta)
+                        throw new IOException("meta.json changed during the export. Export again.");
+                    WriteJsonAtomic(Path.Combine(resolved.Target.Folder, "meta.json"), plan.Meta);
+                }
             }
             catch (Exception e)
             {
                 warnings.Add($"The c{race:D4} model was written, but the mod's options weren't updated: {e.Message}");
             }
 
-            if (createAttributeGroups && attributeTags is { Count: > 0 })
+            // Without tags, this only takes the model's share out of the item's groups.
+            if (createAttributeGroups && attributeTags is not null)
             {
                 var attributeError = _attributes.WriteAttributeGroups(
                     resolved.Target.Folder, resolvedGamePath, attributeTags, attributeMasks,
@@ -443,7 +457,7 @@ internal sealed class RaceExportService
             var code = warnings.Count == 0 ? ResultCode.RaceModelExported : ResultCode.RaceModelExportedWithWarnings;
             var message = warnings.Count == 0
                 ? $"Exported to {targetFile} as the c{race:D4} model ({string.Join(", ", plan.Containers)}) and reloaded {resolved.Target.Directory}."
-                : $"Exported to {targetFile} as the c{race:D4} model; {warnings.Count} follow-up warning(s).";
+                : $"Exported to {targetFile} as the c{race:D4} model with {warnings.Count} warning(s).";
             return new ExportResult(true, code, message, warnings, targetFile);
         }
         catch (Exception e)
@@ -453,10 +467,10 @@ internal sealed class RaceExportService
                 return new ExportResult(
                     true,
                     ResultCode.RaceModelExportedWithWarnings,
-                    $"Exported to {committedTarget}; follow-up processing failed.",
-                    [$"Follow-up processing failed: {e.Message}"],
+                    $"Exported to {committedTarget}, but follow-up steps failed.",
+                    [$"Follow-up steps failed: {e.Message}"],
                     committedTarget);
-            return new ExportResult(false, ResultCode.WriteFailed, $"Failed before the model write could be committed: {e.Message}");
+            return new ExportResult(false, ResultCode.WriteFailed, $"The model couldn't be written: {e.Message}");
         }
         finally
         {
@@ -468,14 +482,21 @@ internal sealed class RaceExportService
     /// A race export's restore point: a backup of the race's file when it has one, then a backup of the
     /// imported model, the one its import lists, carrying what the export changes (the race's file, and
     /// each option's mapping and EQDP entries before it). Restoring that backup undoes the whole export.
+    /// <paramref name="restorePoint"/> is that backup as the history keeps it: the imported model, written over only
+    /// when it is the race's file too. <paramref name="raceWritten"/> is the race's file the export writes, for the history to
+    /// check (no backup of its own: the restore point puts it back), or null when it is the imported model.
     /// </summary>
-    private string? CreateRaceRestorePoint(string modFolder, string modDirectory, string importedFile, RaceModelPlan plan,
-        string raceFile, string exportedFile, JsonObject? estState)
+    internal static string? CreateRaceRestorePoint(ModelBackupStore backups, string modFolder, string modDirectory, string importedFile,
+        RaceModelPlan plan, string raceFile, string exportedFile, JsonObject? estState, out HistoryFile? restorePoint,
+        out HistoryFile? raceWritten)
     {
+        restorePoint = null;
+        raceWritten = null;
         if (!File.Exists(importedFile))
             return "The imported model is missing, so no backup could be made.";
         try
         {
+            var writtenHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(exportedFile)));
             var state = new JsonObject
             {
                 ["schema"] = RaceStateSchema,
@@ -483,22 +504,31 @@ internal sealed class RaceExportService
                 ["racePath"] = plan.GamePath,
                 ["raceFile"] = plan.RelativePath,
                 ["created"] = !File.Exists(raceFile),
-                ["writtenHash"] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(exportedFile))),
+                ["writtenHash"] = writtenHash,
                 ["containers"] = plan.Undo.DeepClone(),
             };
             var importedRelative = Path.GetRelativePath(modFolder, importedFile).Replace('\\', '/');
             var sameFile = PathRules.SamePhysicalPath(Path.GetFullPath(raceFile), Path.GetFullPath(importedFile));
+            var raceHash = !sameFile && File.Exists(raceFile) ? TextureFiles.Hash(File.ReadAllBytes(raceFile)) : "";
             if (File.Exists(raceFile) && !sameFile)
             {
-                var raceBackup = _backups.Create(raceFile, modDirectory, plan.RelativePath);
+                var raceBackup = backups.Create(raceFile, modDirectory, plan.RelativePath);
                 if (estState is not null)
-                    _backups.WriteEstState(raceBackup, estState);
+                    backups.WriteEstState(raceBackup, estState);
                 state["raceBackup"] = Path.GetFileName(raceBackup);
             }
-            var restorePoint = _backups.Create(importedFile, modDirectory, importedRelative);
+            var importedHash = TextureFiles.Hash(File.ReadAllBytes(importedFile));
+            var backup = backups.Create(importedFile, modDirectory, importedRelative);
             if (sameFile && estState is not null)
-                _backups.WriteEstState(restorePoint, estState);
-            _backups.WriteRaceState(restorePoint, state);
+                backups.WriteEstState(backup, estState);
+            backups.WriteRaceState(backup, state);
+            restorePoint = ModelFileWriter.BackedUpFile(modFolder, modDirectory, importedRelative, importedHash,
+                sameFile ? writtenHash : importedHash, backup);
+            if (!sameFile)
+                raceWritten = ModelFileWriter.BackedUpFile(modFolder, modDirectory, plan.RelativePath, raceHash, writtenHash, "") with
+                {
+                    GamePath = plan.GamePath, BackupTargetId = "", BackupName = "",
+                };
             return null;
         }
         catch (Exception e)
@@ -529,7 +559,7 @@ internal sealed class RaceExportService
             }
             catch (Exception e) when (e is FileNotFoundException or ArgumentException)
             {
-                warnings.Add($"The backup of {relative} is gone, so it wasn't restored.");
+                warnings.Add($"The backup of {relative} is missing, so it wasn't restored.");
                 return warnings;
             }
             if (_writer.RestoreModelBackup(raceFile, backup, modDirectory, relative) is { } error)
@@ -545,6 +575,78 @@ internal sealed class RaceExportService
                 File.Delete(raceFile);
         }
         return warnings;
+    }
+
+    /// <summary>The slot's two EQDP bits a container's own entry for the race's set and slot gives, or null without one.</summary>
+    private static int? ContainerEqdpBits(JsonObject container, AttributeModelIdentity identity, int genderRace)
+    {
+        int? bits = null;
+        foreach (var item in (container["Manipulations"] as JsonArray ?? []).OfType<JsonObject>())
+            if (MatchesEqdp(item, identity, genderRace) && item["Manipulation"]!["Entry"] is JsonValue &&
+                JsonIntFlexible(item["Manipulation"]!["Entry"]) is >= 0 and <= ushort.MaxValue and var entry)
+                bits = entry >> (2 * EqdpSlotIndex(identity)) & 3;
+        return bits;
+    }
+
+    /// <summary>
+    /// After racially scaled meshes went into <paramref name="modelRelativePath"/> at a race's own gear or
+    /// accessory path (<c>c0801e6000_top.mdl</c> for 801), make sure the race loads that file: every
+    /// container mapping it there whose EQDP entry (its own, else the default data's, else the game's,
+    /// <paramref name="gameEqdpBits"/>) has the model flag off gets an entry with it on. Returns whether the
+    /// metadata changed; other models, races and mods that already have the flag are left alone.
+    /// </summary>
+    internal static bool EnsureRaceModelEqdpMeta(JsonObject meta, string gamePath, string modelRelativePath, int race,
+        int? gameEqdpBits)
+    {
+        if (PlayerRaceCode($"c{race:D4}") is null ||
+            ParseAttributeModelIdentity(NormalizeGamePath(gamePath)) is not { ObjectType: "Equipment" or "Accessory" } identity ||
+            identity.RaceCode != race || EqdpSlotIndex(identity) < 0 ||
+            !TryNormalizeRelativeModPath(modelRelativePath.TrimStart('/', '\\'), out var model))
+            return false;
+        var defaultBits = meta["DefaultData"] is JsonObject defaultData ? ContainerEqdpBits(defaultData, identity, race) : null;
+        var changed = false;
+        foreach (var container in EstContainers(meta))
+        {
+            if (container.Data["Files"] is not JsonObject files || !files.Any(pair => SameGamePath(pair.Key, gamePath) &&
+                    TryNormalizeRelativeModPath(JsonString(pair.Value)?.TrimStart('/', '\\'), out var file) &&
+                    string.Equals(file, model, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var bits = ContainerEqdpBits(container.Data, identity, race) ?? defaultBits ?? gameEqdpBits;
+            if (bits is { } known && (known & 2) != 0)
+                continue;
+            SetEqdpModel(container.Data, identity, race, defaultBits ?? gameEqdpBits);
+            changed = true;
+        }
+        if (changed)
+            TouchV4ModMetadata(meta);
+        return changed;
+    }
+
+    /// <summary>
+    /// <see cref="EnsureRaceModelEqdpMeta"/> on a mod's meta.json, for exports of meshes scaled for
+    /// <paramref name="race"/>. Returns the warnings.
+    /// </summary>
+    internal List<string> TryEnsureRaceModelEqdp(string modFolder, string gamePath, string modelRelativePath, int? race)
+    {
+        if (race is not { } code)
+            return [];
+        try
+        {
+            var bits = GameEqdpBits(NormalizeGamePath(gamePath), code);
+            // meta.json is read and written as one step under the gate Studio's writers take too.
+            lock (Studio.Services.Project.ModFiles.Gate)
+            {
+                var meta = LoadV4ModMetadata(modFolder);
+                if (EnsureRaceModelEqdpMeta(meta, gamePath, modelRelativePath, code, bits))
+                    WriteJsonAtomic(Path.Combine(modFolder, "meta.json"), meta);
+            }
+            return [];
+        }
+        catch (Exception e)
+        {
+            _log.Warning(e, "Could not add the race's EQDP entry.");
+            return [$"The c{code:D4} EQDP entry wasn't added, so c{code:D4} characters may not load this model: {e.Message}"];
+        }
     }
 
     /// <summary>A game model's first race export: the race's model in a new mod's default data, with the EQDP entry.</summary>

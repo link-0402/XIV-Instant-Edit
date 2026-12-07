@@ -67,7 +67,7 @@ public sealed class ResourceSourceAttributor
         if (index.TryFind(physicalPath, out var mod))
             return BuildLoadedModSource(mod, physicalPath, _stableIds.Get(mod.Path, generation));
 
-        return new ResourceSource(ResourceSourceState.ExternalResolvedFile, "External resolved file", null, null, null, physicalPath);
+        return new ResourceSource(ResourceSourceState.ExternalResolvedFile, "External file", null, null, null, physicalPath);
     }
 
     /// <summary> Makes the next attribution rebuild the mod index and revalidate identifiers. </summary>

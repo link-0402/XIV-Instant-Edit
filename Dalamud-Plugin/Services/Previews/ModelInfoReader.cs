@@ -81,14 +81,14 @@ public static class ModelInfoReader
 
             var declarationCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12, 2));
             if (declarationCount > MaxDeclarations)
-                throw new InvalidDataException("The model declares too many vertex layouts.");
+                throw new InvalidDataException("The model has too many vertex layouts.");
             var stringHeader = checked(FileHeaderSize + declarationCount * VertexDeclarationSize);
             if (stringHeader > bytes.Length - StringHeaderSize)
                 throw new InvalidDataException("The string table is outside the file.");
             var stringCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(stringHeader, 2));
             var stringSize = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(stringHeader + 4, 4));
             if (stringCount > MaxStrings || stringSize > MaxStringBytes || stringSize > bytes.Length - stringHeader - StringHeaderSize)
-                throw new InvalidDataException("The string table exceeds the supported bounds.");
+                throw new InvalidDataException("The string table exceeds the supported limits.");
             var stringStart = stringHeader + StringHeaderSize;
             var stringEnd = checked(stringStart + (int)stringSize);
             var names = new Dictionary<int, string>(stringCount);
@@ -118,7 +118,7 @@ public static class ModelInfoReader
             var elementIdCount = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(meshHeader + 24, 2));
             var flags2 = bytes[meshHeader + 27];
             if (meshCount > MaxMeshes || attributeCount > MaxAttributes)
-                throw new InvalidDataException("The model declares too many meshes or attributes.");
+                throw new InvalidDataException("The model has too many meshes or attributes.");
 
             var lodTable = checked(meshHeader + MeshHeaderSize + elementIdCount * ElementIdSize);
             if (lodTable > bytes.Length - 3 * LodSize)

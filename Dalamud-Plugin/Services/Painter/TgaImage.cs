@@ -58,7 +58,7 @@ internal static class TgaImage
             throw new InvalidDataException("The TGA file is too short.");
         int idLength = bytes[0];
         if (bytes[1] != 0)
-            throw new InvalidDataException("Color-mapped TGA files are not supported.");
+            throw new InvalidDataException("Colour-mapped TGA files are not supported.");
         var type = bytes[2];
         var width = BinaryPrimitives.ReadUInt16LittleEndian(bytes[12..]);
         var height = BinaryPrimitives.ReadUInt16LittleEndian(bytes[14..]);

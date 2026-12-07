@@ -8,8 +8,8 @@ using InstantEdit.Ui;
 using InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The Animations tab's tools as Timeline functions: LivePose adjustments (live or from a .livepose
-/// file) as an offset layer, the loader's animation list, unticked bones and skeleton repair as part
+/// The Animations tab's tools as Timeline functions: the adjustments of a .livepose file as an
+/// offset layer, the loader's animation list, unticked bones and skeleton repair as part
 /// of a timeline save, and what such a save refuses. Live display, playback and the bake need the game.
 /// </summary>
 internal static class TimelineToolsFixture
@@ -21,6 +21,7 @@ internal static class TimelineToolsFixture
         Library(check);
         Edits(check);
         Saves(check);
+        RepairedRace(check, reject);
         Problems(check);
     }
 
@@ -34,8 +35,7 @@ internal static class TimelineToolsFixture
 
     private static PoseStack Stack(Vector3? position = null, Quaternion? rotation = null, Vector3? scale = null,
         PoseComponents propagate = PoseComponents.Position | PoseComponents.Rotation, bool ik = false) =>
-        new(position ?? Vector3.Zero, rotation ?? Quaternion.Identity, scale ?? Vector3.Zero, propagate,
-            new PoseIk(ik, 0, false, 0, 0, 0, 0, 0, Vector3.Zero));
+        new(position ?? Vector3.Zero, rotation ?? Quaternion.Identity, scale ?? Vector3.Zero, propagate, ik);
 
     private static PoseBone Bone(string name, int partial = 0, params PoseStack[] stacks) => new(new PoseBoneId(name, partial), [.. stacks]);
 
@@ -72,7 +72,7 @@ internal static class TimelineToolsFixture
             Bone("j_kosi", 1, Stack(rotation: turnA)), Bone("j_kosi", 0, Stack()),
         ], Rig, partial: 0);
         check(leftOut.Bones.IsEmpty && leftOut.Missing.SequenceEqual(["iv_nothere"]) && leftOut.Ik.SequenceEqual(["j_kubi"]) && leftOut.Adjusted == 0,
-            "bones the skeleton lacks and IK stacks are left out and named, another partial and empty stacks are skipped");
+            "bones the skeleton is missing and IK stacks are left out and named, another partial and empty stacks are skipped");
 
         var doc = new TimelineDocument(60, 60, null, [], 1);
         var added = MotionEdits.AddOffsets(doc, "LivePose", result.Bones, out var key, out var error);
@@ -115,11 +115,13 @@ internal static class TimelineToolsFixture
         check(bones.Length == 2 && bones[0].Id == new PoseBoneId("j_te_l", 0) && bones[0].Stacks[0].Propagate == (PoseComponents)3 &&
               Math.Abs(bones[0].Stacks[0].Rotation.W - .99185055f) < 1e-5f,
             "a .livepose file reads as LivePose's own stacks; a bone without stacks is skipped");
-        check(bones[1].Stacks[0].Rotation == Quaternion.Identity && bones[1].Stacks[0].Ik.Enabled &&
+        check(bones[1].Stacks[0].Rotation == Quaternion.Identity && bones[1].Stacks[0].Ik &&
               bones[1].Stacks[0].Propagate == (PoseComponents.Position | PoseComponents.Rotation),
             "an all-zero rotation reads as none, IK is kept as on, and a missing Propogate reaches the children as LivePose's default");
         reject(() => LivePoseLayer.ReadFile("{ \"Bones\": {} }"), "a .pose file is not a LivePose file");
         reject(() => LivePoseLayer.ReadFile("not json"), "text that isn't JSON");
+        reject(() => LivePoseLayer.ReadFile("""{ "Data": [ 1 ] }"""), "a bone entry that isn't an object is refused as a file that is not a LivePose file");
+        reject(() => LivePoseLayer.ReadFile("""{ "Data": [ { "BonePoseInfoId": { "BoneName": 7 } } ] }"""), "a bone name that isn't text is refused the same way");
         reject(() => LivePoseLayer.ReadFile("""{ "Data": [ { "BonePoseInfoId": { "BoneName": "a" }, "Stacks": [ { "Transform": { "Rotation": { "X": "x" } } } ] } ] }"""),
             "an adjustment that can't be read");
     }
@@ -131,11 +133,13 @@ internal static class TimelineToolsFixture
             new(3, "normal/idle", 2), new(783, "normal/idle", 2),
             new(3124, "emote/pose01_loop", 2), new(3123, "emote/pose01_start", 2), new(3126, "emote/pose02_loop", 2),
             new(643, "emote/sit", 2), new(642, "event_base/event_base_chair_start", 2), new(3132, "emote/s_pose01_loop", 2),
-            new(654, "emote/jmn", 2), new(3136, "emote/j_pose01_loop", 2), new(3771, "emote/j_pose03_loop", 2),
-            new(585, "emote/bed_liedown_loop", 2), new(3142, "emote/l_pose01_loop", 2),
+            new(654, "emote/jmn", 2), new(653, "event_base/event_base_ground_start", 2), new(3136, "emote/j_pose01_loop", 2),
+            new(3771, "emote/j_pose03_loop", 2), new(3770, "emote/j_pose03_start", 2),
+            new(585, "emote/bed_liedown_loop", 2), new(584, "emote/bed_liedown_start", 2), new(3142, "emote/l_pose01_loop", 2),
             new(13, "normal/walk", 2), new(22, "normal/run", 2),
             new(703, "emote/doze", 2), new(657, "emote/j_doze", 2), new(646, "emote/s_doze", 2), new(679, "emote/u_doze", 2),
             new(605, "facial/pose/smile", 0), new(919, "event_base/event_base_idle_celeb", 2), new(5, "", 2),
+            new(164, "normal/telepo", 2), new(163, "normal/dejon", 2),
         ];
         static AnimationLibrary.EmoteRow Emote(uint id, string name, string command, string category, params ushort[] lines) =>
             new(id, name, command, category, [.. lines.Concat(Enumerable.Repeat((ushort)0, 7 - lines.Length))]);
@@ -143,23 +147,32 @@ internal static class TimelineToolsFixture
         [
             Emote(13, "Doze", "/doze", "General", 703, 0, 657, 646, 679),
             Emote(50, "Sit", "/lounge", "Special", 643, 642, 0, 643),
-            Emote(52, "Sit on Ground", "/groundsit", "Special", 654),
-            Emote(88, "Sleep", "", "Special", 585),
+            Emote(52, "Sit on Ground", "/groundsit", "Special", 654, 653, 654),
+            Emote(88, "Sleep", "", "Special", 585, 584, 0, 0, 0, 585),
             Emote(69, "Smile", "/smile", "Expressions", 605),
-            Emote(91, "", "", "", 3124, 3123), Emote(92, "", "", "", 3126), Emote(95, "", "", "", 3132),
-            Emote(97, "", "", "", 3136), Emote(117, "", "", "", 3771), Emote(100, "", "", "", 3142),
+            Emote(91, "", "", "", 3124, 3123), Emote(92, "", "", "", 3126, 3125), Emote(95, "", "", "", 3132, 3132, 0, 3132),
+            Emote(97, "", "", "", 3136), Emote(117, "", "", "", 3771, 3770, 3771), Emote(100, "", "", "", 3142),
         ];
         var items = AnimationLibrary.Build(timelines, emotes);
         string[] Names(AnimationLibraryGroup group) => [.. items.Where(i => i.Group == group).Select(i => i.Name)];
-        check(Names(AnimationLibraryGroup.Idles).SequenceEqual(["Idle", "Idle pose 1", "Idle pose 2"]) &&
+        check(Names(AnimationLibraryGroup.Idles).SequenceEqual(["Idle", "Idle pose 1", "Idle pose 1 start", "Idle pose 2"]) &&
               items.First(i => i.Group == AnimationLibraryGroup.Idles).Timeline == 3,
-            "idles: the standing idle (the first of its rows), then every /changepose idle numbered as its file is");
-        check(Names(AnimationLibraryGroup.ChairSits).SequenceEqual(["Chair sit", "Chair sit pose 1"]) &&
-              Names(AnimationLibraryGroup.GroundSits).SequenceEqual(["Ground sit", "Ground sit pose 1", "Ground sit pose 3"]) &&
-              Names(AnimationLibraryGroup.Lying).SequenceEqual(["Lying in bed", "Lying pose 1"]),
-            "chair, ground and bed poses: the emote's own pose, then the numbered ones, gaps kept");
+            "idles: the standing idle (the first of its rows), then every /changepose idle numbered as its file is, each start after its loop; a start without a row is left out");
+        check(Names(AnimationLibraryGroup.ChairSits).SequenceEqual(["Chair sit", "Chair sit start", "Chair sit pose 1"]) &&
+              Names(AnimationLibraryGroup.GroundSits).SequenceEqual(["Ground sit", "Ground sit start", "Ground sit pose 1", "Ground sit pose 3",
+                  "Ground sit pose 3 start"]) &&
+              Names(AnimationLibraryGroup.Lying).SequenceEqual(["Lying in bed", "Lying in bed start", "Lying pose 1"]),
+            "chair, ground and bed poses: the emote's own pose and its start, then the numbered ones with theirs, gaps kept; a start that is the loop itself is not repeated");
+        check(items.Single(i => i.Name == "Idle pose 1 start") is { Timeline: 3123, Detail: "emote/pose01_start", Face: false } &&
+              items.Single(i => i.Name == "Chair sit start") is { Timeline: 642, Detail: "event_base/event_base_chair_start" },
+            "a start row plays its own timeline and shows its key");
+        check(items.Single(i => i.Name == "Idle pose 1 start").StartOf == 3124 && items.Single(i => i.Name == "Sit (start)").StartOf == 643 &&
+              items.Single(i => i.Name == "Ground sit pose 3 start").StartOf == 3771 &&
+              items.Where(i => i.StartOf != 0).All(i => items[items.IndexOf(i) - 1].Timeline == i.StartOf) &&
+              items.Single(i => i.Name == "Doze (on the ground)").StartOf == 0 && items.Single(i => i.Name == "Idle pose 1").StartOf == 0,
+            "a start names the animation it plays before, listed right above it; other versions and loops name none");
         check(Names(AnimationLibraryGroup.Emotes).SequenceEqual(["Doze", "Doze (on the ground)", "Doze (in a chair)", "Doze (upper body)",
-                  "Sit", "Sit (start)", "Sit on Ground"]),
+                  "Sit", "Sit (start)", "Sit on Ground", "Sit on Ground (start)"]),
             "emotes by name, with their start, sitting and upper body versions; a version that is the emote itself is not repeated");
         check(items.Single(i => i.Group == AnimationLibraryGroup.Expressions) is { Name: "Smile", Face: true, Detail: "/smile" },
             "an expression plays on the face");
@@ -167,12 +180,34 @@ internal static class TimelineToolsFixture
             "movement lists every track by its name");
         var other = items.Where(i => i.Group == AnimationLibraryGroup.Other).ToArray();
         check(other.Any(i => i.Timeline == 783) && other.Any(i => i.Timeline == 919 && i.Name == "Idle celeb") &&
-              other.All(i => i.Timeline is not (3 or 703 or 605 or 5)),
+              other.All(i => i.Timeline is not (3 or 703 or 605 or 5 or 3123 or 642 or 3770)),
             "every other timeline is listed once by a name from its key, rows without a key are not");
+        check(other.Take(2).Select(i => ((int)i.Timeline, i.Name)).SequenceEqual([(163, "Return"), (164, "Teleport")]) &&
+              AnimationLibrary.Matches(other[0], "dejon") && AnimationLibrary.Matches(other[1], "teleport"),
+            "Teleport and Return come first in Other by their names, still found by their keys");
         var withEmpty = AnimationLibrary.Build([.. timelines, new(3188, "emote/dance01_loop", 2), new(3187, "emote/dance01_start", 2)],
-            [.. emotes, Emote(102, "Bomb Dance", "/bombdance", "General", 3188, 3187)], new HashSet<ushort> { 3187 });
-        check(withEmpty.Any(i => i.Name == "Bomb Dance") && withEmpty.All(i => i.Timeline != 3187) && withEmpty.Any(i => i.Name == "Sit (start)"),
-            "a version whose timeline holds nothing (Bomb Dance's start) is left out, also from Other; other starts stay");
+            [.. emotes, Emote(102, "Bomb Dance", "/bombdance", "General", 3188, 3187)], new HashSet<ushort> { 3187, 3123, 584 });
+        check(withEmpty.Any(i => i.Name == "Bomb Dance") && withEmpty.All(i => i.Timeline is not (3187 or 3123 or 584)) &&
+              withEmpty.Any(i => i.Name == "Sit (start)") && withEmpty.Any(i => i.Name == "Chair sit start") &&
+              !withEmpty.Any(i => i.Name is "Idle pose 1 start" or "Lying in bed start"),
+            "a version whose timeline holds nothing (Bomb Dance's start, an empty pose start) is left out, also from Other; other starts stay");
+        var withLoops = AnimationLibrary.Build([.. timelines, new(3188, "emote/dance01_loop", 2, true), new(3187, "emote/dance01_start", 2)],
+            [.. emotes, Emote(102, "Bomb Dance", "/bombdance", "General", 3188, 3187)]);
+        check(withLoops.Single(i => i.Name == "Bomb Dance").Loop && !withLoops.Single(i => i.Name == "Bomb Dance (start)").Loop &&
+              !withLoops.Single(i => i.Name == "Doze").Loop,
+            "a looping timeline is marked; its start and a one-shot emote are not");
+        var withDances = AnimationLibrary.Build([.. timelines, new(9001, "emote/dance17_loop", 2), new(9000, "emote/dance17_start", 2),
+                new(9011, "emote_sp/sp10_loop", 2), new(9010, "emote_sp/sp10_start", 2), new(9020, "emote_sp/sp44", 2),
+                new(9031, "emote/cheer", 2), new(9032, "emote/u_cheer", 2)],
+            [.. emotes, Emote(212, "Flame Dance", "/flamedance", "Special", 9001, 9000), Emote(65, "Cheer On: Blue", "/cheeronblue", "Special", 9011, 9010),
+                Emote(250, "Little Ladies' Dance", "/littleladiesdance", "General", 9020), Emote(6, "Cheer", "/cheer", "General", 9031, 0, 9032)]);
+        string[] Group(AnimationLibraryGroup group) => [.. withDances.Where(i => i.Group == group).Select(i => i.Name)];
+        check(Group(AnimationLibraryGroup.Dances).SequenceEqual(["Cheer On: Blue", "Cheer On: Blue (start)", "Flame Dance", "Flame Dance (start)",
+                  "Little Ladies' Dance"]) &&
+              Group(AnimationLibraryGroup.Emotes).SequenceEqual(["Cheer", "Cheer (on the ground)", "Doze", "Doze (on the ground)", "Doze (in a chair)",
+                  "Doze (upper body)", "Sit", "Sit (start)", "Sit on Ground", "Sit on Ground (start)"]) &&
+              withDances.All(i => i.Group != AnimationLibraryGroup.Other || i.Timeline is not (9000 or 9001 or 9010 or 9011 or 9020)),
+            "dances and the cheer series list under Dances by key, each start after its loop; plain /cheer stays an emote");
         check(AnimationLibrary.KeyName("event_base/event_base_chair_talk") == "Chair talk" && AnimationLibrary.KeyName("emote/dance") == "Dance" &&
               AnimationLibrary.KeyName("x") == "X",
             "a key's name drops its folder and the folder's prefix");
@@ -211,10 +246,10 @@ internal static class TimelineToolsFixture
                 TrackBones: [.. Enumerable.Range(0, skeleton.Bones.Length).Select(i => (short)i)], Standards: [.. standards]));
     }
 
-    private static AnimationTimelineSource Source(AnimationClip clip, TimelineDocument doc, int entry = 0)
+    internal static AnimationTimelineSource Source(AnimationClip clip, TimelineDocument doc, int entry = 0)
     {
         var capture = new AnimationCapture("a", 7, 1, Collection, "Test", "Dance", clip, null, [clip.GamePath],
-            [new AnimationResource(clip.GamePath, "dance.pap", "hash")], new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""),
+            [new AnimationResource(clip.GamePath, "dance.pap", "hash")],
             DateTime.UtcNow, true);
         return new AnimationTimelineSource(capture, false, clip, new AnimationResource(clip.GamePath, "dance.pap", "file"), [1], entry, [], doc, null);
     }
@@ -256,7 +291,7 @@ internal static class TimelineToolsFixture
             Request = request with { Timeline = new AnimationTimelineEdit(false, 0, null, [Layer("j_kosi")], "base") },
             State = "Completed",
         };
-        check(AnimationEditService.EditAgainProblem(journal) is { } refused && refused.Contains("can't be opened again") &&
+        check(AnimationEditService.EditAgainProblem(journal) is { } refused && refused.Contains("can't be reopened") &&
               AnimationEditService.EditAgainProblem(new AnimationEditJournal
               {
                   Request = journal.Request with { ExcludedBones = [], RepairTarget = null }, State = "Completed",
@@ -264,24 +299,83 @@ internal static class TimelineToolsFixture
             "such an edit can't be opened again with its layers; the same edit without them can");
     }
 
+    // A PAP envelope around no motion: one entry per binding, the header naming the model and its type.
+    internal static byte[] Pap(ushort model, byte type = 0, int bindings = 1)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        var havok = 26 + 40 * bindings;
+        writer.Write("pap "u8); writer.Write(0x20001); writer.Write((short)bindings);
+        writer.Write(model); writer.Write(type); writer.Write((byte)0);
+        writer.Write(26); writer.Write(havok); writer.Write(havok + 8);
+        for (var i = 0; i < bindings; i++)
+        {
+            writer.Write(i == 0 ? "loop"u8 : "start"u8); writer.Write(new byte[i == 0 ? 28 : 27]);
+            writer.Write((short)0); writer.Write((short)i); writer.Write(0);
+        }
+        writer.Write(new byte[8]);
+        return stream.ToArray();
+    }
+
+    private static void RepairedRace(Action<bool, string> check, Action<Action, string> reject)
+    {
+        // Rough Sketch Fortitude (2026-10-19): a c0101 clip repaired onto c0801's IVCS kept naming c0101,
+        // so the game ran it through the c0101 to c0801 mapper again and every bone came out short.
+        // Since 2026-11-17 a repair uses the header race's standards, so only a rebuild for another race renames it.
+        var game = new SkeletonDescription("game", "game", [.. Rig.Bones.Take(4)], [], [], []);
+        var clip = Clip(Rig, new StandardSkeleton(SkeletonStandard.Ivcs, game, "IVCS")) with
+            { SkeletonPath = "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb" };
+        var doc = new TimelineDocument(30, 30, null, [], 1);
+        var repair = AnimationEditService.TimelineRequest(Source(clip, doc), doc, AnimationDestination.InPlace, "Mod", SkeletonStandard.Ivcs);
+        var rebuild = repair with { RepairModel = "c0801" };
+        var plain = AnimationEditService.TimelineRequest(Source(clip, doc), doc, AnimationDestination.InPlace, "Mod");
+        ushort? Model(AnimationBakeRequest request, AnimationClip of, byte[] pap) => AnimationBakeRules.RepairedModel(request, of, new AnimationPap(pap));
+        check(Model(rebuild, clip, Pap(101)) == 801 && Model(repair, clip, Pap(0)) == 801 &&
+              Model(rebuild with { Operation = AnimationOperation.RepairSkeleton, Timeline = null }, clip, Pap(101)) == 801,
+            "a rebuild onto another race's standard names that race in the PAP header");
+        check(Model(repair, clip, Pap(101)) == null && Model(repair with { Operation = AnimationOperation.RepairSkeleton, Timeline = null }, clip, Pap(101)) == null,
+            "a repair at another race's path keeps the header race, whose standards it used");
+        check(Model(plain, clip, Pap(101)) == null && Model(repair, clip, Pap(801)) == null && Model(rebuild, clip, Pap(101, 1)) == null &&
+              Model(repair, clip with { SkeletonPath = "chara/test.sklb" }, Pap(101)) == null,
+            "the header stays without a repair, on the same race, for a non-human clip, and without a race to name");
+        reject(() => Model(rebuild, clip, Pap(101, bindings: 2)),
+            "a rebuild refuses to rename the race of a file holding other animations it leaves on the old race");
+        var startup = clip with { Name = "start", BindingIndex = 1 };
+        var both = rebuild with { Operation = AnimationOperation.RepairSkeleton, Timeline = null, IncludeStartup = true,
+            Capture = rebuild.Capture with { Startup = startup } };
+        check(Model(both, clip, Pap(101, bindings: 2)) == 801,
+            "a rebuild of a loop and its startup in one file renames the file's race");
+        string? Refusal(ushort? model)
+        {
+            try { AnimationEditService.CheckTimelineOutput(Pap(101), Pap(801), 0, [], false, model); return null; }
+            catch (InvalidDataException e) { return e.Message; }
+        }
+        check(Refusal(null) == "Saving the timeline changed the animation's entries." && Refusal(801) is { } next && !next.Contains("entries") &&
+              Refusal(701) == "Saving the timeline changed the animation's entries.",
+            "a timeline save accepts a new race in the header only when its repair names it");
+    }
+
     private static void Problems(Action<bool, string> check)
     {
         var game = new SkeletonDescription("game", "game", [.. Rig.Bones.Take(4)], [], [], []);
         var clip = Clip(Rig, new StandardSkeleton(SkeletonStandard.Vanilla, game, "game"));
         var doc = new TimelineDocument(30, 30, null, [], 1);
-        check(TimelineWindowViews.BonesProblem(doc, clip, null) == null &&
-              TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"] }, clip, null) == null,
+        check(TimelineWindowViews.BonesProblem(doc, clip, clip.Resolution?.Selected?.Skeleton, null) == null &&
+              TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"] }, clip, clip.Resolution?.Selected?.Skeleton, null) == null,
             "an animated bone can be left out of a save");
-        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = [.. Rig.Bones.Select(b => b.Name)] }, clip, null) == "Keep at least one bone animated.",
+        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = [.. Rig.Bones.Select(b => b.Name)] }, clip, clip.Resolution?.Selected?.Skeleton, null) == "Keep at least one bone animated.",
             "leaving out every bone is refused");
-        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"], Motion = [Layer("j_kubi")] }, clip, null) is { } moved &&
-              moved.Contains("j_kubi") && TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"], Motion = [Layer("j_kosi")] }, clip, null) == null,
+        check(TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"], Motion = [Layer("j_kubi")] }, clip, clip.Resolution?.Selected?.Skeleton, null) is { } moved &&
+              moved.Contains("j_kubi") && TimelineWindowViews.BonesProblem(doc with { ExcludedBones = ["j_kubi"], Motion = [Layer("j_kosi")] }, clip, clip.Resolution?.Selected?.Skeleton, null) == null,
             "a bone layer on an unticked bone blocks the save, one on another bone doesn't");
-        check(TimelineWindowViews.BonesProblem(doc, clip, SkeletonStandard.Vanilla) == null &&
-              TimelineWindowViews.BonesProblem(doc, clip, SkeletonStandard.Ivcs) is { } missing && missing.Contains("IVCS"),
+        check(TimelineWindowViews.BonesProblem(doc, clip, clip.Resolution?.Selected?.Skeleton, SkeletonStandard.Vanilla) == null &&
+              TimelineWindowViews.BonesProblem(doc, clip, clip.Resolution?.Selected?.Skeleton, SkeletonStandard.Ivcs) is { } missing && missing.Contains("IVCS"),
             "a repair onto a standard that was found can save; one that wasn't found can't");
         var already = Clip(game, new StandardSkeleton(SkeletonStandard.Vanilla, game, "game"));
-        check(TimelineWindowViews.BonesProblem(doc, already, SkeletonStandard.Vanilla) is { } same && same.Contains("already"),
+        check(TimelineWindowViews.BonesProblem(doc, already, already.Resolution?.Selected?.Skeleton, SkeletonStandard.Vanilla) is { } same && same.Contains("already") &&
+              TimelineWindowViews.BonesProblem(doc, already, game, SkeletonStandard.Vanilla) is { } edited && edited.Contains("already"),
             "a repair onto the skeleton the clip was already made for changes nothing and is refused");
+        check(TimelineWindowViews.BonesProblem(doc, clip, game, SkeletonStandard.Vanilla) == null,
+            "a repair edited on its standard still saves: the clip's own skeleton decides what changes, not the editing one");
     }
 }

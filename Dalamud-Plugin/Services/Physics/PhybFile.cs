@@ -30,7 +30,7 @@ internal sealed class PhybName : IEquatable<PhybName>
     public static PhybName From(string text)
     {
         if (!IsValid(text))
-            throw new ArgumentException($"\"{text}\" can't be a physics name: use up to {MaxLength} letters, digits or symbols.", nameof(text));
+            throw new ArgumentException($"\"{text}\" isn't a valid physics name. Use up to {MaxLength} letters, digits or symbols.", nameof(text));
         var raw = new byte[Size];
         if (text.Length > 0)
         {
@@ -47,7 +47,7 @@ internal sealed class PhybName : IEquatable<PhybName>
     {
         var end = field[..Size].IndexOf((byte)0);
         if (end < 0)
-            throw new InvalidDataException("A name in the physics file isn't terminated.");
+            throw new InvalidDataException("A name in the physics file is corrupted.");
         return new PhybName(Encoding.Latin1.GetString(field[..end]), field[..Size].ToArray());
     }
 
@@ -165,8 +165,8 @@ internal sealed class PhybCollisionRef
 
 /// <summary>
 /// One point of a chain. The first node is the chain's bone, which the animation places; the others
-/// move. The last node is the chain's tip: no bone (or a name the skeleton lacks), placed at the
-/// chain's <see cref="PhybChain.LastBoneOffset"/> from the bone before it.
+/// move. The chain's tip is its first node without a bone, else its last (<see cref="PhysicsKnobs.TipIndex"/>),
+/// placed at the chain's <see cref="PhybChain.LastBoneOffset"/> from the bone before it.
 /// </summary>
 internal sealed class PhybNode
 {
@@ -378,7 +378,7 @@ internal sealed class PhybFile
     public static PhybFile Parse(ReadOnlySpan<byte> data)
     {
         if (data.Length < 12 || data.Length > MaxFileBytes)
-            throw new InvalidDataException("This isn't a physics file: its size is wrong.");
+            throw new InvalidDataException("This isn't a valid physics file: its size is invalid.");
         var file = new PhybFile { Version = U32(data, 0) };
         if (file.Version == 0)
         {
@@ -386,7 +386,7 @@ internal sealed class PhybFile
             return file;
         }
         if (data.Length < HeaderSize)
-            throw new InvalidDataException("The physics file is truncated.");
+            throw new InvalidDataException("The physics file is incomplete.");
         file.DataType = U32(data, 4);
         var collisionOffset = U32(data, 8);
         var simulatorOffset = U32(data, 12);
@@ -402,7 +402,7 @@ internal sealed class PhybFile
             end = extensionStart;
         }
         if (simulatorOffset > end)
-            throw new InvalidDataException("The physics file's simulators overlap its extension.");
+            throw new InvalidDataException("The physics file's simulators overlap its extension block.");
         if (collisionOffset != simulatorOffset)
             file.Collision = ReadCollision(data[..(int)simulatorOffset], (int)collisionOffset);
         if (simulatorOffset < end)
@@ -459,11 +459,15 @@ internal sealed class PhybFile
         Need(data, at, 4);
         var count = U32(data, at);
         if (count > 255)
-            throw new InvalidDataException($"The physics file claims {count} simulators.");
+            throw new InvalidDataException($"The physics file lists too many simulators ({count}).");
         // List offsets count from just after the simulator count.
         var basis = at + 4;
         Need(data, basis, (int)count * SimulatorHeaderSize);
         var simulators = new List<PhybSimulator>((int)count);
+        // Lists may only be read once each: a file whose simulators or chains all point at the same
+        // list would otherwise make a few kilobytes expand into millions of nodes. The game's files
+        // never share lists, so everything read fits in the file; twice its size is the limit.
+        long budget = 2L * data.Length;
         for (var s = 0; s < count; s++)
         {
             var h = basis + s * SimulatorHeaderSize;
@@ -475,16 +479,16 @@ internal sealed class PhybFile
                 Flags = (PhybSimulatorFlags)data[h + 36], Group = data[h + 37], Padding = U16(data, h + 38),
             };
 
-            var p = ListStart(data, basis, h, counts, 0, CollisionRefSize);
+            var p = ListStart(data, basis, h, counts, ref budget, 0, CollisionRefSize);
             for (var i = 0; i < counts[0]; i++, p += CollisionRefSize)
                 simulator.Collisions.Add(CollisionRef(data, p));
-            p = ListStart(data, basis, h, counts, 1, CollisionRefSize);
+            p = ListStart(data, basis, h, counts, ref budget, 1, CollisionRefSize);
             for (var i = 0; i < counts[1]; i++, p += CollisionRefSize)
                 simulator.CollisionConnectors.Add(CollisionRef(data, p));
-            p = ListStart(data, basis, h, counts, 2, ChainHeaderSize);
+            p = ListStart(data, basis, h, counts, ref budget, 2, ChainHeaderSize);
             for (var i = 0; i < counts[2]; i++, p += ChainHeaderSize)
-                simulator.Chains.Add(ReadChain(data, p, basis));
-            p = ListStart(data, basis, h, counts, 3, ConnectorSize);
+                simulator.Chains.Add(ReadChain(data, p, basis, ref budget));
+            p = ListStart(data, basis, h, counts, ref budget, 3, ConnectorSize);
             for (var i = 0; i < counts[3]; i++, p += ConnectorSize)
                 simulator.Connectors.Add(new PhybConnector
                 {
@@ -492,23 +496,23 @@ internal sealed class PhybFile
                     CollisionRadius = F32(data, p + 8), Friction = F32(data, p + 12), Dampening = F32(data, p + 16), Repulsion = F32(data, p + 20),
                     CollisionFlags = U32(data, p + 24), ContinuousCollisionFlags = U32(data, p + 28),
                 });
-            p = ListStart(data, basis, h, counts, 4, AttractSize);
+            p = ListStart(data, basis, h, counts, ref budget, 4, AttractSize);
             for (var i = 0; i < counts[4]; i++, p += AttractSize)
                 simulator.Attracts.Add(new PhybAttract
                 {
                     Bone = Name(data, p), Offset = V3(data, p + 32), Chain = I16(data, p + 44), Node = I16(data, p + 46), Stiffness = F32(data, p + 48),
                 });
-            p = ListStart(data, basis, h, counts, 5, PinSize);
+            p = ListStart(data, basis, h, counts, ref budget, 5, PinSize);
             for (var i = 0; i < counts[5]; i++, p += PinSize)
                 simulator.Pins.Add(new PhybPin { Bone = Name(data, p), Offset = V3(data, p + 32), Chain = I16(data, p + 44), Node = I16(data, p + 46) });
-            p = ListStart(data, basis, h, counts, 6, SpringSize);
+            p = ListStart(data, basis, h, counts, ref budget, 6, SpringSize);
             for (var i = 0; i < counts[6]; i++, p += SpringSize)
                 simulator.Springs.Add(new PhybSpring
                 {
                     Chain1 = I16(data, p), Chain2 = I16(data, p + 2), Node1 = I16(data, p + 4), Node2 = I16(data, p + 6),
                     StretchStiffness = F32(data, p + 8), CompressStiffness = F32(data, p + 12),
                 });
-            p = ListStart(data, basis, h, counts, 7, PostAlignmentSize);
+            p = ListStart(data, basis, h, counts, ref budget, 7, PostAlignmentSize);
             for (var i = 0; i < counts[7]; i++, p += PostAlignmentSize)
                 simulator.PostAlignments.Add(new PhybPostAlignment { CollisionName = Name(data, p), Chain = I16(data, p + 32), Node = I16(data, p + 34) });
             simulators.Add(simulator);
@@ -517,20 +521,29 @@ internal sealed class PhybFile
     }
 
     /// <summary> Where a simulator's list of <paramref name="index"/> starts, or -1 when it is empty. </summary>
-    private static int ListStart(ReadOnlySpan<byte> data, int basis, int header, byte[] counts, int index, int size)
+    private static int ListStart(ReadOnlySpan<byte> data, int basis, int header, byte[] counts, ref long budget, int index, int size)
     {
         if (counts[index] == 0)
             return -1;
+        Spend(ref budget, (long)counts[index] * size);
         var offset = U32(data, header + 40 + index * 4);
         if (offset == EmptyPostAlignments)
-            throw new InvalidDataException("A simulator list has entries but no place in the physics file.");
+            throw new InvalidDataException("A simulator list has entries but no data in the physics file.");
         var position = basis + (long)offset;
         if (position < basis || position + (long)counts[index] * size > data.Length)
-            throw new InvalidDataException("A simulator list lies outside the physics file.");
+            throw new InvalidDataException("A simulator list points outside the physics file.");
         return (int)position;
     }
 
-    private static PhybChain ReadChain(ReadOnlySpan<byte> data, int p, int basis)
+    /// <summary> Counts a list's bytes against what the file can hold; see <see cref="ReadSimulators"/>. </summary>
+    private static void Spend(ref long budget, long bytes)
+    {
+        budget -= bytes;
+        if (budget < 0)
+            throw new InvalidDataException("The physics file has repeated lists.");
+    }
+
+    private static PhybChain ReadChain(ReadOnlySpan<byte> data, int p, int basis, ref long budget)
     {
         var collisions = U16(data, p);
         var nodes = U16(data, p + 2);
@@ -542,14 +555,15 @@ internal sealed class PhybFile
         };
         if (collisions > 255 || nodes > 255)
             throw new InvalidDataException("A chain in the physics file is too long.");
+        Spend(ref budget, (long)collisions * CollisionRefSize + (long)nodes * NodeSize);
         var at = basis + (long)U32(data, p + 40);
         if (collisions > 0 && (at < basis || at + collisions * CollisionRefSize > data.Length))
-            throw new InvalidDataException("A chain's collision list lies outside the physics file.");
+            throw new InvalidDataException("A chain's collision list points outside the physics file.");
         for (var i = 0; i < collisions; i++)
             chain.Collisions.Add(CollisionRef(data, (int)at + i * CollisionRefSize));
         at = basis + (long)U32(data, p + 44);
         if (nodes > 0 && (at < basis || at + nodes * NodeSize > data.Length))
-            throw new InvalidDataException("A chain's nodes lie outside the physics file.");
+            throw new InvalidDataException("A chain's nodes point outside the physics file.");
         for (var i = 0; i < nodes; i++)
         {
             var n = (int)at + i * NodeSize;
@@ -578,7 +592,7 @@ internal sealed class PhybFile
             return false;
         var total = BinaryPrimitives.ReadUInt64LittleEndian(data[(data.Length - 8)..]);
         if (total < PackHeaderSize + PackFooterSize || total > (ulong)(data.Length - HeaderSize))
-            throw new InvalidDataException("The physics file's extension block has a wrong size.");
+            throw new InvalidDataException("The physics file's extension block has an invalid size.");
         // The game aligns the block to 8 bytes and counts the padding in the size; some tools align
         // to 16 without counting it.
         var unaligned = data.Length - (int)total;
@@ -596,7 +610,7 @@ internal sealed class PhybFile
         var length = BinaryPrimitives.ReadInt64LittleEndian(data[(header + 8)..]);
         var payload = header + PackHeaderSize;
         if (length < 0 || payload + length != data.Length - PackFooterSize)
-            throw new InvalidDataException("The physics file's extension block has a wrong length.");
+            throw new InvalidDataException("The physics file's extension block has an invalid length.");
         extension = new PhybExtension
         {
             Version = U16(data, header + 4),
@@ -688,7 +702,7 @@ internal sealed class PhybFile
     {
         w.Write((uint)simulators.Count);
         if (simulators.Count > 255)
-            throw new InvalidDataException("A physics file holds at most 255 simulators.");
+            throw new InvalidDataException("A physics file can hold at most 255 simulators.");
         var basis = stream.Position;
         stream.Position = basis + simulators.Count * SimulatorHeaderSize;
         var offsets = new uint[simulators.Count, 8];
@@ -818,7 +832,7 @@ internal sealed class PhybFile
     }
 
     private static byte Count(int count, string what)
-        => count is >= 0 and <= 255 ? (byte)count : throw new InvalidDataException($"A physics file holds at most 255 {what} in one place.");
+        => count is >= 0 and <= 255 ? (byte)count : throw new InvalidDataException($"A physics file can hold at most 255 {what} in one section.");
 
     private static void Write(BinaryWriter w, PhybName name)
     {
@@ -842,7 +856,7 @@ internal sealed class PhybFile
     private static void Need(ReadOnlySpan<byte> data, long at, long length)
     {
         if (at < 0 || length < 0 || at + length > data.Length)
-            throw new InvalidDataException("The physics file is truncated.");
+            throw new InvalidDataException("The physics file is incomplete.");
     }
 
     private static uint U32(ReadOnlySpan<byte> d, int at) { Need(d, at, 4); return BinaryPrimitives.ReadUInt32LittleEndian(d[at..]); }

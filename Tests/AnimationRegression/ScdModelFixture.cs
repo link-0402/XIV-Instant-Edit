@@ -62,6 +62,16 @@ internal static class ScdModelFixture
         reject(() => ScdEdits.Add(trackless, 0, clip with { Track = null }), "a new sound with no track to play it is refused");
         check(trackless.Tracks.Count == 2 && trackless.Audio.Count == 3 && trackless.Sounds[0].Entries.Select(e => e.Limit).SequenceEqual(tracklessLimits),
             "a refused Add leaves the model as it was");
+        // The game plays only the first 16 sounds of a set (measured 2026-11-22).
+        var full = ScdModel.Read(RandomSet(16));
+        var fullLimits = full.Sounds[0].Entries.Select(e => e.Limit).ToArray();
+        reject(() => ScdEdits.Add(full, 0, clip), "a set of 16 takes no 17th sound");
+        check(full.Sounds[0].Entries.Count == 16 && full.Sounds[0].Entries.Select(e => e.Limit).SequenceEqual(fullLimits), "a refused 17th leaves the set as it was");
+        var over = ScdModel.Read(RandomSet(17));
+        ScdEdits.SetShares(over.Sounds[0], [6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 4, 6, 6]);
+        check(ScdEdits.PastPlayedShare(over.Sounds[0]) == 6 && ScdEdits.PastPlayedShare(full.Sounds[0]) == 0, "the share past the 16th");
+        ScdEdits.SetLimits(over.Sounds[0], [.. over.Sounds[0].Entries.Select((e, i) => ((short)e.Limit, (short)(16 - i)))]);
+        check(ScdEdits.PastPlayedShare(over.Sounds[0]) == null, "no share for a set with its own rule");
         // Review scd-2: Seconds 0 is an unknown length, not a 0 ms clip.
         var unknownClip = clip with { Audio = clip.Audio.Clone() };
         unknownClip.Audio.Seconds = 0;
@@ -190,7 +200,8 @@ internal static class ScdModelFixture
               ScdModel.Read(bare.Write()).Tracks[0].Commands.Count == bareTrack.Count, "a track without a volume gets one just before KeyOn");
         reject(() => ScdEdits.SetVolume(m.Sounds[0], 2.5f), "a file volume above 2 is refused");
         reject(() => ScdEdits.SetVolume(m.Sounds[0], float.NaN), "a NaN file volume is refused");
-        reject(() => ScdEdits.SetTrackVolume(m, 0, 0, 1.5f), "a track volume above 1 is refused");
+        reject(() => ScdEdits.SetTrackVolume(m, 0, 0, -.5f), "a track volume below 0 is refused");
+        reject(() => ScdEdits.SetTrackVolume(m, 0, 0, float.NaN), "a NaN track volume is refused");
         reject(() => ScdEdits.SetRange(m, 0, 30, 10), "a range whose fade starts past its silent distance is refused");
         reject(() => ScdEdits.SetRange(m, 0, 0, 10), "a range that is full volume nowhere is refused");
         reject(() => ScdEdits.SetBus(m.Sounds[0], 256), "a channel above 255 is refused");

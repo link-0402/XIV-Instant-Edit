@@ -9,7 +9,8 @@ namespace InstantEdit.Studio.Models;
 /// of what the game ships: a null or missing value means "leave the vanilla value alone", so no
 /// manipulation is written for it.
 ///
-/// Eqdp is not here: it follows the configured race models and is derived at build time.
+/// Eqdp is not here: it follows the configured race models (and <see cref="VanillaModelsOff"/>)
+/// and is derived at build time.
 /// </summary>
 [Serializable]
 public class ItemMeta
@@ -19,6 +20,26 @@ public class ItemMeta
     /// Null while it matches the game's own entry.
     /// </summary>
     public ulong? EqpEntry { get; set; }
+
+    /// <summary>
+    /// Whether <see cref="EqpEntry"/> is still the Show-all a new gear item starts with, not a value the user set:
+    /// the build writes it only once the item has work.
+    /// </summary>
+    public bool EqpIsDefault { get; set; }
+
+    /// <summary>The EQP entry the user chose (null for the game's own): written whether or not the item has work.</summary>
+    public void SetEqp(ulong? entry)
+    {
+        EqpEntry     = entry;
+        EqpIsDefault = false;
+    }
+
+    /// <summary>
+    /// The EQP entry a build writes over <paramref name="vanilla"/>: null when it matches the game's, and the starting
+    /// Show-all only for an item with work (<paramref name="hasWork"/>).
+    /// </summary>
+    public ulong? EqpToBuild(ulong vanilla, bool hasWork)
+        => EqpEntry is { } entry && entry != vanilla && (hasWork || !EqpIsDefault) ? entry : null;
 
     /// <summary>
     /// Extra skeleton ids for hair, by race code ("0101"). A race listed here gets an Est
@@ -32,12 +53,32 @@ public class ItemMeta
     /// </summary>
     public string? Option { get; set; }
 
-    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option);
+    /// <summary>
+    /// Races (by race code, "0801") whose own vanilla model of this gear is switched off, so they
+    /// fall back to another race's model - the one this port writes. Ignored for a race the port
+    /// writes a model for itself.
+    /// </summary>
+    public HashSet<string> VanillaModelsOff { get; set; } = new();
+
+    /// <summary>
+    /// Hair skeletons the open mod maps itself, by race code ("0101") and id: read from its files in
+    /// Edit mode, so an entry pointing at one counts as loadable. Not saved.
+    /// </summary>
+    [Newtonsoft.Json.JsonIgnore]
+    public HashSet<(string Race, ushort Id)> ModHairSkeletons { get; set; } = new();
+
+    /// <summary>Whether the open mod maps this race's hair skeleton of this id.</summary>
+    public bool ShipsHairSkeleton(RaceGender race, ushort id) => ModHairSkeletons.Contains((race.RaceCode, id));
+
+    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0;
 
     public ItemMeta Clone() => new()
     {
-        EqpEntry  = EqpEntry,
-        EstByRace = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
-        Option    = Option,
+        EqpEntry         = EqpEntry,
+        EqpIsDefault     = EqpIsDefault,
+        EstByRace        = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
+        Option           = Option,
+        VanillaModelsOff = new HashSet<string>(VanillaModelsOff),
+        ModHairSkeletons = new HashSet<(string Race, ushort Id)>(ModHairSkeletons),
     };
 }

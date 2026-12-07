@@ -4,6 +4,8 @@ using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Xml;
+using System.Xml.Linq;
 using InstantEdit.Studio.Services.Sims;
 using InstantEdit.Studio.Services.Unity;
 
@@ -26,6 +28,13 @@ internal sealed class StashEntry
 
     /// <summary>A model that has to be turned into a .mdl (in Blender) before the game can use it.</summary>
     public bool NeedsConversion { get; set; }
+
+    /// <summary>
+    /// A Unity model's materials: each material name of the model → the name of the Unity material
+    /// its meta file assigns it. Null (and not written) when it has none.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, string>? MaterialNames { get; set; }
 }
 
 /// <summary>A material of the source (a Unity material, a Sims CAS part) and its textures by purpose.</summary>
@@ -49,6 +58,13 @@ internal sealed class StashManifest
     public int Version { get; set; } = 1;
     public string Source { get; set; } = string.Empty;
 
+    /// <summary>Every package of an extraction made from several at once, <see cref="Source"/> first; empty for one package.</summary>
+    public List<string> Sources { get; set; } = new();
+
+    /// <summary>The packages this extraction came from: <see cref="Sources"/>, or just <see cref="Source"/>.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<string> AllSources => Sources.Count > 0 ? Sources : new[] { Source };
+
     /// <summary>"unity", "sims", or "folder" for one scanned without a manifest.</summary>
     public string SourceKind { get; set; } = string.Empty;
     public DateTime ExtractedUtc { get; set; }
@@ -67,7 +83,17 @@ internal sealed class StashManifest
         try
         {
             var path = System.IO.Path.Combine(folder, FileName);
-            return File.Exists(path) ? JsonSerializer.Deserialize<StashManifest>(File.ReadAllText(path), Json) : null;
+            if (!File.Exists(path))
+                return null;
+            var manifest = JsonSerializer.Deserialize<StashManifest>(File.ReadAllText(path), Json);
+            // A hand-edited stash.json may hold null lists or entries: they read as none.
+            if (manifest != null)
+            {
+                manifest.Sources = manifest.Sources?.Where(s => s != null).ToList() ?? new();
+                manifest.Entries = manifest.Entries?.Where(e => e != null).ToList() ?? new();
+                manifest.Materials = manifest.Materials?.Where(m => m != null).ToList() ?? new();
+            }
+            return manifest;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or NotSupportedException)
         {
@@ -100,11 +126,63 @@ internal sealed class StashManifest
     [JsonIgnore]
     public bool Truncated { get; private set; }
 
+    /// <summary>Folders (relative, "" for the top) that list a texture other than a diffuse; worked out on first use.</summary>
+    private HashSet<string>? _mixedFolders;
+
+    /// <summary>
+    /// Whether every texture listed directly in <paramref name="relativeFolder"/> ('/'-separated, ""
+    /// for the top) is a diffuse: a folder of swatches that can go in as variants, not a texture set
+    /// whose normals, masks and matcaps would go in with them.
+    /// </summary>
+    public bool HoldsOnlyDiffuses(string relativeFolder)
+    {
+        _mixedFolders ??= Entries.Where(e => e.Kind == StashKind.Texture && e.Purpose != TexturePurpose.Diffuse)
+                                 .Select(e => FolderOf(e.Path))
+                                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return !_mixedFolders.Contains(relativeFolder);
+    }
+
+    /// <summary>
+    /// Adds the files and materials of <paramref name="other"/>, the manifest of <paramref name="otherFolder"/>, a stash
+    /// folder merged with this one. Their paths become full ('/'-separated), so joined to this folder they still name
+    /// them, and each file's detail says which folder it is from. A manifest that absorbed another is never written.
+    /// </summary>
+    public void Absorb(StashManifest other, string otherFolder)
+    {
+        string Full(string relative)
+            => System.IO.Path.GetFullPath(System.IO.Path.Combine(otherFolder, relative.Replace('/', System.IO.Path.DirectorySeparatorChar))).Replace('\\', '/');
+        var from = System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(otherFolder));
+        foreach (var entry in other.Entries)
+            Entries.Add(new StashEntry
+            {
+                Path            = Full(entry.Path),
+                Kind            = entry.Kind,
+                Purpose         = entry.Purpose,
+                Groups          = new List<string>(entry.Groups),
+                Detail          = entry.Detail.Length > 0 ? $"{entry.Detail} · {from}" : from,
+                NeedsConversion = entry.NeedsConversion,
+                MaterialNames   = entry.MaterialNames,
+            });
+        foreach (var material in other.Materials)
+            Materials.Add(new StashMaterial { Name = material.Name, Textures = material.Textures.ToDictionary(t => t.Key, t => Full(t.Value)) });
+        Truncated |= other.Truncated;
+        _mixedFolders = null;
+    }
+
+    /// <summary>The folder part of an entry's relative path, "" for the top.</summary>
+    public static string FolderOf(string relativePath)
+    {
+        int slash = relativePath.LastIndexOf('/');
+        return slash < 0 ? string.Empty : relativePath[..slash];
+    }
+
     /// <summary>
     /// The files a folder holds, for one without a manifest (an older extraction, or a folder of loose
     /// files the user opened): kinds by extension, purposes by folder and name. Hidden folders are
     /// skipped. Where Unity's .meta files sit beside the files, as in a VRChat avatar's resources, its
-    /// .mat materials and prefabs are read too, so textures take the purpose their material gives them.
+    /// .mat materials and prefabs are read too, so textures take the purpose their material gives them,
+    /// and a model's meta gives the Unity material each of its materials maps to. Collada .dae files (a
+    /// Second Life rip's) name each material's diffuse, so those textures are diffuses and their materials listed.
     /// </summary>
     public static StashManifest Scan(string folder, int maxFiles = MaxScanFiles)
     {
@@ -130,6 +208,9 @@ internal sealed class StashManifest
         }
 
         var unity = metas.Count > 0 ? UnityFolder.Read(files, metas) : null;
+        var collada = ColladaFolder.Read(files);
+        // Names are read from the folder down: the folders above it ("Downloads\Matcap test") say nothing about its files.
+        var byName = TexturePurposes.FromFileNames(files.Where(f => KindOf(f) == StashKind.Texture).Select(f => Relative(folder, f)));
         foreach (var file in files)
         {
             var entry = NewEntry(folder, file);
@@ -139,15 +220,21 @@ internal sealed class StashManifest
                     entry.Groups.Add(group);
             if (entry.Kind == StashKind.Texture)
             {
-                var fromProperty = used.Select(u => u.Purpose).FirstOrDefault(p => p != null);
+                var named = byName[entry.Path];
                 entry.Purpose = unity != null
-                    ? TexturePurposes.Classify(null, fromProperty, unity.TextureTypeOf(file), file)
-                    : FromFolder(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(file)) ?? "") ?? TexturePurposes.FromFileName(file);
+                    ? TexturePurposes.Classify(null, TexturePurposes.MostCommon(used.Select(u => u.Purpose)), unity.TextureTypeOf(file), named)
+                    : FromFolder(System.IO.Path.GetFileName(System.IO.Path.GetDirectoryName(entry.Path)) ?? "") ?? named;
+                if (collada?.IsDiffuse(file) == true)
+                    entry.Purpose = TexturePurpose.Diffuse;
             }
+            else if (entry.Kind == StashKind.Model)
+                entry.MaterialNames = unity?.MaterialNamesOf(file);
             manifest.Entries.Add(entry);
         }
         if (unity != null)
             manifest.Materials.AddRange(unity.Materials(folder));
+        if (collada != null)
+            manifest.Materials.AddRange(collada.Materials(folder));
         return manifest;
     }
 
@@ -175,18 +262,25 @@ internal sealed class StashManifest
         private readonly Dictionary<string, int> _textureType = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<UnityMaterial> _materials = new();
         private readonly Dictionary<string, List<(string Group, TexturePurpose? Purpose)>> _uses = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, IReadOnlyDictionary<string, string>> _remaps = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _materialNames = new(StringComparer.OrdinalIgnoreCase);
 
         public static UnityFolder Read(IReadOnlyList<string> files, IReadOnlyList<string> metas)
         {
             var unity = new UnityFolder();
             foreach (var meta in metas)
             {
-                var (guid, type) = UnityYaml.ReadMeta(ReadSmall(meta, 64 * 1024) ?? "");
                 var file = System.IO.Path.GetFullPath(meta[..^".meta".Length]);
+                // A model's meta runs long: its rig and clips follow the material remap.
+                bool model = KindOf(file) == StashKind.Model;
+                var text = ReadSmall(meta, model ? MaxYamlBytes : 64 * 1024) ?? "";
+                var (guid, type) = UnityYaml.ReadMeta(text);
                 if (guid == null || !File.Exists(file))
                     continue;
                 unity._fileByGuid[guid] = file;
                 unity._textureType[file] = type;
+                if (model)
+                    unity._remaps[file] = UnityYaml.ReadMaterialRemap(text);
             }
             var guidOf = unity._fileByGuid.ToDictionary(p => p.Value, p => p.Key, StringComparer.OrdinalIgnoreCase);
 
@@ -194,6 +288,8 @@ internal sealed class StashManifest
                 if (ReadSmall(file, MaxYamlBytes) is { } text
                     && UnityYaml.ReadMaterial(guidOf.GetValueOrDefault(System.IO.Path.GetFullPath(file)) ?? file, text) is { } material)
                     unity._materials.Add(material);
+            foreach (var material in unity._materials)
+                unity._materialNames.TryAdd(material.Guid, material.Name);
 
             var prefabsOf = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
             foreach (var file in files.Where(f => System.IO.Path.GetExtension(f).Equals(".prefab", StringComparison.OrdinalIgnoreCase)))
@@ -229,6 +325,9 @@ internal sealed class StashManifest
 
         public int TextureTypeOf(string file) => _textureType.GetValueOrDefault(System.IO.Path.GetFullPath(file), -1);
 
+        public Dictionary<string, string>? MaterialNamesOf(string file)
+            => ResolveMaterialNames(_remaps.GetValueOrDefault(System.IO.Path.GetFullPath(file)), _materialNames);
+
         public IEnumerable<StashMaterial> Materials(string root)
         {
             foreach (var material in _materials)
@@ -249,15 +348,160 @@ internal sealed class StashManifest
         }
     }
 
-    /// <summary>A Unity extraction: textures by the material properties that use them, grouped under materials and prefabs.</summary>
-    public static StashManifest ForUnity(UnityScanResult scan, UnityExtraction extraction)
+    /// <summary>
+    /// The Collada side of a folder scan (a Second Life rip): the diffuse each .dae material's effect samples. Of
+    /// materials of the same name in several files of one folder, the first whose diffuse is one of the scan's files
+    /// is kept; another folder (another rip, whose materials are named alike) lists its own.
+    /// </summary>
+    private sealed class ColladaFolder
+    {
+        /// <summary>How deep a .dae may nest: Collada's libraries need about 10 levels.</summary>
+        private const int MaxDepth = 64;
+        private const long MaxCharacters = 256L * 1024 * 1024;
+
+        private readonly List<(string Name, string File)> _materials = new();
+        private readonly HashSet<string> _diffuses = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The folder's .dae files read, or null when it has none.</summary>
+        public static ColladaFolder? Read(IReadOnlyList<string> files)
+        {
+            var daes = files.Where(f => System.IO.Path.GetExtension(f).Equals(".dae", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (daes.Count == 0)
+                return null;
+            var listed = files.Select(f => System.IO.Path.GetFullPath(f)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var collada = new ColladaFolder();
+            var named = new HashSet<(string Folder, string Material)>();
+            foreach (var dae in daes)
+                foreach (var (material, image) in DiffusesOf(dae))
+                {
+                    // An image whose file isn't here (one a .dae for another body uses) is skipped.
+                    if (FileOf(dae, image) is not { } file || !listed.Contains(file))
+                        continue;
+                    collada._diffuses.Add(file);
+                    if (named.Add((System.IO.Path.GetDirectoryName(dae) ?? string.Empty, material)))
+                        collada._materials.Add((material, file));
+                }
+            return collada;
+        }
+
+        public bool IsDiffuse(string file) => _diffuses.Contains(System.IO.Path.GetFullPath(file));
+
+        public IEnumerable<StashMaterial> Materials(string root)
+            => _materials.Select(m => new StashMaterial { Name = m.Name, Textures = { [TexturePurpose.Diffuse] = Relative(root, m.File) } });
+
+        /// <summary>
+        /// Each material of the .dae with the image its diffuse samples, as the image names its file: the material's
+        /// instance_effect, the effect's diffuse texture, its sampler and surface, the image. Only the image, effect and
+        /// material libraries are read (they follow megabytes of geometry). None for a file that can't be read.
+        /// </summary>
+        private static List<(string Material, string Image)> DiffusesOf(string dae)
+        {
+            var libraries = new List<XElement>();
+            try
+            {
+                var settings = new XmlReaderSettings
+                {
+                    DtdProcessing = DtdProcessing.Prohibit, IgnoreComments = true, IgnoreWhitespace = true, MaxCharactersInDocument = MaxCharacters,
+                };
+                using var stream = File.OpenRead(dae);
+                // A first pass only measures: reading a file nested deeper than Collada ever is would overflow the stack.
+                using (var probe = XmlReader.Create(stream, settings))
+                    while (probe.Read())
+                        if (probe.Depth > MaxDepth)
+                            return new();
+                stream.Position = 0;
+                using var reader = XmlReader.Create(stream, settings);
+                if (reader.MoveToContent() != XmlNodeType.Element || reader.LocalName != "COLLADA" || reader.IsEmptyElement)
+                    return new();
+                reader.Read();
+                while (!reader.EOF && reader.NodeType != XmlNodeType.EndElement)
+                {
+                    if (reader.NodeType != XmlNodeType.Element)
+                        reader.Read();
+                    else if (reader.LocalName is "library_images" or "library_effects" or "library_materials")
+                        libraries.Add((XElement)XNode.ReadFrom(reader));
+                    else
+                        reader.Skip();
+                }
+            }
+            catch (Exception ex) when (ex is XmlException or IOException or UnauthorizedAccessException)
+            {
+                return new();
+            }
+
+            static IEnumerable<XElement> All(XContainer container, string name) => container.Descendants().Where(e => e.Name.LocalName == name);
+            static string? Id(XElement element, string attribute) => element.Attribute(attribute)?.Value.Trim();
+            var images = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var image in libraries.SelectMany(l => All(l, "image")))
+                if (Id(image, "id") is { Length: > 0 } id && All(image, "init_from").FirstOrDefault()?.Value.Trim() is { Length: > 0 } file)
+                    images.TryAdd(id, file);
+            var effects = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var effect in libraries.SelectMany(l => All(l, "effect")))
+            {
+                if (Id(effect, "id") is not { Length: > 0 } id
+                    || All(effect, "diffuse").SelectMany(d => d.Elements()).FirstOrDefault(e => e.Name.LocalName == "texture") is not { } texture
+                    || Id(texture, "texture") is not { Length: > 0 } sampler)
+                    continue;
+                var parameters = new Dictionary<string, XElement>(StringComparer.Ordinal);
+                foreach (var parameter in All(effect, "newparam"))
+                    if (Id(parameter, "sid") is { Length: > 0 } sid)
+                        parameters.TryAdd(sid, parameter);
+                string? Param(string sid, string child) => parameters.GetValueOrDefault(sid) is { } p ? All(p, child).FirstOrDefault()?.Value.Trim() : null;
+                // The texture names a sampler, its source a surface, and that the image; some exporters name the image itself.
+                var image = Param(sampler, "source") is { } surface ? Param(surface, "init_from") : sampler;
+                if (image is { Length: > 0 })
+                    effects.TryAdd(id, image);
+            }
+            var found = new List<(string Material, string Image)>();
+            foreach (var material in libraries.SelectMany(l => All(l, "material")))
+                if (Id(material, "id") is { Length: > 0 } id
+                    && All(material, "instance_effect").FirstOrDefault() is { } instance && Id(instance, "url") is { } url
+                    && effects.TryGetValue(url.TrimStart('#'), out var image) && images.TryGetValue(image, out var file))
+                    found.Add((id, file));
+            return found;
+        }
+
+        /// <summary>The full path an image's init_from names, relative to the .dae's folder; null for one that can't be a path.</summary>
+        private static string? FileOf(string dae, string reference)
+        {
+            try
+            {
+                var path = Uri.TryCreate(reference, UriKind.Absolute, out var uri) && uri.IsFile ? uri.LocalPath : Uri.UnescapeDataString(reference);
+                return System.IO.Path.GetFullPath(System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(dae))!, path));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException or UriFormatException)
+            {
+                return null;
+            }
+        }
+    }
+
+    /// <summary>The <see cref="Sources"/> of an extraction from these packages: none for a single one.</summary>
+    public static List<string> SourcesOf(IReadOnlyList<string> packagePaths)
+        => packagePaths.Count > 1 ? packagePaths.Select(p => System.IO.Path.GetFullPath(p)).ToList() : new();
+
+    public static StashManifest ForUnity(UnityScanResult scan, UnityExtraction extraction) => ForUnity(new[] { scan }, extraction);
+
+    /// <summary>
+    /// A Unity extraction: textures by the material properties that use them, grouped under materials and
+    /// prefabs, and models with the Unity material each of their materials maps to. Several packages are
+    /// read as one, so a material in one can name a texture (or a model's remap a material) of another.
+    /// </summary>
+    public static StashManifest ForUnity(IReadOnlyList<UnityScanResult> scans, UnityExtraction extraction)
     {
         var root = extraction.RootFolder;
-        var manifest = new StashManifest { Source = System.IO.Path.GetFullPath(scan.PackagePath), SourceKind = "unity", ExtractedUtc = DateTime.UtcNow };
+        var manifest = new StashManifest
+        {
+            Source = System.IO.Path.GetFullPath(scans[0].PackagePath), Sources = SourcesOf(scans.Select(s => s.PackagePath).ToList()),
+            SourceKind = "unity", ExtractedUtc = DateTime.UtcNow,
+        };
+        // An asset or material shipped in two packages has the same GUID in both: the first package's is kept.
+        var materials = scans.SelectMany(s => s.Materials).DistinctBy(m => m.Guid, StringComparer.OrdinalIgnoreCase).ToList();
+        var prefabs = scans.SelectMany(s => s.Prefabs).DistinctBy(p => p.Guid, StringComparer.OrdinalIgnoreCase).ToList();
 
         // Texture GUID → (material, property purpose) for every material property that uses it.
         var uses = new Dictionary<string, List<(UnityMaterial Material, TexturePurpose? Purpose)>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var material in scan.Materials)
+        foreach (var material in materials)
             foreach (var (property, texture) in material.Textures)
             {
                 if (!uses.TryGetValue(texture, out var list))
@@ -265,7 +509,7 @@ internal sealed class StashManifest
                 list.Add((material, TexturePurposes.FromUnityProperty(property)));
             }
         var prefabsOf = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var prefab in scan.Prefabs)
+        foreach (var prefab in prefabs)
             foreach (var material in prefab.MaterialGuids)
             {
                 if (!prefabsOf.TryGetValue(material, out var names))
@@ -273,8 +517,11 @@ internal sealed class StashManifest
                 if (!names.Contains(prefab.Name))
                     names.Add(prefab.Name);
             }
+        // Material GUID → name, for the models' material remaps.
+        var materialNames = materials.ToDictionary(m => m.Guid, m => m.Name, StringComparer.OrdinalIgnoreCase);
 
-        var assets = scan.Assets.ToDictionary(a => a.Guid, StringComparer.OrdinalIgnoreCase);
+        var assets = scans.SelectMany(s => s.Assets).DistinctBy(a => a.Guid, StringComparer.OrdinalIgnoreCase).ToDictionary(a => a.Guid, StringComparer.OrdinalIgnoreCase);
+        var byName = TexturePurposes.FromFileNames(extraction.FileByGuid.Values.Where(f => KindOf(f) == StashKind.Texture).Select(f => Relative(root, f)));
         foreach (var (guid, file) in extraction.FileByGuid.OrderBy(p => p.Value, StringComparer.OrdinalIgnoreCase))
         {
             var entry = NewEntry(root, file);
@@ -287,13 +534,15 @@ internal sealed class StashManifest
             }
             if (entry.Kind == StashKind.Texture)
             {
-                var fromProperty = used.Select(u => u.Purpose).FirstOrDefault(p => p != null);
-                entry.Purpose = TexturePurposes.Classify(null, fromProperty, assets.GetValueOrDefault(guid)?.TextureType ?? -1, file);
+                entry.Purpose = TexturePurposes.Classify(null, TexturePurposes.MostCommon(used.Select(u => u.Purpose)),
+                    assets.GetValueOrDefault(guid)?.TextureType ?? -1, byName[entry.Path]);
             }
+            else if (entry.Kind == StashKind.Model)
+                entry.MaterialNames = ResolveMaterialNames(assets.GetValueOrDefault(guid)?.MaterialRemap, materialNames);
             manifest.Entries.Add(entry);
         }
 
-        foreach (var material in scan.Materials)
+        foreach (var material in materials)
         {
             var listed = new StashMaterial { Name = material.Name };
             foreach (var (property, texture) in material.Textures)
@@ -305,11 +554,31 @@ internal sealed class StashManifest
         return manifest;
     }
 
-    /// <summary>A Sims extraction: textures by their CAS part's role, grouped under the CAS part.</summary>
-    public static StashManifest ForSims(string packagePath, SimsPackageInspector.ExtractionResult extraction)
+    /// <summary>
+    /// A model's material remap (its material name → .mat GUID) with each GUID turned into that
+    /// material's name. GUIDs of materials not at hand are dropped; null when none is left.
+    /// </summary>
+    private static Dictionary<string, string>? ResolveMaterialNames(IReadOnlyDictionary<string, string>? remap, IReadOnlyDictionary<string, string> nameByGuid)
+    {
+        if (remap == null)
+            return null;
+        var names = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (model, guid) in remap)
+            if (nameByGuid.TryGetValue(guid, out var name) && name.Length > 0)
+                names.TryAdd(model, name);
+        return names.Count > 0 ? names : null;
+    }
+
+    public static StashManifest ForSims(string packagePath, SimsPackageInspector.ExtractionResult extraction) => ForSims(new[] { packagePath }, extraction);
+
+    /// <summary>A Sims extraction (of one package or several): textures by their CAS part's role, grouped under the CAS part.</summary>
+    public static StashManifest ForSims(IReadOnlyList<string> packagePaths, SimsPackageInspector.ExtractionResult extraction)
     {
         var root = extraction.RootFolder;
-        var manifest = new StashManifest { Source = System.IO.Path.GetFullPath(packagePath), SourceKind = "sims", ExtractedUtc = DateTime.UtcNow };
+        var manifest = new StashManifest
+        {
+            Source = System.IO.Path.GetFullPath(packagePaths[0]), Sources = SourcesOf(packagePaths), SourceKind = "sims", ExtractedUtc = DateTime.UtcNow,
+        };
         var textures = extraction.Textures.ToDictionary(t => System.IO.Path.GetFullPath(t.File), StringComparer.OrdinalIgnoreCase);
         var parts = new Dictionary<string, StashMaterial>(StringComparer.Ordinal);
 
@@ -322,7 +591,7 @@ internal sealed class StashManifest
             {
                 if (textures.TryGetValue(System.IO.Path.GetFullPath(file), out var texture))
                 {
-                    entry.Purpose = TexturePurposes.FromSimsRole(texture.Role) ?? TexturePurposes.FromFileName(file);
+                    entry.Purpose = TexturePurposes.FromSimsRole(texture.Role) ?? TexturePurposes.FromFileName(entry.Path);
                     if (texture.Part.Length > 0)
                     {
                         entry.Groups.Add(texture.Part);
@@ -333,7 +602,7 @@ internal sealed class StashManifest
                 }
                 else
                 {
-                    entry.Purpose = TexturePurposes.FromFileName(file);
+                    entry.Purpose = TexturePurposes.FromFileName(entry.Path);
                 }
             }
             manifest.Entries.Add(entry);
@@ -362,12 +631,14 @@ internal sealed class StashManifest
         };
     }
 
-    /// <summary>Files the extraction writes for itself, never listed.</summary>
+    /// <summary>Files the extraction (or Blender) writes for itself, never listed.</summary>
     public static bool IsBookkeeping(string fileName)
         => fileName.Equals(FileName, StringComparison.OrdinalIgnoreCase)
         || fileName.Equals(FileName + ".tmp", StringComparison.OrdinalIgnoreCase)
         || fileName.Equals(ReportName, StringComparison.OrdinalIgnoreCase)
-        || fileName.Equals(SimsPackageInspector.ManifestName, StringComparison.OrdinalIgnoreCase);
+        || fileName.Equals(SimsPackageInspector.ManifestName, StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals(BlenderExports.FileName, StringComparison.OrdinalIgnoreCase)
+        || fileName.Equals(BlenderExports.FileName + ".tmp", StringComparison.OrdinalIgnoreCase);
 
     private static StashEntry NewEntry(string root, string file)
     {

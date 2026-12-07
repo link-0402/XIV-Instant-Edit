@@ -28,7 +28,7 @@ internal sealed class MaterialTemplates
     /// <summary>The template <paramref name="mat"/> would be built from, or null when there is none.</summary>
     public Resolved? Resolve(PortItem item, MaterialSetup mat)
     {
-        var presetPath = MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet());
+        var presetPath = MaterialPresetLibrary.FindPresetPath(mat);
         if (presetPath != null)
         {
             var preset = LoadPreset(presetPath);

@@ -59,6 +59,26 @@ internal static class PoseGizmo
         return (turn, after.Translation - before.Translation);
     }
 
+    /// <summary>
+    /// The turn from a face's frames to the character's. A face's frames stand on its skeleton's own head at rest
+    /// (<paramref name="framed"/>, the root's rotation there), while the body turns the head the game shows (<paramref name="shown"/>).
+    /// </summary>
+    public static Quaternion RootTurn(Quaternion shown, Quaternion framed) =>
+        Quaternion.Normalize(Quaternion.Normalize(shown) * Quaternion.Inverse(Quaternion.Normalize(framed)));
+
+    /// <summary>
+    /// A <paramref name="turn"/> and a <paramref name="move"/> in character space, as the frames under <paramref name="rootTurn"/>
+    /// (<see cref="RootTurn"/>) see them; unchanged where there is none.
+    /// </summary>
+    public static (Quaternion Turn, Vector3 Move) Into(Quaternion rootTurn, Quaternion turn, Vector3 move)
+    {
+        if (rootTurn.IsIdentity)
+            return (turn, move);
+        rootTurn = Quaternion.Normalize(rootTurn);
+        var back = Quaternion.Inverse(rootTurn);
+        return (Quaternion.Normalize(back * turn * rootTurn), Vector3.Transform(move, back));
+    }
+
     /// <summary>The rotation of a gizmo matrix, any scale taken out.</summary>
     public static Quaternion Rotation(Matrix4x4 matrix) =>
         Matrix4x4.Decompose(matrix, out _, out var rotation, out _) ? Quaternion.Normalize(rotation) : Quaternion.Identity;

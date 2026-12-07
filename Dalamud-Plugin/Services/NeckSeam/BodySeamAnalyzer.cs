@@ -332,7 +332,7 @@ internal static class BodySeamAnalyzer
                 return failure;
         var missing = slots.Where(slot => !parts.ContainsKey(slot) && (kind != BodySeamKind.Ankles || slot != "top")).ToList();
         if (missing.Count > 0)
-            return $"No skin to compare: the {string.Join(" and ", missing.Select(s => PartLabel(s).ToLowerInvariant()))} show no body skin.";
+            return $"No body skin on the {string.Join(" and ", missing.Select(s => PartLabel(s).ToLowerInvariant()))}.";
         return kind switch
         {
             BodySeamKind.Wrists => "No skin meets at the wrists: sleeves or gloves cover them.",
@@ -542,9 +542,9 @@ internal static class BodySeamAnalyzer
             var distances = chains.SelectMany(c => c.HitsA.Values.Select(h => h.Distance)).Concat(apart.Select(x => x.Distance)).ToList();
             var covered = around.Covered(apart.Select(x => (x.Part.Positions[x.Part.Topology.Representative[x.Welded]], x.Part.WeldedNormal(x.Welded))).ToList());
             return Unmet(kind, a, b, distances.Average(), distances.Max(),
-                $"The {Of(a)} and the {Of(b)} skin edges at the {Title(kind).ToLowerInvariant()} only meet in places: elsewhere they run up to " +
-                $"{Mm(distances.Max())} apart, too far to join. The two parts were made for different body shapes or sizes, so the check doesn't weld them. " +
-                "Pick matching body options in both mods or fit one part in Blender.", covered, around);
+                $"The {Of(a)} and {Of(b)} skin edges at the {Title(kind).ToLowerInvariant()} only meet in places, up to " +
+                $"{Mm(distances.Max())} apart. They were made for different bodies: pick " +
+                "matching body options in both mods, or fit one in Blender.", covered, around);
         }
         return Evaluate(kind, a, b, chains, edgesB, images, around);
     }
@@ -853,7 +853,7 @@ internal static class BodySeamAnalyzer
         if (largest <= 0)
             return null;
         var step = MathF.Pow(2, MathF.Floor(MathF.Log2(largest)) - 10);
-        return $" The {Lower(part)} stores its vertex positions as half floats, which round them to {Mm(step)} steps here; the fix puts both edges on a position it can hold.";
+        return $" Vertex positions on the {Lower(part)} round to {Mm(step)} steps, so the fix snaps both edges to the nearest step.";
     }
 
     /// <summary>
@@ -889,9 +889,8 @@ internal static class BodySeamAnalyzer
         var edge = miss.LoopA.Select(w => (a.Positions[a.Topology.Representative[w]], a.WeldedNormal(w)))
             .Concat(miss.LoopB.Select(w => (b.Positions[b.Topology.Representative[w]], b.WeldedNormal(w)))).ToList();
         return Unmet(kind, a, b, miss.Mean, miss.Max,
-            $"The {Of(a)} and the {Of(b)} skin edges at the {Title(kind).ToLowerInvariant()} don't meet: they are {Mm(miss.Mean)} apart on average " +
-            $"and {Mm(miss.Max)} at most, too far to join here, and neither rests on the other's skin. The two parts were made for different body " +
-            $"shapes or sizes (their edges have {miss.LoopA.Length} and {miss.LoopB.Length} vertices). Pick matching body options in both mods or fit one part in Blender.",
+            $"The {Of(a)} and {Of(b)} skin edges at the {Title(kind).ToLowerInvariant()} don't meet ({Mm(miss.Mean)} apart on average, up to {Mm(miss.Max)}). " +
+            "They were made for different bodies: pick matching body options in both mods, or fit one in Blender.",
             around.Covered(edge), around, edge.Select(p => p.Item1).ToList());
     }
 
@@ -965,8 +964,8 @@ internal static class BodySeamAnalyzer
         if (poked > 0)
         {
             severity = poke > 0.001f ? NeckSeamSeverity.Problem : NeckSeamSeverity.Warning;
-            detail = $"The seam connector ({model}) sticks out of the skin by up to {Mm(poke)} {where} where no clothing covers it, so part of it shows as a band of skin. " +
-                     "It was shaped for a different body than these parts; body mods ship connectors shaped for their bodies as a mod option.";
+            detail = $"The seam connector ({model}) pokes out by up to {Mm(poke)} {where}, showing as a band of skin. It's for a different body; body " +
+                     "mods include their own connector option.";
         }
         else if (under < 0.5f)
         {
@@ -977,17 +976,17 @@ internal static class BodySeamAnalyzer
         {
             severity = same ? NeckSeamSeverity.Info : NeckSeamSeverity.Warning;
             detail = same
-                ? $"The seam connector ({model}) lies just inside the skin under the seam and fills the gap with skin of the same material, so it shows as a crease at most."
-                : $"The seam connector ({model}) lies under the seam and fills the gap, but with {FileName(material)} instead of the skin's {FileName(skinMaterial)}, so the gap shows differently coloured skin.";
+                ? $"The seam connector ({model}) lies just under the skin and fills the gap with the same material, so it shows as a crease at most."
+                : $"The seam connector ({model}) fills the gap using {FileName(material)} instead of {FileName(skinMaterial)}, so the gap shows a different skin colour.";
         }
         else
         {
             severity = NeckSeamSeverity.Ok;
-            detail = $"The seam connector ({model}) lies just inside the skin under the seam. It only shows where a gap opens, such as when the edges part in a pose." +
-                     (same ? "" : $" It draws {FileName(material)}, not the skin's {FileName(skinMaterial)}.");
+            detail = $"The seam connector ({model}) lies just under the skin. It only shows where a gap opens, such as in a pose." +
+                     (same ? "" : $" It uses {FileName(material)} instead of {FileName(skinMaterial)}.");
         }
         if (!around.DrawStateKnown)
-            detail = "Which parts the game draws couldn't be read, so this assumes it draws the connector. " + detail;
+            detail = "Couldn't check which parts are drawn, so the connector is assumed to be drawn. " + detail;
         return (new NeckSeamFinding("Seam connector", around.DrawStateKnown ? "Drawn" : "Loaded", material.Length > 0 ? FileName(material) : "—", severity, detail,
             NeckSeamFixKind.None), fills);
     }
@@ -1067,10 +1066,10 @@ internal static class BodySeamAnalyzer
         if (meets.Count > 0)
         {
             var meetMean = meets.Sum(c => c.GapMean * c.A.Length) / meets.Sum(c => c.A.Length);
-            fit.Add($"The {Of(a)} and the {Of(b)} skin edges lie {Mm(meetMean)} apart on average ({Mm(meetMax)} at most) {Where(kind, meets)}." +
+            fit.Add($"The {Of(a)} and {Of(b)} skin edges are {Mm(meetMean)} apart on average (up to {Mm(meetMax)}) {Where(kind, meets)}." +
                     (meetMax <= GapFloor ? " They are joined."
-                        : (filled ? " The game's seam connector under them fills the gap with skin, so it shows as a crease at most." : " Light shows through the gap.") +
-                          " The fix moves the edges onto each other; the slider picks which part moves." +
+                        : (filled ? " The game's seam connector fills the gap with skin, so it shows as a crease at most." : " Light shows through the gap.") +
+                          " The fix snaps the edges together; use the slider to pick which part moves." +
                           (HalfPrecision(a, meets.SelectMany(c => c.A.Select(w => a.Topology.Representative[w])))
                            ?? HalfPrecision(b, meets.SelectMany(c => c.HitsB.Keys.Select(w => b.Topology.Representative[w]))))));
         }
@@ -1079,10 +1078,10 @@ internal static class BodySeamAnalyzer
             var outer = group.Key;
             var inner = outer == a ? b : a;
             var max = group.Max(c => c.GapMax);
-            fit.Add($"The {Of(Lower(outer))} skin edge rests on the {Of(Lower(inner))} skin {Where(kind, group.ToList())}: the parts overlap, so no gap can show. " +
-                    $"It lies {Mm(group.Sum(c => c.GapMean * c.A.Length) / group.Sum(c => c.A.Length))} from that skin on average ({Mm(max)} at most)." +
+            fit.Add($"The {Of(Lower(outer))} skin edge overlaps the {Of(Lower(inner))} skin {Where(kind, group.ToList())}, so no gap can show. It sits " +
+                    $"{Mm(group.Sum(c => c.GapMean * c.A.Length) / group.Sum(c => c.A.Length))} off the skin on average (up to {Mm(max)})." +
                     (max <= GapFloor ? ""
-                        : $" Where it stands off, a step shows; the fix lays the edge onto the skin under it, moving only the {Lower(outer)}." +
+                        : $" Any raised edge shows as a step; the fix presses the {Lower(outer)} edge flush against the skin beneath it." +
                           HalfPrecision(outer, group.SelectMany(c => c.A.Select(w => outer.Topology.Representative[w])))));
         }
         findings.Add(new NeckSeamFinding("Edge fit", Mm(gapMean) + " avg", Mm(gapMax) + " max", (NeckSeamSeverity)Math.Max((int)gapSeverity, (int)stepSeverity),
@@ -1094,22 +1093,22 @@ internal static class BodySeamAnalyzer
             angleMax <= NormalFloor ? NeckSeamSeverity.Ok : angleMax <= 4f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Problem,
             angleMax <= NormalFloor
                 ? "Both edges shade with the same vertex normals."
-                : "Each part lights its edge with its own vertex normals, so the shading changes abruptly along the seam. The fix gives both edges the same normals.",
+                : "Each part uses its own vertex normals, so the shading jumps at the seam. The fix gives both edges the same normals.",
             angleMax > NormalFloor ? NeckSeamFixKind.Normals : NeckSeamFixKind.None));
 
         var weightDiff = chains.Max(c => c.WeightDiff);
         findings.Add(new NeckSeamFinding("Skin weights at the edge", "", Percent(weightDiff),
             weightDiff > 0.05f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
             weightDiff > 0.05f
-                ? "The two parts weight their edges to different bones, so the edges can separate when the character moves. This needs a model edit in Blender."
-                : "Both edges follow the same bones, so they stay together when the character moves.",
+                ? "The two parts weight their edges to different bones, so the edges can separate in motion. Fix this in Blender."
+                : "Both edges follow the same bones, so they stay together in motion.",
             NeckSeamFixKind.None));
 
         var colorDiff = chains.Aggregate(Vector4.Zero, (max, c) => Vector4.Max(max, c.ColorDiff));
         if (colorDiff.X > 0.05f || colorDiff.Z > 0.05f || colorDiff.W > 0.05f)
             findings.Add(new NeckSeamFinding("Vertex colour at the edge", "", $"R {colorDiff.X:0.00} · B {colorDiff.Z:0.00} · A {colorDiff.W:0.00}",
                 NeckSeamSeverity.Info,
-                "Vertex colour scales the skin shader at the edge: red how much muscle tone sharpens the normal map, blue the specular strength, alpha the detail tile. Differences need a model edit in Blender.",
+                "Vertex colour at the edge: red is muscle tone, blue is specular strength, alpha is the detail tile. Fix differences in Blender.",
                 NeckSeamFixKind.None));
 
         // ---- Material ----
@@ -1123,8 +1122,8 @@ internal static class BodySeamAnalyzer
         var imagesB = sameMaterial ? imagesA : Images(materialB, skinB, cache);
         findings.Add(new NeckSeamFinding("Skin material", FileName(pathA), FileName(pathB), sameMaterial ? NeckSeamSeverity.Ok : NeckSeamSeverity.Info,
             sameMaterial
-                ? $"Both parts use {pathA}, so their skin settings and textures are the same files."
-                : $"The {la} uses {pathA} and the {lb} {pathB}. Different skin materials can bring different settings, textures and UV layouts.",
+                ? $"Both parts share {pathA}, so they use the same skin settings and textures."
+                : $"Different materials ({la}: {pathA}, {lb}: {pathB}) can have different settings, textures and UV maps.",
             NeckSeamFixKind.None));
 
         var normalAlphaA = NormalAlpha(imagesA, chains, first: true);
@@ -1147,7 +1146,7 @@ internal static class BodySeamAnalyzer
                 blend.Add(SkinMaterial.NormalSampler);
             findings.Add(new NeckSeamFinding("Skin detail tile strength", $"{strengthA:0.00}", $"{strengthB:0.00}", off ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
                 "How strongly the pore tile shows: g_TileAlpha times the normal map's alpha at the seam." +
-                (off ? " Both parts share the material, so the difference is in the normal map's alpha on either side; the fix blends it." : ""),
+                (off ? " Both parts share one material, so the difference comes from the normal map's alpha; the fix blends it." : ""),
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
 
@@ -1176,12 +1175,12 @@ internal static class BodySeamAnalyzer
             for (var i = 0; i < findings.Count; i++)
                 findings[i] = Quiet(findings[i]);
             findings.Insert(0, new NeckSeamFinding(CoveredTitle, $"{covered * 100:0}%", "", NeckSeamSeverity.Info,
-                $"Clothing closes in around the seam {where}, so it doesn't show with this outfit. The fixes still work for outfits that leave it bare.",
+                $"Clothing covers the seam {where}. The fixes still help outfits that leave it bare.",
                 NeckSeamFixKind.None));
         }
         else if (covered >= 0.25f)
             findings.Insert(0, new NeckSeamFinding("Partly covered by clothing", $"{covered * 100:0}%", "", NeckSeamSeverity.Info,
-                $"Clothing closes in around {covered * 100:0}% of the seam {where}; the rest shows.", NeckSeamFixKind.None));
+                $"Clothing covers {covered * 100:0}% of the seam {where}; the rest is visible.", NeckSeamFixKind.None));
     }
 
     /// <summary> Skin settings of two different skin materials, compared as the neck does, with the detail tile size in tiles per metre. </summary>
@@ -1202,9 +1201,9 @@ internal static class BodySeamAnalyzer
             scaleOff = ratio > TileRatioLimit || ratio < 1 / TileRatioLimit;
             findings.Add(new NeckSeamFinding("Skin detail tile size", $"{tilesA:0} per m", $"{tilesB:0} per m",
                 scaleOff ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"The skin pore tile repeats {Ratio(ratio)} on the {la} at the seam ({la} g_TileScale {Join(scaleA)} over {densityA:0.00} UV/m, " +
-                $"{lb} {Join(scaleB)} over {densityB:0.00} UV/m). Vanilla's own seams differ by up to about 1.5 times." +
-                (scaleOff ? " The fix brings both to the same size; choose where they meet." : ""),
+                $"The pore tile repeats {Ratio(ratio)} on the {la} at the seam ({la}: g_TileScale {Join(scaleA)} at {densityA:0.00} UV/m; " +
+                $"{lb}: {Join(scaleB)} at {densityB:0.00} UV/m). Vanilla seams differ by up to about 1.5×." +
+                (scaleOff ? " The fix matches both sizes; choose where they meet." : ""),
                 scaleOff ? NeckSeamFixKind.Material : NeckSeamFixKind.None));
         }
 
@@ -1221,7 +1220,7 @@ internal static class BodySeamAnalyzer
         var indexOff = MathF.Abs(indexA - indexB) > 0.01f;
         if (indexOff)
             findings.Add(new NeckSeamFinding("Skin detail tile pattern", $"{indexA:0}", $"{indexB:0}", NeckSeamSeverity.Problem,
-                "The two parts use different pore patterns (g_TileIndex). A pattern can't be blended, so the fix gives both the pattern of the side the settings meet closer to.",
+                "The parts use different pore patterns (g_TileIndex). Since patterns can't be blended, both take the pattern of whichever side the settings sit closer to.",
                 NeckSeamFixKind.Material));
 
         var other = new Dictionary<uint, (float[], float[])>();
@@ -1239,7 +1238,7 @@ internal static class BodySeamAnalyzer
         }
         if (other.Count > 0)
             findings.Add(new NeckSeamFinding("Other skin settings", $"{other.Count} differ", "", NeckSeamSeverity.Warning,
-                "The fix brings them together: " + string.Join("; ", other.Select(o => $"{SkinMaterial.Names[o.Key]} {la} {Join(o.Value.Item1)}, {lb} {Join(o.Value.Item2)}")) + ".",
+                "The fix matches these: " + string.Join("; ", other.Select(o => $"{SkinMaterial.Names[o.Key]} {la} {Join(o.Value.Item1)}, {lb} {Join(o.Value.Item2)}")) + ".",
                 NeckSeamFixKind.Material));
         return new NeckSeamMaterialMatch
         {
@@ -1274,8 +1273,8 @@ internal static class BodySeamAnalyzer
             if (off)
                 blend.Add(SkinMaterial.DiffuseSampler);
             findings.Add(new NeckSeamFinding("Skin colour at the seam", Rgb(colourA), Rgb(colourB), max > 0.04f ? NeckSeamSeverity.Problem : off ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
-                $"Diffuse colour on both sides of the seam, smoothed over 1 cm; the largest difference along it is {max * 255:0} of 255. " +
-                "A tattoo or line that stops at the seam on purpose shows here too.",
+                $"Diffuse colour across the seam, smoothed over 1 cm (max difference: {max * 255:0} " +
+                "of 255). Tattoos that intentionally stop at the seam also count.",
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
 
@@ -1292,9 +1291,9 @@ internal static class BodySeamAnalyzer
                 detail, off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         Channel("Skin tone influence", SkinMaterial.NormalSampler, c => c.SkinInfluence,
-            "How much the character's skin colour tints the diffuse (normal map blue). A difference makes the seam show with some skin colours only.");
+            "How strongly skin colour tints the diffuse (normal map blue). A mismatch may only show on certain skin tones.");
         Channel("Specular strength", SkinMaterial.MaskSampler, c => c.Specular, "Mask red at the seam.");
-        Channel("Roughness", SkinMaterial.MaskSampler, c => c.Roughness, "Mask green at the seam; a difference changes how sharp and bright highlights are on either side.");
+        Channel("Roughness", SkinMaterial.MaskSampler, c => c.Roughness, "Mask green at the seam; a difference changes highlight sharpness and brightness.");
         Channel("Subsurface scattering", SkinMaterial.MaskSampler, c => c.Subsurface, "Mask blue at the seam.");
 
         if (imagesA.TryGetValue(SkinMaterial.NormalSampler, out var normalA) && imagesB.TryGetValue(SkinMaterial.NormalSampler, out var normalB))
@@ -1317,8 +1316,7 @@ internal static class BodySeamAnalyzer
             if (off)
                 blend.Add(SkinMaterial.NormalSampler);
             findings.Add(new NeckSeamFinding("Surface normal at the seam", Deg(mean) + " avg", Deg(max) + " max", max > 2 * NormalMapLimit ? NeckSeamSeverity.Problem : off ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
-                $"The angle between the {Of(la)} and the {Of(lb)} normal-mapped surface along the seam, as the shader builds it, smoothed over 1 cm so single pores don't count. " +
-                $"Vanilla's own seams stay under {NormalMapLimit:0}°.",
+                $"Angle between the {Of(la)} and {Of(lb)} normal-mapped surfaces along the seam, smoothed over 1 cm. Vanilla seams stay under {NormalMapLimit:0}°.",
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
     }

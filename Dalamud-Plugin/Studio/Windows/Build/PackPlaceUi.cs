@@ -4,7 +4,6 @@ using System.Linq;
 using Dalamud.Bindings.ImGui;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -24,7 +23,7 @@ internal static class PackPlaceUi
         ImGui.SetNextItemWidth(width);
         if (!ImGui.BeginCombo(id, preview, ImGuiComboFlags.HeightLarge))
         {
-            if (ComboWheel.Steps() is not (var steps and not 0))
+            if (LinkUi.ComboWheel.Steps() is not (var steps and not 0))
                 return false;
             // As listed: going with what it belongs to (null), the default files, then every group's options.
             List<string?> places = inherited != null ? [null] : [];
@@ -32,7 +31,7 @@ internal static class PackPlaceUi
             foreach (var group in session.Groups)
                 foreach (var option in group.Options)
                     places.Add(PackPlace.Of(group.Id, option.Id));
-            picked = ComboWheel.Pick(places, place, steps);
+            picked = LinkUi.ComboWheel.Pick(places, place, steps);
             return picked != place;
         }
 
@@ -62,7 +61,7 @@ internal static class PackPlaceUi
             }
         }
         if (session.Groups.Count == 0)
-            ImGui.TextColored(Theme.Faint, "No groups yet — make one in the left pane (By option).");
+            ImGui.TextColored(Theme.Faint, "No option groups yet. Create one in the left pane (By option).");
         ImGui.EndCombo();
         return changed;
     }
@@ -70,7 +69,7 @@ internal static class PackPlaceUi
     /// <summary>A labelled place picker on one line of an inspector.</summary>
     public static void Row(PortSession session, string id, string? place, string? inherited, Action<string?> set, string help)
     {
-        Gui.Label("Goes into", help);
+        Lu.Label("Goes into", help);
         if (Combo(id, session, place, inherited, out var picked))
             set(picked);
     }
@@ -78,36 +77,36 @@ internal static class PackPlaceUi
     /// <summary>The group a slot of variants fills: one of the pack's groups, or one of its own (made for it).</summary>
     public static void VariantGroupRow(PortSession session, string id, PackGroup? current, Action<Guid?> set)
     {
-        Gui.Label("Options of", "Each variant file becomes the option of this group made for its name. Several slots of variants can fill one group: files of the same name then go into the same option.");
+        Lu.Label("Option group", "Each variant file becomes an option named after it. Multiple slots can share a group.");
         ImGui.SetNextItemWidth(-1);
         // The pick is applied after the combo: setting it can make groups (session.Groups changes),
         // which must not happen while that list is being drawn.
         bool picked = false;
         Guid? pick = null;
-        if (ImGui.BeginCombo(id, current != null ? $"{current.Name}  ({current.Options.Count} options)" : "a group of its own"))
+        if (ImGui.BeginCombo(id, current != null ? $"{current.Name}  ({current.Options.Count} options)" : "Its own group"))
         {
-            if (ImGui.Selectable("A group of its own (made for it)", false))
+            if (ImGui.Selectable("Its own group (created automatically)", false))
                 (picked, pick) = (true, null);
             foreach (var group in session.Groups)
                 if (ImGui.Selectable($"{group.Name}  ({group.Options.Count} options)##{group.Id}", group == current))
                     (picked, pick) = (true, group.Id);
             ImGui.EndCombo();
         }
-        else if (ComboWheel.Steps() is var steps and not 0)
+        else if (LinkUi.ComboWheel.Steps() is var steps and not 0)
         {
             // "A group of its own" (null), then the pack's groups.
             Guid?[] groups = [null, .. session.Groups.Select(group => (Guid?)group.Id)];
-            pick = ComboWheel.Pick(groups, current?.Id, steps);
+            pick = LinkUi.ComboWheel.Pick(groups, current?.Id, steps);
             picked = pick != current?.Id;
         }
         if (picked)
             set(pick);
         if (current != null)
         {
-            Gui.Label(string.Empty);
+            Lu.Label(string.Empty);
             if (ImGui.SmallButton($"Open {current.Name}##{id}open"))
                 session.Focus(Target.ForPackGroup(current.Id));
-            Gui.Tooltip("Rename it and its options, change how they are picked, or put them in another order.");
+            Lu.Tooltip("Rename the group and its options, change how they are picked, or reorder them.");
         }
     }
 

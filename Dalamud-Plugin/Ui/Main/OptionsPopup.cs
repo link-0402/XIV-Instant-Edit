@@ -3,7 +3,7 @@ using Dalamud.Interface.Utility.Raii;
 
 namespace InstantEdit.Ui.Main;
 
-/// <summary> The toolbar's options popover: model import, texture editing and animation export settings. </summary>
+/// <summary> The toolbar's options popover: model import and animation export settings. </summary>
 internal sealed class OptionsPopup
 {
     private const string OptionsPopupName = "##instant-edit-options";
@@ -24,29 +24,13 @@ internal sealed class OptionsPopup
         using var popup = ImRaii.Popup(OptionsPopupName);
         if (!popup.Success)
             return;
-        Widgets.SectionHeader("Model import");
+        Lu.SectionHeader("Model import");
         DrawModelOptions();
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
-        Widgets.SectionHeader("Texture editing");
-        DrawTextureOptions();
-        ImGui.Spacing();
-        ImGui.Separator();
-        ImGui.Spacing();
-        Widgets.SectionHeader("Animation export");
+        Lu.SectionHeader("Animation export");
         DrawAnimationExportOptions();
-    }
-
-    private void DrawTextureOptions()
-    {
-        var recompress = _config.RecompressTextures;
-        if (ImGui.Checkbox("Recompress saved textures", ref recompress))
-        {
-            _config.RecompressTextures = recompress;
-            _saveConfig();
-        }
-        Widgets.HintWrapped("Texture edits keep their original compression (BC1–BC7). When off, saves are written uncompressed: larger files without compression artifacts.");
     }
 
     private void DrawModelOptions()
@@ -60,7 +44,7 @@ internal sealed class OptionsPopup
 
         if (_config.UseExistingSkeleton)
         {
-            Widgets.HintWrapped("Imported meshes receive an Armature modifier targeting this Blender object:");
+            Lu.HintWrapped("Imported meshes receive an Armature modifier targeting this Blender object:");
             var skeletonName = _config.SkeletonObjectName;
             ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(180), ImGui.GetContentRegionAvail().X * 0.45f));
             if (ImGui.InputText("Skeleton object", ref skeletonName, 128))
@@ -69,11 +53,11 @@ internal sealed class OptionsPopup
                 SaveModelOptions();
             }
             ImGui.SameLine();
-            Widgets.Hint("must be an existing Blender Armature");
+            Lu.Hint("must be an existing Blender Armature");
         }
         else
         {
-            Widgets.HintWrapped("Each import creates its own InstantEditArmature.");
+            Lu.HintWrapped("Each import creates its own InstantEditArmature.");
         }
 
         var racialScaling = _config.ApplyRacialScaling;
@@ -82,10 +66,7 @@ internal sealed class OptionsPopup
             _config.ApplyRacialScaling = racialScaling;
             SaveModelOptions();
         }
-        Widgets.HintWrapped("Models made for another race, like the c0201 gear most female races wear, go to Blender and Substance Painter " +
-                            "shaped for the character's race, with its skeleton, as the game shows them on it. Browsed mods and game files use " +
-                            "the first on-screen character. Quick Export can save scaled models only as that race's own model, and Simple Export warns first. " +
-                            "Send my character to Blender always scales them, whether this is on or off.");
+        Lu.HintWrapped("Reshapes models made for another race to your character's race. Quick Export saves them only as your race's own model.");
 
         var applyTexturesAndMaterials = _config.ApplyTexturesAndMaterials;
         if (ImGui.Checkbox("Apply textures and materials", ref applyTexturesAndMaterials))
@@ -93,7 +74,7 @@ internal sealed class OptionsPopup
             _config.ApplyTexturesAndMaterials = applyTexturesAndMaterials;
             SaveModelOptions();
         }
-        Widgets.HintWrapped("Creates display-only Blender materials. Quick Export still writes model data only.");
+        Lu.HintWrapped("Creates display-only Blender materials. Quick Export still writes model data only.");
 
         using var indent = ImRaii.PushIndent();
         using (ImRaii.Disabled(!applyTexturesAndMaterials))
@@ -105,7 +86,7 @@ internal sealed class OptionsPopup
                 SaveModelOptions();
             }
         }
-        Widgets.HintWrapped("Leaves body skin, body-piercing, and pube materials as colored placeholders.");
+        Lu.HintWrapped("Leaves body skin, body-piercing and pube materials as coloured placeholders.");
     }
 
     private void SaveModelOptions()
@@ -127,16 +108,13 @@ internal sealed class OptionsPopup
             _config.AnimationArmatureName = armature;
             _saveConfig();
         }
-        Widgets.HintWrapped("Animations become a new action on this armature. Without an object of this name, " +
-                            "Blender uses the active armature, or the scene's only one.");
+        Lu.HintWrapped("Animations go onto this armature as a new action, or onto the active armature if it isn't found.");
         var keyScale = _config.AnimationKeyScale;
         if (ImGui.Checkbox("Key bone scale", ref keyScale))
         {
             _config.AnimationKeyScale = keyScale;
             _saveConfig();
         }
-        Widgets.HintWrapped("On keys bone scale too, and sets bones under an unevenly scaled bone to inherit scale " +
-                            "Aligned, the way the game scales them. Recordings leave Customize+ out, since MagicFit " +
-                            "adds it. Off leaves bone scaling applied in Blender in place.");
+        Lu.HintWrapped("Also keyframes bone scale to match the game. Recordings leave out Customize+, since Magic Fit adds it.");
     }
 }

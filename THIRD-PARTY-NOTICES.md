@@ -25,14 +25,11 @@ variant traversal in VFXEditor's `Interop/Structs/Animation/SkeletonMapper.cs`,
 XML exports are used only for optional asset diagnostics; XAT and the inspected
 mod assets are not bundled with Instant Edit or its regression fixtures.
 
-LivePose stack semantics, timeline scope, native CCD and two-joint solver setup,
-and idle identification follow [LivePose](https://github.com/Caraxi/LivePose) by
-Caraxi and contributors (GPL-3.0), as checked out in LiveAnimationEdit's submodule
-at revision `c2b208232cec1039b0006bca1c57dcfddcdc223b`. The adapter binds to the
-already-loaded module. LivePose source and binaries are not bundled, modified,
-or initialized by Instant Edit. The regression fixture reproduces the small
-data shape used by the adapter, rather than loading a game plugin in the test
-process.
+The .livepose file format, its stack semantics and idle identification follow
+[LivePose](https://github.com/Caraxi/LivePose) by Caraxi and contributors (GPL-3.0),
+as checked out in LiveAnimationEdit's submodule at revision
+`c2b208232cec1039b0006bca1c57dcfddcdc223b`. Instant Edit only reads .livepose
+files; LivePose source and binaries are not bundled, modified, or loaded.
 
 Ordinary transform semantics were reviewed against the user's BlenderLiveposer
 checkout, revision `069469ef78324840156839bf6b5d3601347ff492`: model-space translation
@@ -67,6 +64,11 @@ projection from `Game/Camera/CameraExtensions.cs`, the bone groups from
 `Resources/Embedded/Data/BoneCategories.json`, and the body part names from
 `Resources/Embedded/Language/en.json`. LivePose, which shows the same artwork, is a fork
 of Brio.
+
+The face map's head pictures (`Brio/Resources/Embedded/Images/PoseHeadWithEars.png`, `PoseHeadMiqote.png`,
+`PoseHeadHroth.png` and `PoseHeadVieraFloppy.png`) come from Brio revision `fd01093cae9f7145025d854c1bdd51a68c4d9f0f`
+and ship unmodified in `Dalamud-Plugin/Resources/Pose`; their bone positions (`human_head`, `miqote_head`,
+`hrothgar_head`, `viera_head_base` and the Viera ear variants) come from that revision's `GraphicalBonePosePositions.json`.
 
 The gizmo itself is ImGuizmo through Dalamud's `Dalamud.Bindings.ImGuizmo`, a
 Dalamud-provided dependency. Pose files are read as Anamnesis, Ktisis and Brio write

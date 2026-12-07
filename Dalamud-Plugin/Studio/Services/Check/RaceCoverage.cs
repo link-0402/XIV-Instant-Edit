@@ -64,7 +64,7 @@ internal sealed partial class ModCheck
             var label = $"{(accessory ? 'a' : 'e')}{setId:D4} {SlotInfo.DisplayLabelMap[slot]}";
             if (!available)
             {
-                _notes.Add($"There is no EQDP data, so which races load {label} was not checked.");
+                _notes.Add($"No EQDP data found, so race coverage for {label} wasn't checked.");
                 continue;
             }
 
@@ -136,10 +136,10 @@ internal sealed partial class ModCheck
                 var users = race.Rows.Where(row => row.Race == dead).Select(row => RaceInfo.NameOf(row.Resolved)).FirstOrDefault();
                 var key = $"R001:{race.Label}:{dead}";
                 AddFinding(key, "R001", CheckCategory.Races, Severity.Error, $"The {RaceInfo.NameOf(dead)} model is never loaded",
-                    $"The mod ships {walk.Path}, but the EQDP entry of {RaceInfo.NameOf(dead)} (c{dead:D4}) for {race.Label} says this race has no model of its own, so {RaceInfo.NameOf(dead)} characters load the {users} model instead.",
+                    $"This mod includes {walk.Path}, but the EQDP entry for {RaceInfo.NameOf(dead)} (c{dead:D4}) on {race.Label} disables its own model, so {RaceInfo.NameOf(dead)} characters load the {users} model instead.",
                     walk.Path, walk.Container);
                 AddRepair($"eqdp:{race.Label}:{dead}", key, CheckCategory.Races, $"Use the {RaceInfo.NameOf(dead)} model for {RaceInfo.NameOf(dead)}",
-                    "Add an EQDP entry that turns on this race's own model.",
+                    "Add an EQDP entry to enable this race's own model.",
                     Array.Empty<string>(), new RepairEdit[] { EqdpEdit(race, walk.Container, dead, race.Bits[dead] | 2) }, preselected: true);
             }
 
@@ -150,7 +150,7 @@ internal sealed partial class ModCheck
                 var key = row.Race == player ? $"R003:{race.Label}" : uncoveredKeys.GetValueOrDefault(race, $"R002:{race.Label}");
                 AddRepair($"reroute:{race.Label}:{row.Race}", key, CheckCategory.Races,
                     $"Let {RaceInfo.NameOf(row.Race)} use the {RaceInfo.NameOf(target)} model",
-                    $"Add an EQDP entry that turns off the {RaceInfo.NameOf(row.Race)} model of {race.Label}, so the race falls back to this mod's {RaceInfo.NameOf(target)} model. The fit may need adjusting.",
+                    $"Add an EQDP entry to disable the {RaceInfo.NameOf(row.Race)} model for {race.Label}, so it falls back to this mod's {RaceInfo.NameOf(target)} model. The fit may need adjusting.",
                     Array.Empty<string>(), new RepairEdit[] { EqdpEdit(race, walk.Container, row.Race, race.Bits[row.Race] & ~2) }, forceOptIn: true);
             }
 
@@ -178,13 +178,13 @@ internal sealed partial class ModCheck
             var severity = missing.Length == 0 ? Severity.Info : playerMissing ? Severity.Error : Severity.Warning;
             var providedRaces = string.Join(", ", statuses.Where(s => s.Provider is not null).SelectMany(s => s.Races).Order().Select(RaceInfo.NameOf));
             var detail = missing.Length == 0
-                ? $"The {name} skin material is there for every race that wears this model ({providers})."
+                ? $"The {name} skin material is available for every race that wears this model ({providers})."
                 : _input.Collection is null
-                    ? $"The model shows skin with the {name} material, which the game doesn't have for {missingRaces}. It needs a body mod that provides it; your collection was not checked."
+                    ? $"The model uses the {name} skin material, which the game doesn't have for {missingRaces}. It needs a body mod that provides it."
                     : (providedRaces.Length > 0 ? $"{providers} provide{(providers.Contains(',') ? string.Empty : "s")} the {name} skin material for {providedRaces}, but it" : $"The {name} skin material")
-                    + $" is missing for {missingRaces}{(playerMissing ? ", your character included" : string.Empty)}. Skin parts of the model won't show without a body mod that provides it.";
+                    + $" is missing for {missingRaces}{(playerMissing ? ", including your character" : string.Empty)}. Skin parts of the model won't show without a body mod that provides it.";
             AddFinding($"X001:{name}", "X001", CheckCategory.Dependencies, severity, "Skin material dependency", detail, statuses[0].Path,
-                manual: missing.Length == 0 ? null : "Install or turn on the body mod this gear was made for (one that provides _bibo skin materials, for example).");
+                manual: missing.Length == 0 ? null : "Install or enable the body mod this gear was made for, such as one with _bibo skin materials.");
         }
     }
 

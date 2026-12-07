@@ -1,0 +1,815 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Text.RegularExpressions;
+using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Project;
+using InstantEdit.Studio.Models.Resources;
+using InstantEdit.Studio.Services.Check;
+using InstantEdit.Studio.Services.Resources;
+using Newtonsoft.Json.Linq;
+using TextureCost = InstantEdit.Services.TextureCompression.TextureCost;
+
+namespace InstantEdit.Studio.Services.Project;
+
+/// <summary>
+/// An open mod read as the builder's items: what its files make, the groups it has, and the entries
+/// of its contents shown as Other files (those no item takes in full, and each entry of an item made
+/// of several, as its Files switch opens only the first).
+/// </summary>
+internal sealed record ModItems(
+    IReadOnlyList<PortItem> Items,
+    IReadOnlyList<PackGroup> Groups,
+    IReadOnlyList<ModGroupView> KeptGroups,
+    IReadOnlyDictionary<uint, string> PartToggles,
+    IReadOnlyList<string> OtherRoots,
+    IReadOnlyDictionary<uint, IReadOnlyList<string>> RootsByItem,
+    PackIds Ids,
+    IReadOnlyDictionary<string, OptionRef> VariantOptions,
+    IReadOnlyDictionary<uint, IReadOnlyList<(OptionRef Option, string Identity)>> ManipulationsByItem)
+{
+    public static readonly ModItems Empty = new([], [], [], new Dictionary<uint, string>(), [], new Dictionary<uint, IReadOnlyList<string>>(), new PackIds([]),
+        new Dictionary<string, OptionRef>(StringComparer.OrdinalIgnoreCase), new Dictionary<uint, IReadOnlyList<(OptionRef Option, string Identity)>>());
+}
+
+/// <summary>
+/// The builder's ids for a mod's groups and options: the group's or option's own id when it is a GUID,
+/// else one derived from its position, the same every time the mod is read.
+/// </summary>
+internal sealed class PackIds
+{
+    private readonly Dictionary<(Guid Group, Guid Option), OptionRef> _options = new();
+
+    public PackIds(IReadOnlyList<ModGroupView> groups)
+    {
+        foreach (var group in groups)
+            foreach (var option in group.Options.Concat(group.FileSets))
+                _options.TryAdd((Group(group.Id), Option(group.Id, option.Ref.Option)), option.Ref);
+    }
+
+    public Guid Group(string modGroupId)
+        => Guid.TryParse(modGroupId, out var id) ? id : MetaIds.Derive(Guid.Empty, "group/" + modGroupId);
+
+    public Guid Option(string modGroupId, string modOptionId)
+        => Guid.TryParse(modOptionId, out var id) ? id : MetaIds.Derive(Group(modGroupId), "option/" + modOptionId);
+
+    /// <summary>Where an option's files go, as the builder saves it (see <see cref="PackPlace"/>).</summary>
+    public string Place(OptionRef option)
+        => option.IsDefault ? PackPlace.Default : PackPlace.Of(Group(option.Group), Option(option.Group, option.Option));
+
+    /// <summary>The option a place names: the default files for "", null for null or a place this mod has no option for.</summary>
+    public OptionRef? OptionOf(string? place)
+    {
+        if (place == null)
+            return null;
+        if (place.Length == 0)
+            return OptionRef.Default;
+        return PackPlace.TryParse(place, out var group, out var option) && _options.TryGetValue((group, option), out var found) ? found : null;
+    }
+}
+
+/// <summary>
+/// Reads the resource graph of an open mod as builder items. A model set is the item of each slot its
+/// models are for (or the item they were added as), a hairstyle, face, tail or ear is a feature of the
+/// lowest race it has models for, a weapon model is its weapon, and the animations of an emote are that
+/// emote. Each item gets one race entry per model, one set-up per material (each race's copy folded
+/// into one), a slot per texture, and the metadata the mod has for its set. No file is read: what the
+/// files say is on the graph's nodes.
+/// </summary>
+internal static class ModItemReader
+{
+    private static readonly Regex PapPath = new(@"^chara/human/c(?<race>\d{4})/animation/a0001/bt_common/(?<key>.+)\.pap$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex TmbPath = new(@"^chara/action/(?<key>.+)\.tmb$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex GearName = new(@"c(?<race>\d{4})(?<kind>[ea])(?<id>\d{4})_(?<slot>[a-z]{3})",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    private static readonly Regex HairSkeletonPath = new(@"^chara/human/c(?<race>\d{4})/skeleton/hair/h(?<id>\d{4})/skl_c\k<race>h\k<id>\.sklb$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+    public static ModItems Read(ResourceGraph graph, PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
+        => new Reader(meta, added, catalog).Read(graph);
+
+    /// <summary>The nodes one item took, before they are made into its set-up.</summary>
+    private sealed class Draft(PortSubject subject)
+    {
+        public PortSubject Subject { get; } = subject;
+        public List<ResourceNode> Models { get; } = new();
+        public List<ResourceNode> Animations { get; } = new();
+
+        /// <summary>Materials of its set and slot no model of the mod names (a recolor's, on the game's model).</summary>
+        public List<ResourceNode> Materials { get; } = new();
+
+        /// <summary>The game's materials whose textures the mod replaces, with no material of its own (a recolor of textures only), and those textures.</summary>
+        public List<GameMaterial> GameMaterials { get; } = new();
+        public List<ResourceNode> Textures { get; } = new();
+
+        /// <summary>Its first model, taken apart: the set and slot its metadata and part toggles are for.</summary>
+        public ModelPathInfo? Model { get; set; }
+
+        public List<string> Roots { get; } = new();
+    }
+
+    private sealed class Reader
+    {
+        private readonly PenumbraModMeta _meta;
+        private readonly IReadOnlyList<AddedItem> _added;
+        private readonly IItemCatalog _catalog;
+        private readonly PackIds _ids;
+        private readonly Dictionary<string, uint> _addedBySet = new(StringComparer.Ordinal);
+        private readonly Dictionary<uint, Draft> _drafts = new();
+        private readonly List<Draft> _order = new();
+        private readonly List<string> _otherRoots = new();
+        private readonly Dictionary<OptionRef, string> _optionKeys = new();
+        private readonly HashSet<string> _keyedGroups = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, OptionRef> _variantOptions = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<(OptionRef Option, JObject Body, ParsedManipulation Parsed)> _manipulations = new();
+        private readonly Dictionary<uint, IReadOnlyList<(OptionRef Option, string Identity)>> _manipulationsByItem = new();
+
+        public Reader(PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
+        {
+            _meta = meta;
+            _added = added;
+            _catalog = catalog;
+            _ids = new PackIds(meta.Groups);
+            foreach (var item in added)
+                foreach (var path in item.Models)
+                    if (ModelNaming.Parse(path) is { } info && SetSlot(info.Path, info) is { } key)
+                        _addedBySet.TryAdd(key, item.Key);
+            foreach (var option in meta.FileCarriers())
+                foreach (var json in meta.Manipulations(option))
+                    if (json["Manipulation"] is JObject body)
+                        _manipulations.Add((option, body, MetaManipulations.Parse(json)));
+        }
+
+        public ModItems Read(ResourceGraph graph)
+        {
+            foreach (var root in graph.Roots)
+            {
+                int taken = root.Id.StartsWith("set:", StringComparison.Ordinal) ? TakeSet(root)
+                          : root.Section == ResourceSection.Animations ? TakeAnimations(root)
+                          : 0;
+                // A root partly taken is listed under its items and in Other files too, so no file drops out of sight.
+                if (taken == 0 || taken < root.Nodes.Count)
+                    _otherRoots.Add(root.Id);
+            }
+            foreach (var item in _added)
+                if (!_drafts.ContainsKey(item.Key) && _catalog.Subject(item.Key) is { } subject)
+                    DraftFor(subject);
+
+            var items = _order.Select(Build).ToList();
+            var partToggles = new Dictionary<uint, string>();
+            var kept = new List<ModGroupView>();
+            foreach (var group in _meta.Groups)
+            {
+                if (group.Type is ModGroupType.Single or ModGroupType.Multi)
+                    continue;
+                var toggled = group.Type == ModGroupType.Imc ? PartToggleItems(group) : [];
+                if (toggled.Count == 0)
+                    kept.Add(group);
+                foreach (var key in toggled)
+                    partToggles.TryAdd(key, group.Id);
+            }
+
+            var groups = _meta.Groups.Where(g => g.Type is ModGroupType.Single or ModGroupType.Multi).Select(g =>
+            {
+                var json = _meta.CopyGroup(g.Id);
+                var options = json?["Options"] as JArray;
+                return new PackGroup
+                {
+                    Id          = _ids.Group(g.Id),
+                    Name        = g.Name,
+                    Description = (string?)json?["Description"] ?? string.Empty,
+                    Multi       = g.Type == ModGroupType.Multi,
+                    Options     = g.Options.Select(o => new PackOption
+                    {
+                        Id          = _ids.Option(g.Id, o.Ref.Option),
+                        Name        = o.Name,
+                        Description = (string?)(options?.ElementAtOrDefault(o.Index) as JObject)?["Description"] ?? string.Empty,
+                        Key         = _optionKeys.GetValueOrDefault(o.Ref) ?? string.Empty,
+                    }).ToList(),
+                };
+            }).ToList();
+
+            // An item's Files switch opens only its first entry, so an item made of several keeps them all in Other files.
+            var several = _order.Where(d => d.Roots.Count > 1).SelectMany(d => d.Roots).ToHashSet(StringComparer.Ordinal);
+            var other = _otherRoots.ToHashSet(StringComparer.Ordinal);
+            var listed = graph.Roots.Select(r => r.Id).Where(id => other.Contains(id) || several.Contains(id)).ToList();
+
+            var rootsByItem = _order.ToDictionary(d => d.Subject.Key, d => (IReadOnlyList<string>)d.Roots);
+            return new ModItems(items, groups, kept, partToggles, listed, rootsByItem, _ids, _variantOptions, _manipulationsByItem);
+        }
+
+        // ── Taking nodes ─────────────────────────────────────────────────────
+
+        private int TakeSet(ResourceRoot root)
+        {
+            var models = root.Nodes
+                .Where(n => n.Kind == ResourceKind.Model && (HasFile(n) || n.Pinned))
+                .Select(n => (Node: n, Info: ModelNaming.Parse(n.GamePath)))
+                .Where(m => m.Info != null)
+                .Select(m => (m.Node, Info: m.Info!))
+                .OrderBy(m => m.Info.Slot ?? (EquipSlot)int.MaxValue)   // stable: a set's items in slot order
+                .ToList();
+
+            int taken = 0;
+            foreach (var (node, info) in models)
+            {
+                if (SubjectFor(info, models.Select(m => m.Info)) is not { } subject)
+                    continue;
+                var draft = DraftFor(subject);
+                draft.Models.Add(node);
+                draft.Model ??= info;
+                if (!draft.Roots.Contains(root.Id))
+                    draft.Roots.Add(root.Id);
+                taken++;
+            }
+
+            // A material no model of the mod names (top-level: nothing points at it) joins the item of the set
+            // and slot it is named for, made when the mod has no model for it (a recolor on the game's model).
+            var materials = root.Nodes
+                .Where(n => n.Kind == ResourceKind.Material && HasFile(n))
+                .Select(n => (Node: n, Info: NamedModel(n.GamePath)))
+                .Where(m => m.Info != null)
+                .Select(m => (m.Node, Info: m.Info!))
+                .OrderBy(m => m.Info.Slot ?? (EquipSlot)int.MaxValue)
+                .ToList();
+            foreach (var (node, info) in materials)
+            {
+                if (SubjectFor(info, models.Select(m => m.Info)) is not { } subject)
+                    continue;
+                var draft = DraftFor(subject);
+                draft.Materials.Add(node);
+                draft.Model ??= info;
+                if (!draft.Roots.Contains(root.Id))
+                    draft.Roots.Add(root.Id);
+                taken++;
+            }
+
+            if (taken == 0 && root.GameMaterials.Count > 0)
+                taken = TakeTextures(root);
+            return taken;
+        }
+
+        /// <summary>
+        /// Textures alone (a recolor on the game's materials) are the item of the game's materials that
+        /// load them, when those load every one. Two of those materials of one name (two variant folders)
+        /// would fold into one set-up, so such a set is left as it is; so is one whose materials of two
+        /// races fold into one set-up (named for the base race) but load different textures.
+        /// </summary>
+        private int TakeTextures(ResourceRoot root)
+        {
+            var textures = root.Nodes.Where(HasFile).ToList();
+            bool Loads(GameMaterial material, ResourceNode texture)
+                => material.Textures.Any(t => string.Equals(t.GamePath, texture.GamePath, StringComparison.OrdinalIgnoreCase));
+            static string Folded(GameMaterial material)
+                => MaterialNaming.WithRaceCode(Path.GetFileNameWithoutExtension(material.GamePath), MaterialNaming.BaseRaceCode(PlayerGender.Male));
+            static string Loaded(GameMaterial material)
+                => string.Join("|", material.Textures.Select(t => t.GamePath.ToLowerInvariant()).Distinct().Order(StringComparer.Ordinal));
+            if (textures.Count == 0 || !textures.TrueForAll(t => root.GameMaterials.Any(m => Loads(m, t)))
+                || root.GameMaterials.GroupBy(m => Path.GetFileName(m.GamePath), StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1)
+                || root.GameMaterials.GroupBy(Folded, StringComparer.OrdinalIgnoreCase).Any(g => g.Select(Loaded).Distinct(StringComparer.Ordinal).Count() > 1))
+                return 0;
+
+            var taken = new HashSet<ResourceNode>();
+            foreach (var material in root.GameMaterials)
+            {
+                if (NamedModel(material.GamePath) is not { } info || SubjectFor(info, []) is not { } subject)
+                    continue;
+                var draft = DraftFor(subject);
+                draft.GameMaterials.Add(material);
+                draft.Model ??= info;
+                if (!draft.Roots.Contains(root.Id))
+                    draft.Roots.Add(root.Id);
+                foreach (var texture in textures.Where(t => Loads(material, t)))
+                {
+                    if (!draft.Textures.Contains(texture))
+                        draft.Textures.Add(texture);
+                    taken.Add(texture);
+                }
+            }
+            return taken.Count;
+        }
+
+        /// <summary>The gear model a material is named for (mt_c0101e6000_top_a: the set's top), when it is in that set's folder.</summary>
+        private static ModelPathInfo? NamedModel(string materialPath)
+        {
+            if (GearName.Match(Path.GetFileName(materialPath)) is not { Success: true } name)
+                return null;
+            var kind = name.Groups["kind"].Value.ToLowerInvariant();
+            var id   = name.Groups["id"].Value;
+            var path = $"chara/{(kind == "e" ? "equipment" : "accessory")}/{kind}{id}/model/c{name.Groups["race"].Value}{kind}{id}_{name.Groups["slot"].Value.ToLowerInvariant()}.mdl";
+            return string.Equals(ResourceNaming.SetKey(path), ResourceNaming.SetKey(materialPath), StringComparison.OrdinalIgnoreCase)
+                ? ModelNaming.Parse(path) : null;
+        }
+
+        private int TakeAnimations(ResourceRoot root)
+        {
+            int taken = 0;
+            foreach (var node in root.Nodes)
+            {
+                if (!HasFile(node) || TimelineKey(node.GamePath, out _) is not { } key || _catalog.AnimationFor(key) is not { } target)
+                    continue;
+                var draft = DraftFor(new AnimationSubject(target));
+                draft.Animations.Add(node);
+                if (!draft.Roots.Contains(root.Id))
+                    draft.Roots.Add(root.Id);
+                taken++;
+            }
+            return taken;
+        }
+
+        /// <summary>The item a model is for: the one it was added as, else the game's item, weapon or feature of its set.</summary>
+        private PortSubject? SubjectFor(ModelPathInfo info, IEnumerable<ModelPathInfo> rootModels)
+        {
+            if (SetSlot(info.Path, info) is { } key && _addedBySet.TryGetValue(key, out var addedKey) && _catalog.Subject(addedKey) is { } added)
+                return added;
+            switch (info.Kind)
+            {
+                case GameModelKind.Equipment or GameModelKind.Accessory when info.Slot is { } slot:
+                    return _catalog.Gear(slot, info.PrimaryId) is { } item ? new GearSubject(item) : null;
+                case GameModelKind.Weapon:
+                    return _catalog.Weapon(info.PrimaryId, info.SecondaryId) is { } weapon ? new WeaponSubject(weapon) : null;
+                case GameModelKind.Monster or GameModelKind.Demihuman:
+                    return _catalog.Creature(info.Kind, info.PrimaryId, info.SecondaryId, info.Slot) is { } creature ? new CreatureSubject(creature) : null;
+                case GameModelKind.Hair or GameModelKind.Face or GameModelKind.Tail or GameModelKind.Ear:
+                    var race = rootModels.Where(m => m.Kind == info.Kind && m.PrimaryId == info.PrimaryId && RaceInfo.FromCode(m.Race) != null)
+                        .Select(m => m.Race).DefaultIfEmpty().Min();
+                    return RaceInfo.FromCode(race) is { } lowest ? new FeatureSubject(FeatureKind(info.Kind), lowest, info.PrimaryId) : null;
+                default:
+                    return null;
+            }
+        }
+
+        private Draft DraftFor(PortSubject subject)
+        {
+            if (_drafts.TryGetValue(subject.Key, out var draft))
+                return draft;
+            _drafts[subject.Key] = draft = new Draft(subject);
+            _order.Add(draft);
+            return draft;
+        }
+
+        // ── Building items ───────────────────────────────────────────────────
+
+        private PortItem Build(Draft draft)
+        {
+            var item = new PortItem(draft.Subject);
+            if (draft.Subject is AnimationSubject animation)
+            {
+                // One just added, with no files yet, goes where it was added into.
+                var added = draft.Animations.Count == 0 ? _added.FirstOrDefault(a => a.Key == animation.Key) : null;
+                var place = added != null ? OptionRef.Parse(added.Option) : MostCommon(draft.Animations.Select(n => n.Option));
+                item.Meta.Option = _ids.Place(place);
+                item.Animation = Animation(animation.Target, draft.Animations);
+                return item;
+            }
+
+            // One model in every option of a single-choice group is one entry with a variant per option.
+            var variants = new List<(ModGroupView Group, List<ResourceNode> Nodes)>();
+            foreach (var samePath in draft.Models.Where(HasFile).GroupBy(n => n.GamePath, StringComparer.OrdinalIgnoreCase))
+                if (VariantsOf(samePath) is { } set)
+                    variants.Add(set);
+            var inVariant = variants.SelectMany(v => v.Nodes).ToHashSet();
+
+            // An item with no model of its own (a recolor) goes where its materials, or its textures, are.
+            var placed = draft.Models.Where(n => !inVariant.Contains(n)).ToList();
+            var itemPlace = MostCommon((placed.Count > 0 || draft.Models.Count > 0 ? placed
+                : draft.Materials.Count > 0 ? draft.Materials : draft.Textures).Select(PlaceOf));
+            item.Meta.Option = _ids.Place(itemPlace);
+
+            var materials = new Materials(this, draft.Subject is FeatureSubject feature ? feature.Race.RaceCode : MaterialNaming.BaseRaceCode(PlayerGender.Male), itemPlace);
+            // One entry per variant set (a game path), not per group: a group may carry several races' models.
+            var emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in draft.Models)
+            {
+                if (!inVariant.Contains(node))
+                {
+                    var entry = NewEntry(node);
+                    entry.SourcePath = HasFile(node) ? SourceOf(node) : string.Empty;
+                    entry.Option = Relative(PlaceOf(node), itemPlace);
+                    entry.MaterialLinks = LinksOf(node, materials);
+                    // A dummy, written or still waiting to be, is set up as one.
+                    if (node.Replacement?.Generated?.Kind == GeneratedKind.DummyModel
+                        || node.Dummy && node.Replacement?.Generated?.Kind != GeneratedKind.Model)
+                    {
+                        entry.UseDummy = true;
+                        entry.SourcePath = string.Empty;
+                    }
+                    item.Models.Add(entry);
+                    continue;
+                }
+                var set = variants.First(v => v.Nodes.Contains(node));
+                if (!emitted.Add(node.GamePath))
+                    continue;
+                var variant = NewEntry(node);
+                variant.UseVariants = true;
+                variant.VariantGroup = _ids.Group(set.Group.Id);
+                variant.VariantPaths = set.Nodes.Select(SourceOf).ToList();
+                variant.VariantMaterialLinks = set.Nodes.Select(n => LinksOf(n, materials)).ToList();
+                KeyOptions(set.Group, set.Nodes);
+                item.Models.Add(variant);
+            }
+            foreach (var material in draft.Materials)
+                materials.Add(material);
+            foreach (var material in draft.GameMaterials)
+                materials.AddGame(material, draft.Textures);
+            item.Materials = materials.Setups;
+            ReadMeta(item, draft);
+            return item;
+        }
+
+        private static RaceModelEntry NewEntry(ResourceNode node)
+        {
+            var entry = new RaceModelEntry();
+            if (ModelNaming.Parse(node.GamePath) is { } info && RaceInfo.FromCode(info.Race) is { } race)
+            {
+                entry.Race = race.Race;
+                entry.Gender = race.Gender;
+            }
+            return entry;
+        }
+
+        /// <summary>The emote's rows (and a row for any other timeline of it the mod has), with the files for each.</summary>
+        private static AnimationSetup Animation(AnimationTarget target, List<ResourceNode> nodes)
+        {
+            var setup = AnimationSetup.For(target);
+            var found = nodes.Select(n => (Node: n, Key: TimelineKey(n.GamePath, out var race)!, Race: race)).ToList();
+            foreach (var key in found.Select(f => f.Key).Distinct(StringComparer.Ordinal))
+                if (!setup.Timelines.Exists(t => t.Key == key))
+                    setup.Timelines.Add(new AnimationTimelineSetup { Key = key, Label = key });
+
+            setup.Races = found.Where(f => f.Race != null).Select(f => f.Race!).Distinct().Order(StringComparer.Ordinal).ToList();
+            foreach (var row in setup.Timelines)
+            {
+                var paps = found.Where(f => f.Key == row.Key && f.Race != null).OrderBy(f => f.Race, StringComparer.Ordinal).ToList();
+                if (paps.Count > 0)
+                    row.PapSource = paps[0].Node.DiskPath;
+                if (found.FirstOrDefault(f => f.Key == row.Key && f.Race == null).Node is { } tmb)
+                    row.TmbSource = tmb.DiskPath;
+                var races = paps.Select(p => p.Race!).Distinct().ToList();
+                if (races.Count > 0 && !races.SequenceEqual(setup.Races))
+                    row.Races = races;
+            }
+            return setup;
+        }
+
+        /// <summary>
+        /// The EQP, EST and EQDP entries the mod has for the item's set and slot, from any of its options;
+        /// each of those and of its IMC entries is one the item holds (<see cref="ModItems.ManipulationsByItem"/>).
+        /// </summary>
+        private void ReadMeta(PortItem item, Draft draft)
+        {
+            if (draft.Model is not { } model)
+                return;
+            var holds = new List<(OptionRef Option, string Identity)>();
+            _manipulationsByItem[item.Key] = holds;
+            bool gear = model.Kind is GameModelKind.Equipment or GameModelKind.Accessory;
+            var estSlot = model.Kind switch
+            {
+                GameModelKind.Hair => "hair",
+                GameModelKind.Face => "face",
+                GameModelKind.Equipment when model.Slot == EquipSlot.Body => "body",
+                GameModelKind.Equipment when model.Slot == EquipSlot.Head => "head",
+                _ => null,
+            };
+            foreach (var (option, body, parsed) in _manipulations)
+            {
+                bool onSet = JsonNumbers.GetInt(body["SetId"], -1) == model.PrimaryId;
+                bool sameSlot = SlotInfo.TryFromPenumbra(body.Value<string>("Slot"), out var bodySlot) && bodySlot == model.Slot;
+                bool held = parsed.Type switch
+                {
+                    MetaType.Eqp or MetaType.Eqdp => gear && onSet && sameSlot,
+                    MetaType.Est => estSlot != null && onSet && string.Equals(body.Value<string>("Slot"), estSlot, StringComparison.OrdinalIgnoreCase),
+                    MetaType.Imc => parsed.Imc is { } imc && MetaManipulations.Targets(imc, model),
+                    _ => false,
+                };
+                if (held)
+                    holds.Add((option, parsed.Identity));
+                switch (parsed.Type)
+                {
+                    case MetaType.Eqp when gear && onSet && item.Meta.EqpEntry == null
+                                        && SlotInfo.TryFromPenumbra(body.Value<string>("Slot"), out var slot) && slot == model.Slot
+                                        && ulong.TryParse(body["Entry"]?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var eqp):
+                        item.Meta.EqpEntry = eqp;
+                        break;
+                    case MetaType.Est when estSlot != null && onSet
+                                        && string.Equals(body.Value<string>("Slot"), estSlot, StringComparison.OrdinalIgnoreCase)
+                                        && RaceInfo.TryFromPenumbra(body.Value<string>("Race"), body.Value<string>("Gender"), out var race):
+                        item.Meta.EstByRace.TryAdd(race.ToString("D4", CultureInfo.InvariantCulture), (ushort)JsonNumbers.GetInt(body["Entry"], 0));
+                        break;
+                    case MetaType.Eqdp when gear && parsed.Eqdp is { HasModel: false } eqdp && eqdp.SetId == model.PrimaryId && eqdp.Slot == model.Slot:
+                        item.Meta.VanillaModelsOff.Add(eqdp.Race.ToString("D4", CultureInfo.InvariantCulture));
+                        break;
+                }
+            }
+            if (model.Kind == GameModelKind.Hair)
+                foreach (var file in _meta.AllFiles())
+                    if (HairSkeletonPath.Match(file.GamePath) is { Success: true } match)
+                        item.Meta.ModHairSkeletons.Add((match.Groups["race"].Value, ushort.Parse(match.Groups["id"].Value, CultureInfo.InvariantCulture)));
+        }
+
+        /// <summary>The items an Imc group switches single attributes of (one bit per option): their part toggles.</summary>
+        private List<uint> PartToggleItems(ModGroupView group)
+        {
+            if (_meta.CopyGroup(group.Id) is not { } json || json["Identifier"] is not JObject identifier
+                || MetaManipulations.ParseImc(identifier, json["DefaultEntry"]) is not { } imc
+                || json["Options"] is not JArray { Count: > 0 } options
+                || !options.All(o => o is JObject option && BitOperations.PopCount((uint)JsonNumbers.GetInt(option["AttributeMask"], 0)) == 1))
+                return [];
+            return _order.Where(d => d.Model is { } model && MetaManipulations.Targets(imc, model)).Select(d => d.Subject.Key).ToList();
+        }
+
+        // ── Places and variants ──────────────────────────────────────────────
+
+        /// <summary>The nodes of one file that every option of a single-choice group carries, in option order.</summary>
+        private (ModGroupView Group, List<ResourceNode> Nodes)? VariantsOf(IEnumerable<ResourceNode> sameFile)
+        {
+            var nodes = sameFile.Where(HasFile).ToList();
+            foreach (var group in _meta.Groups)
+            {
+                if (group.Type != ModGroupType.Single || group.FileSets.Count < 2)
+                    continue;
+                var picked = group.FileSets.Select(o => nodes.FirstOrDefault(n => n.Option == o.Ref)).ToList();
+                if (picked.TrueForAll(n => n != null))
+                    return (group, picked.OfType<ResourceNode>().ToList());
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Keys a variant group's options by the file each holds, the way the builder names a variant's
+        /// option (<see cref="PortSession.VariantKeys"/>), so it finds them again. One file in two options
+        /// gets a number after its name in the second.
+        /// </summary>
+        private void KeyOptions(ModGroupView group, List<ResourceNode> nodes)
+        {
+            // Each variant file's own option, for every set of the group (a group may carry several races' files).
+            foreach (var node in nodes)
+                _variantOptions.TryAdd(SourceOf(node), node.Option);
+            if (!_keyedGroups.Add(group.Id))
+                return;
+            var keys = PortSession.VariantKeys(nodes.Select(SourceOf).ToList());
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in nodes)
+            {
+                var key = keys[SourceOf(node)];
+                for (int n = 2; !used.Add(key); n++)
+                    key = $"{keys[SourceOf(node)]} {n}";
+                _optionKeys[node.Option] = key;
+            }
+        }
+
+        /// <summary>Where a node's file goes: its option, or for a game model listed for an added item, that item's.</summary>
+        private OptionRef PlaceOf(ResourceNode node)
+        {
+            if (!node.Pinned || node.IsModContent)
+                return node.Option;
+            var added = _added.FirstOrDefault(a => a.Models.Exists(p => string.Equals(PathNormalizer.GamePath(p), node.GamePath, StringComparison.OrdinalIgnoreCase)));
+            return added == null ? node.Option : OptionRef.Parse(added.Option);
+        }
+
+        /// <summary>The place most of them are in; the default files win a tie, then the first.</summary>
+        private static OptionRef MostCommon(IEnumerable<OptionRef> places)
+        {
+            var counts = places.GroupBy(p => p).Select(g => (Place: g.Key, Count: g.Count())).ToList();
+            if (counts.Count == 0)
+                return OptionRef.Default;
+            int most = counts.Max(c => c.Count);
+            return counts.Exists(c => c.Place.IsDefault && c.Count == most) ? OptionRef.Default : counts.First(c => c.Count == most).Place;
+        }
+
+        /// <summary>A place as the builder saves it under what it belongs to: null when it is the same place.</summary>
+        private string? Relative(OptionRef place, OptionRef parent) => place == parent ? null : _ids.Place(place);
+
+        /// <summary>The node has a file of the mod's, or one being added, that is not being taken out.</summary>
+        private static bool HasFile(ResourceNode node)
+            => node.Origin is OriginKind.ModFile or OriginKind.Added && node.Replacement is not { Removes: true };
+
+        /// <summary>The file a node is made from: what its replacement takes, else the mod's own.</summary>
+        private static string SourceOf(ResourceNode node)
+            => node.Replacement is { Removes: false } replacement && !string.IsNullOrWhiteSpace(replacement.SourcePath) ? replacement.SourcePath : node.DiskPath;
+
+        /// <summary>Which set-up each mesh uses: as a model being made here was set up, else as its file names them.</summary>
+        private static List<int> LinksOf(ResourceNode model, Materials materials)
+        {
+            var read = materials.Links(model);
+            if (model.Replacement?.Generated is not { Kind: GeneratedKind.Model or GeneratedKind.DummyModel } generated)
+                return read;
+            // It links to the item's materials it will name (see ResourceGraphBuilder): each is a set-up, in that order.
+            foreach (var material in model.Children.Select(c => c.Node).Where(n => n.Kind == ResourceKind.Material && HasFile(n)))
+                materials.Add(material);
+            return generated.Links?.ToList() ?? read;
+        }
+
+        private static string? SetSlot(string gamePath, ModelPathInfo info)
+            => ResourceNaming.SetKey(gamePath) is { } set ? $"{set}|{info.Kind}|{info.Slot}" : null;
+
+        private static SubjectKind FeatureKind(GameModelKind kind) => kind switch
+        {
+            GameModelKind.Hair => SubjectKind.Hair,
+            GameModelKind.Face => SubjectKind.Face,
+            GameModelKind.Tail => SubjectKind.Tail,
+            _                  => SubjectKind.Ear,
+        };
+
+        /// <summary>
+        /// An item's material set-ups, each race's copy of a material folded into one (named for
+        /// <c>raceCode</c>), with the slot each of its textures fills.
+        /// </summary>
+        private sealed class Materials(Reader reader, string raceCode, OptionRef itemPlace)
+        {
+            private readonly Dictionary<string, int> _byName = new(StringComparer.OrdinalIgnoreCase);
+
+            public List<MaterialSetup> Setups { get; } = new();
+
+            /// <summary>
+            /// Which set-up each mesh uses: the one its material was folded into, or Keep for a material
+            /// the mod does not carry (the game's, a body mod's, or one nothing has).
+            /// </summary>
+            public List<int> Links(ResourceNode model)
+            {
+                var links = new List<int>();
+                for (int mesh = 0; mesh < model.MeshSlots.Count; mesh++)
+                {
+                    var trimmed = model.OwnMaterial(mesh).Replace('\\', '/').Trim().TrimStart('/');
+                    var link = ModelMaterialLinks.Keep;
+                    if (trimmed.Length > 0)
+                    {
+                        var requested = trimmed.Contains('/') ? PathNormalizer.GamePath(trimmed) : ResourceNaming.RelativeMaterialPath(model.GamePath, trimmed);
+                        var fileName = Path.GetFileName(requested);
+                        var material = model.Children.Select(c => c.Node)
+                            .FirstOrDefault(n => n.Kind == ResourceKind.Material && string.Equals(n.FileName, fileName, StringComparison.OrdinalIgnoreCase));
+                        if (material != null && HasFile(material))
+                            link = IndexOf(material);
+                    }
+                    links.Add(link);
+                }
+                return links;
+            }
+
+            /// <summary>Adds a material no mesh links to (or finds the set-up it was folded into).</summary>
+            public void Add(ResourceNode material) => IndexOf(material);
+
+            /// <summary>
+            /// Adds a game material the mod replaces only textures of: a slot per texture role it uses,
+            /// the mod's texture where it has one, else the game's, shared. It is made from the game's
+            /// material while its shader stays.
+            /// </summary>
+            public void AddGame(GameMaterial material, IReadOnlyList<ResourceNode> textures)
+            {
+                var fileName = Path.GetFileNameWithoutExtension(material.GamePath);
+                var name = MaterialNaming.WithRaceCode(fileName, raceCode);
+                if (_byName.TryGetValue(name, out var index))
+                {
+                    Setups[index].ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    return;
+                }
+                var shaderType = material.ShaderPackage is { } shpk && ShaderInfo.FromShaderPack(shpk) is { } shader ? shader : ShaderType.Character;
+                var setup = new MaterialSetup { Name = name, ShaderType = shaderType, ModShader = shaderType, FromGame = material.GamePath };
+                setup.ModPaths[RaceCodeIn(fileName)] = material.GamePath;
+                var byType = material.Textures
+                    .Where(t => Array.IndexOf(TextureTypeInfo.Labels, t.Role) >= 0)
+                    .GroupBy(t => TextureTypeInfo.FromIndex(Array.IndexOf(TextureTypeInfo.Labels, t.Role)), t => t.GamePath);
+                foreach (var paths in byType)
+                {
+                    var path = paths.First();
+                    var nodes = textures.Where(n => string.Equals(n.GamePath, path, StringComparison.OrdinalIgnoreCase)).ToList();
+                    setup.Textures.Add(nodes.Count > 0
+                        ? Slot(paths.Key, nodes, itemPlace)
+                        : new TextureSlot { Type = paths.Key, Postfix = MaterialNaming.DefaultPostfix(paths.Key), SharedGamePath = path });
+                }
+                _byName[name] = Setups.Count;
+                Setups.Add(setup);
+            }
+
+            private int IndexOf(ResourceNode material)
+            {
+                var fileName = Path.GetFileNameWithoutExtension(material.GamePath);
+                var name = MaterialNaming.WithRaceCode(fileName, raceCode);
+                if (_byName.TryGetValue(name, out var index))
+                {
+                    Setups[index].ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    return index;
+                }
+                var shaderType = material.ShaderPackage is { } shpk && ShaderInfo.FromShaderPack(shpk) is { } shader ? shader : ShaderType.Character;
+                var setup = new MaterialSetup
+                {
+                    Name       = name,
+                    ShaderType = shaderType,
+                    ModShader  = shaderType,
+                    FromMod    = material.GamePath,
+                    Option     = reader.Relative(material.Option, itemPlace),
+                };
+                // A material being made here is set up as it was made: its file is not read until it is written.
+                if (material.Replacement is { Removes: false, Authored: { } made })
+                {
+                    setup.ShaderType  = made.ShaderType;
+                    setup.ModShader   = made.ModShader;
+                    setup.FromMod     = made.FromMod;
+                    setup.Translucent = made.Translucent;
+                    setup.ShowBackfaces = made.ShowBackfaces;
+                    setup.Template    = made.Template;
+                }
+                setup.ModPaths[RaceCodeIn(fileName)] = material.GamePath;
+                setup.Textures.AddRange(Textures(material));
+                _byName[name] = Setups.Count;
+                Setups.Add(setup);
+                return Setups.Count - 1;
+            }
+
+            /// <summary>A slot per texture role the material uses, the first texture of each role; a texture in every option of a group is its variants.</summary>
+            private IEnumerable<TextureSlot> Textures(ResourceNode material)
+            {
+                var byType = material.Children
+                    .Where(c => c.Node.Kind == ResourceKind.Texture && c.Node.Replacement is not { Removes: true }
+                                && Array.IndexOf(TextureTypeInfo.Labels, c.Role) >= 0)
+                    .GroupBy(c => TextureTypeInfo.FromIndex(Array.IndexOf(TextureTypeInfo.Labels, c.Role)), c => c.Node);
+                foreach (var nodes in byType)
+                    yield return Slot(nodes.Key, nodes.ToList(), material.Option);
+            }
+
+            /// <summary>The slot of one role, read from the first of its textures; a texture in every option of a group is its variants.</summary>
+            private TextureSlot Slot(TextureType type, List<ResourceNode> nodes, OptionRef materialPlace)
+            {
+                var first = nodes[0];
+                var slot = new TextureSlot
+                {
+                    Type     = type,
+                    Postfix  = MaterialNaming.DefaultPostfix(type),
+                    GamePath = first.GamePath,
+                };
+                if (reader.VariantsOf(nodes.Where(n => n.GamePath == first.GamePath)) is { } variants)
+                {
+                    slot.UseVariants  = true;
+                    slot.VariantGroup = reader._ids.Group(variants.Group.Id);
+                    slot.VariantPaths = variants.Nodes.Select(SourceOf).ToList();
+                    reader.KeyOptions(variants.Group, variants.Nodes);
+                }
+                else if (HasFile(first))
+                {
+                    slot.SourcePath = SourceOf(first);
+                    slot.Option     = reader.Relative(first.Option, materialPlace);
+                }
+
+                // A texture being made here is set up as it was made, not as the file it replaces is.
+                if (first.Replacement is { Removes: false } replacement)
+                {
+                    if (!slot.UseVariants && replacement.Generated?.Slot is { } made)
+                        slot = MadeSlot(slot, made);
+                    else
+                        slot.Compression = replacement.Compression;
+                }
+                else if (first.Texture is { } header)
+                {
+                    if (CompressionOf(header.Format) is { } compression)
+                        slot.Compression = compression;
+                    slot.UseWhiteDummy = header is { Width: 16, Height: 16 };
+                }
+                return slot;
+            }
+
+            /// <summary>The slot a texture was made from, at the path, role and place the mod has it.</summary>
+            private static TextureSlot MadeSlot(TextureSlot read, TextureSlot made)
+            {
+                var slot = made.Clone();
+                slot.Type           = read.Type;
+                slot.GamePath       = read.GamePath;
+                slot.Option         = read.Option;
+                slot.SharedGamePath = string.Empty;
+                slot.UseVariants    = false;
+                slot.VariantGroup   = null;
+                slot.VariantPaths   = new List<string>();
+                return slot;
+            }
+
+            private static string RaceCodeIn(string name) => MaterialNaming.RaceCodeIn(name);
+
+            private static TextureCompression? CompressionOf(uint format) => format switch
+            {
+                TextureCost.Bc7 => TextureCompression.Bc7,
+                TextureCost.Bc5 => TextureCompression.Bc5,
+                TextureCost.Bc3 => TextureCompression.Bc3,
+                _ when (format & 0xF000) == 0x1000 => TextureCompression.None,
+                _ => null,
+            };
+        }
+
+        /// <summary>The timeline an animation file is for, by the paths the builder writes them at; the pap's race, null for a tmb.</summary>
+        private static string? TimelineKey(string gamePath, out string? race)
+        {
+            race = null;
+            if (PapPath.Match(gamePath) is { Success: true } pap)
+            {
+                var code = pap.Groups["race"].Value;
+                if (!ushort.TryParse(code, NumberStyles.None, CultureInfo.InvariantCulture, out var value) || RaceInfo.FromCode(value) == null)
+                    return null;
+                race = code;
+                return pap.Groups["key"].Value;
+            }
+            return TmbPath.Match(gamePath) is { Success: true } tmb ? tmb.Groups["key"].Value : null;
+        }
+    }
+}

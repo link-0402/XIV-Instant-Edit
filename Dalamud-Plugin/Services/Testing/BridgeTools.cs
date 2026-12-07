@@ -10,13 +10,14 @@ using InstantEdit.Ui.Material;
 namespace InstantEdit.Services.Testing;
 
 /// <summary>
-/// Read-only test tools for XIV Bridge, a separate dev plugin that lets Claude Code look inside the
-/// running game: state dumps that answer the in-game acceptance checklists in Tests/. Registered over
-/// Dalamud IPC only when Instant Edit runs as a dev plugin; without the bridge nothing happens. The
-/// bridge calls <c>InstantEdit.XivBridge.Invoke</c> on a worker thread, and tools that read UI state
-/// hop to the framework thread, where the windows draw.
+/// Test tools for XIV Bridge, a separate dev plugin that lets Claude Code look inside the running game:
+/// read-only state dumps that answer the in-game acceptance checklists in Tests/, and the build tool, which
+/// makes a new mod from a model and textures (BridgeTools.Build.cs). Registered over Dalamud IPC only when
+/// Instant Edit runs as a dev plugin; without the bridge nothing happens. The bridge calls
+/// <c>InstantEdit.XivBridge.Invoke</c> on a worker thread, any time (it doesn't ask for automation), and tools
+/// that read UI state hop to the framework thread, where the windows draw.
 /// </summary>
-internal sealed class BridgeTools : IDisposable
+internal sealed partial class BridgeTools : IDisposable
 {
     private const string Owner = "InstantEdit";
 
@@ -54,6 +55,7 @@ internal sealed class BridgeTools : IDisposable
             ["est_entries"] = EstEntries,
             ["physics"] = Physics,
             ["material"] = Material,
+            ["build"] = Build,
         };
 
         invoke = pi.GetIpcProvider<string, string, string>($"{Owner}.XivBridge.Invoke");
@@ -90,11 +92,14 @@ internal sealed class BridgeTools : IDisposable
         ]
         """;
 
+    /// <summary>The tool list sent to the bridge; the build tool's entry goes last.</summary>
+    internal static string RegistrationJson => Tools.TrimEnd()[..^1].TrimEnd() + "," + BuildToolJson + "]";
+
     private void Register()
     {
         try
         {
-            pi.GetIpcSubscriber<string, string, object>("XivBridge.RegisterTools").InvokeAction(Owner, Tools);
+            pi.GetIpcSubscriber<string, string, object>("XivBridge.RegisterTools").InvokeAction(Owner, RegistrationJson);
             log.Debug("Registered the XIV Bridge test tools.");
         }
         catch (IpcNotReadyError)
@@ -132,9 +137,11 @@ internal sealed class BridgeTools : IDisposable
             ["applyTexturesAndMaterials"] = config.ApplyTexturesAndMaterials,
             ["excludeBodyAndGeneralMaterials"] = config.ExcludeBodyAndGeneralMaterials,
             ["includeVanillaResources"] = config.IncludeVanillaResources,
-            ["recompressTextures"] = config.RecompressTextures,
             ["autoCompressTextures"] = config.AutoCompressTextures,
             ["autoFixHeels"] = config.AutoFixHeels,
+            ["autoFaceAsymmetry"] = config.AutoFaceAsymmetry,
+            ["faceAsymmetrySkin"] = config.FaceAsymmetrySkin,
+            ["faceAsymmetryBrows"] = config.FaceAsymmetryBrows,
             ["refitHairUvs"] = config.RefitHairUvs,
             ["useExistingSkeleton"] = config.UseExistingSkeleton,
             ["physicsAutoPreview"] = config.PhysicsAutoPreview,

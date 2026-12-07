@@ -60,6 +60,19 @@ public static class ColorTablePacking
         return halves;
     }
 
+    /// <summary>A table with every row lit in the pulsing colour at base brightness 1 and nothing else set: the whole material glows.</summary>
+    public static Half[] Solid(Vector3 colour, float seconds)
+    {
+        var halves = new Half[Halves];
+        var lit = colour * Pulse(seconds);
+        for (var row = 0; row < Height; row++)
+        {
+            Light(halves, row, lit);
+            halves[row * 32 + 11] = (Half)1f;
+        }
+        return halves;
+    }
+
     /// <summary>Sets a row's base, shine and glow colour to <paramref name="colour"/>.</summary>
     private static void Light(Half[] halves, int row, Vector3 colour)
     {

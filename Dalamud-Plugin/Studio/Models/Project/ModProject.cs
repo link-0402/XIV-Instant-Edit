@@ -75,24 +75,33 @@ internal sealed class ModProject
         }
 
         var project = new ModProject(folder, meta, sidecar ?? new StudioProject()) { SidecarError = error, SidecarOnDisk = sidecar != null };
-        if (sidecar is { ReleasedPorts: true })
-            project.ForgetPortSetUps();
-        else if (sidecar is { HadLocalPaths: true })
-            project.SidecarDirty = true;   // an older sidecar with local paths in it: written again soon without them
+        project.ReleasedPorts = sidecar is { ReleasedPorts: true };
+        var oldId = sidecar?.LocalId;
+        bool letGo = false;
+        if (sidecar != null)
+        {
+            var result = SourceLinks.LetGoOfLocalFiles(sidecar, folder);
+            project.NotCopied = result.NotCopied;
+            letGo = result.Changed | sidecar.PruneAdoptedCopies(meta);
+        }
+        if ((project.ReleasedPorts || letGo) && project.WriteBack() && oldId is { } id)
+            OldLocalSources.Forget(id);
         return project;
     }
 
     /// <summary>Whether opening it let go of port set-ups an older version kept in its sidecar (see <see cref="StudioProject.ReleasePortSetUps"/>).</summary>
     public bool ReleasedPorts { get; private set; }
 
+    /// <summary>The files of the user's own a closed window never got to copy into the mod: let go of as it opened, to be picked again.</summary>
+    public IReadOnlyList<string> NotCopied { get; private set; } = Array.Empty<string>();
+
     /// <summary>
-    /// Writes the sidecar again without the port set-ups it was read with, before anything else reads
-    /// it — or removes it, when nothing of the user's own is left in it, so the mod is a plain
-    /// Penumbra mod again.
+    /// Writes the sidecar again without what opening it let go of (port set-ups, files from outside the
+    /// mod), before anything else reads it — or removes it, when nothing of the user's own is left in
+    /// it, so the mod is a plain Penumbra mod again. False when it could not be written.
     /// </summary>
-    private void ForgetPortSetUps()
+    private bool WriteBack()
     {
-        ReleasedPorts = true;
         try
         {
             if (Sidecar.IsEmpty)
@@ -104,12 +113,14 @@ internal sealed class ModProject
             {
                 StudioProjectStore.Save(FolderPath, Sidecar);
             }
+            return true;
         }
         catch (Exception ex)
         {
-            // Every reader lets go of them anyway; the file is written again with the next change.
-            StudioServices.Log.Warning(ex, "[Studio] Could not rewrite the sidecar of {0}", FolderPath);
+            // Written again with the next change.
+            Warn(ex, "[Studio] Could not rewrite the sidecar of {0}", FolderPath);
             MarkLedgerDirty();
+            return false;
         }
     }
 
@@ -129,6 +140,28 @@ internal sealed class ModProject
         _ledgerDirty = true;
         MarkSidecarDirty();
     }
+
+    /// <summary>Removes the sidecar once nothing of the user's own is left in it, so the mod is a plain Penumbra mod again.</summary>
+    public void DeleteSidecarIfEmpty()
+    {
+        if (!Sidecar.IsEmpty || !SidecarOnDisk)
+            return;
+        try
+        {
+            StudioProjectStore.Delete(FolderPath);
+            SidecarOnDisk = false;
+            SidecarDirty  = false;
+        }
+        catch (Exception ex)
+        {
+            // An empty sidecar changes nothing in the mod; it goes another time.
+            Warn(ex, "[Studio] Could not remove the sidecar of {0}", FolderPath);
+        }
+    }
+
+    /// <summary>Logs through Dalamud, in a method of its own: opening a mod is reached offline, where Dalamud's types can't load.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void Warn(Exception ex, string message, string folder) => StudioServices.Log.Warning(ex, message, folder);
 
     /// <summary>Takes the ledger an update just wrote into the sidecar on disk.</summary>
     public void AdoptLedger(WriteLedger ledger)
@@ -171,14 +204,14 @@ internal sealed class ModProject
     /// re-read cannot drop this edit (unlike descriptive fields, structure is not replayed).
     ///
     /// The edit is made on a copy that only becomes <see cref="Meta"/> once it is written: when
-    /// meta.json cannot be written (locked by Penumbra or a scanner, read-only, a full disk) or the
-    /// edit throws, this throws and the open mod is left exactly as it was.
+    /// meta.json cannot be written (locked by Penumbra or a scanner, read-only, a full disk), changed
+    /// on disk and can't be read, or the edit throws, this throws and the open mod is left exactly as it was.
     /// </summary>
     public void EditStructure(Action<PenumbraModMeta> edit)
     {
         lock (ModFiles.Gate)
         {
-            RefreshFromDisk();
+            RequireCurrent();
             var edited = Meta.Clone();
             int before = edited.Revision;
             edit(edited);
@@ -311,9 +344,31 @@ internal sealed class ModProject
         return new ForgetResult(dropped, deleted, saveError);
     }
 
+    /// <summary>
+    /// After options changed address in meta.json without leaving it (already written): what was set up
+    /// here for them follows (see <see cref="OptionMove.Readdress"/>), written at once, since the next
+    /// update reads the ledger from disk. Returns why it could not be saved (it is written with the next flush then), or null.
+    /// </summary>
+    public string? ReaddressOptions(IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    {
+        if (!OptionMove.Readdress(Sidecar, moved))
+            return null;
+        MarkLedgerDirty();
+        try
+        {
+            Flush();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
     /// <summary>Points the project at a folder Penumbra moved it to.</summary>
     public void Relocate(string newFolder)
     {
+        SourceLinks.Rebase(Sidecar, FolderPath, newFolder);
         FolderPath = newFolder;
         _metaStamp = MetaStamp();
         Revision++;
@@ -329,20 +384,31 @@ internal sealed class ModProject
     /// </summary>
     public void Flush()
     {
+        // meta.json failing (read-only, locked) must not keep the set-ups from being saved: its error comes after.
+        Exception? metaError = null;
         if (MetaDirty)
         {
             lock (ModFiles.Gate)
             {
-                RefreshFromDisk();
-                Meta.Save(FolderPath, backupFirst: !CreatedHere);
-                _pendingFields.Clear();
-                MetaDirty    = false;
-                _metaWritten = true;
-                _metaStamp   = MetaStamp();
+                try
+                {
+                    RequireCurrent();
+                    Meta.Save(FolderPath, backupFirst: !CreatedHere);
+                    _pendingFields.Clear();
+                    MetaDirty    = false;
+                    _metaWritten = true;
+                    _metaStamp   = MetaStamp();
+                }
+                catch (Exception ex) { metaError = ex; }
             }
         }
 
-        if (SidecarDirty)
+        if (SidecarDirty && MetaGone())
+        {
+            // The mod was deleted or is being replaced: writing the set-ups would make its folder again.
+            metaError ??= new IOException("This mod no longer has a meta.json file.");
+        }
+        else if (SidecarDirty)
         {
             // A sidecar that could not be read is replaced whole once something is changed here.
             StudioProjectStore.SaveSetUps(FolderPath, Sidecar, withLedger: _ledgerDirty || SidecarError != null);
@@ -351,6 +417,9 @@ internal sealed class ModProject
             SidecarOnDisk = true;
             _ledgerDirty  = false;
         }
+
+        if (metaError != null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(metaError);
     }
 
     /// <summary>True once after meta.json was written, so Penumbra can be told to reload the mod.</summary>
@@ -366,11 +435,27 @@ internal sealed class ModProject
     /// whatever its timestamp says, with <paramref name="force"/>), putting pending edits back on
     /// top. Returns whether it was re-read.
     /// </summary>
-    public bool RefreshFromDisk(bool force = false)
+    public bool RefreshFromDisk(bool force = false) => ReadFromDisk(force) == Reread.Read;
+
+    private enum Reread
+    {
+        Unchanged,
+        Read,
+        /// <summary>Changed on disk, but damaged, held by someone else or gone: what is open is older than the file.</summary>
+        Unreadable,
+    }
+
+    /// <summary>Whether the meta.json this project read or wrote is no longer there.</summary>
+    private bool MetaGone() => _metaStamp.Length >= 0 && MetaStamp().Item2 < 0;
+
+    private Reread ReadFromDisk(bool force)
     {
         var stamp = MetaStamp();
         if (stamp == _metaStamp && !force)
-            return false;
+            return Reread.Unchanged;
+        // A meta.json that was there and is gone is no empty mod: the folder was deleted or is being replaced.
+        if (MetaGone())
+            return Reread.Unreadable;
 
         PenumbraModMeta fresh;
         try
@@ -379,7 +464,7 @@ internal sealed class ModProject
         }
         catch (Exception)
         {
-            return false;   // mid-write by someone else, or damaged: keep what is open and look again later
+            return Reread.Unreadable;   // mid-write by someone else, or damaged: keep what is open and look again later
         }
 
         foreach (var (key, value) in _pendingFields)
@@ -387,7 +472,17 @@ internal sealed class ModProject
         Meta = fresh;
         _metaStamp = stamp;
         Revision++;
-        return true;
+        return Reread.Read;
+    }
+
+    /// <summary>
+    /// Before meta.json is written: what is open must be the file as it is on disk now. Saving a copy
+    /// read before the file changed would put the older document over the newer one.
+    /// </summary>
+    private void RequireCurrent()
+    {
+        if (ReadFromDisk(force: false) == Reread.Unreadable)
+            throw new IOException("meta.json changed on disk and can't be read.");
     }
 
     private (DateTime, long) MetaStamp()

@@ -30,37 +30,37 @@ internal static class TextureCompressionViews
     {
         CompressionPhase.Off => "Off.",
         CompressionPhase.Watching => "On: textures your character loads are checked a few seconds later.",
-        CompressionPhase.Waiting => "Waiting until your character is out of combat, cutscenes, group pose and loading screens.",
+        CompressionPhase.Waiting => "Waiting for combat, cutscenes, GPose or a loading screen to end.",
         CompressionPhase.Checking => "Checking your character's textures",
         _ => progress.Length > 0 ? progress : "Working",
     };
 
-    public static string Hairstyles(int count)
-        => count == 1 ? "1 hairstyle" : string.Create(CultureInfo.InvariantCulture, $"{count:N0} hairstyles");
+    public static string Refits(int count)
+        => count == 1 ? "1 refit" : string.Create(CultureInfo.InvariantCulture, $"{count:N0} refits");
 
     /// <summary> Everything optimized so far and how much smaller it made the files. </summary>
     public static string Totals(IReadOnlyList<CompressedTexture> entries, IReadOnlyList<RefitGroup> refits)
     {
         if (entries.Count == 0 && refits.Count == 0)
-            return "Nothing is optimized yet.";
+            return "Nothing is optimised yet.";
         var saved = entries.Sum(entry => entry.OriginalLength - entry.CompressedLength) + refits.Sum(group => group.BytesSaved);
         return $"{What(entries.Count, entries.Count(entry => entry.Shrunk), refits.Count)} so far, {Bytes(saved)} smaller in total.";
     }
 
-    /// <summary> "2 textures optimized (1 of one color, shrunk to 16 × 16) and 1 hairstyle refit", leaving out what is none. </summary>
-    private static string What(int textures, int shrunk, int hairstyles)
+    /// <summary> "2 textures optimized (1 of one color, shrunk to 16 × 16) and 1 refit", leaving out what is none. </summary>
+    private static string What(int textures, int shrunk, int refits)
     {
         var parts = new List<string>();
         if (textures > 0)
-            parts.Add($"{Textures(textures)} optimized{OneColor(shrunk)}");
-        if (hairstyles > 0)
-            parts.Add($"{Hairstyles(hairstyles)} refit");
+            parts.Add($"{Textures(textures)} optimised{OneColor(shrunk)}");
+        if (refits > 0)
+            parts.Add(Refits(refits));
         return string.Join(" and ", parts);
     }
 
     /// <summary> " (2 of one color, shrunk to 16 × 16)", or nothing when none were shrunk. </summary>
     private static string OneColor(int shrunk)
-        => shrunk == 0 ? string.Empty : string.Create(CultureInfo.InvariantCulture, $" ({shrunk:N0} of one color, shrunk to {SingleColor.Size} × {SingleColor.Size})");
+        => shrunk == 0 ? string.Empty : string.Create(CultureInfo.InvariantCulture, $" ({shrunk:N0} single-colour, shrunk to {SingleColor.Size} × {SingleColor.Size})");
 
     /// <summary> The originals the backup folder holds, each shared copy once, and how long they stay. </summary>
     public static string Backups((int Files, long Bytes) totals, bool automaticCleanup, int keptDays)
@@ -78,7 +78,7 @@ internal static class TextureCompressionViews
 
     /// <summary>
     /// The toast after a run that changed something: "Textures optimized: 3 textures were compressed, 1 was
-    /// resized, hair UV optimized and cropped.", leaving out what is none. Shrunk textures count as resized only.
+    /// resized, UVs optimized and cropped.", leaving out what is none. Shrunk textures count as resized only.
     /// </summary>
     public static string Toast(CompressionRun run)
     {
@@ -92,18 +92,18 @@ internal static class TextureCompressionViews
             parts.Add(string.Create(CultureInfo.InvariantCulture, $"{run.Shrunk:N0}{noun} {(run.Shrunk == 1 ? "was" : "were")} resized"));
         }
         if (run.Refit > 0)
-            parts.Add("hair UV optimized and cropped");
-        return $"Textures optimized: {string.Join(", ", parts)}.";
+            parts.Add("UVs optimised and cropped");
+        return $"Textures optimised: {string.Join(", ", parts)}.";
     }
 
-    /// <summary> How many worn hair textures use only part of their space but can't be refit safely. </summary>
+    /// <summary> How many worn hair and gear textures use only part of their space but can't be refit safely. </summary>
     public static string NotRefit(CompressionRun run)
         => run.NotRefit.Count switch
         {
             0 => string.Empty,
-            1 => "1 hair texture you wear uses only part of its space but can't be refit safely. Hover for why.",
+            1 => "1 texture you wear uses only part of its space and can't be refit safely. Hover for details.",
             var count => string.Create(CultureInfo.InvariantCulture,
-                $"{count:N0} hair textures you wear use only part of their space but can't be refit safely. Hover for why."),
+                $"{count:N0} textures you wear use only part of their space and can't be refit safely. Hover for details."),
         };
 
     /// <summary> How many of the textures the character wears the check keeps as they are. </summary>
@@ -111,8 +111,8 @@ internal static class TextureCompressionViews
         => run.Kept.Count switch
         {
             0 => string.Empty,
-            1 => "1 texture you wear stays as it is, because compressing would visibly change it.",
-            var count => $"{Textures(count)} you wear stay as they are, because compressing would visibly change them.",
+            1 => "1 texture you wear stays as it is because compressing would visibly change it.",
+            var count => $"{Textures(count)} you wear stay as they are because compressing would visibly change them.",
         };
 
     /// <summary> How many of the textures the character wears stay as they are because their originals were restored. </summary>
@@ -120,8 +120,8 @@ internal static class TextureCompressionViews
         => run.Restored.Count switch
         {
             0 => string.Empty,
-            1 => "1 restored file is skipped. Hover for which.",
-            var count => string.Create(CultureInfo.InvariantCulture, $"{count:N0} restored files are skipped. Hover for which."),
+            1 => "1 restored file is skipped. Hover to see which.",
+            var count => string.Create(CultureInfo.InvariantCulture, $"{count:N0} restored files are skipped. Hover to see which."),
         };
 
     public static string Restored(CompressionRestore result)
@@ -130,16 +130,16 @@ internal static class TextureCompressionViews
         if (result.Restored > 0)
             restored.Add(Textures(result.Restored));
         if (result.Hairstyles > 0)
-            restored.Add(Hairstyles(result.Hairstyles));
+            restored.Add(Refits(result.Hairstyles));
         var parts = new List<string>
         {
             restored.Count == 0 ? "Nothing to restore on your character." : $"Restored {string.Join(" and ", restored)}.",
         };
         if (result.Changed.Count == 1)
-            parts.Add("1 file changed since it was optimized, so it was left as it is and keeps its backup.");
+            parts.Add("1 file changed since it was optimised, so it was left unchanged and its backup was kept.");
         else if (result.Changed.Count > 1)
             parts.Add(string.Create(CultureInfo.InvariantCulture,
-                $"{result.Changed.Count:N0} files changed since they were optimized, so they were left as they are and keep their backups."));
+                $"{result.Changed.Count:N0} files changed since they were optimised, so they were left unchanged and their backups were kept."));
         if (result.Failed.Count == 1)
             parts.Add("1 file couldn't be restored.");
         else if (result.Failed.Count > 1)

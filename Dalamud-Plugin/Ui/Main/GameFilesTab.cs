@@ -79,7 +79,7 @@ internal sealed class GameFilesTab
         ImGui.Spacing();
         if (_gameFiles is not { } browser)
         {
-            Widgets.EmptyState(FontAwesomeIcon.Database, "Game Files are unavailable", "The plugin could not open the game's data.");
+            Lu.EmptyState(FontAwesomeIcon.Database, "Game Files unavailable", "Could not open the game's data.");
             return;
         }
         if (_gameListWidth <= 0)
@@ -94,7 +94,7 @@ internal sealed class GameFilesTab
                 DrawGameCategories(browser);
         }
         ImGui.SameLine(0, 0);
-        Widgets.Splitter("##game-splitter", ref _gameListWidth, Theme.Scaled(150), maxListWidth, height);
+        Lu.Splitter("##game-splitter", ref _gameListWidth, Theme.Scaled(150), maxListWidth, height);
         ImGui.SameLine(0, 0);
         using var detail = ImRaii.Child("##game-detail", new Vector2(0, height), false);
         if (detail.Success)
@@ -144,16 +144,16 @@ internal sealed class GameFilesTab
         if (state.Entries.IsEmpty)
         {
             if (state.Loading)
-                Widgets.EmptyState(FontAwesomeIcon.Sync, "Scanning the game's files", "Checking every race and ID once; this takes a moment.");
+                Lu.EmptyState(FontAwesomeIcon.Sync, "Scanning game files", "Checking every race and ID once; this takes a moment.");
             else if (state.Error.Length > 0)
-                Widgets.EmptyState(FontAwesomeIcon.ExclamationTriangle, "Could not list these models", state.Error);
+                Lu.EmptyState(FontAwesomeIcon.ExclamationTriangle, "Could not list these models", state.Error);
             else
-                Widgets.EmptyState(FontAwesomeIcon.Database, "No models", "The game has no files in this category.");
+                Lu.EmptyState(FontAwesomeIcon.Database, "No models", "The game has no files in this category.");
             return;
         }
         if (visible.Count == 0)
         {
-            Widgets.EmptyState(FontAwesomeIcon.Search, "No matching models", "Change the search, the race or the slot filter.");
+            Lu.EmptyState(FontAwesomeIcon.Search, "No matching models", "Change the search, race or slot filter.");
             return;
         }
         var rows = _gameRows.Build(visible, browser.DependencyVersion, browser.Dependencies, entry => browser.SkeletonFiles.For(entry.GamePath));
@@ -177,10 +177,10 @@ internal sealed class GameFilesTab
         var exportLabel = ticked == 0 ? "Export selected" : $"Export selected ({ticked:N0})";
         var right = ImGui.CalcTextSize(exportLabel).X + style.FramePadding.X * 2 + (frame + style.ItemSpacing.X) * 2;
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - right));
-        if (Widgets.IconButton("##game-rescan", FontAwesomeIcon.Sync, "Scan the game's files for this category again", !state.Loading))
+        if (Lu.IconButton("##game-rescan", FontAwesomeIcon.Sync, "Rescan game files for this category", !state.Loading))
             browser.Rescan(_gameCategory);
         ImGui.SameLine();
-        if (Widgets.IconButton("##game-selection", FontAwesomeIcon.CheckSquare, "Tick or untick the shown models"))
+        if (Lu.IconButton("##game-selection", FontAwesomeIcon.CheckSquare, "Tick or untick shown models"))
             ImGui.OpenPopup(GameSelectionMenu);
         DrawGameSelectionMenu(visible);
         ImGui.SameLine();
@@ -199,18 +199,18 @@ internal sealed class GameFilesTab
         using var popup = ImRaii.Popup(GameSelectionMenu);
         if (!popup.Success)
             return;
-        if (ImGui.MenuItem(visible.Count == 1 ? "Tick the shown model" : $"Tick all {visible.Count:N0} shown models"))
+        if (ImGui.MenuItem(visible.Count == 1 ? "Tick shown model" : $"Tick all {visible.Count:N0} shown models"))
             _gameSelection.SetAll(visible, true);
-        if (ImGui.MenuItem("Untick the shown models"))
+        if (ImGui.MenuItem("Untick shown models"))
             _gameSelection.SetAll(visible, false);
-        if (ImGui.MenuItem("Invert the shown models"))
+        if (ImGui.MenuItem("Invert selection for shown models"))
             _gameSelection.Invert(visible);
         ImGui.Separator();
         using (ImRaii.Disabled(_gameSelection.Count == 0))
         {
-            if (ImGui.MenuItem($"Clear the whole selection ({_gameSelection.Count:N0})"))
+            if (ImGui.MenuItem($"Clear entire selection ({_gameSelection.Count:N0})"))
                 _gameSelection.Clear();
-            if (ImGui.MenuItem("Copy the ticked game paths"))
+            if (ImGui.MenuItem("Copy ticked game paths"))
                 ImGui.SetClipboardText(string.Join('\n', _gameSelection.Entries.Select(entry => entry.GamePath)));
         }
     }
@@ -218,7 +218,7 @@ internal sealed class GameFilesTab
     private void DrawGameFilterBar(GameFileCategoryState state, GameFileNames names)
     {
         ImGui.Spacing();
-        Widgets.SearchBox("##game-search", ref _gameSearchText, "Search item names, IDs, races and paths");
+        Lu.SearchBox("##game-search", ref _gameSearchText, "Search item names, IDs, races and paths");
         if (_gameCategory != GameFileCategory.Weapon)
         {
             ImGui.SetNextItemWidth(Theme.Scaled(200));
@@ -241,11 +241,11 @@ internal sealed class GameFilesTab
                         _gameFilter.Race = race.Code;
                     }
                 }
-                else if (ComboWheel.Steps() is var steps and not 0)
+                else if (LinkUi.ComboWheel.Steps() is var steps and not 0)
                 {
                     (GameRaceMode Mode, ushort Race)[] entries =
                         [(GameRaceMode.Player, 0), (GameRaceMode.Npc, 0), (GameRaceMode.All, 0), .. GameRaces.All.Select(race => (GameRaceMode.One, race.Code))];
-                    (_gameFilter.Races, var code) = ComboWheel.Pick(entries,
+                    (_gameFilter.Races, var code) = LinkUi.ComboWheel.Pick(entries,
                         e => e.Mode == _gameFilter.Races && (e.Mode != GameRaceMode.One || e.Race == _gameFilter.Race), steps);
                     if (_gameFilter.Races == GameRaceMode.One)
                         _gameFilter.Race = code;
@@ -258,12 +258,12 @@ internal sealed class GameFilesTab
         if (slots.Length > 1)
         {
             var counts = GameSlotCounts(state.Entries);
-            if (Widgets.Chip("All slots", state.Entries.Length, _gameFilter.Slot.Length == 0))
+            if (Lu.Chip("All slots", state.Entries.Length, _gameFilter.Slot.Length == 0))
                 _gameFilter.Slot = string.Empty;
             foreach (var slot in slots)
             {
                 ImGui.SameLine(0, Theme.Gap);
-                if (Widgets.Chip(GameModelPaths.SlotLabel(slot), counts.GetValueOrDefault(slot), _gameFilter.Slot == slot))
+                if (Lu.Chip(GameModelPaths.SlotLabel(slot), counts.GetValueOrDefault(slot), _gameFilter.Slot == slot))
                     _gameFilter.Slot = _gameFilter.Slot == slot ? string.Empty : slot;
             }
             ImGui.SameLine(0, Theme.Scaled(12));
@@ -278,8 +278,7 @@ internal sealed class GameFilesTab
                     _gameFilter.SelectableOnly = selectable;
             }
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.HelpTip("Only hairstyles players of the model's race can pick in character creation or unlock with an item. " +
-                            "The player race folders also hold hairstyles only NPCs wear.");
+            Lu.HelpTip("Hides NPC-only hairstyles.");
         }
         else if (_gameCategory is GameFileCategory.Equipment or GameFileCategory.Accessory or GameFileCategory.Weapon)
         {
@@ -287,12 +286,11 @@ internal sealed class GameFilesTab
             if (ImGui.Checkbox("Items only", ref named))
                 _gameFilter.NamedOnly = named;
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.HelpTip("Only models an item uses. The others are worn by NPCs or unused.");
+            Lu.HelpTip("Only models used by items. Others are NPC-only or unused.");
         }
         else if (_gameCategory == GameFileCategory.Face)
         {
-            Widgets.HelpTip("Player races show the faces players can pick in character creation. " +
-                            "The player race folders also hold faces only NPCs wear, which NPC races show.");
+            Lu.HelpTip("Player races show the faces players can pick. NPC-only faces are under NPC races.");
         }
         else
         {
@@ -424,8 +422,8 @@ internal sealed class GameFilesTab
 
         ImGui.TableSetColumnIndex(1);
         var open = _gameRows.IsOpen(entry);
-        if (Widgets.GhostIconButton("##open", open ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight,
-                open ? "Hide its materials, textures and skeleton" : "Show its materials, textures and skeleton", new Vector2(frame)))
+        if (Lu.GhostIconButton("##open", open ? FontAwesomeIcon.CaretDown : FontAwesomeIcon.CaretRight,
+                open ? "Hide materials, textures and skeleton" : "Show materials, textures and skeleton", size: new Vector2(frame)))
             _gameRows.Toggle(entry);
         ImGui.SameLine(0, Theme.Gap);
         ResourceRows.DrawRowGlyph(view);
@@ -462,7 +460,7 @@ internal sealed class GameFilesTab
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, text.IdColumn);
         ImGui.TableSetColumnIndex(4);
-        Widgets.PathText(entry.GamePath, entry.GamePath);
+        LocalWidgets.PathText(entry.GamePath, entry.GamePath);
         ImGui.TableSetColumnIndex(5);
         _rows.DrawRowActions(actor, view);
         // The menu's extra items are a closure: made only while the menu is open.
@@ -506,7 +504,7 @@ internal sealed class GameFilesTab
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Hint, row.Kind == GameFileRowKind.Texture ? GameTextureLabel(row.Detail) : row.Detail);
             ImGui.TableSetColumnIndex(4);
-            Widgets.PathText(row.GamePath, row.GamePath);
+            LocalWidgets.PathText(row.GamePath, row.GamePath);
             ImGui.TableSetColumnIndex(5);
             _rows.DrawRowActions(actor, view);
             _rows.DrawRowMenu(actor, view);
@@ -519,7 +517,7 @@ internal sealed class GameFilesTab
             GameFileRowKind.Note => row.Found ? FontAwesomeIcon.Sync : FontAwesomeIcon.ExclamationTriangle,
             _ => FontAwesomeIcon.QuestionCircle,
         };
-        Widgets.Icon(icon, row.Found ? Theme.Muted : Theme.Warning);
+        Lu.Icon(icon, row.Found ? Theme.Muted : Theme.Warning);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(row.Found ? Theme.Muted : Theme.Warning, row.Label);
@@ -534,7 +532,7 @@ internal sealed class GameFilesTab
         if (row.GamePath.Length > 0)
         {
             ImGui.TableSetColumnIndex(4);
-            Widgets.PathText(row.GamePath, row.GamePath);
+            LocalWidgets.PathText(row.GamePath, row.GamePath);
         }
     }
 

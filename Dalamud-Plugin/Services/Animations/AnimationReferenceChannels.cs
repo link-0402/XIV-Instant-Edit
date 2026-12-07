@@ -85,7 +85,7 @@ internal sealed class AnimationReferenceChannels
         if (remaining == 0) return;
         if (sampled.Length != components.Length || reference.Length != components.Length ||
             perturbed.Length != components.Length || perturbedReference.Length != components.Length)
-            throw new InvalidDataException("Reference channel samples don't fit the skeleton.");
+            throw new InvalidDataException("Reference pose samples don't match the skeleton.");
         for (var b = 0; b < components.Length; b++)
         {
             if (components[b] == ReferenceComponents.None) continue;

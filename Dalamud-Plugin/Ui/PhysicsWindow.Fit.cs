@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Physics;
+using InstantEdit.Services.Skeletons;
 
 namespace InstantEdit.Ui;
 
@@ -9,19 +10,23 @@ internal sealed partial class PhysicsWindow
     private const string FitPopup = "##physics-fit";
 
     /// <summary> The fit scales breasts by the game's own racial ranges, read from its data, which a mod changing them doesn't reach. </summary>
-    private const string BustScalingNote = "The fit uses the game's own racial bust scaling, so remove any mod that changes it.";
+    private const string BustScalingNote = "Uses the game's default racial bust scaling, so remove any mod that changes it.";
 
-    private Task<(PhysicsFitResult Fit, IReadOnlyList<string> Warnings, string Note, PhysicsBodyMeasure Measure, PhybFile File)>? fitting;
-    private Task<PhysicsFitResult>? refitting;
-    // The file the running refit measures: a result for another fit's file is dropped.
-    private PhybFile? refitFile;
+    /// <summary> A measured fit: the body's rows to review, or for hair (no rows) the fitted copy, with its notes among the warnings. </summary>
+    private sealed record FitMeasured(PhysicsFitResult? Fit, IReadOnlyList<string> Warnings, string Note, PhysicsBodyMeasure Measure, PhybFile File);
+
+    private Task<FitMeasured>? fitting;
     private PhysicsFitResult? fit;
-    // The body and file the fit measured, kept so a new tip place is measured on the same ones.
+    // The body and file the fit measured, kept for the clearance the ticked rows keep.
     private PhysicsBodyMeasure? fitMeasure;
     private PhybFile? fitFile;
     private IReadOnlyList<string> fitWarnings = [];
     private string fitNote = string.Empty;
     private readonly HashSet<int> fitChosen = [];
+    // The fit's rows with the ticked sizes held 1 cm clear at rest (PhysicsFitClearance), and the fit and ticks they were held for.
+    private IReadOnlyList<PhysicsFitItem>? fitHeld;
+    private PhysicsFitResult? fitHeldOf;
+    private string fitHeldFor = string.Empty;
     private PhysicsDocument? fitDocument;
     private int fitRevision;
 
@@ -29,24 +34,26 @@ internal sealed partial class PhysicsWindow
 
     private static float FitButtonWidth => ImGui.CalcTextSize(FitLabel).X + ImGui.GetStyle().FramePadding.X * 2;
 
-    /// <summary> "Fit to my body": measures the body and fits a copy of the file as it is now. </summary>
+    /// <summary> "Fit to my body": measures the body and fits a copy of the file as it is now. Body and hair physics. </summary>
     private void DrawFitButton(PhysicsDocument current)
     {
-        using (ImRaii.Disabled(Busy || target == null))
+        var fits = current.Slot is PhysicsSlot.Body or PhysicsSlot.Hair;
+        using (ImRaii.Disabled(Busy || target == null || !fits))
         {
             if (ImGui.Button($"{FitLabel}##fit"))
                 StartFit(current);
         }
-        Tip("Measures your body standing still, with your body mod, Customize+ and bust size. Sizes the collision and keeps " +
-            "swings from sinking into your body. Take your gear off first. You see every change first.\n\n" +
-            BustScalingNote);
+        Tip(!fits ? "Only available for body and hair physics."
+            : current.Slot == PhysicsSlot.Hair ? "Fits your hair's chest and butt collision shapes to your body. Take your gear off first."
+            : "Measures your body (including body mods, Customize+ and bust size) and fits collisions to it. Take your gear off first.\n\n" + BustScalingNote);
     }
 
-    /// <summary> A fitted value in its own units. </summary>
+    /// <summary> A fitted value in its own units, whatever the system's language. Point sizes show the tip's; their tooltip lists every point. </summary>
     private static string FitValue(PhysicsFitItem item, float value) => item.Target switch
     {
-        PhysicsFitTarget.Swing => $"{value:0}°",
-        _ => $"{value * 100:0.0} cm",
+        PhysicsFitTarget.Swing => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{value:0}°"),
+        PhysicsFitTarget.Points => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"tip {value * 100:0.0} cm"),
+        _ => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{value * 100:0.0} cm"),
     };
 
     private void StartFit(PhysicsDocument current)
@@ -54,38 +61,24 @@ internal sealed partial class PhysicsWindow
         if (Busy)
             return;
         var file = current.File.Clone();
-        var tipAt = TipAt;
+        var hair = current.Slot == PhysicsSlot.Hair;
         fitDocument = current;
         fitRevision = current.Revision;
         Say(FeedbackSeverity.Info, "Measuring your body.");
         fitting = Task.Run(async () =>
         {
             var measured = await service.MeasureBodyAsync(life.Token).ConfigureAwait(false);
-            return (PhysicsFit.Measure(file, measured.Body, measured.Skeleton, tipAt), measured.Warnings, measured.Note, measured, file);
+            if (!hair)
+                return new FitMeasured(PhysicsFit.Measure(file, measured.Body, measured.Skeleton, measured.Unshaped), measured.Warnings, measured.Note, measured, file);
+            var notes = new List<string>();
+            var body = HairBodyFit.Measured(measured.Body, measured.Skeleton, notes);
+            notes.AddRange(HairFit.Apply(file, body, measured.Skeleton));
+            return new FitMeasured(null, [.. notes, .. measured.Warnings], measured.Note, measured, file);
         });
     }
 
-    private PhysicsTipAt TipAt => config.PhysicsFitTipMiddle ? PhysicsTipAt.Middle : PhysicsTipAt.Nipple;
-
     private void PollFit()
     {
-        if (refitting is { IsCompleted: true } refitted)
-        {
-            refitting = null;
-            if (!refitted.IsCompletedSuccessfully)
-                Say(FeedbackSeverity.Error, Unwrap(refitted.Exception));
-            else if (fit is { } before && ReferenceEquals(refitFile, fitFile))
-            {
-                // Settings you unticked stay unticked; the new tip places start ticked.
-                var unticked = Enumerable.Range(0, before.Items.Count).Where(i => before.Items[i].Changes && !fitChosen.Contains(i))
-                    .Select(i => FitKey(before.Items[i])).ToHashSet();
-                fit = refitted.Result;
-                fitChosen.Clear();
-                for (var i = 0; i < fit.Items.Count; i++)
-                    if (fit.Items[i].Changes && !unticked.Contains(FitKey(fit.Items[i])))
-                        fitChosen.Add(i);
-            }
-        }
         if (fitting is not { IsCompleted: true } done)
             return;
         fitting = null;
@@ -94,16 +87,20 @@ internal sealed partial class PhysicsWindow
             Say(FeedbackSeverity.Error, Unwrap(done.Exception));
             return;
         }
-        (fit, fitWarnings, fitNote, fitMeasure, fitFile) = done.Result;
+        if (done.Result is not { Fit: { } measuredFit } result)
+        {
+            ApplyHairFit(done.Result.File, done.Result.Note, done.Result.Warnings);
+            return;
+        }
+        (fit, fitWarnings, fitNote, fitMeasure, fitFile) = (measuredFit, result.Warnings, result.Note, result.Measure, result.File);
         fitChosen.Clear();
         for (var i = 0; i < fit.Items.Count; i++)
-            if (fit.Items[i].Changes)
+            if (fit.Items[i].Changes && !fit.Items[i].Optional)
                 fitChosen.Add(i);
-        // With breast tips, the review also offers where they go, even when everything fits already.
-        if (fitChosen.Count == 0 && fit.Notes.Count == 0 && fitWarnings.Count == 0 && !fit.BreastTips)
+        if (fit.Items.All(item => !item.Changes) && fit.Notes.Count == 0 && fitWarnings.Count == 0 && fit.Waist.Count == 0)
         {
             Say(FeedbackSeverity.Success, fit.Items.Count == 0
-                ? "Nothing in this file fits to a body, so there is nothing to change."
+                ? "Nothing in this file can be fitted to your body."
                 : "Your physics already fits your body.");
             fit = null;
             return;
@@ -124,17 +121,17 @@ internal sealed partial class PhysicsWindow
             return;
         }
         ImGui.TextColored(Theme.Label, "Fit to your body");
-        Widgets.MutedWrapped($"{fitNote} Your animation, jiggle and posing don't count.");
-        Widgets.MutedWrapped(BustScalingNote);
+        Lu.HintWrapped($"{fitNote} Animation, jiggle and posing don't affect the measurement.");
+        Lu.HintWrapped(BustScalingNote);
         foreach (var warning in fitWarnings)
         {
             using var color = ImRaii.PushColor(ImGuiCol.Text, Theme.Warning);
             ImGui.TextWrapped(warning);
         }
         ImGui.Spacing();
-        if (result.BreastTips)
-            DrawTipChoice();
 
+        // The numbers follow the ticks: geometry only, so it runs again whenever they change.
+        var shown = HeldFit(result);
         var changing = Enumerable.Range(0, result.Items.Count).Where(i => result.Items[i].Changes).ToList();
         if (changing.Count > 0)
         {
@@ -142,12 +139,12 @@ internal sealed partial class PhysicsWindow
             if (table.Success)
             {
                 ImGui.TableSetupColumn("Setting", ImGuiTableColumnFlags.WidthStretch);
-                ImGui.TableSetupColumn("Now");
-                ImGui.TableSetupColumn("Fits");
+                ImGui.TableSetupColumn("Current");
+                ImGui.TableSetupColumn("Fitted");
                 ImGui.TableHeadersRow();
                 foreach (var i in changing)
                 {
-                    var item = result.Items[i];
+                    var item = shown[i];
                     using var id = ImRaii.PushId(i);
                     ImGui.TableNextRow();
                     ImGui.TableNextColumn();
@@ -161,27 +158,32 @@ internal sealed partial class PhysicsWindow
                     }
                     Tip(item.Detail);
                     ImGui.TableNextColumn();
-                    ImGui.TextColored(Theme.Muted, FitValue(item, item.Current));
+                    ImGui.TextColored(Theme.Muted, item.Shape is { NewOn: not null } && item.Current <= 0 ? "none" : FitValue(item, item.Current));
                     ImGui.TableNextColumn();
                     // A tip's size follows its tip place while that's ticked.
-                    var fitted = item.FittedWith(PhysicsFit.MovesPlace(fitChosen.Select(chosen => result.Items[chosen]), item));
-                    ImGui.TextColored(fitted > item.Current ? Theme.Accent : Theme.Info, FitValue(item, fitted));
+                    var fitted = item.FittedWith(PhysicsFit.MovesPlace(fitChosen.Select(chosen => shown[chosen]), item));
+                    var moved = item.Shape is { Distance: >= 0.005f } shape
+                        ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", moved {shape.Distance * 100:0.0} cm")
+                        : "";
+                    ImGui.TextColored(fitted > item.Current ? Theme.Accent : Theme.Info, FitValue(item, fitted) + moved);
                 }
             }
         }
+        if (result.Waist.Count > 0)
+            DrawWaist(result.Waist);
         var same = result.Items.Count - changing.Count;
         if (same > 0)
-            Widgets.Hint($"{same} setting{(same == 1 ? " already fits" : "s already fit")}.");
+            Lu.Hint($"{same} setting{(same == 1 ? " already fits" : "s already fit")}.");
         if (result.Notes.Count > 0)
         {
             using var node = ImRaii.TreeNode($"Not measured ({result.Notes.Count})##fit-notes");
             if (node.Success)
                 foreach (var note in result.Notes)
-                    Widgets.MutedWrapped(note);
+                    Lu.HintWrapped(note);
         }
 
         ImGui.Spacing();
-        using (ImRaii.Disabled(fitChosen.Count == 0 || refitting != null))
+        using (ImRaii.Disabled(fitChosen.Count == 0))
         {
             if (ImGui.Button($"Apply {fitChosen.Count} change{(fitChosen.Count == 1 ? "" : "s")}##physics-fit-apply"))
             {
@@ -195,62 +197,82 @@ internal sealed partial class PhysicsWindow
             fit = null;
             fitMeasure = null;
             fitFile = null;
+            fitHeld = null;
             ImGui.CloseCurrentPopup();
         }
     }
 
-    /// <summary> Where breast tips go: on the nipple or in the middle of the breast. Changing it measures the tips again. </summary>
-    private void DrawTipChoice()
+    /// <summary> The skirt bones to move in Customize+, which physics can't move, copied as a template to import there. </summary>
+    private void DrawWaist(IReadOnlyList<PhysicsWaistMove> waist)
     {
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Label, "Breast tip");
-        ImGui.SameLine(0, Theme.Gap * 2);
-        using (ImRaii.Disabled(refitting != null))
-        {
-            if (ImGui.RadioButton("On the nipple##fit-tip-nipple", !config.PhysicsFitTipMiddle))
-                SetTipAt(false);
-            Tip("Tip accuracy. The tip moves exactly as your nipple does, and settings work like a preset's. " +
-                "Its size covers the front, so arms coming from the side can sink into the breast.");
-            ImGui.SameLine();
-            if (ImGui.RadioButton("Middle of the breast##fit-tip-middle", config.PhysicsFitTipMiddle))
-                SetTipAt(true);
-            Tip("Collision accuracy. Its size fills the whole breast, so arms bump into it from any side. " +
-                "The tip gets shorter, so the same settings swing the breast more.");
-        }
-        if (refitting != null)
-        {
-            ImGui.SameLine();
-            Widgets.Spinner();
-        }
         ImGui.Spacing();
+        ImGui.TextColored(Theme.Label, "Waistband: set in Customize+");
+        Lu.HintWrapped("Physics can't move where a skirt starts. Import this template in Customize+ and add it last to your profile.");
+        if (ImGui.Button("Copy Customize+ template##physics-fit-waist"))
+        {
+            ImGui.SetClipboardText(PhysicsPlusTemplate.Encode(waist, fitMeasure?.Plus));
+            Say(FeedbackSeverity.Success, "Copied. Import it from the clipboard under Templates in Customize+.");
+        }
+        Tip(string.Join("\n", waist.Select(move => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"{move.Bone}: X {move.Translation.X:+0.000;-0.000}, Y {move.Translation.Y:+0.000;-0.000}, Z {move.Translation.Z:+0.000;-0.000} " +
+            $"({move.Distance * 100:0.0} cm out)"))));
     }
 
-    private void SetTipAt(bool middle)
+    /// <summary>
+    /// The fit's rows with the ticked sizes kept 1 cm clear where physics runs, measured again when the ticks or the fit change
+    /// (a test ticking rows in the builder's state). The rows as measured when the body is gone.
+    /// </summary>
+    private IReadOnlyList<PhysicsFitItem> HeldFit(PhysicsFitResult result)
     {
-        if (config.PhysicsFitTipMiddle == middle || fitMeasure is not { } measured || fitFile is not { } file || refitting != null)
-            return;
-        config.PhysicsFitTipMiddle = middle;
-        saveConfig();
-        var tipAt = TipAt;
-        refitFile = file;
-        refitting = Task.Run(() => PhysicsFit.Measure(file, measured.Body, measured.Skeleton, tipAt));
+        if (fitFile is not { } file || fitMeasure is not { } measured)
+            return result.Items;
+        var ticks = string.Join(",", fitChosen.Order());
+        if (fitHeld is null || !ReferenceEquals(fitHeldOf, result) || fitHeldFor != ticks)
+        {
+            fitHeld = PhysicsFitClearance.Hold(file, result.Items, fitChosen, measured.Skeleton);
+            (fitHeldOf, fitHeldFor) = (result, ticks);
+        }
+        return fitHeld;
     }
-
-    private static (PhysicsFitTarget, int, int, string) FitKey(PhysicsFitItem item) => (item.Target, item.Simulator, item.Chain, item.Name);
 
     private void ApplyFit(PhysicsDocument current, PhysicsFitResult result)
     {
+        var (measuredFile, measured) = (fitFile, fitMeasure);
         fit = null;
         fitMeasure = null;
         fitFile = null;
+        fitHeld = null;
         // The sizes name shapes by name and chains by place, measured on the file as it was.
-        if (!ReferenceEquals(current, fitDocument) || current.Revision != fitRevision)
+        if (!ReferenceEquals(current, fitDocument) || current.Revision != fitRevision || measuredFile is null)
         {
-            Say(FeedbackSeverity.Warning, "Your physics changed while your body was measured. Fit again.");
+            Say(FeedbackSeverity.Warning, "Your physics changed while measuring your body. Run Fit to my body again.");
             return;
         }
-        var chosen = fitChosen.Order().Select(i => result.Items[i]).ToList();
+        // Held once more on the rows as chosen, so the file written always keeps the 1 cm.
+        var held = measured is null ? result.Items : PhysicsFitClearance.Hold(measuredFile, result.Items, fitChosen, measured.Skeleton);
+        var chosen = fitChosen.Order().Select(i => held[i]).ToList();
         Change(current, () => PhysicsFit.Apply(current.File, chosen), FitLabel);
         Say(FeedbackSeverity.Success, $"Fitted {chosen.Count} setting{(chosen.Count == 1 ? "" : "s")} to your body. Preview to see them.");
+    }
+
+    /// <summary> Hair has nothing to review: the fitted copy's areas and shapes go in as one undo step, none when nothing changed. </summary>
+    private void ApplyHairFit(PhybFile fitted, string note, IReadOnlyList<string> notes)
+    {
+        // The copy was fitted from the file as it was.
+        if (document is not { } current || !ReferenceEquals(current, fitDocument) || current.Revision != fitRevision)
+        {
+            Say(FeedbackSeverity.Warning, "Your physics changed while measuring your body. Run Fit to my body again.");
+            return;
+        }
+        var same = fitted.ToBytes().AsSpan().SequenceEqual(current.File.ToBytes());
+        if (!same)
+            Change(current, () =>
+            {
+                current.File.Simulators = fitted.Simulators;
+                current.File.Collision = fitted.Collision;
+            }, FitLabel);
+        var said = same ? "Your hair physics already fits your body." : "Fitted the chest and butt shapes to your body.";
+        Say(notes.Count == 0 ? FeedbackSeverity.Success : FeedbackSeverity.Warning,
+            string.Join(" ", new[] { said, note }.Where(text => text.Length > 0).Concat(notes)));
     }
 }

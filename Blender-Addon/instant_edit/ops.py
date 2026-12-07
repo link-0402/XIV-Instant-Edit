@@ -19,21 +19,24 @@ from bpy.types import Operator, Context
 from ..io.model      import ModelImport
 from ..materials     import (
     attribute_group_data, group_mesh_objects, hair_skeleton_tags,
-    is_body_material,
+    imported_material_path, is_body_material,
 )
 from ..mesh.export   import (export_result, get_export_stats, check_triangulation, check_weights,
-                             check_uv_layers, check_dropped_shape_keys, draw_dropped_shape_keys, flush_edit_mode,
-                             ShapeExports)
-from ..mesh.objects  import visible_meshobj
+                             check_armatures, check_uv_layers, check_dropped_shape_keys, draw_dropped_shape_keys, flush_edit_mode,
+                             ShapeExports, auto_triangulate, triangulation_refusals, export_armature,
+                             prepare_for_export)
+from ..mesh.objects  import armature_for_object, visible_meshobj
 from ..properties    import get_settings
 from ..xivpy.model   import XIVModel
 from .props          import IN_PLACE_TARGET, NO_EXPORT_CONTEXT, get_instant_edit_props
-from .context        import (SCHEMA, VERSION, SUPPORTED_VERSIONS, CONTEXT_FIELD_NAMES, ContextValidationError,
+from .context        import (SCHEMA, VERSION, SUPPORTED_VERSIONS, CONTEXT_ARMATURE_PROPERTY, CONTEXT_FIELD_NAMES,
+                             ContextValidationError,
                              _value, clear_context_metadata,
                              context_metadata_from_wire, reattach_context,
                              context_collections,
                              context_id_for_object, create_collection, mesh_ids_from_name,
-                             mesh_name_info, MASHUP_SOURCE_MATERIAL_PROPERTY,
+                             try_mesh_ids_from_name,
+                             MASHUP_ALIASES_FIELD, MASHUP_SOURCE_MATERIAL_PROPERTY,
                              tag_object,
                              validate_context)
 from .plugin_http    import PluginResponseTooLarge, connection_refused, post_json
@@ -42,6 +45,7 @@ from .material_preview import (cleanup_preview_bundle, discard_preview_data,
 from .cache import create_job, finish_job
 from .diagnostics import record_failure, record_protocol_failure, record_remote_failure
 from .skeleton import create_armature, load_skeleton
+from .hair_rig import hair_skeleton_payload, with_keep_flags
 from . import character as character_send, racial_scaling, sizes, steps
 
 
@@ -72,11 +76,11 @@ SAVE_NEW_MOD_TARGET = "SAVE_NEW_MOD"
 RACE_TARGET = "RACE_MODEL"
 MATERIAL_COVERAGE_SCHEMA = "instant-edit.material-coverage"
 MATERIAL_COVERAGE_WARNING = (
-    "Warning: the output mod is missing material or texture files from one or more non-active source mods. "
-    "Use Create Mashup to include them."
+    "Warning: the output mod is missing material or texture files from other source mods. Use Create "
+    "Mashup to include them."
 )
 UNSAFE_EXPORT_WARNING = (
-    "This output may not work correctly without a mashup."
+    "This export may not work correctly without a mashup."
 )
 MATERIAL_COVERAGE_CACHE_SECONDS = 10.0
 _material_coverage_cache: dict[str, tuple[float, tuple[str, ...]]] = {}
@@ -127,7 +131,7 @@ def _plugin_response_too_large(
         endpoint=endpoint,
         operation=_plugin_operation(endpoint),
         code="response_too_large",
-        cause="The Dalamud plugin returned a response larger than the bridge limit.",
+        cause="The Dalamud plugin's response exceeded the size limit.",
     )
     return PluginResponseError(
         error.status,
@@ -175,6 +179,8 @@ def _plugin_transport_error(
 
 def _normalize_mashup_material(material_name: str) -> str:
     normalized = re.sub(r"\.\d{3}$", "", (material_name or "").strip())
+    # Drop a Blender material name's Context tag, as clean_material_path does.
+    normalized = re.sub(r"(\.mtrl)\s+\[.*$", r"\1", normalized, flags=re.IGNORECASE)
     if not normalized.casefold().endswith(".mtrl"):
         normalized += ".mtrl"
     if not normalized.startswith("/"):
@@ -208,12 +214,16 @@ def _collect_export_context_materials(context: Context, ref):
     materials: dict[str, list[str]] = {}
     context_order = [ref.context_id]
     object_contexts = {}
+    aliases = _mashup_output_aliases(ref.context_id)
     for obj in objects:
-        context_id = context_id_for_object(obj) or ref.context_id
+        # A new mod's mashup Context: the meshes it has aliases for are its own parts, with their alias
+        # as material; the others come from their own Contexts.
+        alias = _mashup_alias(obj, aliases) if aliases is not None else None
+        context_id = ref.context_id if alias else context_id_for_object(obj) or ref.context_id
         if context_id not in refs:
             refs[context_id] = validate_context(context_id, context.scene)
             context_order.append(context_id)
-        material = _object_material_name(obj, source_material=True)
+        material = _normalize_mashup_material(alias) if alias else _object_material_name(obj, source_material=True)
         context_materials = materials.setdefault(context_id, [])
         if material.casefold() not in {item.casefold() for item in context_materials}:
             context_materials.append(material)
@@ -229,25 +239,73 @@ def mashup_export_selection(context: Context, ref=None, *, minimum_contexts: int
     objects, ordered_refs, materials, object_contexts = _collect_export_context_materials(context, ref)
 
     if ref.context_id not in materials:
-        raise ContextValidationError("The active Context must contribute at least one exported mesh.")
+        raise ContextValidationError("The active Context must include at least one mesh to export.")
     if len(materials) < minimum_contexts:
         raise ContextValidationError(
-            "Create Mashup requires visible exported meshes from at least two Contexts."
+            "Create Mashup requires visible meshes from at least two Contexts."
             if minimum_contexts > 1 else
-            "Save to new mod requires visible exported meshes from a Context."
+            "Save as New Mod requires visible meshes from a Context."
         )
     refs = {item.context_id: item for item in ordered_refs}
     pending = [refs[context_id] for context_id in materials if refs[context_id].destination_state != "ready"]
     if pending:
-        raise ContextValidationError("Create the Penumbra mod for every game-data Context before making a Mashup.")
+        raise ContextValidationError("Create a Penumbra mod for every game-data Context before creating a Mashup.")
     incomplete = [refs[context_id] for context_id in materials
                   if refs[context_id].resource_manifest_version != 2]
     if incomplete:
         raise ContextValidationError(
-            "Dependency capture failed; re-import after resolving the missing resources: "
+            "Could not collect required files; fix the missing files and re-import: "
             + ", ".join(sorted({item.source_mod_name for item in incomplete})))
 
+    # Contributors are the Contexts whose materials the mesh groups use.
+    object_contexts = _group_material_sources(objects, ordered_refs, object_contexts)
+    materials = {}
+    for context_id, material in object_contexts.values():
+        context_materials = materials.setdefault(context_id, [])
+        if material.casefold() not in {item.casefold() for item in context_materials}:
+            context_materials.append(material)
+    if ref.context_id not in materials:
+        raise ContextValidationError(
+            "All parts of the active Context use another Context's materials; select that Context instead.")
+    ordered_refs = [item for item in ordered_refs if item.context_id in materials]
+
     return objects, ordered_refs, materials, object_contexts
+
+
+def _group_material_sources(objects, refs, object_contexts) -> dict:
+    """Give every part its mesh group's material, taken from a Context whose mod has it.
+
+    The MDL builds each mesh group (per LOD) with the material of its first
+    part, so the other parts take that material too, whatever their own Context.
+    The material comes from the first Context that imported it: the first
+    part's, then the group's other Contexts, then the rest of the mashup.
+    """
+    imported = {
+        item.context_id: {
+            _normalize_mashup_material(path).casefold()
+            for path in map(imported_material_path, item.mesh_objects) if path
+        }
+        for item in refs
+    }
+    order = [item.context_id for item in refs]
+    groups = {}
+    for obj in objects:
+        ids = try_mesh_ids_from_name(obj)
+        if ids is not None and len(obj.data.vertices):
+            groups.setdefault((ids[0], ids[2]), []).append(obj)
+
+    sources = dict(object_contexts)
+    for parts in groups.values():
+        parts.sort(key=lambda obj: (mesh_ids_from_name(obj)[1], obj.name))
+        first_context, material = object_contexts[parts[0].as_pointer()]
+        group_contexts = list(dict.fromkeys(object_contexts[obj.as_pointer()][0] for obj in parts))
+        candidates = group_contexts + [item for item in order if item not in group_contexts]
+        source = next(
+            (item for item in candidates if material.casefold() in imported.get(item, ())),
+            first_context)
+        for obj in parts:
+            sources[obj.as_pointer()] = (source, material)
+    return sources
 
 
 def mashup_target_state(context: Context, ref=None) -> tuple[bool, bool, str]:
@@ -255,12 +313,15 @@ def mashup_target_state(context: Context, ref=None) -> tuple[bool, bool, str]:
         ref = ref or export_destination_context(context)
         objects = export_objects_for_scope(
             ref, getattr(get_instant_edit_props(), "export_scope", "VISIBLE"))
-        ids = {context_id_for_object(obj) or ref.context_id for obj in objects}
+        # A new mod's mashup Context counts the meshes it has aliases for as its own.
+        aliases = _mashup_output_aliases(ref.context_id)
+        ids = {ref.context_id if aliases is not None and _mashup_alias(obj, aliases)
+               else context_id_for_object(obj) or ref.context_id for obj in objects}
         if ref.context_id not in ids or len(ids) < 2:
             return False, False, ""
         refs = [validate_context(context_id, context.scene) for context_id in ids]
         if any(item.destination_state != "ready" for item in refs):
-            return True, False, "Create the Penumbra mod for every game-data Context first."
+            return True, False, "Create a Penumbra mod for every game-data Context first."
         mashup_export_selection(context, ref)
         return True, True, ""
     except ContextValidationError as error:
@@ -318,20 +379,20 @@ def _request_material_coverage(callback_port: int, payload: dict) -> tuple[str, 
         available = result.get("available")
         covered = result.get("covered")
         if not isinstance(available, bool) or not isinstance(covered, bool):
-            raise ValueError("plugin returned an invalid material coverage response")
+            raise ValueError("the plugin returned an invalid material coverage response")
         if not available or covered:
             return ()
         missing = result.get("missing")
         if not isinstance(missing, list) or not missing:
-            raise ValueError("plugin returned an invalid missing material list")
+            raise ValueError("plugin returned an invalid list of missing materials")
         missing_materials = []
         seen = set()
         for item in missing:
             if not isinstance(item, dict):
-                raise ValueError("plugin returned an invalid missing material entry")
+                raise ValueError("plugin returned an invalid entry for a missing material")
             material = item.get("modelMaterial")
             if not isinstance(material, str) or not material.strip() or len(material) > 512:
-                raise ValueError("plugin returned an invalid missing material name")
+                raise ValueError("plugin returned an invalid name for a missing material")
             material = _normalize_mashup_material(material)
             key = material.casefold()
             if key not in seen:
@@ -345,7 +406,7 @@ def _request_material_coverage(callback_port: int, payload: dict) -> tuple[str, 
             endpoint="/material-coverage",
             operation="material_coverage",
             code="response_too_large",
-            cause="The Dalamud plugin returned a response larger than the bridge limit.",
+            cause="The Dalamud plugin's response exceeded the size limit.",
         )
         return ()
     except (URLError, TimeoutError, OSError, ValueError, UnicodeError):
@@ -410,6 +471,16 @@ def _is_general_material(material: str) -> bool:
     )
 
 
+def _store_material_coverage(cache_key: str, missing_materials) -> None:
+    """Store a fresh answer and drop answers expired more than one cache period ago: an expired
+    answer only stays to show while its re-check runs. Call with the lock held."""
+    now = time.monotonic()
+    for key, (expires_at, _missing) in list(_material_coverage_cache.items()):
+        if expires_at < now - MATERIAL_COVERAGE_CACHE_SECONDS:
+            del _material_coverage_cache[key]
+    _material_coverage_cache[cache_key] = (now + MATERIAL_COVERAGE_CACHE_SECONDS, tuple(missing_materials))
+
+
 def poll_material_coverage_results() -> float:
     """Apply background probe results on Blender's main thread."""
     changed = False
@@ -422,10 +493,7 @@ def poll_material_coverage_results() -> float:
             if generation != _material_coverage_generation:
                 continue
             _material_coverage_pending.discard(cache_key)
-            _material_coverage_cache[cache_key] = (
-                time.monotonic() + MATERIAL_COVERAGE_CACHE_SECONDS,
-                tuple(missing_materials),
-            )
+            _store_material_coverage(cache_key, missing_materials)
             changed = True
 
     if changed:
@@ -470,16 +538,18 @@ def material_coverage_missing_materials(
             return ()
         cache_key = _material_coverage_cache_key(context, ref, refs, materials, objects)
         now = time.monotonic()
+        # An expired answer keeps showing until the re-check replaces it, so the warning doesn't blink.
+        stale = ()
         with _material_coverage_lock:
             cached = _material_coverage_cache.get(cache_key)
             if cached is not None:
                 expires_at, missing_materials = cached
                 if expires_at > now:
                     return missing_materials
-                _material_coverage_cache.pop(cache_key, None)
+                stale = missing_materials
             probe_running = bool(_material_coverage_pending)
         if cache_only:
-            return ()
+            return stale
 
         if blocking:
             contributors = _material_coverage_contributor_payload(ref, refs, materials)
@@ -492,8 +562,7 @@ def material_coverage_missing_materials(
                 # The export itself reports a plugin it can't reach.
                 return ()
             with _material_coverage_lock:
-                _material_coverage_cache[cache_key] = (
-                    time.monotonic() + MATERIAL_COVERAGE_CACHE_SECONDS, missing_materials)
+                _store_material_coverage(cache_key, missing_materials)
             return missing_materials
 
         if not probe_running:
@@ -505,9 +574,23 @@ def material_coverage_missing_materials(
                 ref.callback_port,
                 _material_coverage_payload(ref, contributors),
             )
-        return ()
+        return stale
     except (ContextValidationError, AttributeError, RuntimeError, TypeError, ValueError):
         return ()
+
+
+def _material_coverage_answer_known(context: Context, ref=None) -> bool:
+    """Whether the export composition has a coverage answer, current or expired."""
+    try:
+        ref = ref or export_destination_context(context)
+        objects, refs, materials, _ = _collect_export_context_materials(context, ref)
+        if ref.context_id not in materials or len(materials) < 2:
+            return True
+        cache_key = _material_coverage_cache_key(context, ref, refs, materials, objects)
+        with _material_coverage_lock:
+            return cache_key in _material_coverage_cache
+    except (ContextValidationError, AttributeError, RuntimeError, TypeError, ValueError):
+        return True
 
 
 def material_coverage_warning_state(
@@ -595,11 +678,11 @@ def normalise_variant_name(value: str) -> str:
     if name.lower().endswith(".mdl"):
         name = name[:-4].rstrip()
     if not name or name in {".", ".."}:
-        raise ValueError("Enter a variant name.")
+        raise ValueError("Enter an option name.")
     if len(name) > 120:
-        raise ValueError("Variant name is too long.")
+        raise ValueError("Option name is too long.")
     if any(char in INVALID_VARIANT_CHARS or ord(char) < 32 for char in name):
-        raise ValueError("Variant name contains characters that cannot be used in a file name.")
+        raise ValueError("Option name contains characters that cannot be used in a file name.")
     return name
 
 
@@ -610,7 +693,7 @@ def validate_variant_name(source_game_path: str, variant_name: str) -> str:
     if source_name.lower().endswith(".mdl"):
         source_name = source_name[:-4]
     if source_name and name.casefold() == source_name.casefold():
-        raise ValueError("Variant name must differ from the originally imported model name.")
+        raise ValueError("Give the variant a different name from the imported model.")
     return name
 
 
@@ -618,11 +701,11 @@ def normalise_variant_group_name(value: str) -> str:
     """Return a safe Penumbra option-group name."""
     name = (value or "").strip()
     if not name:
-        raise ValueError("Enter a Penumbra option group name.")
+        raise ValueError("Enter an option group name.")
     if len(name) > 120:
-        raise ValueError("Penumbra option group name is too long.")
+        raise ValueError("Option group name is too long.")
     if any(ord(char) < 32 for char in name):
-        raise ValueError("Penumbra option group name contains a control character.")
+        raise ValueError("Option group name contains an invalid character.")
     return name
 
 
@@ -634,6 +717,23 @@ def _named_readiness_issue(label: str, names: list[str]) -> str:
     if len(names) > 3:
         shown += f", +{len(names) - 3} more"
     return f"{label} ({len(names)}): {shown}"
+
+
+def _export_groups(export_objects) -> list:
+    """The export's mesh groups; refuses empty meshes and meshes not named as mesh parts."""
+    export_groups = group_mesh_objects(export_objects)
+    recognized = {obj for group in export_groups for obj in group.objects}
+    unrecognized = [obj for obj in export_objects if obj not in recognized]
+    # group_mesh_objects skips meshes without vertices, whatever their name.
+    empty = [obj.name for obj in unrecognized if obj.type == "MESH" and len(obj.data.vertices) == 0]
+    if empty:
+        raise ValueError(_named_readiness_issue("Empty meshes", empty))
+    if unrecognized:
+        raise ValueError(
+            "Visible mesh names must use 'group.part Name' or 'Name group.part': "
+            + ", ".join(obj.name for obj in unrecognized)
+        )
+    return export_groups
 
 
 def _material_coverage_warning_message(missing_materials) -> str:
@@ -651,6 +751,30 @@ def _material_coverage_warning_message(missing_materials) -> str:
         f"Warning: missing files for material{'s' if len(names) != 1 else ''} in this context: {shown}. "
         "Use Create Mashup to include them."
     )
+
+
+HAIR_RIG_QUICK_EXPORT_ONLY = "Custom hair skeletons export only with Quick Export."
+
+
+def _refuse_hair_rig(export_objects) -> None:
+    """Refuse an export that can't carry the meshes' hair rig (see hair_rig), with the rig's own
+    problem first when it has one."""
+    payload, issue = hair_skeleton_payload(export_objects)
+    if issue:
+        raise ValueError(issue)
+    if payload is not None:
+        raise ValueError(HAIR_RIG_QUICK_EXPORT_ONLY)
+
+
+def _mashup_hair_skeleton(export_objects):
+    """Return (hairSkeleton, estEntries, EST issue) for a mashup or new mod. Its model is new to the
+    mod, so the rig is always built, never kept; a rig replaces the tagged EST entries."""
+    rig, issue = hair_skeleton_payload(export_objects, reset_scaling=get_settings().reset_scaling_on_export)
+    if issue:
+        raise ValueError(issue)
+    if rig is not None:
+        return rig, None, ""
+    return (None, *hair_skeleton_tags(export_objects))
 
 
 _HAIR_MODEL_PATH = re.compile(
@@ -673,7 +797,8 @@ def hair_skeleton_target_issue(game_path: str, entry: dict) -> str:
     if race != entry["race"]:
         return (
             f"The meshes are weighted to {entry['race']}'s hair skeleton {entry['entry']}, but this "
-            f"hair is {race}'s. Skeleton IDs differ per race, so {race} gets no EST entry."
+            f"hair is for {race}. Skeleton IDs differ by race, so no EST entry will be set for "
+            f"{race}."
         )
     return ""
 
@@ -684,7 +809,7 @@ def sizes_export_issue(props, ref) -> str:
         return "Turn off Magic Fit Sizes and export once to create the mod."
     selection = getattr(props, "variant_target", "NEW_GROUP")
     if selection in {IN_PLACE_TARGET, RACE_TARGET}:
-        return "Sizes go into an option group. Pick New Group or a group."
+        return "Sizes must go into an option group. Pick New Group or an existing group."
     if selection in {MASHUP_TARGET, SAVE_NEW_MOD_TARGET}:
         return "Sizes can't go into a mashup or a new mod."
     return ""
@@ -716,6 +841,7 @@ def export_target_issues(
     except ContextValidationError as error:
         export_objects = []
         issues.append(("ERROR", str(error)))
+    rig_payload, rig_issue = hair_skeleton_payload(export_objects)
 
     if not export_objects:
         if not any(message == "No visible mesh objects match Export Parts." for _, message in issues):
@@ -755,8 +881,11 @@ def export_target_issues(
             if len(names) > 1
             for name in names
         ]
-        not_triangulated = check_triangulation(export_objects)
-        unweighted = check_weights(export_objects)
+        not_triangulated = triangulation_refusals(export_objects)
+        # Meshes without an armature get this one on export (prepare_for_export).
+        fallback_armature = export_armature(export_objects, ref.collection)
+        no_armature = check_armatures(export_objects, fallback_armature)
+        unweighted = check_weights(export_objects, no_armature, fallback_armature)
 
         if invalid_names:
             issues.append((
@@ -778,10 +907,25 @@ def export_target_issues(
                 "ERROR",
                 _named_readiness_issue("Missing material paths", missing_materials),
             ))
+        output_aliases = _mashup_output_aliases(ref.context_id)
+        # Create Mashup adds the meshes without an alias to the mashup.
+        unaliased = (
+            _meshes_without_alias(export_objects, output_aliases)
+            if output_aliases is not None and getattr(props, "variant_target", "") != MASHUP_TARGET else [])
+        if unaliased:
+            issues.append((
+                "ERROR",
+                _named_readiness_issue(MASHUP_MISSING_ALIAS, unaliased),
+            ))
         if not_triangulated:
             issues.append((
                 "ERROR",
                 _named_readiness_issue("Not triangulated", not_triangulated),
+            ))
+        if no_armature:
+            issues.append((
+                "ERROR",
+                _named_readiness_issue("No armature", no_armature),
             ))
         if unweighted:
             issues.append((
@@ -796,15 +940,19 @@ def export_target_issues(
         if dropped_shape_keys:
             issues.append((
                 "WARNING",
-                _named_readiness_issue("Shape keys left out (Keep Shape Keys is off)", dropped_shape_keys),
+                _named_readiness_issue("Shape keys not exported (Keep Shape Keys is off)", dropped_shape_keys),
             ))
-        est_entries, est_issue = hair_skeleton_tags(export_objects)
-        if est_issue:
-            issues.append(("WARNING", est_issue))
-        elif est_entries:
-            target_issue = hair_skeleton_target_issue(ref.source_game_path, est_entries[0])
-            if target_issue:
-                issues.append(("WARNING", target_issue))
+        if rig_issue:
+            issues.append(("ERROR", rig_issue))
+        elif rig_payload is None:
+            # A hair rig replaces the tagged EST entry, so the tags only matter without one.
+            est_entries, est_issue = hair_skeleton_tags(export_objects)
+            if est_issue:
+                issues.append(("WARNING", est_issue))
+            elif est_entries:
+                target_issue = hair_skeleton_target_issue(ref.source_game_path, est_entries[0])
+                if target_issue:
+                    issues.append(("WARNING", target_issue))
 
     sized = sizes.wanted(props)
     if sized:
@@ -815,7 +963,13 @@ def export_target_issues(
         if size_issue:
             issues.append(("ERROR", size_issue))
     selection = getattr(props, "variant_target", "NEW_GROUP")
-    if selection == MASHUP_TARGET:
+    # A rig with an issue already lists it above.
+    if rig_payload is not None and (sized or selection == RACE_TARGET):
+        issues.append(("ERROR", HAIR_RIG_QUICK_EXPORT_ONLY))
+    if ref.destination_state == "new_mod_required":
+        # The first export creates the mod and names only the mod (see instant_export_steps).
+        pass
+    elif selection == MASHUP_TARGET:
         show_target, enabled, message = mashup_target_state(context, ref)
         if not show_target:
             issues.append(("ERROR", "Create Mashup is unavailable for the current export selection."))
@@ -824,9 +978,9 @@ def export_target_issues(
     elif selection == SAVE_NEW_MOD_TARGET:
         show_target, enabled, message = save_new_mod_target_state(context, ref)
         if not show_target:
-            issues.append(("ERROR", "Save to new mod is unavailable for the current export selection."))
+            issues.append(("ERROR", "Save as New Mod is unavailable for the current export selection."))
         elif not enabled:
-            issues.append(("ERROR", message or "Save to new mod is not ready for the current export selection."))
+            issues.append(("ERROR", message or "Save as New Mod is not ready for the current export selection."))
     elif selection == "NEW_GROUP":
         try:
             normalise_variant_group_name(getattr(props, "variant_group_name", ""))
@@ -861,8 +1015,8 @@ def export_target_issues(
                 "WARNING",
                 _material_coverage_warning_message(missing_materials),
             ))
-        elif material_coverage_probe_pending():
-            issues.append(("WARNING", "Checking material and texture coverage…"))
+        elif material_coverage_probe_pending() and not _material_coverage_answer_known(context, ref):
+            issues.append(("WARNING", "Checking material and texture files…"))
 
     return issues
 
@@ -874,11 +1028,15 @@ _export_readiness_display_cache: dict = {
 
 
 def detected_hair_skeleton(ref) -> str:
-    """Return "160 (c0801)" when Quick Export will set the meshes' tagged hair EST entry."""
+    """Return "160 (c0801)" when Quick Export will set the meshes' tagged hair EST entry, and
+    "custom" when it sends their hair rig instead."""
     try:
         objects = export_objects_for_scope(ref, getattr(get_instant_edit_props(), "export_scope", "VISIBLE"))
     except ContextValidationError:
         return ""
+    rig_payload, _issue = hair_skeleton_payload(objects)
+    if rig_payload is not None:
+        return "custom"
     entries, _issue = hair_skeleton_tags(objects)
     if not entries or hair_skeleton_target_issue(ref.source_game_path, entries[0]):
         return ""
@@ -950,7 +1108,7 @@ def cached_export_readiness() -> tuple[list[tuple[str, str]], bool]:
 
 
 def cached_hair_skeleton() -> str:
-    """Return the last computed hair EST entry Quick Export will set, for display."""
+    """Return the last computed hair EST entry Quick Export will set (or "custom"), for display."""
     return _export_readiness_display_cache["hair_skeleton"]
 
 
@@ -991,15 +1149,15 @@ def _request_variant_targets(ref) -> list[dict]:
         raise _plugin_transport_error(
             error,
             "/variant-targets",
-            "The Dalamud plugin could not be reached while loading variant targets.",
-            "Start XIV Instant Edit in the game and retry.",
+            "Could not reach the Dalamud plugin while loading Penumbra targets.",
+            "Start XIV Instant Edit in the game and try again.",
         ) from error
     if not 200 <= status < 300:
         raise _plugin_error_from_body(body, status, "/variant-targets")
     result = _decode_plugin_response(body, status, "/variant-targets")
     groups = result.get("groups", [])
     if not isinstance(groups, list):
-        raise ValueError("plugin returned invalid Penumbra variant targets")
+        raise ValueError("the plugin returned invalid target data")
     return groups
 
 
@@ -1020,7 +1178,18 @@ def refresh_variant_targets(
         props.variant_targets.clear()
         props.variant_targets_context_id = ref.context_id
         return 0
-    groups = _request_variant_targets(ref)
+    try:
+        groups = _request_variant_targets(ref)
+    except PluginResponseError as error:
+        # A plugin reload or an expired context: reattach and ask once more, as exports do.
+        if error.status != 410 and not (error.status == 401 and error.code == "plugin_instance_mismatch"):
+            raise
+        from .recovery import reattach_collection
+
+        if not reattach_collection(ref.collection, context.scene):
+            raise ValueError(f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the Context") from error
+        ref = export_destination_context(context)
+        groups = _request_variant_targets(ref)
     previous_targets_context_id = props.variant_targets_context_id
     props.variant_targets.clear()
     for group in groups:
@@ -1119,7 +1288,7 @@ def refresh_variant_targets_after_operation(
 def variant_game_path(source_game_path: str, variant_name: str) -> str:
     directory, separator, _ = source_game_path.rpartition("/")
     if not separator:
-        raise ValueError("The source model has no parent game directory.")
+        raise ValueError("The source model has no parent game folder.")
     return f"{directory}/{variant_name}.mdl"
 
 
@@ -1206,7 +1375,7 @@ def _remove_staging_objects(objects: list, collection) -> None:
 class InstantImport(Operator):
     bl_idname      = "xiv_ie.instant_import"
     bl_label       = "Instant Import"
-    bl_description = "Imports a model sent by the XIV Instant Edit plugin into the active scene"
+    bl_description = "Import a model sent by XIV Instant Edit into the active scene"
     bl_options     = {"UNDO"}
 
     file_path: bpy.props.StringProperty(options={'HIDDEN'})  # type: ignore
@@ -1274,6 +1443,8 @@ class InstantImport(Operator):
         # What a character send hid of the model because the game doesn't draw it; not a warning.
         drawn_note = ""
         character = None
+        # Contexts of a replaced character send, revoked once this import has gone through.
+        self._revocations = []
         if not file_path.is_file():
             # Return before the try/finally below, so release the staged job here.
             _finish_import_job(self.cache_job_directory)
@@ -1283,7 +1454,7 @@ class InstantImport(Operator):
 
         try:
             if self.schema != SCHEMA or self.version not in SUPPORTED_VERSIONS:
-                raise ValueError("Import context has an unsupported schema or version")
+                raise ValueError("Import Context uses an unsupported format or version")
             character = character_send.from_property(self.character)
             context_metadata = {
                 "context_id": self.context_id,
@@ -1303,7 +1474,7 @@ class InstantImport(Operator):
                     except Exception as error:
                         preview_validation_warning = f"Material preview unavailable: {error}"
                 else:
-                    preview_validation_warning = "Material preview unavailable: the plugin did not provide a bundle."
+                    preview_validation_warning = "Material preview unavailable: the plugin did not send preview data."
 
             object_label = self.import_name or file_path.stem
             imported_meshes = ModelImport.from_file(
@@ -1313,7 +1484,7 @@ class InstantImport(Operator):
                 require_collection=True,
                 created_objects=created_objects,
                 material_preview=preview_package,
-                material_context_key=self.context_id or collection.name,
+                material_context_key=self.source_mod_name or collection.name,
             )
             if character is not None:
                 skeleton_note, drawn_note = self._bind_character(
@@ -1345,6 +1516,11 @@ class InstantImport(Operator):
 
             for obj in imported_meshes:
                 tag_object(obj, context_metadata)
+            # Export gives meshes added later without an armature this one, also once these are gone.
+            bound = next((armature for obj in imported_meshes
+                          if (armature := armature_for_object(obj)) is not None), None)
+            if bound is not None:
+                collection[CONTEXT_ARMATURE_PROPERTY] = bound
             racial_scaling.mark(imported_meshes, self.racial_scaling)
 
             props.game_path    = self.source_game_path
@@ -1384,6 +1560,8 @@ class InstantImport(Operator):
                     character_send.discard_if_empty(context.scene, character)
                 except Exception as cleanup_error:
                     print(f"XIV Instant Edit: could not remove an empty character collection: {cleanup_error}")
+                # The previous send was already removed: the plugin forgets its contexts anyway.
+                character_send.revoke_records(self._revocations)
             discard_preview_data(preview_package)
             props.last_status = f"Import failed: {e}"
             self.report({"ERROR"}, f"Import failed: {e}")
@@ -1396,6 +1574,8 @@ class InstantImport(Operator):
             finally:
                 _finish_import_job(self.cache_job_directory)
 
+        character_send.revoke_records(self._revocations)
+
         # Changing the selector already invokes the same refresh through the
         # property update callback. Avoid issuing that bridge request twice,
         # while still refreshing imports into an already-selected Context.
@@ -1406,13 +1586,13 @@ class InstantImport(Operator):
         ):
             refresh_error = refresh_variant_targets_after_operation(context)
         if refresh_error is not None:
-            props.last_status += f"; Penumbra targets could not refresh: {refresh_error}"
+            props.last_status += f"; could not refresh Penumbra targets: {refresh_error}"
         if preview_validation_warning or (preview_package is not None and preview_package.warnings):
             self.report({"WARNING"}, props.last_status)
         elif refresh_error is not None or skeleton_note:
             self.report({"WARNING"}, props.last_status)
         else:
-            self.report({"INFO"}, props.last_status if drawn_note else "Model imported!")
+            self.report({"INFO"}, props.last_status if drawn_note else "Model imported.")
         return {"FINISHED"}
 
     def _bind_existing_armature(
@@ -1426,9 +1606,9 @@ class InstantImport(Operator):
         """Bind only this import's meshes to an existing scene armature."""
         target = context.scene.objects.get(target_name.strip())
         if target is None:
-            raise ValueError(f'Armature object "{target_name}" was not found in the active scene')
+            raise ValueError(f'Armature "{target_name}" was not found in the scene')
         if target.type != "ARMATURE":
-            raise ValueError(f'Blender object "{target.name}" is not an Armature')
+            raise ValueError(f'Object "{target.name}" is not an armature')
 
         # ModelImport currently returns meshes only. Keep this cleanup scoped to
         # objects recorded by this import for compatibility with importers that
@@ -1450,7 +1630,7 @@ class InstantImport(Operator):
                 or collection not in obj.users_collection
                 or (created_objects is not None and obj not in created_objects)
             ):
-                raise ValueError("import returned an object outside its staging collection")
+                raise ValueError("imported object is outside its import collection")
 
             # Imported meshes are new, but remove any armature modifiers supplied
             # by a future importer before assigning the requested target.
@@ -1502,10 +1682,10 @@ class InstantImport(Operator):
     ) -> tuple[str, str]:
         """Binds a model of a whole-character send (see character.py): body models to the send's
         shared armature, a weapon to an armature of its own hung from the bone that holds it, then
-        shows the model as the game draws it. A new send of the character first replaces its
-        previous one. Returns a warning for the status line and what the game hides of the model,
-        each an empty string when there is nothing to say."""
-        character_send.replace_previous(context.scene, character)
+        shows the model as the game draws it. Once the model is bound, a new send of the character
+        replaces its previous one, so a failed import leaves that one as it was. Returns a warning
+        for the status line and what the game hides of the model, each an empty string when there
+        is nothing to say."""
         model = XIVModel.from_file(str(file_path))
         if character.role == character_send.WEAPON:
             note = self._create_armature(context, file_path, mesh_objects, collection, metadata, created_objects)
@@ -1514,13 +1694,20 @@ class InstantImport(Operator):
                          if armature is not None else "")
             character_send.adopt_collection(context.scene, character, collection)
             drawn_note = character_send.apply_draw_state(model, mesh_objects, character)
+            character_send.stamp_fingerprints(mesh_objects)
+            character_send.replace_previous(context.scene, character, self._revocations)
             return "; ".join(part for part in (note, hang_note) if part), drawn_note
         _check_unbound_meshes(mesh_objects, collection, created_objects)
         game_skeleton, skeleton_error = self._load_game_skeleton()
         note = character_send.bind_body(
             context, character, collection, mesh_objects, model.bones, game_skeleton, created_objects)
         drawn_note = character_send.apply_draw_state(model, mesh_objects, character)
-        return skeleton_error or note, drawn_note
+        character_send.stamp_fingerprints(mesh_objects)
+        character_send.replace_previous(context.scene, character, self._revocations)
+        # The send's first model built the armature, while a replaced send may have held its name.
+        armature = next((obj for obj in created_objects if obj.type == "ARMATURE"), None)
+        renamed = character_send.claim_armature_name(armature, character) if armature is not None else ""
+        return skeleton_error or "; ".join(part for part in (note, renamed) if part), drawn_note
 
     def _load_game_skeleton(self):
         """The game skeleton the plugin sent, or None, and why it could not be read."""
@@ -1529,7 +1716,7 @@ class InstantImport(Operator):
         try:
             return load_skeleton(self.skeleton_path), ""
         except Exception as error:
-            return None, f"the game skeleton could not be read ({error}); bones have no rest pose"
+            return None, f"could not read the game skeleton ({error}); bones have no rest pose"
 
 
 def _check_unbound_meshes(mesh_objects, collection, created_objects) -> None:
@@ -1540,9 +1727,9 @@ def _check_unbound_meshes(mesh_objects, collection, created_objects) -> None:
             or collection not in obj.users_collection
             or (created_objects is not None and obj not in created_objects)
         ):
-            raise ValueError("import returned an object outside its staging collection")
+            raise ValueError("imported object is outside its import collection")
         if obj.parent:
-            raise ValueError("import returned an already-parented mesh")
+            raise ValueError("imported mesh is already parented")
 
 
 # ---- Mashup export context management ----
@@ -1583,73 +1770,91 @@ def _mashup_context_metadata(payload: dict, target_file_path: str) -> dict:
     metadata = context_metadata_from_wire(payload, "the plugin's mashup output context")
     output_path = str(target_file_path or metadata["target_file_path"] or "")
     if not output_path:
-        raise ContextValidationError("plugin returned an incomplete mashup output path")
+        raise ContextValidationError("the plugin returned an incomplete mashup output path")
     return {**metadata, "target_file_path": output_path, "import_file_name": Path(output_path).name}
 
 
-def _mashup_duplicate_name(obj, context_id: str) -> str:
-    """Create a unique name that retains the object's YAA mesh identity."""
-    info = mesh_name_info(obj)
-    lod = f" LOD{info.lod}" if info.lod else ""
-    prefix = f"{info.mesh_group}.{info.mesh_part} "
-    tag = f" [Mashup {context_id[:8]}]"
-    # Keep LOD at the very end, after any counter: mesh_name_info reads the terminal LOD
-    # suffix to recover the YAA identity. Blender 4.5 cuts names at 63 bytes, so shorten
-    # the label rather than lose the suffix.
-    room = 63 - len(f"{prefix}{tag} 9999{lod}".encode("utf-8"))
-    label = (info.label or "Mashup").encode("utf-8")[:max(room, 1)].decode("utf-8", "ignore").rstrip()
-    base = f"{prefix}{label or 'Mashup'}{tag}"
-    candidate = f"{base}{lod}"
-    suffix = 2
-    existing = {item.name for item in bpy.data.objects}
-    while candidate in existing:
-        candidate = f"{base} {suffix}{lod}"
-        suffix += 1
-    return candidate
-
-
-def _create_mashup_output_context(
-    context: Context,
-    payload: dict,
-    target_file_path: str,
-    export_objects: list,
-    object_contexts: dict,
-    assignments: dict[tuple[str, str], str],
-):
-    """Create a destination context from existing scene meshes, never an MDL import."""
-    metadata = _mashup_context_metadata(payload, target_file_path)
-    collection = create_collection(context.scene, metadata)
-    created_objects = []
+def _mashup_alias_key(obj) -> str | None:
+    """Identify a mashup part by its own Context, mesh group, LOD and source material."""
     try:
-        output_context_id = metadata["context_id"]
-        for obj in export_objects:
-            source_context_id, source_material = object_contexts[obj.as_pointer()]
-            alias = assignments[(source_context_id, source_material.casefold())]
-            duplicate = obj.copy()
-            duplicate.data = obj.data.copy()
-            duplicate.name = _mashup_duplicate_name(obj, output_context_id)
-            collection.objects.link(duplicate)
-            tag_object(duplicate, {
-                "context_id": output_context_id,
-                "schema": metadata["schema"],
-                "version": metadata["version"],
-            })
-            duplicate["xiv_material"] = alias
-            duplicate["instant_edit_xiv_material"] = alias
-            duplicate.pop(MASHUP_SOURCE_MATERIAL_PROPERTY, None)
-            created_objects.append(duplicate)
+        ids = try_mesh_ids_from_name(obj)
+        group = (ids[0], ids[2]) if ids is not None else (-1, -1)
+        material = _object_material_name(obj, source_material=True).casefold()
+        return f"{context_id_for_object(obj)}|{group[0]}|{group[1]}|{material}"
+    except (ContextValidationError, AttributeError, ReferenceError):
+        return None
 
-        return validate_context(output_context_id, context.scene), created_objects
+
+def _mashup_alias_fallback_key(obj) -> str | None:
+    """Identify a mashup part by its own Context and source material alone, for a part renamed to
+    another mesh group or LOD since the mashup."""
+    try:
+        material = _object_material_name(obj, source_material=True).casefold()
+        return f"{context_id_for_object(obj)}|{material}"
+    except (ContextValidationError, AttributeError, ReferenceError):
+        return None
+
+
+def _mashup_output_alias_map(export_objects, object_contexts, assignments) -> dict:
+    """The aliases a new mod's mashup Context keeps: each part's exact key, plus a fallback per own
+    Context and source material unless parts sharing it took different aliases."""
+    aliases, fallbacks, ambiguous = {}, {}, set()
+    for obj in export_objects:
+        source_context_id, material = object_contexts[obj.as_pointer()]
+        alias = assignments[(source_context_id, material.casefold())]
+        key = _mashup_alias_key(obj)
+        if key is not None:
+            aliases[key] = alias
+        fallback = _mashup_alias_fallback_key(obj)
+        if fallback is not None and fallbacks.setdefault(fallback, alias) != alias:
+            ambiguous.add(fallback)
+    return {**{key: alias for key, alias in fallbacks.items() if key not in ambiguous}, **aliases}
+
+
+def _mashup_alias(obj, aliases: dict) -> str | None:
+    return aliases.get(_mashup_alias_key(obj)) or aliases.get(_mashup_alias_fallback_key(obj))
+
+
+def _mashup_output_aliases(context_id: str) -> dict | None:
+    """The material aliases a new mod's mashup Context keeps, or None for any other Context."""
+    for collection in context_collections(bpy.context.scene):
+        if _value(collection, "context_id", "") != context_id:
+            continue
+        stored = _value(collection, MASHUP_ALIASES_FIELD, "")
+        try:
+            aliases = json.loads(stored) if isinstance(stored, str) and stored else None
+        except ValueError:
+            return None
+        return aliases if isinstance(aliases, dict) else None
+    return None
+
+
+def _store_mashup_aliases(context_id: str, aliases: dict) -> None:
+    """Keep ``aliases`` as the material aliases of the new mod's mashup Context ``context_id``."""
+    stored = json.dumps(aliases, sort_keys=True)
+    for collection in context_collections(bpy.context.scene):
+        if _value(collection, "context_id", "") == context_id:
+            collection[MASHUP_ALIASES_FIELD] = stored
+            collection[f"instant_edit_{MASHUP_ALIASES_FIELD}"] = stored
+            return
+
+
+def _create_mashup_output_context(context: Context, payload: dict, target_file_path: str, aliases: dict):
+    """Create the new mod's Context as a collection without meshes: the mashup's meshes stay in their
+    own collections, and exports to this Context give them the aliases it keeps."""
+    metadata = _mashup_context_metadata(payload, target_file_path)
+    metadata[MASHUP_ALIASES_FIELD] = json.dumps(aliases, sort_keys=True)
+    collection = create_collection(context.scene, metadata)
+    try:
+        return validate_context(metadata["context_id"], context.scene)
     except Exception:
-        for obj in reversed(created_objects):
-            if obj.name in bpy.data.objects:
-                bpy.data.objects.remove(obj, do_unlink=True)
         if collection.name in bpy.data.collections:
             bpy.data.collections.remove(collection, do_unlink=True)
         raise
 
 
 MASHUP_ALIAS_CONTEXT_PROPERTY = "instant_edit_mashup_alias_context"
+MASHUP_MISSING_ALIAS = "Not part of this mashup"
 
 
 def _persist_mashup_assignments(export_objects, object_contexts, assignments, alias_context_id) -> None:
@@ -1664,20 +1869,35 @@ def _persist_mashup_assignments(export_objects, object_contexts, assignments, al
         obj["instant_edit_xiv_material"] = alias
 
 
+def _meshes_without_alias(export_objects, aliases: dict) -> list[str]:
+    """The meshes a new mod's mashup Context has no material for: parts the mashup didn't include."""
+    return [getattr(obj, "name", "Unnamed mesh") for obj in export_objects if not _mashup_alias(obj, aliases)]
+
+
 def _use_mashup_source_materials(export_objects, context_id) -> list:
-    """Export mashup-aliased objects with their source material outside the mashup's Context."""
+    """Export with the materials ``context_id``'s mod has: a new mod's mashup aliases when it is one,
+    else the source material of meshes aliased for another Context's mod. Refuses meshes a new
+    mod's Context has no alias for, as their material isn't in that mod."""
+    output_aliases = _mashup_output_aliases(context_id)
+    if output_aliases is not None:
+        missing = _meshes_without_alias(export_objects, output_aliases)
+        if missing:
+            raise ValueError(_named_readiness_issue(MASHUP_MISSING_ALIAS, missing))
     saved = []
     for obj in export_objects:
-        source_material = obj.get(MASHUP_SOURCE_MATERIAL_PROPERTY)
-        alias_context_id = obj.get(MASHUP_ALIAS_CONTEXT_PROPERTY)
-        if not source_material or not alias_context_id or alias_context_id == context_id:
-            continue
+        material = _mashup_alias(obj, output_aliases) if output_aliases is not None else None
+        if not material:
+            source_material = obj.get(MASHUP_SOURCE_MATERIAL_PROPERTY)
+            alias_context_id = obj.get(MASHUP_ALIAS_CONTEXT_PROPERTY)
+            if not source_material or not alias_context_id or alias_context_id == context_id:
+                continue
+            material = source_material
         properties = [(name, name in obj, obj.get(name))
                       for name in ("xiv_material", "instant_edit_xiv_material")]
         saved.append((obj, properties))
         for name, existed, _previous in properties:
             if name == "xiv_material" or existed:
-                obj[name] = source_material
+                obj[name] = material
     return saved
 
 
@@ -1695,7 +1915,7 @@ def _restore_object_materials(saved) -> None:
 class RefreshVariantTargets(Operator):
     bl_idname = "xiv_ie.refresh_variant_targets"
     bl_label = "Refresh Penumbra Targets"
-    bl_description = "Load compatible option groups from the selected Context source mod"
+    bl_description = "Load compatible option groups from the selected Context's mod"
 
     def execute(self, context: Context):
         try:
@@ -1724,13 +1944,13 @@ class SelectVariantTarget(Operator):
         if selection_id != MASHUP_TARGET and missing_materials:
             return _material_coverage_warning_message(missing_materials)
         if selection_id == "NEW_GROUP":
-            return "Creates a new Group on Export. Define group and option names below."
+            return "Creates a new option group on export. Enter the group and option names below."
         if selection_id == IN_PLACE_TARGET:
             return "Overwrites the imported model at its original path without changing Penumbra option groups."
         if selection_id == MASHUP_TARGET:
-            return "Combines the visible exported meshes and their material and texture dependencies."
+            return "Combines the visible meshes with their materials and textures."
         if selection_id == SAVE_NEW_MOD_TARGET:
-            return "Saves the visible model as a new mod, bundling participating-mod resources and retaining external dependencies."
+            return "Saves the visible model as a new mod, bundling source mod files and keeping external dependencies."
         if selection_id == RACE_TARGET:
             _shown, race, problem = race_target_state(context)
             if problem or race is None:
@@ -1749,9 +1969,9 @@ class SelectVariantTarget(Operator):
         except (AttributeError, RuntimeError):
             target = None
         if target is not None and target.kind == "GROUP":
-            return "Creates a new Option in this group. Define the option name below."
+            return "Creates a new option in this group. Enter the option name below."
         if target is not None and target.kind == "OPTION":
-            return "Overwrites this mod option within the group."
+            return "Overwrites this option in the group."
         return cls.bl_description
 
     def execute(self, _context):
@@ -1762,7 +1982,7 @@ class SelectVariantTarget(Operator):
 class SelectExportContext(Operator):
     bl_idname = "xiv_ie.select_export_context"
     bl_label = "Select Context"
-    bl_description = "Export this Context with Quick Export"
+    bl_description = "Use this Context for Quick Export"
     bl_options = {"INTERNAL"}
 
     context_id: StringProperty(options={"HIDDEN", "SKIP_SAVE"})  # type: ignore
@@ -1788,6 +2008,19 @@ class SelectExportContext(Operator):
         return {"FINISHED"}
 
 
+def mod_folder_to_open(path: str) -> Path | None:
+    """The mod folder a Context names, or None when it is not a plain local folder.
+
+    The path is stored in the .blend, so a shared file decides it. wm.path_open hands whatever exists
+    at the path to the system's "open" verb, which starts an executable as readily as it shows a
+    folder, and a network path would be contacted by the open itself.
+    """
+    if not isinstance(path, str) or not path or path.replace("/", "\\").startswith("\\\\"):
+        return None
+    folder = Path(path)
+    return folder if folder.is_absolute() and folder.is_dir() else None
+
+
 class OpenContextFolder(Operator):
     bl_idname = "xiv_ie.open_context_folder"
     bl_label = "Open Mod Folder"
@@ -1806,7 +2039,12 @@ class OpenContextFolder(Operator):
         return True
 
     def execute(self, context: Context):
-        folder = export_destination_context(context, persist=False).source_mod_root_path
+        path = export_destination_context(context, persist=False).source_mod_root_path
+        folder = mod_folder_to_open(path)
+        if folder is None:
+            self.report({"ERROR"}, "The Context's mod folder is not a valid local folder.")
+            return {"CANCELLED"}
+        folder = str(folder)
         try:
             result = bpy.ops.wm.path_open(filepath=folder)
         except RuntimeError as error:
@@ -1818,13 +2056,43 @@ class OpenContextFolder(Operator):
         return {"FINISHED"}
 
 
+class ConfirmReplaceSend(Operator):
+    """The question the import queue asks before a new send of a character replaces a previous
+    send with edited meshes (server._replace_answer). The answer is read from character.py."""
+    bl_idname = "xiv_ie.confirm_replace_send"
+    bl_label = "Replace the Previous Send?"
+    bl_options = {"INTERNAL"}
+
+    send_id: bpy.props.StringProperty(options={'HIDDEN'})  # type: ignore
+
+    def invoke(self, context: Context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title="Replace the Previous Send?", confirm_text="Replace",
+            message="Your edits to the previous send of this character will be lost.")
+
+    def execute(self, context: Context):
+        character_send.decide_replace(self.send_id, True)
+        return {"FINISHED"}
+
+    def cancel(self, context: Context):
+        character_send.decide_replace(self.send_id, False)
+
+
 # ---- Quick Export operator (Dalamud-bridge driven export) ----
+
+
+def readiness_refusal(context: Context, ref=None) -> str:
+    """The errors the Export panel's readiness list shows for the current target, one line, or ""
+    when there are none. Quick Export refuses to run while this says something."""
+    return "; ".join(
+        message for severity, message in export_target_issues(context, ref, material_coverage_warning=False)
+        if severity == "ERROR")
 
 
 class QuickExport(Operator):
     bl_idname      = "xiv_ie.instant_export"
     bl_label       = "Quick Export"
-    bl_description = "Exports the current model back to the game path it was imported from via Penumbra"
+    bl_description = "Export the current model back to its imported game path via Penumbra"
     bl_options     = {"UNDO"}
 
     @classmethod
@@ -1843,6 +2111,10 @@ class QuickExport(Operator):
             issue = sizes_export_issue(props, ref) if sizes.wanted(props) else ""
             if issue:
                 self.report({"ERROR"}, issue)
+                return {"CANCELLED"}
+            refusal = readiness_refusal(context, ref)
+            if refusal:
+                self.report({"ERROR"}, refusal)
                 return {"CANCELLED"}
             if ref.destination_state == "new_mod_required":
                 return bpy.ops.xiv_ie.vanilla_mod_name("INVOKE_DEFAULT", name="")
@@ -1884,12 +2156,19 @@ class QuickExport(Operator):
             for material in missing_materials[:12]:
                 column.label(text=material, icon="MATERIAL")
             if len(missing_materials) > 12:
-                column.label(text=f"+{len(missing_materials) - 12} more materials", icon="BLANK1")
+                column.label(text=f"+{len(missing_materials) - 12} more", icon="BLANK1")
             layout.label(text=UNSAFE_EXPORT_WARNING, icon="BLANK1")
             layout.label(text="Choose Create Mashup as the target to include them.", icon="BLANK1")
         draw_dropped_shape_keys(layout, getattr(self, "_dropped_shape_keys", []))
 
     def execute(self, context: Context):
+        try:
+            refusal = readiness_refusal(context)
+        except ContextValidationError as error:
+            refusal = str(error)
+        if refusal:
+            self.report({"ERROR"}, refusal)
+            return {"CANCELLED"}
         # A step at a time, Blender drawing between them (steps.start).
         return steps.start(context, instant_export_steps(context), self._done, self._failed, self.report,
                            "Nothing was sent to Penumbra.")
@@ -1912,13 +2191,14 @@ class QuickExport(Operator):
 class MashupDestination(Operator):
     bl_idname = "xiv_ie.mashup_destination"
     bl_label = "Create Mashup"
-    bl_description = "Combine the visible Contexts and their material and texture dependencies into one mashup"
+    bl_description = "Combine the visible Contexts with their materials and textures into one mashup"
+    bl_options = {"UNDO"}
 
     destination: EnumProperty(
         name="Destination",
         items=[
             ("ACTIVE_MOD", "New Group", "Add the mashup as a new option group in the selected Context's mod"),
-            ("NEW_MOD", "New Mod", "Create a new Penumbra mod and list its required external dependencies"),
+            ("NEW_MOD", "New Mod", "Create a new Penumbra mod and list its external dependencies"),
         ],
         default="ACTIVE_MOD",
     )  # type: ignore
@@ -1931,8 +2211,8 @@ class MashupDestination(Operator):
     bundle_external_dependencies: BoolProperty(
         name="Bundle external dependencies",
         description=(
-            "Copy eligible materials and textures from non-participating mods into the mashup; "
-            "shared body, skin, pube, and piercing materials remain external"
+            "Copy eligible materials and textures from other mods into the mashup; shared "
+            "body, skin, pube, and piercing materials stay external"
         ),
         default=False,
     )  # type: ignore
@@ -1980,8 +2260,9 @@ class MashupDestination(Operator):
 
 class SaveNewModName(Operator):
     bl_idname = "xiv_ie.save_new_mod_name"
-    bl_label = "Save to new mod"
-    bl_description = "Name the new Penumbra mashup mod"
+    bl_label = "Save as New Mod"
+    bl_description = "Name the new Penumbra mod"
+    bl_options = {"UNDO"}
 
     name: StringProperty(name="Mod Name", default="", maxlen=120)  # type: ignore
 
@@ -2000,7 +2281,7 @@ class SaveNewModName(Operator):
                 context, "NEW_MOD", self.name, allow_single_context=True)
         except Exception as error:
             props = get_instant_edit_props()
-            props.last_status = f"Save to new mod failed: {error}"
+            props.last_status = f"Save as New Mod failed: {error}"
             self.report({"ERROR"}, props.last_status)
             return {"CANCELLED"}
         status = get_instant_edit_props().last_status
@@ -2012,7 +2293,8 @@ class SaveNewModName(Operator):
 class VanillaModName(Operator):
     bl_idname = "xiv_ie.vanilla_mod_name"
     bl_label = "Create Penumbra Mod"
-    bl_description = "Name the new Penumbra mod for this game-data model"
+    bl_description = "Name the new Penumbra mod for this model"
+    bl_options = {"UNDO"}
 
     name: StringProperty(name="Mod Name", default="", maxlen=120)  # type: ignore
 
@@ -2037,7 +2319,7 @@ class VanillaModName(Operator):
 class ClearInstantEditContexts(Operator):
     bl_idname = "xiv_ie.clear_contexts"
     bl_label = "Clear Contexts"
-    bl_description = "Clear all XIV Instant Edit context information without deleting scene objects"
+    bl_description = "Clear all XIV Instant Edit Contexts without deleting scene objects"
 
     @classmethod
     def poll(cls, context: Context):
@@ -2054,8 +2336,8 @@ class ClearInstantEditContexts(Operator):
             event,
             title="Clear All Contexts?",
             message=(
-                f"Forget {count} Context{'s' if count != 1 else ''}? The scene objects stay, "
-                "but Quick Export can no longer write them back to their mods. This cannot be undone."
+                f"Clear {count} Context{'s' if count != 1 else ''}? The scene objects stay, but "
+                "Quick Export can no longer write them back to their mods. This cannot be undone."
             ),
             confirm_text="Clear Contexts",
             icon="WARNING",
@@ -2068,7 +2350,7 @@ class ClearInstantEditContexts(Operator):
         try:
             queued = queue_context_revocations(collections)
         except Exception as error:
-            self.report({"ERROR"}, f"Contexts were not cleared: could not save revocations: {error}")
+            self.report({"ERROR"}, f"Contexts were not cleared because plugin cleanup could not be saved: {error}")
             return {"CANCELLED"}
         props = get_instant_edit_props()
         props.export_destination = "NONE"
@@ -2087,18 +2369,18 @@ class ClearInstantEditContexts(Operator):
             "managed_destination": "",
             "last_export_id": "",
             "variant_group_name": "New Group",
-            "last_status": f"XIV Instant Edit contexts cleared; {queued} revocation(s) queued.",
+            "last_status": f"Cleared XIV Instant Edit Contexts ({queued} queued for plugin cleanup).",
         }.items():
             setattr(props, field, value)
         schedule_revocations()
-        self.report({"INFO"}, f"Cleared {cleared} XIV Instant Edit context(s); revocation queued.")
+        self.report({"INFO"}, f"Cleared {cleared} XIV Instant Edit Context(s).")
         return {"FINISHED"}
 
 
 class CopyInstantEditStatus(Operator):
     bl_idname = "xiv_ie.copy_status"
-    bl_label = "Copy Full Import Status"
-    bl_description = "Copy the complete XIV Instant Edit status message to the clipboard"
+    bl_label = "Copy Full Status"
+    bl_description = "Copy the full XIV Instant Edit status message to the clipboard"
 
     def execute(self, context):
         context.window_manager.clipboard = get_instant_edit_props().last_status
@@ -2109,7 +2391,7 @@ class CopyInstantEditStatus(Operator):
 class CopyExportTargetStatus(Operator):
     bl_idname = "xiv_ie.copy_target_status"
     bl_label = "Copy Full Export Target Status"
-    bl_description = "Copy the complete Quick Export target selection status to the clipboard"
+    bl_description = "Copy the full Quick Export target status to the clipboard"
 
     status_message: StringProperty(
         name="",
@@ -2126,18 +2408,21 @@ class CopyExportTargetStatus(Operator):
 
 def build_export_payload(ref, export_id: str, mdl_path: Path, byte_size: int,
                          sha256: str, props, variant_name: str | None,
-                         variant_group_name: str | None = None, variant_target=None,
-                         backup_existing: bool | None = None, *,
+                         variant_group_name: str | None = None, variant_target=None, *,
                           setup_in_penumbra: bool = True,
                          new_mod_name: str | None = None,
                          attribute_tags: tuple[str, ...] = (),
                          attribute_masks: dict[str, int] | None = None,
-                         est_entries: list[dict] | None = None) -> dict:
+                         est_entries: list[dict] | None = None,
+                         racial_scaling_race: int | None = None,
+                         hair_skeleton: dict | None = None) -> dict:
     """Build the versioned Dalamud export envelope.
 
     ``est_entries`` is the hair EST entry from the meshes' Magic Fit tags: omitted
     (None) the plugin leaves the mod's EST entries alone, empty it takes back the
-    entry it set before.
+    entry it set before. ``racial_scaling_race`` is the model's race when the meshes
+    are reshaped for it (see racial_scaling.own_race). ``hair_skeleton`` is the meshes'
+    hair rig (see hair_rig); the plugin refuses it together with ``est_entries``.
     """
     payload = {
         "schema": "instant-edit.export",
@@ -2149,10 +2434,6 @@ def build_export_payload(ref, export_id: str, mdl_path: Path, byte_size: int,
         "filePath": str(mdl_path),
         "size": byte_size,
         "sha256": sha256,
-        "backupExisting": bool(
-            getattr(get_settings(), "backup_models_on_export", False)
-            if backup_existing is None else backup_existing
-        ),
     }
     payload["setupInPenumbra"] = setup_in_penumbra
     if new_mod_name is not None:
@@ -2163,6 +2444,10 @@ def build_export_payload(ref, export_id: str, mdl_path: Path, byte_size: int,
         payload["attributeMasks"] = dict(attribute_masks or {})
     if est_entries is not None:
         payload["estEntries"] = [dict(entry) for entry in est_entries]
+    if racial_scaling_race is not None:
+        payload["racialScalingRace"] = racial_scaling_race
+    if hair_skeleton is not None:
+        payload["hairSkeleton"] = hair_skeleton
     if setup_in_penumbra:
         if variant_name is not None:
             payload["variantName"] = variant_name
@@ -2197,7 +2482,7 @@ def _decode_plugin_response(body: bytes, status: int, endpoint: str = "/plugin")
             body, status, endpoint=endpoint,
             operation=_plugin_operation(endpoint),
             code="response_too_large",
-            cause="The Dalamud plugin returned a response larger than the bridge limit.")
+            cause="The Dalamud plugin's response exceeded the size limit.")
         raise PluginResponseError(
             status, failure["code"], failure["cause"],
             component=failure["component"], operation=failure["operation"],
@@ -2247,7 +2532,7 @@ def _decode_plugin_response(body: bytes, status: int, endpoint: str = "/plugin")
             body, status, endpoint=endpoint,
             operation=_plugin_operation(endpoint),
             code="invalid_external_mod_list",
-            cause="The Dalamud plugin returned an invalid external-mod requirement list.")
+            cause="The Dalamud plugin returned an invalid list of required external mods.")
         raise PluginResponseError(
             status, failure["code"], failure["cause"],
             component=failure["component"], operation=failure["operation"],
@@ -2339,8 +2624,8 @@ def _send_plugin_export_to(ref, payload: dict, endpoint: str, *,
             raise _plugin_transport_error(
                 error,
                 endpoint,
-                f"Nothing answered on the plugin port {ref.callback_port}, so nothing was written.",
-                "Start the game with XIV Instant Edit and check the plugin port in its settings, then retry.",
+                f"No response on plugin port {ref.callback_port}, so nothing was written.",
+                "Start the game with XIV Instant Edit, check the plugin port in its settings, and try again.",
             ) from error
         export_id = str(payload.get("exportId", ""))
         if export_id:
@@ -2356,9 +2641,9 @@ def _send_plugin_export_to(ref, payload: dict, endpoint: str, *,
                 raise _plugin_transport_error(
                     polled,
                     endpoint,
-                    f"The {endpoint.strip('/') or 'plugin'} response was lost, and the plugin couldn't say whether it wrote the export.",
-                    "Check in the game whether the export is there before exporting again: "
-                    "another export would write the model a second time.",
+                    f"The {endpoint.strip('/') or 'plugin'} response was lost, and the plugin could not confirm whether the export was written.",
+                    "Check in the game whether the export went through before exporting "
+                    "again to avoid writing the model twice.",
                     code="export_receipt_unavailable",
                 ) from error
             if receipt is not None:
@@ -2368,18 +2653,18 @@ def _send_plugin_export_to(ref, payload: dict, endpoint: str, *,
                     error,
                     endpoint,
                     f"The plugin was still writing this export after {_waited(time.monotonic() - began)}.",
-                    "Wait until it shows as done in the game before exporting again: "
-                    "another export would write the model a second time.",
+                    "Wait until it finishes in the game before exporting again to "
+                    "avoid writing the model twice.",
                     code="export_still_pending",
                 ) from error
-            message = f"plugin response was lost and no receipt was available for export {export_id}"
+            message = f"plugin response lost; no confirmation for export {export_id}"
         else:
-            message = "plugin response was lost"
+            message = "plugin response lost"
         raise _plugin_transport_error(
             error,
             endpoint,
             f"The {endpoint.strip('/') or 'plugin'} response was lost before Blender received it.",
-            f"Retry the operation. If it fails again, review the diagnostic report for {message}.",
+            f"Try again. If it fails again, check the diagnostic report ({message}).",
         ) from error
 
 
@@ -2404,7 +2689,7 @@ def _send_plugin_mashup_plan(
         not all(char in "0123456789abcdefABCDEF" for char in fingerprint) or
         not isinstance(assignments, list)
     ):
-        raise ValueError("plugin returned an invalid mashup material plan")
+        raise ValueError("the plugin returned an invalid mashup material plan")
     return result
 
 
@@ -2477,7 +2762,7 @@ def _mashup_assignment_map(plan: dict, materials: dict[str, list[str]]) -> dict[
             raise ValueError("plugin returned an unexpected mashup material assignment")
         assignments[key] = normalized_alias
     if set(assignments) != expected:
-        raise ValueError("plugin mashup material plan is incomplete")
+        raise ValueError("the plugin returned an incomplete mashup material plan")
     return assignments
 
 
@@ -2506,8 +2791,8 @@ def _send_plugin_restore(ref, backup_name: str) -> dict:
         raise _plugin_transport_error(
             error,
             "/backup/restore",
-            "The Dalamud plugin could not be reached while restoring the backup.",
-            "Start XIV Instant Edit in the game and retry.",
+            "Could not reach the Dalamud plugin while restoring the backup.",
+            "Start XIV Instant Edit in the game and try again.",
         ) from error
 
 
@@ -2523,7 +2808,7 @@ def restore_quick_backup(context: Context, backup_name: str) -> dict:
         from .recovery import reattach_collection
 
         if not reattach_collection(ref.collection, context.scene):
-            raise ValueError(f"plugin returned HTTP {error.status} ({error.code}); context recovery failed") from error
+            raise ValueError(f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the Context") from error
         ref = export_destination_context(context)
         result = _send_plugin_restore(ref, backup_name)
     warnings = result.get("warnings", [])
@@ -2559,8 +2844,8 @@ def _send_plugin_clear(ref) -> dict:
         raise _plugin_transport_error(
             error,
             "/backup/clear",
-            "The Dalamud plugin could not be reached while clearing the backups.",
-            "Start XIV Instant Edit in the game and retry.",
+            "Could not reach the Dalamud plugin while clearing the backups.",
+            "Start XIV Instant Edit in the game and try again.",
         ) from error
 
 
@@ -2575,7 +2860,7 @@ def clear_quick_backups(context: Context) -> dict:
         from .recovery import reattach_collection
 
         if not reattach_collection(ref.collection, context.scene):
-            raise ValueError(f"plugin returned HTTP {error.status} ({error.code}); context recovery failed") from error
+            raise ValueError(f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the Context") from error
         return _send_plugin_clear(export_destination_context(context))
 
 
@@ -2630,8 +2915,12 @@ def export_objects_for_scope(ref, scope: str) -> list:
     if scope == "CURRENT_COLLECTION":
         if ref is None:
             raise ContextValidationError(
-                "Select a Context before exporting the XIV Instant Edit Collection."
+                "Select a Context before exporting the Context Collection."
             )
+        aliases = _mashup_output_aliases(ref.context_id)
+        if aliases is not None:
+            # A new mod's mashup Context holds no meshes: its parts are the meshes it has aliases for.
+            return [obj for obj in objects if _mashup_alias(obj, aliases)]
         collection_objects = {obj.as_pointer() for obj in ref.collection.objects}
         return [obj for obj in objects if obj.as_pointer() in collection_objects]
     return objects
@@ -2649,10 +2938,12 @@ def detected_attribute_group_tags(context: Context) -> tuple[str, ...]:
     return tags
 
 
-def raise_unless_exportable(export_objects, game_path: str, *, race_model: bool = False) -> int | None:
+def raise_unless_exportable(export_objects, game_path: str, collection=None, *, race_model: bool = False) -> int | None:
     """Refuse meshes the game cannot use: faces must be triangles and meshes need bone weights.
     Meshes shaped for another race than the model at ``game_path`` is for are refused too, unless they
-    go out as their race's own model (``race_model``); then that race is returned."""
+    go out as their race's own model (``race_model``); then that race is returned. Before the checks,
+    meshes without an armature get the one of the Context ``collection`` and every mesh its
+    transforms applied (prepare_for_export)."""
     race = None
     if race_model:
         race, refusal = racial_scaling.race_model(export_objects, game_path)
@@ -2661,10 +2952,17 @@ def raise_unless_exportable(export_objects, game_path: str, *, race_model: bool 
     if refusal:
         raise ValueError(refusal)
     flush_edit_mode(export_objects)
+    prepare_for_export(export_objects, collection)
+    auto_triangulate(export_objects)
     not_triangulated = check_triangulation(export_objects)
     if not_triangulated:
-        raise ValueError("Not Triangulated: " + ", ".join(not_triangulated) + ".")
-    unweighted = check_weights(export_objects)
+        raise ValueError("Not triangulated: " + ", ".join(not_triangulated) + ".")
+    no_armature = check_armatures(export_objects)
+    if no_armature:
+        raise ValueError(
+            "No armature: " + ", ".join(no_armature)
+            + ". Add an Armature modifier or parent them to the armature before exporting.")
+    unweighted = check_weights(export_objects, no_armature)
     if unweighted:
         raise ValueError(
             "No bone weights: " + ", ".join(unweighted)
@@ -2720,20 +3018,19 @@ def perform_mashup_export(
     minimum_contexts = 1 if allow_single_context else 2
     export_objects, refs, materials, object_contexts = mashup_export_selection(
         context, ref, minimum_contexts=minimum_contexts)
-    export_groups = group_mesh_objects(export_objects)
-    recognized = {obj for group in export_groups for obj in group.objects}
-    unrecognized = [obj.name for obj in export_objects if obj not in recognized]
-    if unrecognized:
+    # Parts take their mesh group's material, so two Contexts' parts can leave one
+    # contributor, which the plugin refuses for the active mod.
+    if destination == "ACTIVE_MOD" and len(refs) < 2:
         raise ValueError(
-            "Visible mesh names must use 'group.part Name' or 'Name group.part': "
-            + ", ".join(unrecognized))
-    raise_unless_exportable(export_objects, ref.source_game_path)
+            "Every part uses the active Context's materials. Export it instead, or choose New Mod.")
+    _export_groups(export_objects)
+    raise_unless_exportable(export_objects, ref.source_game_path, ref.collection)
     attribute_tags, attribute_masks = (
         attribute_group_data(export_objects, use_lods=get_settings().use_lods)
         if getattr(get_instant_edit_props(), "create_attribute_groups", False)
         else ((), {})
     )
-    est_entries, est_issue = hair_skeleton_tags(export_objects)
+    hair_skeleton, est_entries, est_issue = _mashup_hair_skeleton(export_objects)
 
     contributors = _mashup_contributor_payload(refs, materials)
     plugin_destination = "active_mod" if destination == "ACTIVE_MOD" else "new_mod"
@@ -2749,7 +3046,7 @@ def perform_mashup_export(
 
         if not all(reattach_collection(item.collection, context.scene) for item in refs):
             raise ValueError(
-                f"plugin returned HTTP {error.status} ({error.code}); mashup context recovery failed"
+                f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the mashup Context"
             ) from error
         ref = export_destination_context(context)
         export_objects, refs, materials, object_contexts = mashup_export_selection(
@@ -2760,12 +3057,20 @@ def perform_mashup_export(
         if getattr(get_instant_edit_props(), "create_attribute_groups", False):
             attribute_tags, attribute_masks = attribute_group_data(
                 export_objects, use_lods=get_settings().use_lods)
-        est_entries, est_issue = hair_skeleton_tags(export_objects)
+        hair_skeleton, est_entries, est_issue = _mashup_hair_skeleton(export_objects)
     assignments = _mashup_assignment_map(plan, materials)
 
     export_id = uuid.uuid4().hex
     temp_dir = create_job("exports", export_id)
     mdl_path = temp_dir / f"mashup_{export_id}.mdl"
+    # Keyed before the parts take their aliases for the export below.
+    output_aliases = (_mashup_output_alias_map(export_objects, object_contexts, assignments)
+                      if destination == "NEW_MOD" else {})
+    # New Group on a new mod's mashup Context: the parts it had no alias for join its aliases.
+    kept_aliases = _mashup_output_aliases(ref.context_id) if destination == "ACTIVE_MOD" else None
+    added_aliases = (_mashup_output_alias_map(
+        [obj for obj in export_objects if not _mashup_alias(obj, kept_aliases)], object_contexts, assignments)
+        if kept_aliases is not None else {})
     saved_materials = []
     persist_active_assignments = False
     try:
@@ -2783,7 +3088,7 @@ def perform_mashup_export(
         with _exporting_as_mdl():
             export_result(mdl_path.with_suffix(""), "MDL", export_objects=export_objects)
         if not mdl_path.is_file():
-            raise ValueError("Mashup export produced no .mdl file.")
+            raise ValueError("Mashup export did not produce an .mdl file.")
         data = mdl_path.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         payload = {
@@ -2808,6 +3113,8 @@ def perform_mashup_export(
             payload["attributeMasks"] = dict(attribute_masks)
         if est_entries is not None:
             payload["estEntries"] = [dict(entry) for entry in est_entries]
+        if hair_skeleton is not None:
+            payload["hairSkeleton"] = hair_skeleton
         try:
             # Mashups still send on Blender's main thread, so a slow write isn't waited for as long.
             result = _send_plugin_export_to(
@@ -2821,7 +3128,7 @@ def perform_mashup_export(
 
             if not all(reattach_collection(item.collection, context.scene) for item in refs):
                 raise ValueError(
-                    f"plugin returned HTTP {error.status} ({error.code}); mashup context recovery failed"
+                    f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the mashup Context"
                 ) from error
             ref = export_destination_context(context)
             _objects, refs, materials, _object_contexts = mashup_export_selection(
@@ -2836,7 +3143,11 @@ def perform_mashup_export(
         destination_name = result.get("destinationName") or name
         handoff_warnings = []
         if destination == "ACTIVE_MOD":
-            persist_active_assignments = True
+            if kept_aliases is not None:
+                # Its aliases stay as they were; the meshes keep their own materials.
+                _store_mashup_aliases(ref.context_id, {**added_aliases, **kept_aliases})
+            else:
+                persist_active_assignments = True
             try:
                 refresh_variant_targets(
                     context,
@@ -2855,47 +3166,42 @@ def perform_mashup_export(
                     )
             except Exception as error:
                 handoff_warnings.append(
-                    f"Created the mashup, but the new Penumbra target could not be selected: {error}"
+                    f"Created the mashup, but could not select the new Penumbra target: {error}"
                 )
         else:
             output_context = result.get("context")
             if not isinstance(output_context, dict):
                 handoff_warnings.append(
-                    "Created the mashup mod, but the plugin did not return its Blender export context."
+                    "Created the mashup mod, but the plugin did not return a Context for it."
                 )
             else:
                 try:
-                    output_ref, _created_objects = _create_mashup_output_context(
-                        context,
-                        output_context,
-                        str(target),
-                        export_objects,
-                        object_contexts,
-                        assignments,
-                    )
-                    props = get_instant_edit_props()
-                    # The output collection is the complete mashup. Keep the
-                    # original contributor collections available without
-                    # exporting both the sources and their output copies.
-                    props.export_scope = "CURRENT_COLLECTION"
-                    props.export_destination = output_ref.context_id
+                    output_ref = _create_mashup_output_context(
+                        context, output_context, str(target), output_aliases)
+                    get_instant_edit_props().export_destination = output_ref.context_id
                     try:
                         refresh_variant_targets(context)
                     except Exception as error:
                         handoff_warnings.append(
-                            f"Selected the mashup context, but its Penumbra targets could not refresh: {error}"
+                            f"Selected the mashup Context, but could not refresh its Penumbra targets: {error}"
                         )
                 except Exception as error:
                     handoff_warnings.append(
-                        f"Created the mashup mod, but its Blender export context could not be created: {error}"
+                        f"Created the mashup mod, but could not create its Context: {error}"
                     )
         if handoff_warnings:
             warnings = list(warnings) + handoff_warnings
         get_instant_edit_props().last_export_id = export_id
+        # Only parts from two or more mods make a mashup.
+        source_mods = {item.source_mod_directory or item.source_mod_name or item.context_id for item in refs}
+        if len(source_mods) > 1:
+            created = "mashup"
+        else:
+            created = "group" if destination == "ACTIVE_MOD" else "mod"
         get_instant_edit_props().last_status = (
-            f"Created mashup {destination_name} at {target} with warnings: "
+            f"Created {created} {destination_name} at {target} with warnings: "
             f"{plugin_warning_summary(warnings)}"
-            if warnings else f"Created mashup {destination_name} at {target}"
+            if warnings else f"Created {created} {destination_name} at {target}"
         )
         # The mashup just bundled the contributing contexts' materials into
         # the target mod, so any cached "missing material" answer for this
@@ -2954,7 +3260,7 @@ def instant_export_steps(
             raise ValueError("Mod name contains characters that cannot be used in a folder name.")
         new_mod_name = name
     elif new_mod_name is not None:
-        raise ValueError("This context already has a Penumbra destination.")
+        raise ValueError("This Context already has a Penumbra destination.")
     if not pending and props.variant_target == MASHUP_TARGET:
         raise ValueError("Use Quick Export to choose the mashup destination and name.")
     if wants_race_model(props, ref, export_objects_for_scope(ref, getattr(props, "export_scope", "VISIBLE"))):
@@ -2978,27 +3284,29 @@ def instant_export_steps(
     export_objects = export_objects_for_scope(ref, getattr(props, "export_scope", "VISIBLE"))
     if not export_objects:
         raise ValueError("No visible mesh objects to export.")
-    export_groups = group_mesh_objects(export_objects)
-    recognized = {obj for group in export_groups for obj in group.objects}
-    unrecognized = [obj.name for obj in export_objects if obj not in recognized]
-    if unrecognized:
-        raise ValueError(
-            "Visible mesh names must use 'group.part Name' or 'Name group.part': "
-            + ", ".join(unrecognized)
-        )
-    raise_unless_exportable(export_objects, ref.source_game_path)
+    export_groups = _export_groups(export_objects)
+    raise_unless_exportable(export_objects, ref.source_game_path, ref.collection)
+    scaled_race = racial_scaling.own_race(export_objects, ref.source_game_path)
     attribute_tags, attribute_masks = (
         attribute_group_data(export_objects, use_lods=get_settings().use_lods)
         if getattr(props, "create_attribute_groups", False)
         else ((), {})
     )
-    est_entries, est_issue = hair_skeleton_tags(export_objects)
+    hair_skeleton, hair_skeleton_issue = hair_skeleton_payload(
+        export_objects, reset_scaling=get_settings().reset_scaling_on_export)
+    if hair_skeleton_issue:
+        raise ValueError(hair_skeleton_issue)
+    if hair_skeleton is not None:
+        hair_skeleton = with_keep_flags(
+            hair_skeleton, export_objects, getattr(props, "build_hair_skeleton", True),
+            getattr(props, "build_hair_physics", True))
+    est_entries, est_issue = (None, "") if hair_skeleton is not None else hair_skeleton_tags(export_objects)
 
     export_id = uuid.uuid4().hex
     temp_dir = create_job("exports", export_id)
     mdl_path = temp_dir / f"model_{export_id}.mdl"
     try:
-        yield steps.Step("Exporting the model.", 0, 2)
+        yield steps.Step("Exporting model.", 0, 2)
         saved_materials = _use_mashup_source_materials(export_objects, ref.context_id)
         try:
             with _exporting_as_mdl():
@@ -3006,7 +3314,7 @@ def instant_export_steps(
         finally:
             _restore_object_materials(saved_materials)
         if not mdl_path.is_file():
-            raise ValueError("Export produced no .mdl file.")
+            raise ValueError("Export did not produce an .mdl file.")
 
         byte_size, digest = _file_digest(mdl_path)
 
@@ -3022,12 +3330,13 @@ def instant_export_steps(
                 variant_name,
                 variant_group_name,
                 variant_target,
-                backup_existing=False if pending else None,
                 setup_in_penumbra=not pending and not in_place,
                 new_mod_name=new_mod_name,
                 attribute_tags=attribute_tags,
                 attribute_masks=attribute_masks,
                 est_entries=est_entries,
+                racial_scaling_race=scaled_race,
+                hair_skeleton=hair_skeleton,
             )
 
         result, ref = yield from _send_with_reattach(ref, payload, "/export", steps.Step("Sending to Penumbra.", 1, 2))
@@ -3064,7 +3373,7 @@ def instant_export_steps(
         if refresh_error is not None:
             # The model and Penumbra setup have already completed. Leave the
             # target tree recoverable through its manual refresh button.
-            props.last_status += f"; Penumbra targets could not refresh: {refresh_error}"
+            props.last_status += f"; could not refresh Penumbra targets: {refresh_error}"
         return mdl_path
     finally:
         try:
@@ -3095,7 +3404,7 @@ def _send_with_reattach(ref, payload_for, endpoint: str, step: steps.Step):
         scene = bpy.context.scene
         if not apply_reattach(ref.collection, answer, scene):
             raise ValueError(
-                f"plugin returned HTTP {error.status} ({error.code}); context recovery failed"
+                f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the Context"
             ) from error
         ref = validate_context(ref.context_id, scene)
         send = partial(_send_plugin_export_to, ref, payload_for(ref), endpoint)
@@ -3109,7 +3418,7 @@ def _apply_promoted_context(context: Context, ref, result: dict):
     if promoted is None:
         return ref
     if not isinstance(promoted, dict):
-        raise ValueError("plugin returned an invalid promoted context")
+        raise ValueError("the plugin returned an invalid updated Context")
     ref = reattach_context(ref.collection, promoted, context.scene)
     props = get_instant_edit_props()
     props.context_version = int(promoted.get("version", VERSION))
@@ -3137,7 +3446,6 @@ def build_race_payload(ref, export_id: str, mdl_path: Path, byte_size: int, sha2
         "filePath": str(mdl_path),
         "size": byte_size,
         "sha256": sha256,
-        "backupExisting": new_mod_name is None and bool(getattr(get_settings(), "backup_models_on_export", False)),
     }
     if new_mod_name is not None:
         payload["newModName"] = new_mod_name
@@ -3159,20 +3467,14 @@ def race_export_steps(context: Context, ref, new_mod_name: str | None = None):
     export_objects = export_objects_for_scope(ref, getattr(props, "export_scope", "VISIBLE"))
     if not export_objects:
         raise ValueError("No visible mesh objects to export.")
-    export_groups = group_mesh_objects(export_objects)
-    recognized = {obj for group in export_groups for obj in group.objects}
-    unrecognized = [obj.name for obj in export_objects if obj not in recognized]
-    if unrecognized:
-        raise ValueError(
-            "Visible mesh names must use 'group.part Name' or 'Name group.part': "
-            + ", ".join(unrecognized)
-        )
-    race = raise_unless_exportable(export_objects, ref.source_game_path, race_model=True)
+    export_groups = _export_groups(export_objects)
+    race = raise_unless_exportable(export_objects, ref.source_game_path, ref.collection, race_model=True)
     attribute_tags, attribute_masks = (
         attribute_group_data(export_objects, use_lods=get_settings().use_lods)
         if getattr(props, "create_attribute_groups", False)
         else ((), {})
     )
+    _refuse_hair_rig(export_objects)
     est_entries, est_issue = hair_skeleton_tags(export_objects)
     pending = ref.destination_state == "new_mod_required"
 
@@ -3180,7 +3482,7 @@ def race_export_steps(context: Context, ref, new_mod_name: str | None = None):
     temp_dir = create_job("exports", export_id)
     mdl_path = temp_dir / f"model_{export_id}.mdl"
     try:
-        yield steps.Step("Exporting the model.", 0, 2)
+        yield steps.Step("Exporting model.", 0, 2)
         saved_materials = _use_mashup_source_materials(export_objects, ref.context_id)
         try:
             with _exporting_as_mdl():
@@ -3188,7 +3490,7 @@ def race_export_steps(context: Context, ref, new_mod_name: str | None = None):
         finally:
             _restore_object_materials(saved_materials)
         if not mdl_path.is_file():
-            raise ValueError("Export produced no .mdl file.")
+            raise ValueError("Export did not produce an .mdl file.")
         byte_size, digest = _file_digest(mdl_path)
 
         def payload(current_ref):
@@ -3218,7 +3520,7 @@ def race_export_steps(context: Context, ref, new_mod_name: str | None = None):
             props.variant_targets_context_id = ""
         refresh_error = refresh_variant_targets_after_operation(context)
         if refresh_error is not None:
-            props.last_status += f"; Penumbra targets could not refresh: {refresh_error}"
+            props.last_status += f"; could not refresh Penumbra targets: {refresh_error}"
         return mdl_path
     finally:
         try:
@@ -3263,7 +3565,8 @@ def _sizes_target(props, ref) -> tuple[str, str | None]:
 def build_sizes_payload(ref, export_id: str, files: list[dict], default_size: str, props, group_name: str,
                         group_id: str | None, *, attribute_tags: tuple[str, ...] = (),
                         attribute_masks: dict[str, int] | None = None,
-                        est_entries: list[dict] | None = None) -> dict:
+                        est_entries: list[dict] | None = None,
+                        racial_scaling_race: int | None = None) -> dict:
     """Build the plugin's request for a Quick Export at Magic Fit's sizes: each size's model (``files``:
     name, filePath, size, sha256) for an option of one group, as build_export_payload does for one model."""
     payload = {
@@ -3276,7 +3579,6 @@ def build_sizes_payload(ref, export_id: str, files: list[dict], default_size: st
         "variantTarget": "group" if group_id else "new_group",
         "defaultSize": default_size,
         "sizes": [dict(file) for file in files],
-        "backupExisting": bool(getattr(get_settings(), "backup_models_on_export", False)),
     }
     if group_id:
         payload["variantTargetId"] = group_id
@@ -3288,6 +3590,8 @@ def build_sizes_payload(ref, export_id: str, files: list[dict], default_size: st
         payload["attributeMasks"] = dict(attribute_masks or {})
     if est_entries is not None:
         payload["estEntries"] = [dict(entry) for entry in est_entries]
+    if racial_scaling_race is not None:
+        payload["racialScalingRace"] = racial_scaling_race
     return payload
 
 
@@ -3302,20 +3606,15 @@ def sizes_export_steps(context: Context, ref):
     export_objects = export_objects_for_scope(ref, getattr(props, "export_scope", "VISIBLE"))
     if not export_objects:
         raise ValueError("No visible mesh objects to export.")
-    export_groups = group_mesh_objects(export_objects)
-    recognized = {obj for group in export_groups for obj in group.objects}
-    unrecognized = [obj.name for obj in export_objects if obj not in recognized]
-    if unrecognized:
-        raise ValueError(
-            "Visible mesh names must use 'group.part Name' or 'Name group.part': "
-            + ", ".join(unrecognized)
-        )
-    raise_unless_exportable(export_objects, ref.source_game_path)
+    _export_groups(export_objects)
+    raise_unless_exportable(export_objects, ref.source_game_path, ref.collection)
+    scaled_race = racial_scaling.own_race(export_objects, ref.source_game_path)
     attribute_tags, attribute_masks = (
         attribute_group_data(export_objects, use_lods=get_settings().use_lods)
         if getattr(props, "create_attribute_groups", False)
         else ((), {})
     )
+    _refuse_hair_rig(export_objects)
     est_entries, est_issue = hair_skeleton_tags(export_objects)
 
     export_id = uuid.uuid4().hex
@@ -3329,13 +3628,17 @@ def sizes_export_steps(context: Context, ref):
             exports = ShapeExports(objects, "MDL")
             return exports
 
-        def export(_sized, index, name):
+        def export(sized, index, name):
             mdl_path = temp_dir / f"size_{index}.mdl"
             exports.write(mdl_path.with_suffix(""))
             if not mdl_path.is_file():
-                raise ValueError(f"Export produced no .mdl file for {name}.")
+                raise ValueError(f"Export did not produce an .mdl file for {name}.")
             byte_size, digest = _file_digest(mdl_path)
-            files.append({"name": name, "filePath": str(mdl_path), "size": byte_size, "sha256": digest})
+            file = {"name": name, "filePath": str(mdl_path), "size": byte_size, "sha256": digest}
+            body = sizes.section(getattr(sized, "size", None))
+            if body is not None:
+                file["section"] = body
+            files.append(file)
 
         saved_materials = _use_mashup_source_materials(export_objects, ref.context_id)
         try:
@@ -3349,11 +3652,12 @@ def sizes_export_steps(context: Context, ref):
         def payload(current_ref):
             return build_sizes_payload(
                 current_ref, export_id, files, default_size, props, group_name, group_id,
-                attribute_tags=attribute_tags, attribute_masks=attribute_masks, est_entries=est_entries)
+                attribute_tags=attribute_tags, attribute_masks=attribute_masks, est_entries=est_entries,
+                racial_scaling_race=scaled_race)
 
         result, ref = yield from _send_with_reattach(
             ref, payload, "/export/sizes",
-            sizes.Step(len(results), len(results), "", "Sending the sizes to Penumbra"))
+            sizes.Step(len(results), len(results), "", "Sending sizes to Penumbra"))
         context = bpy.context
         props.last_export_id = export_id
         group = result.get("destinationName") or group_name
@@ -3368,7 +3672,7 @@ def sizes_export_steps(context: Context, ref):
         refresh_error = refresh_variant_targets_after_operation(
             context, select_group_name=group, select_option_name=default_size)
         if refresh_error is not None:
-            props.last_status += f"; Penumbra targets could not refresh: {refresh_error}"
+            props.last_status += f"; could not refresh Penumbra targets: {refresh_error}"
         return Path(result.get("targetFilePath") or ref.target_file_path)
     finally:
         try:
@@ -3379,6 +3683,7 @@ def sizes_export_steps(context: Context, ref):
 
 CLASSES = [
     InstantImport,
+    ConfirmReplaceSend,
     RefreshVariantTargets,
     SelectVariantTarget,
     SelectExportContext,

@@ -17,7 +17,13 @@ internal static class PathNormalizer
 
     /// <summary>A mod-relative path as a comparison key: forward slashes, no leading slash, lower case.</summary>
     public static string RelKey(string relPath)
-        => relPath.Replace('\\', '/').Trim().TrimStart('/').ToLowerInvariant();
+    {
+        var key = relPath.Replace('\\', '/').Trim().TrimStart('/').ToLowerInvariant();
+        // "./a" and "a//b" name the same file as "a" and "a/b".
+        return key.Contains("./", StringComparison.Ordinal) || key.Contains("//", StringComparison.Ordinal) || key.EndsWith("/.", StringComparison.Ordinal)
+            ? string.Join('/', key.Split('/').Where(part => part is not ("" or ".")))
+            : key;
+    }
 
     /// <summary>A mod-relative path as written into meta.json: backslashes, as Penumbra writes them.</summary>
     public static string RelPathForMeta(string relPath)
@@ -46,10 +52,18 @@ internal static class PathNormalizer
         return true;
     }
 
-    /// <summary>The file on disk a meta.json value points at: relative values under the mod folder, absolute ones as they are.</summary>
+    /// <summary>Stands in for a value that points outside the mod folder: a place under it where no file is, so nothing outside is ever touched.</summary>
+    public const string OutsideModName = "instant_edit_outside_the_mod_folder";
+
+    /// <summary>
+    /// The file on disk a meta.json value points at, under the mod folder. A value that is not a
+    /// safe relative path (absolute, network, a drive like "C:x", or climbing with "..") is outside
+    /// the mod: it maps to <see cref="OutsideModName"/> (never a file), so no caller stats, reads or
+    /// writes whatever the mod's meta.json names.
+    /// </summary>
     public static string ToDiskPath(string modFolder, string relPath)
-        => IsAbsolute(relPath)
-            ? relPath
+        => !IsSafeRel(relPath)
+            ? Path.Combine(modFolder, OutsideModName)
             : Path.Combine(modFolder, relPath.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar).TrimStart(Path.DirectorySeparatorChar));
 
     /// <summary>Whether a string looks like a game path at all: a folder, a file name and an extension, no drive or backslash.</summary>
@@ -76,15 +90,21 @@ internal static class PathNormalizer
         return true;
     }
 
-    /// <summary>A file or folder name made safe for a path segment (used for option folders inside a mod).</summary>
+    /// <summary>
+    /// A file or folder name made safe for a path segment (used for option folders inside a mod). A name
+    /// Windows reads as a device (CON, NUL, COM1 and the like, with or without an extension) gets a '_' in
+    /// front, as <c>PortSession.SanitizeFolderName</c> does: a folder or file of that name cannot be made.
+    /// </summary>
     public static string SafeSegment(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var chars = name.Trim().ToCharArray();
+        var chars = InstantEdit.Services.PathRules.PlainDashes(name.Trim()).ToCharArray();
         for (int i = 0; i < chars.Length; i++)
             if (Array.IndexOf(invalid, chars[i]) >= 0)
                 chars[i] = '_';
         var result = new string(chars).Trim().TrimEnd('.');
-        return result.Length == 0 ? "_" : result;
+        if (result.Length == 0)
+            return "_";
+        return InstantEdit.Services.PathRules.IsReservedDeviceName(result) ? "_" + result : result;
     }
 }

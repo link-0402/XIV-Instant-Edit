@@ -20,6 +20,8 @@ internal enum PhysicsFix
     ChestGroup,
     /// <summary> Springs, pins, connectors and alignments on points that don't exist, and shapes the file lacks, are removed. </summary>
     RemoveBroken,
+    /// <summary> A tail's points and tip that follow the animation less than the game's tail are raised to its Follow pose. </summary>
+    TailFollow,
 }
 
 /// <summary> A problem in one simulator (or the file's shapes, at -1), with an optional fix. </summary>
@@ -31,19 +33,21 @@ internal sealed record PhysicsIssue(PhysicsIssueLevel Level, int Simulator, stri
 /// because popular presets ship it and the game copes: points past a chain's end (VFXEditor numbers
 /// points from 1 in its preview, the game from 0), shapes the file doesn't define, a point without a
 /// bone before the tip, bones the character's skeleton lacks, swing limits over 180° and body areas
-/// in groups that unrelated gear turns off. Simulators the builder leaves out are skipped.
+/// in groups that unrelated gear turns off, and a tail that follows the animation less than the game's
+/// own (checked against the race's game body file when given). Simulators the builder leaves out are skipped.
 /// </summary>
 internal static class PhysicsValidation
 {
     private const float SwingLimit = MathF.PI + 1e-4f;
+    private const string TailPrefix = "n_sippo_";
 
-    public static IReadOnlyList<PhysicsIssue> Check(PhybFile file, PhysicsSkeleton? skeleton)
+    public static IReadOnlyList<PhysicsIssue> Check(PhybFile file, PhysicsSkeleton? skeleton, PhybFile? game = null)
     {
         var issues = new List<PhysicsIssue>();
         var shapes = file.Collision.Names.Select(name => name.Text).ToList();
         var shapeSet = shapes.ToHashSet(StringComparer.Ordinal);
         foreach (var duplicate in shapes.GroupBy(name => name, StringComparer.Ordinal).Where(group => group.Count() > 1))
-            issues.Add(new(PhysicsIssueLevel.Warning, -1, $"Two collision shapes are named {duplicate.Key}; simulators can only use the first."));
+            issues.Add(new(PhysicsIssueLevel.Warning, -1, $"Two collision shapes are named {duplicate.Key}; only the first can be used."));
         CheckShapes(file.Collision, skeleton, issues);
 
         for (var s = 0; s < file.Simulators.Count; s++)
@@ -73,9 +77,10 @@ internal static class PhysicsValidation
                 }
                 if (chain.Nodes[0].Bone.IsEmpty)
                     Add(PhysicsIssueLevel.Error, $"{label} starts without a bone.");
-                for (var n = 1; n < chain.Nodes.Count - 1; n++)
+                // The tip is the first point without a bone; a second one has no place the game knows.
+                for (var n = PhysicsKnobs.TipIndex(chain) + 1; n < chain.Nodes.Count; n++)
                     if (chain.Nodes[n].Bone.IsEmpty)
-                        Add(PhysicsIssueLevel.Warning, $"{label}: point {n + 1} has no bone, so the points after it may not move as meant. Only the tip usually has none.");
+                        Add(PhysicsIssueLevel.Warning, $"{label}: point {n + 1} has no bone, so later points may not move as expected. Usually only the tip has no bone.");
                 if (!Finite(chain.Dampening) || !Finite(chain.MaxSpeed) || !Finite(chain.Friction) || !Finite(chain.CollisionDampening) ||
                     !Finite(chain.RepulsionStrength) || !Finite(chain.LastBoneOffset) ||
                     chain.Nodes.Any(node => !Finite(node.Radius) || !Finite(node.AttractByAnimation) || !Finite(node.WindScale) ||
@@ -94,7 +99,7 @@ internal static class PhysicsValidation
                     for (var n = 0; n < chain.Nodes.Count - 1; n++)
                         if (!chain.Nodes[n].Bone.IsEmpty && !skeleton.Has(chain.Nodes[n].Bone.Text))
                         {
-                            Add(PhysicsIssueLevel.Warning, $"{label}: your skeleton has no {chain.Nodes[n].Bone.Text}, so this chain does nothing on you.");
+                            Add(PhysicsIssueLevel.Warning, $"{label}: your skeleton doesn't have {chain.Nodes[n].Bone.Text}, so this chain has no effect.");
                             break;
                         }
             }
@@ -129,6 +134,9 @@ internal static class PhysicsValidation
                     : $"{broken.Count} links point at things that don't exist, such as {broken[0]}. The game probably ignores them.",
                     PhysicsFix.RemoveBroken);
 
+            if (game != null && FollowsLess(simulator, game))
+                Add(PhysicsIssueLevel.Warning, "Tail animations barely show: Follow pose is lower than the game default.", PhysicsFix.TailFollow);
+
             if (area.Body && simulator.Group != PhysicsAreas.ChestGroup)
                 Add(PhysicsIssueLevel.Warning, PhysicsGroups.IsHair(simulator.Group)
                     ? $"In a hair group ({simulator.Group}): hats that turn off hair physics stop it, and tops that turn off breast physics don't."
@@ -154,8 +162,37 @@ internal static class PhysicsValidation
                 issues.Add(new(PhysicsIssueLevel.Warning, -1, $"The collision shape {shape} sits on {bone}, which your skeleton doesn't have."));
     }
 
-    /// <summary> Applies a fix to a simulator. </summary>
-    public static void Apply(PhybFile file, PhysicsFix fix, int simulator)
+    /// <summary>
+    /// Whether a tail chain's points or tip let the animation pull them back less than the same points of the game's tail. Physics
+    /// then places the tail on its own and animated tails, swing layers among them, barely show: the user's tail at 60% of the game's
+    /// Follow pose on its points and 0.004 at its tip (the game's Miqo'te tip: 1) bent 3 to 11 degrees a joint (2026-11-30).
+    /// </summary>
+    private static bool FollowsLess(PhybSimulator simulator, PhybFile game)
+        => TailPoints(simulator, game).Any(pair => pair.Point.AttractByAnimation < pair.Game.AttractByAnimation * 0.9f);
+
+    /// <summary> Each point of the simulator's tail chains with the same point of the game's tail: the same bone, or the tip. </summary>
+    private static IEnumerable<(PhybNode Point, PhybNode Game)> TailPoints(PhybSimulator simulator, PhybFile game)
+    {
+        foreach (var chain in simulator.Chains)
+        {
+            if (chain.Nodes.Count < 2 || !chain.Nodes[0].Bone.Text.StartsWith(TailPrefix, StringComparison.Ordinal))
+                continue;
+            var own = game.Simulators.SelectMany(s => s.Chains).FirstOrDefault(c => c.Nodes.Count > 1 && c.Nodes[0].Bone.Text == chain.Nodes[0].Bone.Text);
+            if (own == null)
+                continue;
+            var (tip, ownTip) = (PhysicsKnobs.TipIndex(chain), PhysicsKnobs.TipIndex(own));
+            for (var n = 0; n < chain.Nodes.Count; n++)
+            {
+                var node = chain.Nodes[n];
+                var same = n == tip ? own.Nodes[ownTip] : own.Nodes.FirstOrDefault(o => !node.Bone.IsEmpty && o.Bone.Text == node.Bone.Text);
+                if (same != null)
+                    yield return (node, same);
+            }
+        }
+    }
+
+    /// <summary> Applies a fix to a simulator; <see cref="PhysicsFix.TailFollow"/> needs the race's game body file. </summary>
+    public static void Apply(PhybFile file, PhysicsFix fix, int simulator, PhybFile? game = null)
     {
         if (simulator < 0 || simulator >= file.Simulators.Count)
             return;
@@ -171,6 +208,10 @@ internal static class PhysicsValidation
                 break;
             case PhysicsFix.RemoveBroken:
                 RemoveBroken(file, target);
+                break;
+            case PhysicsFix.TailFollow when game != null:
+                foreach (var (point, same) in TailPoints(target, game))
+                    point.AttractByAnimation = Math.Max(point.AttractByAnimation, same.AttractByAnimation);
                 break;
         }
     }

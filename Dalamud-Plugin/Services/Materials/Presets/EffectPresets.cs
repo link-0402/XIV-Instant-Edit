@@ -4,14 +4,26 @@ using static InstantEdit.Services.Materials.Presets.PresetChecks;
 
 namespace InstantEdit.Services.Materials.Presets;
 
-/// <summary>The presets the Material window offers, in the order it shows them. Adding one is adding a class here.</summary>
+/// <summary>
+/// The presets the Material window offers, in the order it shows them: shader setups, then looks. Adding
+/// one is adding a class here.
+/// </summary>
 public static class EffectPresets
 {
     public static IReadOnlyList<MaterialEffectPreset> All { get; } =
     [
-        new Metal(), new Glow(), new ScrollingPattern(), new Glass(), new SeeThrough(), new Matcap(), new Dyeable(), new DetailPattern(),
-        new Velvet(), new CleanUp(),
+        new Matcap(), new ScrollingPattern(), new Glass(),
+        new Metal(), new Glow(), new Velvet(), new Dyeable(), new DetailPattern(), new SeeThrough(),
     ];
+
+    /// <summary>Clean up, which the window's menu offers on its own, asking first.</summary>
+    public static MaterialEffectPreset CleanUp { get; } = new CleanUpPreset();
+
+    private const string LegacyRowsNote = "Convert to Dawntrail first. This shader can't use legacy colour rows.";
+
+    /// <summary>Rows only Convert to Dawntrail carries over: a 16-row table, or any table on characterlegacy.shpk, which reads its rows its own way.</summary>
+    private static bool LegacyRows(MaterialDocument doc)
+        => doc.Table is { Kind: ColorTableKind.Legacy } || doc.Table != null && doc.ShaderPackage.Equals(LegacyConversion.LegacyShader, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Builds a result, adding the row target's note to the warnings.</summary>
     private static PresetResult Result(MaterialDocument doc, List<string> changes, List<string> warnings, string? note = null, params PresetTexture[] textures)
@@ -21,15 +33,13 @@ public static class EffectPresets
         return new PresetResult(doc, changes, warnings, textures);
     }
 
-    /// <summary>Switches the shader and fits the material to it; the fitting notes become changes.</summary>
-    private static MaterialDocument Switch(MaterialDocument doc, string package, List<string> changes)
+    /// <summary>Switches the shader, fits the material to it and fills the slots it leaves empty; the fitting notes become changes.</summary>
+    private static MaterialDocument Switch(PresetContext context, MaterialDocument doc, string package, List<string> changes, List<PresetTexture> textures)
     {
         if (doc.ShaderPackage.Equals(package, StringComparison.OrdinalIgnoreCase) || ShaderPackages.Get(package) is not { } facts)
             return doc;
-        var (switched, notes) = MaterialSession.Reconcile(doc.WithShaderPackage(package), facts);
         changes.Add($"Shader is now {package}.");
-        changes.AddRange(notes);
-        return switched;
+        return SwitchShader(context, doc, facts, changes, textures);
     }
 
     private sealed class Metal : MaterialEffectPreset
@@ -40,8 +50,8 @@ public static class EffectPresets
         public override string Requirement => "Needs Dawntrail colour rows.";
         public override bool Applies(PresetContext context) => HasRows(context);
 
-        // Full shine, and green 0.5 keeps the rows' roughness.
-        public override MaskEdit MaskEdit { get; } = new(1f, 0.5f);
+        // Full shine, green 0.5 keeps the rows' roughness, and no darkening of the base colour.
+        public override MaskEdit MaskEdit { get; } = new(1f, 0.5f, 1f);
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
         {
@@ -53,9 +63,9 @@ public static class EffectPresets
             {
                 var (red, green) = MaskMeans(mask);
                 if (green > 0.6f)
-                    warnings.Add("The mask's green channel is rough; the metal will look dull. Darken it in the mask, or tick Adjust mask.");
+                    warnings.Add("The mask's green channel is rough, so the metal looks dull. Tick Adjust mask.");
                 if (red < 0.3f)
-                    warnings.Add("The mask's red channel is dark; the metal will barely shine. Brighten it in the mask, or tick Adjust mask.");
+                    warnings.Add("The mask's red channel is dark, so the metal barely shines. Tick Adjust mask.");
             }
             else if (!context.AdjustsMask)
                 warnings.Add("The mask texture couldn't be read, so it wasn't checked.");
@@ -66,9 +76,9 @@ public static class EffectPresets
     private sealed class Glow : MaterialEffectPreset
     {
         public override string Name => "Glow";
-        public override string Description => "Rows (or the glow colour) light up.";
+        public override string Description => "Lights up the rows or glow colour.";
         public override bool NeedsRows => true;
-        public override string Requirement => "Needs colour rows or a shader that reads the glow colour.";
+        public override string Requirement => "Needs colour rows or a shader that supports glow colour.";
         public override bool Applies(PresetContext context) => HasRows(context) || Reads(context, EmissiveColor);
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
@@ -102,31 +112,34 @@ public static class EffectPresets
 
         public override string Name => "Scrolling pattern";
         public override string Description => "Glowing veins scroll across the rows.";
+        public override PresetKind Kind => PresetKind.Setup;
         public override bool NeedsRows => true;
-        public override string Requirement => "Needs normal, mask and index textures.";
-
-        public override bool Applies(PresetContext context)
-            => new[] { NormalSampler, MaskSampler, IndexSampler }.All(sampler => context.Doc.Slots.Any(slot => slot.SamplerId == sampler && slot.Path.Length > 0));
+        public override string Requirement => LegacyRowsNote;
+        public override bool Applies(PresetContext context) => !LegacyRows(context.Doc);
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
         {
             var changes = new List<string>();
-            var doc = Switch(context.Doc, "characterscroll.shpk", changes);
+            var textures = new List<PresetTexture>();
+            var (doc, madeIndex) = WithMissingTextures(context, context.Doc, [NormalSampler, MaskSampler, IndexSampler], changes, textures);
+            doc = Switch(context, doc, "characterscroll.shpk", changes, textures);
             doc = doc.WithKey(ReflectionSource, Catchlight);
             var existing = doc.Slots.FirstOrDefault(slot => slot.SamplerId == CatchlightSampler && slot.Path.Length > 0);
-            var textures = new List<PresetTexture>();
             if (existing == null)
             {
-                var path = BesideMaterial(context.MaterialGamePath, "_fx.tex");
+                var path = NewTexturePath(context, "_fx.tex");
                 doc = WithSamplerPath(doc, CatchlightSampler, path);
                 textures.Add(new PresetTexture("Scroll pattern", path, ScrollPattern()));
                 changes.Add($"Added the pattern texture {path}. Replace it with your own image later.");
             }
             doc = doc.WithConstant(0x738A241C, [0.2f]).WithConstant(0x71CC9A45, [0.2f]).WithConstant(0x43345395, [1.5f]).WithConstant(0x4172EDCC, [1.5f]);
             changes.Add("Reflections come from the pattern; layer 1 scrolls at 0.2 and repeats 1.5 times.");
-            var (rows, note) = Rows(context with { Doc = doc }, target);
-            doc = EditRows(doc, rows, row => row with { ScrollLayer = 1f, Emissive = ScrollGlow(row) });
-            changes.Add($"{RowCount(rows.Length)} show layer 1 and glow, since the pattern shows through the glow.");
+            // A new index shows pair 1 only, so every row may scroll.
+            var (rows, note) = Rows(context with { Doc = doc }, madeIndex ? RowTarget.All : target);
+            // The pattern is the rows' reflection (the key above), so it shows only at their reflection strength:
+            // every scrolling row in scroll mods has it at 1 or more. At 0 the part glows flat.
+            doc = EditRows(doc, rows, row => row with { ScrollLayer = 1f, SphereMapMask = 1f, Emissive = ScrollGlow(row) });
+            changes.Add($"Layer 1 at full reflection strength and glow on {RowCount(rows.Length)}.");
             return Result(doc, changes, [], note, [.. textures]);
         }
     }
@@ -135,23 +148,26 @@ public static class EffectPresets
     {
         public override string Name => "Glass";
         public override string Description => "See-through glass that bends what is behind it.";
-        public override bool Applies(PresetContext context) => context.Facts.SamplesColorTable;
-        public override string Requirement => "Needs a gear shader.";
+        public override PresetKind Kind => PresetKind.Setup;
+        public override string Requirement => LegacyRowsNote;
+        public override bool Applies(PresetContext context) => !LegacyRows(context.Doc);
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
         {
             var changes = new List<string>();
-            var doc = Switch(context.Doc, "characterglass.shpk", changes);
+            var textures = new List<PresetTexture>();
+            var (doc, _) = WithMissingTextures(context, context.Doc, [NormalSampler, MaskSampler, IndexSampler], changes, textures);
+            doc = Switch(context, doc, "characterglass.shpk", changes, textures);
             doc = doc.WithConstant(0x7801E004, [1.5f]).WithConstant(0xC4647F37, [0.1f]).WithFlags(doc.ShaderFlags | Translucent);
             changes.Add("Refraction 1.5, glass thickness 0.1, translucent.");
-            return Result(doc, changes, []);
+            return Result(doc, changes, [], null, [.. textures]);
         }
     }
 
     private sealed class SeeThrough : MaterialEffectPreset
     {
         public override string Name => "See-through";
-        public override string Description => "The material's alpha shows through.";
+        public override string Description => "Makes parts see-through using the material's alpha.";
         public override string Requirement => TranslucentCrashNote;
         public override bool Applies(PresetContext context) => !TranslucentCrashes(context.Doc.ShaderPackage);
 
@@ -165,8 +181,10 @@ public static class EffectPresets
                 doc = doc.WithConstant(id, [value]);
                 changes.Add(label[..1].ToUpperInvariant() + label[1..] + ".");
             }
-            if (!Reads(context, 0x29AC0223))
-                warnings.Add("This shader ignores the alpha values; only the translucent flag applies.");
+            if (NoPixelAlpha(doc.ShaderPackage))
+                warnings.Add(NoPixelAlphaNote);
+            else if (!Reads(context, 0x29AC0223))
+                warnings.Add("This shader ignores alpha values; only Translucent applies.");
             return Result(doc, changes, warnings);
         }
     }
@@ -174,17 +192,20 @@ public static class EffectPresets
     private sealed class Matcap : MaterialEffectPreset
     {
         public override string Name => "Matcap";
-        public override string Description => "A painted lighting ball from the matcap library shades it.";
-        public override string Requirement => "Needs a normal map.";
-        public override bool Applies(PresetContext context) => context.Doc.Slots.Any(slot => slot.SamplerId == NormalSampler && slot.Path.Length > 0);
+        public override string Description => "Shades the material with a painted lighting ball from the matcap library.";
+        public override PresetKind Kind => PresetKind.Setup;
+        public override bool Applies(PresetContext context) => true;
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
         {
             var changes = new List<string>();
-            var doc = Switch(context.Doc, "characterreflection.shpk", changes);
+            var textures = new List<PresetTexture>();
+            var (doc, _) = WithMissingTextures(context, context.Doc, [NormalSampler], changes, textures);
+            // Before the switch, so the switch keeps it rather than filling the slot itself.
             doc = WithSamplerPath(doc, CatchlightSampler, MaterialPatcher.MatcapLibraryDefault);
             changes.Add($"The catchlight texture is {MaterialPatcher.MatcapLibraryDefault}. Pick another from the matcap library in Textures.");
-            return Result(doc, changes, []);
+            doc = Switch(context, doc, "characterreflection.shpk", changes, textures);
+            return Result(doc, changes, [], null, [.. textures]);
         }
     }
 
@@ -207,14 +228,14 @@ public static class EffectPresets
             var warnings = new List<string>();
             if (context.DyeTemplate == 0)
                 warnings.Add("Pick each row's dye template in its Dye section.");
-            return Result(context.Doc.WithTable(table), [$"{RowCount(rows.Length)} take dye channel 1."], warnings, note);
+            return Result(context.Doc.WithTable(table), [$"Dye channel 1 set on {RowCount(rows.Length)}."], warnings, note);
         }
     }
 
     private sealed class DetailPattern : MaterialEffectPreset
     {
         public override string Name => "Detail pattern";
-        public override string Description => "A fine fabric-like pattern over the rows (or the skin).";
+        public override string Description => "A fine fabric-like pattern over the rows or skin.";
         public override bool NeedsRows => true;
         public override string Requirement => "Needs colour rows or a skin shader.";
         public override bool Applies(PresetContext context) => HasRows(context) || Reads(context, TileIndex);
@@ -244,7 +265,7 @@ public static class EffectPresets
         public override string Name => "Velvet";
         public override string Description => "Soft sheen at the edges, like velvet.";
         public override bool NeedsRows => true;
-        public override string Requirement => "Needs colour rows or a shader that reads sheen.";
+        public override string Requirement => "Needs colour rows or a shader that supports sheen.";
         public override bool Applies(PresetContext context) => HasRows(context) || Reads(context, SheenRate);
 
         public override PresetResult Apply(PresetContext context, RowTarget target)
@@ -267,7 +288,7 @@ public static class EffectPresets
         }
     }
 
-    private sealed class CleanUp : MaterialEffectPreset
+    private sealed class CleanUpPreset : MaterialEffectPreset
     {
         private const uint VertexColour = 0xF52CCF05;
         private const uint UsualVertexColour = 0xA7D2FF60;
@@ -301,7 +322,7 @@ public static class EffectPresets
             if (facts.Key(VertexColour) is { } vertex && vertex.Values.Contains(UsualVertexColour) && doc.KeyValue(VertexColour) != UsualVertexColour)
             {
                 doc = doc.WithKey(VertexColour, UsualVertexColour);
-                changes.Add("Sets Vertex colour to the usual one for gear.");
+                changes.Add("Sets Vertex colour to the standard value for gear.");
             }
             if (changes.Count == 0)
                 changes.Add("Nothing to clean up.");

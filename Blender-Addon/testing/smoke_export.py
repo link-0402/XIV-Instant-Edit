@@ -1,13 +1,17 @@
 """Headless Blender smoke test for standalone Simple Export."""
 
+import dataclasses
 import importlib
 import json
+import os
+import re
 import sys
 import tempfile
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -83,6 +87,158 @@ def assert_corner_aware_uv_export(addon) -> None:
     print("[PASS] Corner-aware export preserves UV seams and logical layer order")
     bpy.data.objects.remove(obj, do_unlink=True)
     bpy.data.meshes.remove(mesh)
+
+
+def assert_export_vertex_count(addon) -> None:
+    constructor = importlib.import_module(f"{addon.__name__}.io.model.exp.constructor")
+    streams_module = importlib.import_module(f"{addon.__name__}.io.model.exp.streams")
+    scene_module = importlib.import_module(f"{addon.__name__}.io.model.exp.scene")
+    ui = importlib.import_module(f"{addon.__name__}.ui")
+    # About 100,000 triangles, a UV seam where the sphere's map wraps, and one sharp edge.
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=256, ring_count=200)
+    obj = bpy.context.active_object
+    obj.name = "0.0 Vertex Count"
+    obj.data.shade_smooth()
+    obj.data.edges[300].use_edge_sharp = True
+    copy = obj.copy()
+    copy.data = obj.data.copy()
+    bpy.context.collection.objects.link(copy)
+    try:
+        started = time.perf_counter()
+        count, no_shapes, _estimated = constructor.export_vertex_count([obj])
+        elapsed = time.perf_counter() - started
+        if no_shapes:
+            raise AssertionError(f"A mesh without shape keys counted {no_shapes} shape vertices")
+        # The exporter splits seams and sharp edges first; that must not change the count.
+        scene_module.prepare_export_mesh(copy)
+        declaration = constructor.decl_from_blend_mesh([copy])
+        source_vertices = streams_module.get_submesh_streams(copy, declaration, False)[3]
+        if count != len(source_vertices):
+            raise AssertionError(f"Counted {count} vertices, the exporter writes {len(source_vertices)}")
+        if count <= len(obj.data.vertices):
+            raise AssertionError(f"The seam did not split vertices: {count} of {len(obj.data.vertices)}")
+
+        # Each exported shape key adds a copy of every split vertex it moves. Keys the export
+        # drops (not shp, or rue ones) add nothing.
+        obj.shape_key_add(name="Basis")
+        lifted = obj.shape_key_add(name="shp_lift")
+        moved = {vertex.index for vertex in obj.data.vertices if vertex.co.z > 0.5}
+        for index in moved:
+            lifted.data[index].co.z += 0.01
+        for name in ("Size", "shpx_rue_lift"):
+            dropped = obj.shape_key_add(name=name, from_mix=False)
+            for point in dropped.data:
+                point.co.x += 0.01
+        split = streams_module.get_corner_vertices(obj, constructor.decl_from_blend_mesh([obj]), False)[1]
+        expected = sum(1 for vertex in split if vertex in moved)
+        vertices, shape_vertices, estimated = constructor.export_vertex_count([obj])
+        if vertices != count or shape_vertices != expected or not shape_vertices or estimated:
+            raise AssertionError(f"Counted {vertices} + {shape_vertices} vertices with shape keys, "
+                                 f"expected {count} + {expected} (estimated: {estimated})")
+        # A modifier that changes the vertex count leaves the keys on the mesh before it; the export
+        # still writes them, so the count estimates them from each key's share of moved vertices.
+        mirror = obj.modifiers.new("Mirror", "MIRROR")
+        mirror.use_mirror_merge = False
+        bpy.context.view_layer.update()
+        evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        try:
+            mirrored, mirrored_shapes, estimated = constructor.export_vertex_count([evaluated])
+        finally:
+            evaluated.data.free_tangents()
+        if not count < mirrored <= 2 * count or not estimated or not expected <= mirrored_shapes <= 3 * expected:
+            raise AssertionError(f"With a mirror, counted {mirrored} + {mirrored_shapes} (estimated: {estimated}), "
+                                 f"expected up to {2 * count} + about {2 * expected}, estimated")
+        settings = bpy.context.scene.xiv_ie_settings
+        keep = settings.keep_shapekeys
+        ui._vertex_counts.clear()
+        ui._stale_vertex_counts.clear()
+        try:
+            ui._vertex_count([obj])
+            ui.count_stale_vertices()
+            settings.keep_shapekeys = True
+            marked = ui._vertex_count_estimated([obj])
+            settings.keep_shapekeys = False
+            unmarked = ui._vertex_count_estimated([obj])
+        finally:
+            settings.keep_shapekeys = keep
+        if not marked or unmarked:
+            raise AssertionError(f"The panel marks the estimate {marked} with and {unmarked} without Keep Shape Keys")
+        obj.modifiers.remove(mirror)
+        bpy.context.view_layer.update()
+        # The panel adds the shape vertices only when Keep Shape Keys exports them.
+        settings = bpy.context.scene.xiv_ie_settings
+        keep = settings.keep_shapekeys
+        ui._vertex_counts.clear()
+        ui._stale_vertex_counts.clear()
+        try:
+            ui._vertex_count([obj])
+            ui.count_stale_vertices()
+            settings.keep_shapekeys = False
+            shown_off = ui._vertex_count([obj])
+            settings.keep_shapekeys = True
+            shown_on = ui._vertex_count([obj])
+        finally:
+            settings.keep_shapekeys = keep
+        if shown_off != count or shown_on != count + expected:
+            raise AssertionError(f"The panel shows {shown_off} without and {shown_on} with Keep Shape Keys, "
+                                 f"expected {count} and {count + expected}")
+        obj.shape_key_clear()
+        ui._vertex_counts.clear()
+        ui._stale_vertex_counts.clear()
+
+        # The panel counts the evaluated mesh, shows the Blender count until counted, and settles.
+        decimate = obj.modifiers.new("Decimate", "DECIMATE")
+        decimate.ratio = 0.5
+        bpy.context.view_layer.update()
+        key = (obj.session_uid,)
+        if ui._vertex_count([obj]) != len(obj.data.vertices) or key not in ui._stale_vertex_counts:
+            raise AssertionError("An uncounted group did not show its Blender vertex count")
+        ui.count_stale_vertices()
+        decimated = constructor.export_vertex_count([obj.evaluated_get(bpy.context.evaluated_depsgraph_get())])[0]
+        obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.free_tangents()
+        if ui._vertex_count([obj]) != decimated or decimated >= count:
+            raise AssertionError(f"The panel shows {ui._vertex_count([obj])}, the decimated mesh exports {decimated}")
+        bpy.context.view_layer.update()
+        if ui._stale_vertex_counts:
+            raise AssertionError("Counting vertices updated the scene and counted again")
+        decimate.ratio = 0.25
+        bpy.context.view_layer.update()
+        if key not in ui._stale_vertex_counts or ui._vertex_count([obj]) != decimated:
+            raise AssertionError("A changed modifier did not mark the count stale, keeping the last count")
+        # Posing the armature that deforms the mesh leaves the count alone.
+        rig_data = bpy.data.armatures.new("Vertex Count Rig")
+        rig = bpy.data.objects.new("Vertex Count Rig", rig_data)
+        bpy.context.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        rig_data.edit_bones.new("Bone").tail = (0, 0, 1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        obj.modifiers.new("Armature", "ARMATURE").object = rig
+        obj.vertex_groups.new(name="Bone").add(list(range(len(obj.data.vertices))), 1.0, "REPLACE")
+        bpy.context.view_layer.update()
+        ui.count_stale_vertices()
+        bpy.context.view_layer.update()
+        ui._stale_vertex_counts.clear()
+        rig.pose.bones["Bone"].rotation_mode = "XYZ"
+        rig.pose.bones["Bone"].rotation_euler.x = 0.5
+        bpy.context.view_layer.update()
+        posed_stale = key in ui._stale_vertex_counts
+        bpy.data.objects.remove(rig, do_unlink=True)
+        bpy.data.armatures.remove(rig_data)
+        if posed_stale:
+            raise AssertionError("Posing the armature marked the vertex count stale")
+        print(
+            f"[PASS] Export vertex count matches the exporter: {len(obj.data.vertices)} Blender vertices "
+            f"export as {count}, counted in {elapsed:.2f}s for {len(obj.data.polygons)} faces"
+        )
+    finally:
+        for item in (obj, copy):
+            mesh = item.data
+            bpy.data.objects.remove(item, do_unlink=True)
+            bpy.data.meshes.remove(mesh)
+        ui._vertex_counts.clear()
+        ui._vertex_parts.clear()
+        ui._stale_vertex_counts.clear()
 
 
 def assert_mesh_group_conflict_resolution(addon) -> None:
@@ -214,7 +370,7 @@ def assert_mesh_name_conversion(addon) -> None:
         try:
             bpy.ops.xiv_ie.convert_mesh_names()
         except RuntimeError as error:
-            if "name collisions" not in str(error):
+            if "duplicate names" not in str(error):
                 raise
         else:
             raise AssertionError("Mesh-name conversion did not abort on a target collision")
@@ -270,6 +426,44 @@ def assert_simple_import_folder(addon):
                         raise AssertionError("Simple Import folder-setting regression import failed")
                     if Path(settings.export_directory).resolve() != source_folder.resolve():
                         raise AssertionError("Simple Import did not set the export folder to its source folder")
+                    recorded = [item.get("instant_edit_source_file")
+                                for item in bpy.context.selected_objects if item.type == "MESH"]
+                    if recorded != [str(source_file.resolve())]:
+                        raise AssertionError(f"Simple Import did not record the MDL it came from: {recorded}")
+
+                    # Several files picked at once: each is imported, all end up selected, and a
+                    # failing file is skipped without undoing the others.
+                    second_file = source_folder / "simple-import-second.mdl"
+                    second_file.write_bytes(b"placeholder")
+                    broken_file = source_folder / "simple-import-broken.mdl"
+                    broken_file.write_bytes(b"placeholder")
+
+                    def fake_or_fail_import(file_path, import_name, **kwargs):
+                        if Path(file_path).name == broken_file.name:
+                            raise RuntimeError("forced import failure")
+                        return fake_simple_import(file_path, import_name, **kwargs)
+
+                    simple_import_module.ModelImport.from_file = staticmethod(fake_or_fail_import)
+                    before_multi = set(bpy.data.objects)
+                    if bpy.ops.xiv_ie.simple_import(
+                        "EXEC_DEFAULT", directory=str(source_folder), import_format="MDL",
+                        files=[{"name": source_file.name}, {"name": second_file.name}],
+                    ) != {"FINISHED"}:
+                        raise AssertionError("Simple Import of two files failed")
+                    multi_new = [item for item in bpy.data.objects if item not in before_multi]
+                    # Each MDL brings its own armature.
+                    if (sum(item.type == "MESH" for item in multi_new) != 2
+                            or set(bpy.context.selected_objects) != set(multi_new)):
+                        raise AssertionError("Simple Import of two files did not import and select both")
+                    before_mixed = set(bpy.data.objects)
+                    if bpy.ops.xiv_ie.simple_import(
+                        "EXEC_DEFAULT", directory=str(source_folder), import_format="MDL",
+                        files=[{"name": broken_file.name}, {"name": second_file.name}],
+                    ) != {"FINISHED"}:
+                        raise AssertionError("Simple Import cancelled when only one of two files failed")
+                    if sum(item.type == "MESH" for item in bpy.data.objects if item not in before_mixed) != 1:
+                        raise AssertionError("Simple Import did not keep the file that imported")
+                    simple_import_module.ModelImport.from_file = staticmethod(fake_simple_import)
 
                     def fail_simple_import(*_args, **_kwargs):
                         raise RuntimeError("forced import failure")
@@ -295,8 +489,255 @@ def assert_simple_import_folder(addon):
                     if item.as_pointer() not in before_simple_import:
                         bpy.data.objects.remove(item, do_unlink=True)
             print("[PASS] Simple Import updates its export folder only after success")
+            print("[PASS] Simple Import takes several files and skips the ones that fail")
 
     finally:
+        for name, value in saved.items():
+            setattr(settings, name, value)
+
+
+def _write_skinned_glb(path, bones, offset=0.0):
+    """Write a .glb with one triangle skinned to bones [(name, head)], like a Sims part."""
+    data = bpy.data.armatures.new("PartRig")
+    rig = bpy.data.objects.new("Sims_Armature", data)
+    bpy.context.collection.objects.link(rig)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    for name, head in bones:
+        bone = data.edit_bones.new(name)
+        bone.head = (head[0] + offset, head[1], head[2])
+        bone.tail = (head[0] + offset, head[1], head[2] + 0.1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mesh = bpy.data.meshes.new("PartMesh")
+    mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    part = bpy.data.objects.new(path.stem, mesh)
+    bpy.context.collection.objects.link(part)
+    for name, _head in bones:
+        part.vertex_groups.new(name=name).add([0, 1, 2], 1.0 / len(bones), "REPLACE")
+    part.parent = rig
+    part.modifiers.new("Armature", "ARMATURE").object = rig
+    for item in tuple(bpy.context.selected_objects):
+        item.select_set(False)
+    rig.select_set(True)
+    part.select_set(True)
+    try:
+        bpy.ops.export_scene.gltf(filepath=str(path), export_format="GLB", use_selection=True)
+    finally:
+        bpy.data.objects.remove(part, do_unlink=True)
+        bpy.data.meshes.remove(mesh)
+        bpy.data.objects.remove(rig, do_unlink=True)
+        bpy.data.armatures.remove(data)
+
+
+def assert_simple_import_shares_armatures():
+    settings = bpy.context.scene.xiv_ie_settings
+    saved = {name: getattr(settings, name) for name in (
+        "simple_import_set_export_directory", "simple_import_use_existing_skeleton", "export_directory")}
+    try:
+        with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-instant-edit-parts-") as root:
+            folder = Path(root)
+            # Hair parts split into files: overlapping bone lists on the same rest layout,
+            # and one file whose shared bone sits elsewhere.
+            _write_skinned_glb(folder / "hair_a.glb", [("bone_root", (0, 0, 0)), ("bone_a", (0, 0, 1))])
+            _write_skinned_glb(folder / "hair_b.glb", [("bone_root", (0, 0, 0)), ("bone_b", (0, 1, 1))])
+            _write_skinned_glb(folder / "other.glb", [("bone_root", (0, 0, 0))], offset=2.0)
+            settings.simple_import_set_export_directory = False
+            settings.simple_import_use_existing_skeleton = False
+            before = set(bpy.data.objects)
+            if bpy.ops.xiv_ie.simple_import(
+                "EXEC_DEFAULT", directory=str(folder),
+                files=[{"name": "hair_a.glb"}, {"name": "hair_b.glb"}, {"name": "other.glb"}],
+            ) != {"FINISHED"}:
+                raise AssertionError("Simple Import of three glTF parts failed")
+            new = [item for item in bpy.data.objects if item not in before]
+            armatures = [item for item in new if item.type == "ARMATURE"]
+            meshes = {item.name.split(".")[0]: item for item in new if item.type == "MESH"}
+            if len(armatures) != 2 or set(meshes) != {"hair_a", "hair_b", "other"}:
+                raise AssertionError(
+                    f"Matching parts did not share one armature: {[(i.name, i.type) for i in new]}")
+
+            def rig_of(mesh):
+                return next(m.object for m in mesh.modifiers if m.type == "ARMATURE")
+
+            shared = rig_of(meshes["hair_a"])
+            if (rig_of(meshes["hair_b"]) is not shared or meshes["hair_b"].parent is not shared
+                    or rig_of(meshes["other"]) is shared):
+                raise AssertionError("Simple Import bound the parts to the wrong armatures")
+            if {bone.name for bone in shared.data.bones} != {"bone_root", "bone_a", "bone_b"}:
+                raise AssertionError("The shared armature did not take the second part's bones")
+            if set(bpy.context.selected_objects) != set(new):
+                raise AssertionError("Simple Import selected a removed armature or missed an object")
+            for name, mesh in meshes.items():
+                if mesh.get("instant_edit_source_file") != str((folder / f"{name}.glb").resolve()):
+                    raise AssertionError(f"{name} did not record the glTF it came from: "
+                                         f"{mesh.get('instant_edit_source_file')}")
+        print("[PASS] Simple Import puts parts with a matching layout on one armature")
+        print("[PASS] Simple Import records each mesh's source file")
+    finally:
+        for name, value in saved.items():
+            setattr(settings, name, value)
+
+
+_TRIANGLE_DAE = """<?xml version="1.0" encoding="utf-8"?>
+<COLLADA xmlns="http://www.collada.org/2005/11/COLLADASchema" version="1.4.1">
+  <asset><unit name="meter" meter="1"/><up_axis>Z_UP</up_axis></asset>
+  <library_geometries>
+    <geometry id="tri-mesh" name="tri">
+      <mesh>
+        <source id="tri-positions">
+          <float_array id="tri-positions-array" count="9">0 0 0 1 0 0 0 1 0</float_array>
+          <technique_common>
+            <accessor source="#tri-positions-array" count="3" stride="3">
+              <param name="X" type="float"/><param name="Y" type="float"/><param name="Z" type="float"/>
+            </accessor>
+          </technique_common>
+        </source>
+        <vertices id="tri-vertices"><input semantic="POSITION" source="#tri-positions"/></vertices>
+        <triangles count="1"><input semantic="VERTEX" source="#tri-vertices" offset="0"/><p>0 1 2</p></triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene" name="Scene">
+      <node id="tri" name="tri" type="NODE"><instance_geometry url="#tri-mesh"/></node>
+    </visual_scene>
+  </library_visual_scenes>
+  <scene><instance_visual_scene url="#Scene"/></scene>
+</COLLADA>
+"""
+
+
+class _StubColladaImport(bpy.types.Operator):
+    """Stands in for a COLLADA add-on on Blender 5: makes one triangle mesh."""
+    bl_idname = "import_scene.collada"
+    bl_label = "Stub COLLADA Import"
+
+    filepath: bpy.props.StringProperty()  # type: ignore
+
+    def execute(self, context):
+        mesh = bpy.data.meshes.new("stub_dae")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        context.scene.collection.objects.link(bpy.data.objects.new("stub_dae", mesh))
+        return {"FINISHED"}
+
+
+def assert_import_files_dae(addon, folder, post):
+    """A .dae imports with Blender 4.5's own COLLADA importer or a COLLADA add-on's; without
+    either (Blender 5 with no add-on) it fails with a reason and the rest of the batch still imports."""
+    operators = importlib.import_module(f"{addon.__name__}.operators")
+    dae = folder / "tri.dae"
+    dae.write_text(_TRIANGLE_DAE, encoding="utf-8")
+
+    def import_dae():
+        before = set(bpy.data.objects)
+        done = post([str(dae)])
+        new = [item for item in bpy.data.objects if item not in before]
+        meshes = [item for item in new if item.type == "MESH"]
+        if (done.get("status") != 200 or len(meshes) != 1
+                or meshes[0].get("instant_edit_source_file") != str(dae.resolve())):
+            raise AssertionError(f"/import/files did not import the .dae: {done} {[item.name for item in new]}")
+
+    if operators._collada_importer() is not None:
+        import_dae()
+        return
+    before = set(bpy.data.objects)
+    mixed = post([str(dae), str(folder / "hair_a.glb")])
+    new = [item for item in bpy.data.objects if item not in before]
+    if (mixed.get("status") != 200 or "COLLADA add-on" not in mixed["body"]["message"]
+            or not mixed["body"]["warning"] or sum(item.type == "MESH" for item in new) != 1):
+        raise AssertionError(f"/import/files without a COLLADA importer did not skip the .dae with a reason: {mixed}")
+    alone = post([str(dae)])
+    if alone.get("status") != 422 or "COLLADA add-on" not in alone["body"]["cause"]:
+        raise AssertionError(f"/import/files without a COLLADA importer did not say why: {alone}")
+    bpy.utils.register_class(_StubColladaImport)
+    try:
+        import_dae()
+    finally:
+        bpy.utils.unregister_class(_StubColladaImport)
+
+
+def assert_import_files_endpoint(addon):
+    """The plugin's Send to Blender: /import/files runs Simple Import on Blender's main thread."""
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    server = importlib.import_module(f"{addon.__name__}.instant_edit.server")
+    if server.IMPORT_FILES_CAPABILITY not in server._status_payload()["capabilities"]:
+        raise AssertionError("The add-on does not advertise file imports")
+    settings = bpy.context.scene.xiv_ie_settings
+    saved = {name: getattr(settings, name) for name in (
+        "simple_import_set_export_directory", "simple_import_use_existing_skeleton", "export_directory")}
+    listener = ThreadingHTTPServer(("127.0.0.1", 0), server._ImportHandler)
+    threading.Thread(target=listener.serve_forever, daemon=True).start()
+
+    def post(files):
+        outcome = {}
+        body = json.dumps({"schema": "instant-edit.import-files", "version": 1, "files": files}).encode()
+
+        def send():
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{listener.server_address[1]}/import/files", data=body, method="POST",
+                headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    outcome["status"], outcome["body"] = response.status, json.loads(response.read())
+            except urllib.error.HTTPError as error:
+                outcome["status"], outcome["body"] = error.code, json.loads(error.read())
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        deadline = time.monotonic() + 30
+        while sender.is_alive() and time.monotonic() < deadline:
+            server.process_animation_queue()
+            time.sleep(0.01)
+        sender.join(1)
+        return outcome
+
+    try:
+        with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-instant-edit-send-") as root:
+            folder = Path(root)
+            (folder / "parts").mkdir()
+            _write_skinned_glb(folder / "hair_a.glb", [("bone_root", (0, 0, 0)), ("bone_a", (0, 0, 1))])
+            _write_skinned_glb(folder / "parts" / "hair_b.glb", [("bone_root", (0, 0, 0)), ("bone_b", (0, 1, 1))])
+            (folder / "notes.txt").write_text("not a model")
+            settings.simple_import_set_export_directory = False
+            settings.simple_import_use_existing_skeleton = False
+            before = set(bpy.data.objects)
+            done = post([str(folder / "hair_a.glb"), str(folder / "parts" / "hair_b.glb")])
+            new = [item for item in bpy.data.objects if item not in before]
+            if (done.get("status") != 200 or not done["body"]["imported"]
+                    or "1 matching armature combined" not in done["body"]["message"]
+                    or sum(item.type == "ARMATURE" for item in new) != 1
+                    or sum(item.type == "MESH" for item in new) != 2):
+                raise AssertionError(f"/import/files did not import both parts onto one armature: {done}")
+            recorded = {item.get("instant_edit_source_file") for item in new if item.type == "MESH"}
+            if recorded != {str((folder / "hair_a.glb").resolve()), str((folder / "parts" / "hair_b.glb").resolve())}:
+                raise AssertionError(f"/import/files did not record each mesh's source file: {recorded}")
+            relative = post(["hair_a.glb"])
+            unsupported = post([str(folder / "notes.txt")])
+            missing = post([str(folder / "gone.glb")])
+            # Windows reads "/\host\share" as the network path \\host\share, so it is refused like "\\host\share".
+            mixed_network = post(["/\\host\\share\\hair.glb"])
+            if mixed_network.get("status") != 400 or mixed_network["body"]["code"] != "invalid_file_path":
+                raise AssertionError(f"/import/files accepted a network path written with mixed slashes: {mixed_network}")
+            diagnostics = importlib.import_module(f"{addon.__name__}.instant_edit.diagnostics")
+            try:
+                server.parse_import_files(b"[" * 20000 + b"]" * 20000)
+            except diagnostics.BridgeRequestError as error:
+                if error.code != "invalid_json":
+                    raise AssertionError(f"a deeply nested /import/files body was refused as {error.code}") from error
+            else:
+                raise AssertionError("a deeply nested /import/files body was accepted")
+            if (relative.get("status") != 400 or relative["body"]["code"] != "invalid_file_path"
+                    or unsupported.get("status") != 400 or unsupported["body"]["code"] != "unsupported_file_type"
+                    or missing.get("status") != 400 or missing["body"]["code"] != "file_not_found"):
+                raise AssertionError(f"/import/files accepted a bad path: {relative} {unsupported} {missing}")
+            assert_import_files_dae(addon, folder, post)
+        print("[PASS] /import/files imports the plugin's model files and refuses bad paths")
+    finally:
+        listener.shutdown()
+        listener.server_close()
         for name, value in saved.items():
             setattr(settings, name, value)
 
@@ -820,7 +1261,7 @@ def assert_untangle_mesh_groups(addon):
             try:
                 result = bpy.ops.xiv_ie.untangle_mesh_groups()
             except RuntimeError as error:
-                if "Mesh groups were not untangled" not in str(error):
+                if "Could not untangle mesh groups" not in str(error):
                     raise
                 result = {"CANCELLED"}
             if result != {"CANCELLED"} or (anchor.name, mover.name) != ("10.0 Anchor", "10.2 Mover"):
@@ -829,6 +1270,106 @@ def assert_untangle_mesh_groups(addon):
             for obj in earlier:
                 obj.hide_set(False)
     print("[PASS] Untangle Mesh Groups pulls apart overlapping parts and closes part gaps")
+
+
+def assert_copied_parts_follow_their_slots(addon):
+    """Copies of an imported part are parts of their own, and a material slot changed by hand is exported."""
+    materials = importlib.import_module(f"{addon.__name__}.materials")
+    mesh_list = importlib.import_module(f"{addon.__name__}.mesh_list")
+    context_module = importlib.import_module(f"{addon.__name__}.instant_edit.context")
+
+    with temporary_scene_data():
+        earlier = [obj for obj in bpy.context.visible_objects if obj.type == "MESH"]
+        for obj in earlier:
+            obj.hide_set(True)
+        try:
+            def material(name):
+                return bpy.data.materials.new(name)
+
+            path = {letter: f"/mt_c0201e0999_dwn_{letter}.mtrl" for letter in "abcde"}
+            preview = {letter: material(f"mt_c0201e0999_dwn_{letter}.mtrl [Legs Mod]") for letter in "abcd"}
+
+            def create(name, slot, import_id="legs-import", imported="d"):
+                mesh = bpy.data.meshes.new(f"{name} Data")
+                mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+                mesh.materials.append(slot)
+                obj = bpy.data.objects.new(name, mesh)
+                bpy.context.scene.collection.objects.link(obj)
+                obj["xiv_material"] = path[imported]
+                obj["original_material"] = preview[imported].name
+                obj["instant_edit_import_instance_id"] = import_id
+                return obj
+
+            # The reported layout: four imported parts joined, weighted, then separated by
+            # material, so every piece keeps the joined part's IDs, import and material path.
+            first = create("4.0 c0201e0999_dwn_d", preview["c"])
+            first_lod = create("4.0 c0201e0999_dwn_d LOD1", preview["c"])
+            same = create("4.0 c0201e0999_dwn_d.001", preview["d"])
+            second = create("4.0 c0201e0999_dwn_d.002", preview["a"])
+            third = create("4.0 c0201e0999_dwn_d.003", preview["b"])
+            pieces = (first, first_lod, same, second, third)
+            # Another import's part 0 and its LOD stay one part with their usual key.
+            other = create("5.0 Other", preview["d"], "other-import")
+            other_lod = create("5.0 Other LOD1", preview["d"], "other-import")
+
+            parts = {part.group: [] for part in mesh_list.list_parts(pieces + (other, other_lod))}
+            for part in mesh_list.list_parts(pieces + (other, other_lod)):
+                parts[part.group].append(part)
+            rows = [sorted(obj.name for obj in part.objects) for part in parts[4]]
+            expected_rows = [
+                ["4.0 c0201e0999_dwn_d", "4.0 c0201e0999_dwn_d LOD1"], ["4.0 c0201e0999_dwn_d.001"],
+                ["4.0 c0201e0999_dwn_d.002"], ["4.0 c0201e0999_dwn_d.003"],
+            ]
+            if sorted(rows) != expected_rows:
+                raise AssertionError(f"Copied parts listed as {rows}, expected {expected_rows}")
+            if len(parts[5]) != 1 or parts[5][0].instance_key != "import:other-import" or len(parts[5][0].objects) != 2:
+                raise AssertionError(f"An import's part and its LOD were split: {parts[5]}")
+
+            # A drag's planned IDs don't change the copies' keys.
+            keys = {part.objects[0].name: part.instance_key for part in parts[4]}
+            with context_module.planned_mesh_ids({second.as_pointer(): (9, 0)}):
+                planned = {part.objects[0].name: part.instance_key for part in mesh_list.list_parts(pieces)}
+            if planned != keys:
+                raise AssertionError(f"A drag changed the copies' keys: {planned}, expected {keys}")
+
+            # A mashup's alias and a slot that names no FFXIV material stay as they are.
+            aliased = create("6.0 Aliased", preview["a"])
+            aliased[context_module.MASHUP_SOURCE_MATERIAL_PROPERTY] = path["d"]
+            painted = create("7.0 Painted", material("Paint"))
+            unchanged = materials.follow_hand_changed_slots((aliased, painted))
+            if unchanged or (aliased["xiv_material"], painted["xiv_material"]) != (path["d"], path["d"]):
+                raise AssertionError("A mashup alias or a plain Blender material changed the export material")
+            for obj in (aliased, painted, other, other_lod):
+                obj.hide_set(True)
+
+            if bpy.ops.xiv_ie.untangle_mesh_groups() != {"FINISHED"}:
+                raise AssertionError("Untangle Mesh Groups did not finish on copied parts")
+            exported = [(obj.name, obj["xiv_material"]) for obj in pieces]
+            expected = [
+                ("4.0 c0201e0999_dwn_d", path["c"]), ("4.0 c0201e0999_dwn_d LOD1", path["c"]),
+                ("5.0 c0201e0999_dwn_d.001", path["d"]), ("6.0 c0201e0999_dwn_d.002", path["a"]),
+                ("7.0 c0201e0999_dwn_d.003", path["b"]),
+            ]
+            if exported != expected:
+                raise AssertionError(f"Untangled copies {exported}, expected {expected}")
+            if first.get(materials.IMPORTED_PREVIEW_PROPERTY) != preview["d"]:
+                raise AssertionError("Following the slot lost the imported preview")
+
+            # A later change by hand is followed too, and so is one after the Material field.
+            second.material_slots[0].material = preview["c"]
+            third.material_slots[0].material = preview["c"]
+            materials.assign_material_path((third,), path["e"])
+            if materials.follow_hand_changed_slots((second, third)) != [second]:
+                raise AssertionError("The Material field's own preview counted as a change by hand")
+            third.material_slots[0].material = preview["b"]
+            materials.follow_hand_changed_slots((third,))
+            if (second["xiv_material"], third["xiv_material"]) != (path["c"], path["b"]):
+                raise AssertionError(
+                    f"Later slot changes gave {second['xiv_material']} and {third['xiv_material']}")
+        finally:
+            for obj in earlier:
+                obj.hide_set(False)
+    print("[PASS] Copied parts are their own parts and follow a material slot changed by hand")
 
 
 def assert_mesh_material_quick_selectors(addon):
@@ -921,6 +1462,75 @@ def assert_mesh_material_quick_selectors(addon):
         ]
         if suggested.count(top_b) != 1 or top_a not in suggested:
             raise AssertionError("Material search did not include each other group's material once")
+
+        # A group retargeted to another Context's material still offers the one it was
+        # imported with first, and never another Context's materials.
+        top_c = "/mt_c0201e0501_top_c.mtrl"
+        foreign = "/mt_c0201e0501_foreign.mtrl"
+        for obj in objects:
+            obj["context_id"] = "a" * 32
+        # Imported parts keep their Blender material's name, Context tag included.
+        new_part["original_material"] = top_c.lstrip("/") + " [aaaaaaaa]"
+        if materials.clean_material_path(top_c + " [aaaaaaaa].mtrl") != top_c or \
+                materials.clean_material_path(top_c.lstrip("/") + " [aaaaaaaa].001") != top_c or \
+                materials.clean_material_path(top_c.lstrip("/") + " [[Bibo] Some Mod]") != top_c or \
+                materials.clean_material_path(top_c.lstrip("/") + " [A Mod Name Cut Sh") != top_c:
+            raise AssertionError("A material name's Context tag was kept in its path")
+        context_module = importlib.import_module(f"{addon.__name__}.instant_edit.context")
+        face = "chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl"
+        taken = bpy.data.collections.new("Quick Mod")
+        try:
+            names = [context_module.context_collection_name(metadata) for metadata in (
+                {"source_mod_name": "Other Mod", "source_game_path": face},
+                {"source_mod_name": "Quick Mod", "source_game_path": face},
+                {"source_mod_name": "", "source_game_path": face},
+            )]
+        finally:
+            bpy.data.collections.remove(taken)
+        if names != ["Other Mod", "Quick Mod (c0801f0002_fac)", "c0801f0002_fac"]:
+            raise AssertionError(f"Context collections were not named after their mods: {names}")
+        other_context = create("58.0 Quick Other Context", foreign)
+        other_context["context_id"] = "b" * 32
+        dialog.mesh_group = 53
+        operators._prepare_quick_materials(bpy.context, 53)
+        offered = operators.XIVIE_OT_mesh_material._material_search(dialog, bpy.context, "")
+        if offered[0] != (top_c, "Imported"):
+            raise AssertionError(f"The imported material was not offered first: {offered}")
+        if any(path == foreign for path, _usage in offered) or any(
+                path == foreign for path, _groups in operators._QUICK_MATERIALS):
+            raise AssertionError("The material dialog offered another Context's material")
+        new_part["xiv_material"] = top_c
+        offered = operators.XIVIE_OT_mesh_material._material_search(dialog, bpy.context, "")
+        if offered[0] != (top_c, "Imported, 1 part") or [path for path, _ in offered].count(top_c) != 1:
+            raise AssertionError(f"An imported material in use was not listed once: {offered}")
+
+        # Two Contexts from one base model name the mod each material comes from.
+        context_collections = []
+        for context_id, mod_name, imported_part in (("a" * 32, "Luci Sculpt", new_part),
+                                                     ("b" * 32, "Cinder Sculpt", other_context)):
+            collection = bpy.data.collections.new(mod_name)
+            collection["context_id"] = context_id
+            collection["source_game_path"] = "chara/human/c0201/obj/body/b0001/model/c0201b0001_top.mdl"
+            collection["source_mod_name"] = mod_name
+            collection.objects.link(imported_part)
+            bpy.context.scene.collection.children.link(collection)
+            context_collections.append(collection)
+        other_context["original_material"] = foreign.lstrip("/") + " [bbbbbbbb]"
+        try:
+            group = materials.find_material_group(bpy.context, 53)
+            shared = materials.shared_base_contexts(bpy.context.visible_objects)
+            if materials.material_sources(group.objects, (), shared) != [(top_c, "Luci Sculpt")]:
+                raise AssertionError("A group's material did not name its own Context's mod")
+            offered = operators.XIVIE_OT_mesh_material._material_search(dialog, bpy.context, "")
+            if offered[0] != (top_c, "Imported from Luci Sculpt, 1 part"):
+                raise AssertionError(f"The imported material did not name its mod: {offered}")
+            new_part["xiv_material"] = foreign
+            if materials.material_sources(group.objects, (), shared) != [(foreign, "Cinder Sculpt")]:
+                raise AssertionError("Another Context's material did not name the mod that has it")
+        finally:
+            new_part["xiv_material"] = top_c
+            for collection in context_collections:
+                bpy.data.collections.remove(collection)
         print("[PASS] Mesh material dialog offers the model's other group materials")
 
 
@@ -1039,7 +1649,7 @@ def assert_mesh_list_geometry(addon):
 
 
 def assert_backface_duplicate(addon):
-    """Generate Duplicate with Backfaces: a flipped copy as the next part, pushing parts in the way."""
+    """Duplicate with Backfaces: a flipped copy as the next part, pushing parts in the way."""
     ui = importlib.import_module(f"{addon.__name__}.ui")
 
     def corner_normals(obj):
@@ -1083,7 +1693,7 @@ def assert_backface_duplicate(addon):
         faces_before = [tuple(face.normal) for face in front.data.polygons]
 
         if bpy.ops.xiv_ie.duplicate_backfaces(mesh_group=70, mesh_part=0) != {"FINISHED"}:
-            raise AssertionError("Generate Duplicate with Backfaces did not finish")
+            raise AssertionError("Duplicate with Backfaces did not finish")
         copies = sorted((obj for obj in bpy.context.scene.objects if "Backfaces" in obj.name), key=lambda obj: obj.name)
         names = [obj.name for obj in (front, front_lod, pushed, chained, after_gap, other_group, *copies)]
         if names != [
@@ -1144,22 +1754,21 @@ def assert_backface_duplicate(addon):
     items = menu(ui._PART_NAME_OPERATOR)
     part = {"mesh_group": 70, "mesh_part": 0, "mesh_part_instance": "front"}
     if (
-        len(items) != 3 or items[0] != "separator" or items[1][0] != "xiv_ie.duplicate_backfaces"
+        len(items) != 4 or items[0] != "separator" or items[1][0] != "xiv_ie.duplicate_backfaces"
         or vars(items[1][1]) != part or items[2][0] != "xiv_ie.remove_hidden_vertices"
         or vars(items[2][1]) != {"part_only": True, **part}
+        or items[3][0] != "xiv_ie.bake_mesh_copy" or vars(items[3][1]) != part
     ):
         raise AssertionError(f"Unexpected part name context menu: {items}")
     owner = SimpleNamespace(layout=Layout())
     ui.draw_mesh_part_context_menu(owner, SimpleNamespace())
     if menu("XIV_IE_OT_drag_mesh_order") or owner.layout.items:
         raise AssertionError("The backface entry showed on a button other than a part name")
-    print("[PASS] Generate Duplicate with Backfaces adds a flipped copy as the next part")
+    print("[PASS] Duplicate with Backfaces adds a flipped copy as the next part")
 
 
-def assert_bake_mesh_copy(addon):
+def assert_bake_mesh_copy(_addon):
     """Bake to Copy: shape keys and modifiers applied but Armature, which the copy keeps; original hidden."""
-    ui = importlib.import_module(f"{addon.__name__}.ui")
-
     with temporary_scene_data():
         scene = bpy.context.scene
         rig_data = bpy.data.armatures.new("Bake Rig Data")
@@ -1204,16 +1813,29 @@ def assert_bake_mesh_copy(addon):
         empty = bpy.data.objects.new("Bake Empty", None)
         scene.collection.objects.link(empty)
 
-        for obj in bpy.context.view_layer.objects:
-            obj.select_set(obj in (modded, parented, empty))
-        bpy.context.view_layer.objects.active = modded
-        before = set(scene.objects)
-        if bpy.ops.xiv_ie.bake_mesh_copy() != {"FINISHED"}:
-            raise AssertionError("Bake to Copy did not finish")
-        copies = {obj.name.rsplit(".", 1)[0]: obj for obj in set(scene.objects) - before}
+        empty.select_set(True)
+        copies = {}
+        for part in (0, 1):
+            before = set(scene.objects)
+            if bpy.ops.xiv_ie.bake_mesh_copy(mesh_group=70, mesh_part=part) != {"FINISHED"}:
+                raise AssertionError(f"Bake to Copy did not finish on part 70.{part}")
+            made = set(scene.objects) - before
+            if len(made) != 1:
+                raise AssertionError(f"Bake to Copy of part 70.{part} made {sorted(o.name for o in made)}")
+            copy = made.pop()
+            if set(bpy.context.selected_objects) != {copy} or bpy.context.view_layer.objects.active is not copy:
+                raise AssertionError("The baked copy was not left selected on its own")
+            copies[copy.name.rsplit(".", 1)[0]] = copy
         if sorted(copies) != ["70.0 Modded", "70.1 Parented"]:
             raise AssertionError(f"Bake to Copy made unexpected objects: {sorted(copies)}")
         modded_copy, parented_copy = copies["70.0 Modded"], copies["70.1 Parented"]
+        try:
+            bpy.ops.xiv_ie.bake_mesh_copy(mesh_group=70, mesh_part=5)
+        except RuntimeError as error:
+            if "70.5 is no longer visible" not in str(error):
+                raise
+        else:
+            raise AssertionError("Bake to Copy did not cancel on a missing part")
 
         for copy in (modded_copy, parented_copy):
             if copy.data.shape_keys is not None:
@@ -1242,37 +1864,6 @@ def assert_bake_mesh_copy(addon):
         if (not armature.show_viewport or parented.parent_type != "ARMATURE"
                 or modded.data.shape_keys.key_blocks["Raise"].value != 0.5):
             raise AssertionError("Bake to Copy changed the originals")
-        if (set(bpy.context.selected_objects) != {modded_copy, parented_copy, empty}
-                or bpy.context.view_layer.objects.active is not modded_copy):
-            raise AssertionError("The baked copies were not left selected")
-
-    # The entry joins the Material tab's slot menus, and the right-click one only on slots.
-    for menu_type, draw in ((bpy.types.UI_MT_list_item_context_menu, ui.draw_material_slot_context_menu),
-                            (bpy.types.MATERIAL_MT_context_menu, ui.draw_material_specials_menu)):
-        if draw not in getattr(menu_type.draw, "_draw_funcs", ()):
-            raise AssertionError(f"Bake to Copy was not added to {menu_type.__name__}")
-
-    class Layout:
-        def __init__(self):
-            self.items = []
-
-        def separator(self):
-            self.items.append("separator")
-
-        def operator(self, idname, **_options):
-            self.items.append(idname)
-
-    def slot_menu(context):
-        owner = SimpleNamespace(layout=Layout())
-        ui.draw_material_slot_context_menu(owner, context)
-        return owner.layout.items
-
-    if slot_menu(SimpleNamespace(ui_list=SimpleNamespace(bl_idname="MATERIAL_UL_matslots"))) != [
-            "separator", "xiv_ie.bake_mesh_copy"]:
-        raise AssertionError("Bake to Copy is missing from a material slot's right-click menu")
-    if slot_menu(SimpleNamespace(ui_list=SimpleNamespace(bl_idname="MESH_UL_shape_keys"))) or slot_menu(
-            SimpleNamespace()):
-        raise AssertionError("Bake to Copy showed in another list's right-click menu")
     print("[PASS] Bake to Copy applies shape keys and modifiers but Armature, and hides the original")
 
 
@@ -1417,11 +2008,505 @@ def assert_mesh_drag_plan(addon):
         print("[PASS] Mesh part drags rename only on drop and never pass on duplicate IDs")
 
 
+def assert_split_by_material(addon):
+    """Split by Material: one mesh per material, numbered after the visible meshes.
+
+    Run it last. Its undo reloads every datablock, so any bpy reference held from before the
+    undo, here or in the caller, points into freed memory. That is also why it isn't inside
+    temporary_scene_data and cleans up by name.
+    """
+    materials = importlib.import_module(f"{addon.__name__}.materials")
+    ui = importlib.import_module(f"{addon.__name__}.ui")
+
+    # Numbers skip the taken 0 and 2 and follow first appearance: names, then slot order.
+    # A LOD joins the part of the same label; a split mesh's label adds the material.
+    plan = materials.split_mesh_plan(
+        [
+            ("Top", "Top", 0, ("Skin", "Cloth")),
+            ("Skirt", "Skirt", 0, ("Cloth",)),
+            ("Belt", "Belt", 0, ("Metal", "Cloth")),
+            ("3.0 Belt LOD1", "Belt", 1, ("Metal", "Cloth")),
+        ],
+        {0, 2},
+    )
+    expected = {
+        ("3.0 Belt LOD1", "Metal"): (1, 0, 1, "Belt Metal"),
+        ("3.0 Belt LOD1", "Cloth"): (3, 0, 1, "Belt Cloth"),
+        ("Belt", "Metal"): (1, 0, 0, "Belt Metal"),
+        ("Belt", "Cloth"): (3, 0, 0, "Belt Cloth"),
+        ("Skirt", "Cloth"): (3, 1, 0, "Skirt"),
+        ("Top", "Skin"): (4, 0, 0, "Top Skin"),
+        ("Top", "Cloth"): (3, 2, 0, "Top Cloth"),
+    }
+    if plan != expected:
+        raise AssertionError(f"Split plan {plan}, expected {expected}")
+    # Hands has no LOD1, so Top's LOD1 still joins Top's part 1; a second Top gets a part of its own.
+    plan = materials.split_mesh_plan(
+        [
+            ("0.2 Top", "Top", 0, ("Cloth",)),
+            ("0.1 Top LOD1", "Top", 1, ("Cloth",)),
+            ("0.1 Top", "Top", 0, ("Cloth",)),
+            ("0.0 Hands", "Hands", 0, ("Cloth",)),
+        ],
+        set(),
+    )
+    expected = {
+        ("0.0 Hands", "Cloth"): (0, 0, 0, "Hands"),
+        ("0.1 Top", "Cloth"): (0, 1, 0, "Top"),
+        ("0.1 Top LOD1", "Cloth"): (0, 1, 1, "Top"),
+        ("0.2 Top", "Cloth"): (0, 2, 0, "Top"),
+    }
+    if plan != expected:
+        raise AssertionError(f"Split plan with an incomplete LOD set {plan}, expected {expected}")
+    if materials.split_mesh_plan([], {0}) != {}:
+        raise AssertionError("Planning no meshes numbered something")
+    # Plain names keep their LOD suffix as the LOD, up to LOD2 as mesh names allow.
+    labels = {
+        name: materials.split_mesh_label(SimpleNamespace(name=name))
+        for name in ("Top LOD1", "Top LOD2.001", "0.0 Top LOD2", "Top LOD3", "Top")
+    }
+    if labels != {
+        "Top LOD1": ("Top", 1), "Top LOD2.001": ("Top", 2), "0.0 Top LOD2": ("Top", 2),
+        "Top LOD3": ("Top LOD3", 0), "Top": ("Top", 0),
+    }:
+        raise AssertionError(f"Split labels {labels}")
+
+    # The entry joins the Material Properties specials menu.
+    menu_draw = bpy.types.MATERIAL_MT_context_menu.draw
+    if ui.draw_material_context_menu not in getattr(menu_draw, "_draw_funcs", ()):
+        raise AssertionError("Split by Material was not added to the material specials menu")
+
+    class Layout:
+        def __init__(self):
+            self.items = []
+
+        def separator(self):
+            self.items.append("separator")
+
+        def operator(self, idname, **options):
+            self.items.append((idname, options.get("icon")))
+
+    owner = SimpleNamespace(layout=Layout())
+    ui.draw_material_context_menu(owner, bpy.context)
+    icons = bpy.types.UILayout.bl_rna.functions["operator"].parameters["icon"].enum_items.keys()
+    if (len(owner.layout.items) != 2 or owner.layout.items[0] != "separator"
+            or owner.layout.items[1][0] != "xiv_ie.split_by_material" or owner.layout.items[1][1] not in icons):
+        raise AssertionError(f"Unexpected material specials entries: {owner.layout.items}")
+
+    def stores():
+        # Fetched fresh each time: after the undo, wrappers taken before it point into freed memory.
+        return (bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.collections)
+
+    existing = [{item.name for item in store} for store in stores()]
+    # The list shows every visible mesh; keep the earlier scenarios' meshes out of it.
+    earlier = [obj.name for obj in bpy.context.visible_objects if obj.type == "MESH"]
+    for name in earlier:
+        bpy.data.objects[name].hide_set(True)
+    try:
+        skin, cloth, lace, silk, unused = (
+            bpy.data.materials.new(name) for name in ("Split Skin", "Split Cloth", "Split Lace", "Split Silk", "Split Unused"))
+        outfit = bpy.data.collections.new("Split Outfit")
+        bpy.context.scene.collection.children.link(outfit)
+
+        def create(name, slots, face_slots, collection=None):
+            mesh = bpy.data.meshes.new(f"{name} Data")
+            vertices, faces = [], []
+            for index in range(len(face_slots)):
+                start = len(vertices)
+                vertices += [(index * 2, 0, 0), (index * 2 + 1, 0, 0), (index * 2 + 1, 1, 0.2), (index * 2, 1, 0)]
+                faces.append((start, start + 1, start + 2, start + 3))
+            mesh.from_pydata(vertices, [], faces)
+            for material in slots:
+                mesh.materials.append(material)
+            mesh.polygons.foreach_set("material_index", face_slots)
+            obj = bpy.data.objects.new(name, mesh)
+            (collection or bpy.context.scene.collection).objects.link(obj)
+            return obj
+
+        body = create("0.0 Body", (skin,), (0,))
+        # Top's third slot repeats Cloth: those faces join the first Cloth piece.
+        top = create("Top", (cloth, lace, cloth), (0, 1, 2), outfit)
+        top.data.normals_split_custom_set_from_vertices([(0.0, 0.3, 0.95)] * len(top.data.vertices))
+        top.vertex_groups.new(name="j_kosi").add(list(range(len(top.data.vertices))), 1.0, "REPLACE")
+        top.modifiers.new("Displace", "DISPLACE")
+        top.shape_key_add(name="Basis")
+        for point in top.shape_key_add(name="shp_wa_").data:
+            point.co.z += 0.5
+        top.active_shape_key_index = 1
+        top["xiv_material"] = "/mt_c0201e0001_top_a.mtrl"
+        top["instant_edit_xiv_material"] = "/mt_c0201e0001_top_a.mtrl"
+        top["instant_edit_source_file"] = "C:/Outfit/Outfit.fbx"
+        # A hidden copy shares Top's mesh data and must keep it whole.
+        instance = bpy.data.objects.new("Top Instance", top.data)
+        bpy.context.scene.collection.objects.link(instance)
+        instance.hide_set(True)
+        skirt = create("Skirt", (silk, lace, unused), (0, 1), outfit)
+        # One material, in its second slot: it moves to slot 0 without a split.
+        belt = create("Belt", (unused, silk), (1,), outfit)
+        # A plain name's LOD suffix stays the LOD: its pieces join Top's parts at LOD1.
+        top_lod = create("Top LOD1", (cloth, lace), (0, 1), outfit)
+
+        def select(*objects):
+            for obj in bpy.context.view_layer.objects:
+                obj.select_set(obj in objects)
+            bpy.context.view_layer.objects.active = objects[0] if objects else None
+
+        select()
+        if bpy.ops.xiv_ie.split_by_material.poll():
+            raise AssertionError("Split by Material is available with no mesh selected")
+        select(belt)
+        if bpy.ops.xiv_ie.split_by_material() != {"CANCELLED"} or belt.name != "Belt" or len(belt.material_slots) != 2:
+            raise AssertionError("Split by Material changed meshes that use one material each")
+
+        select(top, skirt, belt, top_lod)
+        bpy.ops.ed.undo_push(message="before split by material")
+        if bpy.ops.xiv_ie.split_by_material("EXEC_DEFAULT", True) != {"FINISHED"}:
+            raise AssertionError("Split by Material did not finish")
+
+        # Body keeps 0. Silk is 1 (Belt first by name), Lace 2 (Skirt), Cloth 3 (Top).
+        pieces = {obj.name: obj for obj in outfit.objects}
+        names = sorted(pieces)
+        if names != [
+            "1.0 Belt", "1.1 Skirt Split Silk", "2.0 Skirt Split Lace", "2.1 Top Split Lace",
+            "2.1 Top Split Lace LOD1", "3.0 Top Split Cloth", "3.0 Top Split Cloth LOD1",
+        ]:
+            raise AssertionError(f"Split names {names}")
+        if body.name != "0.0 Body" or body.select_get():
+            raise AssertionError("Splitting changed an unselected mesh")
+        for name, material, faces in (
+            ("1.0 Belt", silk, 1), ("1.1 Skirt Split Silk", silk, 1), ("2.0 Skirt Split Lace", lace, 1),
+            ("2.1 Top Split Lace", lace, 1), ("3.0 Top Split Cloth", cloth, 2),
+            ("2.1 Top Split Lace LOD1", lace, 1), ("3.0 Top Split Cloth LOD1", cloth, 1),
+        ):
+            piece = pieces[name]
+            slots = [slot.material for slot in piece.material_slots]
+            if slots != [material] or any(face.material_index for face in piece.data.polygons):
+                raise AssertionError(f"{name} kept slots {[getattr(m, 'name', None) for m in slots]}")
+            if len(piece.data.polygons) != faces or not piece.select_get():
+                raise AssertionError(f"{name} has {len(piece.data.polygons)} faces or was not left selected")
+        for name in ("2.1 Top Split Lace", "3.0 Top Split Cloth"):
+            piece = pieces[name]
+            keys = piece.data.shape_keys
+            if keys is None or [key.name for key in keys.key_blocks] != ["Basis", "shp_wa_"]:
+                raise AssertionError(f"{name} lost its shape keys")
+            if any(abs(point.co.z - basis.co.z - 0.5) > 1e-6
+                   for point, basis in zip(keys.key_blocks["shp_wa_"].data, keys.key_blocks["Basis"].data)):
+                raise AssertionError(f"{name} changed its shape key")
+            if piece.active_shape_key_index != 1:
+                raise AssertionError(f"{name} did not keep its active shape key")
+            if not piece.data.has_custom_normals or "j_kosi" not in piece.vertex_groups \
+                    or [modifier.name for modifier in piece.modifiers] != ["Displace"]:
+                raise AssertionError(f"{name} lost its custom normals, vertex groups or modifiers")
+            if "xiv_material" in piece or "instant_edit_xiv_material" in piece \
+                    or piece.get("instant_edit_source_file") != "C:/Outfit/Outfit.fbx":
+                raise AssertionError(f"{name} kept the inherited material path or lost its other properties")
+        if instance.data is top.data or len(instance.data.polygons) != 3 or len(instance.data.materials) != 3:
+            raise AssertionError("Splitting changed mesh data another object shares")
+        if bpy.context.view_layer.objects.active is not top or bpy.context.mode != "OBJECT":
+            raise AssertionError("Split by Material did not keep the active object in Object Mode")
+
+        bpy.ops.ed.undo()
+        # Every reference above now points into freed memory: re-fetch by name.
+        restored = {obj.name for obj in bpy.data.objects["Top"].users_collection[0].objects}
+        if restored != {"Top", "Skirt", "Belt", "Top LOD1"}:
+            raise AssertionError(f"One undo did not restore the meshes: {sorted(restored)}")
+        top, skirt, belt, top_lod = (bpy.data.objects[name] for name in ("Top", "Skirt", "Belt", "Top LOD1"))
+        if (len(top.data.polygons), len(top.material_slots), len(skirt.material_slots), len(belt.material_slots),
+                len(top_lod.material_slots)) != (3, 3, 3, 2, 2) \
+                or top.get("xiv_material") != "/mt_c0201e0001_top_a.mtrl" or "0.0 Body" not in bpy.data.objects:
+            raise AssertionError("One undo did not restore the split meshes")
+    finally:
+        for store, names in zip(stores(), existing):
+            for item in tuple(store):
+                if item.name not in names:
+                    store.remove(item, do_unlink=True)
+        for name in earlier:
+            obj = bpy.data.objects.get(name)
+            if obj is not None:
+                obj.hide_set(False)
+    print("[PASS] Split by Material gives each material a free mesh number, and one undo restores the meshes")
+
+
+class _DrawnLayout:
+    """A stand-in for a panel's or menu's layout: keeps what is drawn, in order."""
+
+    def __init__(self):
+        self.items = []
+
+    def _child(self, *_args, **_options):
+        child = _DrawnLayout()
+        self.items.append(child)
+        return child
+
+    row = column = split = _child
+
+    def prop(self, _owner, name, **options):
+        self.items.append(("prop", name, options.get("text")))
+
+    def menu(self, menu, **options):
+        self.items.append(("menu", menu, options.get("text")))
+
+    def label(self, **options):
+        self.items.append(("label", options.get("text")))
+
+    def separator(self, **_options):
+        self.items.append(("separator",))
+
+    def operator(self, idname, **options):
+        properties = SimpleNamespace()
+        self.items.append(("operator", idname, options.get("text"), options.get("icon"), properties))
+        return properties
+
+    def drawn(self):
+        for item in self.items:
+            yield from item.drawn() if isinstance(item, _DrawnLayout) else (item,)
+
+
+def assert_save_to_stash(addon, meshes):
+    """Save to Stash: Simple Export writes an MDL into the plugin's stash, beside the package the
+    model came from, and lists it in that folder's blender-exports.json for the plugin."""
+    from sizes_regression import fake_api, installed
+
+    cache = importlib.import_module(f"{addon.__name__}.instant_edit.cache")
+    stash = importlib.import_module(f"{addon.__name__}.instant_edit.stash")
+    operators = importlib.import_module(f"{addon.__name__}.operators")
+    ui = importlib.import_module(f"{addon.__name__}.ui")
+    model_module = importlib.import_module(f"{addon.__name__}.xivpy.model")
+    settings = bpy.context.scene.xiv_ie_settings
+    props = bpy.context.scene.xiv_ie_instant_edit_props
+    saved = {name: getattr(settings, name) for name in (
+        "simple_io_tab", "export_destination", "export_stash_folder", "export_name", "export_directory",
+        "model_format")}
+    saved_props = {name: getattr(props, name) for name in ("export_scope", "export_sizes")}
+    cache_before = (cache.cache_base_directory(), cache.automatic_cleanup_enabled())
+    # SceneHandler reads the format from the scene's setting, which stays FBX below: each save must
+    # still prepare its meshes as an MDL export does (its weight check, no FBX renaming).
+    scene_handler = importlib.import_module(f"{addon.__name__}.io.model").SceneHandler
+    own_init = scene_handler.__init__
+    handled_as_mdl = []
+
+    def recording_init(handler, *args, **kwargs):
+        own_init(handler, *args, **kwargs)
+        handled_as_mdl.append(handler.xiv_mdl)
+
+    def export():
+        handled_as_mdl.clear()
+        if bpy.ops.xiv_ie.simple_export() != {"FINISHED"}:
+            raise AssertionError("Save to Stash did not finish")
+        if not handled_as_mdl or not all(handled_as_mdl) or settings.model_format != "FBX":
+            raise AssertionError(f"Save to Stash did not export as an MDL: handlers {handled_as_mdl}, "
+                                 f"format {settings.model_format}")
+
+    def refused(message):
+        try:
+            bpy.ops.xiv_ie.simple_export()
+        except RuntimeError as error:
+            if message not in str(error):
+                raise
+        else:
+            raise AssertionError(f"Save to Stash did not refuse with {message!r}")
+
+    def listed(folder):
+        payload = json.loads((folder / "blender-exports.json").read_text("utf-8"))
+        if payload["schema"] != "instant-edit.blender-exports" or payload["version"] != 1:
+            raise AssertionError(f"Unexpected stash list: {payload}")
+        for model in payload["models"]:
+            if set(model) - {"hairSkeleton"} != {"file", "exportedUtc", "sources"} or not re.fullmatch(
+                    r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", model["exportedUtc"]):
+                raise AssertionError(f"Unexpected stash entry: {model}")
+        return [(model["file"], model["sources"]) for model in payload["models"]]
+
+    def drawn_panel():
+        owner = SimpleNamespace(layout=_DrawnLayout())
+        ui.XIVIE_PT_file_io.draw(owner, bpy.context)
+        return list(owner.layout.drawn())
+
+    def drawn_menu():
+        ui._stash_folder_names = (None, 0.0, ())
+        owner = SimpleNamespace(layout=_DrawnLayout())
+        ui.XIVIE_MT_stash_folders.draw(owner, bpy.context)
+        return [(item[2], item[3], item[4].folder) for item in owner.layout.drawn() if item[0] == "operator"]
+
+    with tempfile.TemporaryDirectory(prefix="xiv-instant-edit-stash-") as base, \
+            patch.dict(os.environ, {"APPDATA": str(Path(base) / "appdata")}):
+        scene_handler.__init__ = recording_init
+        try:
+            cache.configure_cache(base, False)
+            root = stash.stash_root()
+            earring = root / "Earring Mod"
+            (earring / "Models").mkdir(parents=True)
+            (earring / "stash.json").write_text("{}", encoding="utf-8")
+            fbx = earring / "Models" / "Earring Mod.fbx"
+            fbx.write_bytes(b"fbx")
+            elsewhere = Path(base) / "elsewhere" / "Extra.fbx"
+            for mesh in meshes:
+                mesh["instant_edit_source_file"] = str(fbx)
+            meshes[-1]["instant_edit_source_file"] = str(elsewhere)
+            settings.simple_io_tab = "EXPORT"
+            settings.export_destination = "STASH"
+            settings.export_stash_folder = ""
+            settings.export_name = "Top.mdl"
+            # Neither is used: the stash takes MDLs, and the export folder doesn't matter.
+            settings.model_format = "FBX"
+            settings.export_directory = str(Path(base) / "missing")
+            props.export_scope = "VISIBLE"
+            props.export_sizes = False
+            exported = operators.XIVIE_OT_simple_export._objects(bpy.context)
+            sources = list(dict.fromkeys(Path(mesh["instant_edit_source_file"]).resolve().as_posix()
+                                         for mesh in exported))
+            if set(sources) != {fbx.resolve().as_posix(), elsewhere.resolve().as_posix()}:
+                raise AssertionError(f"The meshes Save to Stash exports have other sources: {sources}")
+
+            # The panel: Save to, the Stash menu with the folder the model picks, no Format, the button.
+            panel = drawn_panel()
+            for expected in (("prop", "export_destination", "Save to"), ("label", "Stash"),
+                             ("menu", "XIVIE_MT_stash_folders", "From Model (Earring Mod)")):
+                if expected not in panel:
+                    raise AssertionError(f"The Simple Export panel did not draw {expected}: {panel}")
+            if any(item[:2] in (("prop", "model_format"), ("prop", "export_directory")) for item in panel) or \
+                    panel[-1][:3] != ("operator", "xiv_ie.simple_export", "Save to Stash"):
+                raise AssertionError(f"The Simple Export panel in Stash mode: {panel}")
+            menu = drawn_menu()
+            if menu != [("From Model (Earring Mod)", "RADIOBUT_ON", ""), ("Earring Mod", "RADIOBUT_OFF", "Earring Mod")]:
+                raise AssertionError(f"The Stash menu: {menu}")
+            settings.export_destination = "FOLDER"
+            panel = drawn_panel()
+            if ("prop", "model_format", None) not in panel or ("label", "Stash") in panel or \
+                    panel[-1][:3] != ("operator", "xiv_ie.simple_export", "Export Model File"):
+                raise AssertionError(f"The Simple Export panel in Folder mode: {panel}")
+            settings.export_destination = "STASH"
+            print("[PASS] Simple Export's panel offers Save to Stash with the folder the model picks")
+
+            # Into the stash folder holding the model's source, as an MDL, listed with its sources.
+            export()
+            top = earring / "Blender" / "Top.mdl"
+            model = model_module.XIVModel.from_file(top)
+            if not {mesh.get("xiv_material") for mesh in meshes}.issubset(set(model.materials)):
+                raise AssertionError(f"Save to Stash did not write the model: {model.materials}")
+            if sorted(path.name for path in (earring / "Blender").iterdir()) != ["Top.mdl"]:
+                raise AssertionError(f"Save to Stash wrote other files: {list((earring / 'Blender').iterdir())}")
+            if listed(earring) != [("Blender/Top.mdl", sources)]:
+                raise AssertionError(f"Save to Stash did not list the model: {listed(earring)}")
+            print("[PASS] Save to Stash writes an MDL into the stash folder of the model's source and lists it")
+
+            # Again: the model and its entry are replaced. A stash save refreshes no Penumbra targets,
+            # so one that can't (the plugin not running) never turns it into a warning.
+            top.write_bytes(b"old")
+            ops = importlib.import_module(f"{addon.__name__}.instant_edit.ops")
+            with patch.object(ops, "refresh_variant_targets_after_operation", return_value="plugin not running") as refresh:
+                export()
+            if refresh.called:
+                raise AssertionError("Save to Stash refreshed the Penumbra targets")
+            if top.read_bytes() == b"old" or listed(earring) != [("Blender/Top.mdl", sources)]:
+                raise AssertionError(f"Saving again did not replace the model and its entry: {listed(earring)}")
+            print("[PASS] Saving to the stash again replaces the model and its entry")
+
+            # The saved model imported back and saved again: same folder, the package's files as sources.
+            for mesh in meshes:
+                mesh["instant_edit_source_file"] = str(top)
+            settings.export_name = "Top Again"
+            export()
+            if listed(earring) != [("Blender/Top.mdl", sources), ("Blender/Top Again.mdl", sources)]:
+                raise AssertionError(f"A saved model saved again lost its sources: {listed(earring)}")
+            print("[PASS] A model saved to the stash and saved again keeps the package's files as its sources")
+
+            # A folder chosen in the Stash menu.
+            unity = root / "Unity"
+            unity.mkdir()
+            (unity / "stash.json").write_text("{}", encoding="utf-8")
+            if bpy.ops.xiv_ie.select_stash_folder(folder="Unity") != {"FINISHED"} or \
+                    settings.export_stash_folder != "Unity":
+                raise AssertionError("Choosing a stash folder did not set it")
+            if ("menu", "XIVIE_MT_stash_folders", "Unity") not in drawn_panel() or \
+                    ("Unity", "RADIOBUT_ON", "Unity") not in drawn_menu():
+                raise AssertionError(f"The chosen stash folder is not shown: {drawn_menu()}")
+            settings.export_name = "Top"
+            export()
+            if not (unity / "Blender" / "Top.mdl").is_file() or listed(unity) != [("Blender/Top.mdl", sources)]:
+                raise AssertionError("Save to Stash did not write into the chosen folder")
+            bpy.ops.xiv_ie.select_stash_folder(folder="")
+            print("[PASS] Save to Stash writes into the folder chosen in the Stash menu")
+
+            # Without a source in the stash: a folder named after the file, which the next save reuses.
+            for mesh in meshes:
+                del mesh["instant_edit_source_file"]
+            settings.export_name = "Loose Top"
+            if operators.automatic_stash_folder(bpy.context) != "Loose Top":
+                raise AssertionError(f"From Model named {operators.automatic_stash_folder(bpy.context)!r}")
+            export()
+            export()
+            loose = root / "Loose Top"
+            if listed(loose) != [("Blender/Loose Top.mdl", [])] or "Loose Top" not in [
+                    folder.name for folder in stash.stash_folders()]:
+                raise AssertionError(f"A model without sources was not saved into its own folder: {listed(loose)}")
+            print("[PASS] A model from outside the stash gets a stash folder named after it")
+
+            # A hair with its own rig: the rig is listed with the model, read with Reset Armature
+            # Scaling as set; a rig that can't be sent refuses the save. Other models list none.
+            hair_rig = importlib.import_module(f"{addon.__name__}.instant_edit.hair_rig")
+            rig = {"race": "c0801", "bones": [], "chains": []}
+            with patch.object(hair_rig, "hair_skeleton_payload", return_value=(rig, "")) as payload:
+                export()
+            entry = json.loads((loose / "blender-exports.json").read_text("utf-8"))["models"][0]
+            if entry.get("hairSkeleton") != rig or payload.call_args.kwargs.get("reset_scaling") != \
+                    settings.reset_scaling_on_export:
+                raise AssertionError(f"Save to Stash did not list the hair's rig: {entry}, {payload.call_args}")
+            written = sorted(root.rglob("*"))
+            with patch.object(hair_rig, "hair_skeleton_payload", return_value=(None, "The hair rig is broken.")):
+                refused("The hair rig is broken.")
+            if sorted(root.rglob("*")) != written:
+                raise AssertionError("A Save to Stash refused for its hair rig wrote into the stash")
+            export()
+            if "hairSkeleton" in json.loads((loose / "blender-exports.json").read_text("utf-8"))["models"][0]:
+                raise AssertionError("A model without a hair rig kept the rig listed")
+            print("[PASS] Save to Stash lists a hair's own rig and refuses one it can't send")
+
+            # Refusals, writing nothing: a name a folder can't have, and no cache to save into.
+            written = sorted(root.rglob("*"))
+            settings.export_name = "Top?"
+            refused("Enter a valid file name without a path.")
+            settings.export_name = "Top"
+            with patch.object(cache, "ensure_cache_root",
+                              side_effect=ValueError("cache directory is not empty and has no XIV Instant Edit ownership marker")):
+                refused("Could not use the cache folder")
+            if sorted(root.rglob("*")) != written:
+                raise AssertionError("A refused Save to Stash wrote into the stash")
+            print("[PASS] Save to Stash refuses names folders can't have, and a cache it can't use")
+
+            # Magic Fit's sizes: a file each, each listed.
+            for mesh in meshes:
+                mesh["instant_edit_source_file"] = str(fbx)
+            with installed(fake_api()) as api:
+                api.picks = [("Large", True), ("Rue/Buff", True)]
+                props.export_sizes = True
+                settings.export_name = "Sized"
+                try:
+                    export()
+                finally:
+                    props.export_sizes = False
+            sized = [entry for entry in listed(earring) if entry[0].startswith("Blender/Sized")]
+            expected = [fbx.resolve().as_posix()]
+            if sized != [("Blender/Sized Large.mdl", expected), ("Blender/Sized Rue-Buff.mdl", expected)] or \
+                    not all((earring / file).is_file() for file, _sources in sized):
+                raise AssertionError(f"Sizes saved to the stash were not listed one each: {listed(earring)}")
+            print("[PASS] Magic Fit sizes saved to the stash are written and listed one each")
+        finally:
+            scene_handler.__init__ = own_init
+            for name, value in saved.items():
+                setattr(settings, name, value)
+            for name, value in saved_props.items():
+                setattr(props, name, value)
+            for mesh in meshes:
+                mesh.pop("instant_edit_source_file", None)
+            cache.configure_cache(*cache_before)
+
+
 def run() -> None:
     with addon_session("_xiv_instant_edit_export_smoke") as addon:
         assert_combination(addon)
         assert_combination_export(addon)
         assert_corner_aware_uv_export(addon)
+        assert_export_vertex_count(addon)
         assert_mesh_group_conflict_resolution(addon)
         assert_mesh_name_conversion(addon)
         assert_dropped_shape_keys_warning(addon)
@@ -1429,8 +2514,6 @@ def run() -> None:
         for removed in ("create_backfaces", "check_tris", "remove_yas", "uv2_mode", "clear_flow_data"):
             if hasattr(bpy.context.scene.xiv_ie_settings, removed):
                 raise AssertionError(f"The removed export option {removed} is still registered")
-        if bpy.context.scene.xiv_ie_settings.backup_models_on_export:
-            raise AssertionError("Backup models on Export should default to disabled")
         if bpy.context.scene.xiv_ie_settings.keep_shapekeys:
             raise AssertionError("Keep Shape Keys should default to disabled")
         if bpy.context.scene.xiv_ie_settings.reset_scaling_on_export:
@@ -1540,6 +2623,33 @@ def run() -> None:
             "/mt_c0101e0001_top_added.mtrl",
         )
 
+        preview_meshes = []
+        for name, path in (("8.0 Preview Source", "/mt_c0101e0001_top_shown.mtrl"),
+                           ("9.0 Preview Target", "/mt_c0101e0001_top_own.mtrl")):
+            preview_mesh = obj.copy()
+            preview_mesh.data = obj.data.copy()
+            preview_mesh.name = name
+            preview_mesh.data.materials.clear()
+            preview_mesh.data.materials.append(bpy.data.materials.new(f"{name} preview"))
+            preview_mesh["xiv_material"] = preview_mesh["original_material"] = path
+            bpy.context.collection.objects.link(preview_mesh)
+            preview_meshes.append(preview_mesh)
+        preview_source, preview_target = preview_meshes
+        shown_preview = preview_source.material_slots[0].material
+        own_preview = preview_target.material_slots[0].material
+        materials.assign_material_path([preview_target], "/mt_c0101e0001_top_shown.mtrl")
+        if preview_target.material_slots[0].material != shown_preview:
+            raise AssertionError("A swapped material did not take the preview of the mesh using it")
+        materials.assign_material_path([preview_target], "/mt_c0101e0001_top_unknown.mtrl")
+        if preview_target.material_slots[0].material.name != "/mt_c0101e0001_top_unknown.mtrl":
+            raise AssertionError("A material without a preview did not get a plain material")
+        materials.assign_material_path([preview_target], "/mt_c0101e0001_top_own.mtrl")
+        if preview_target.material_slots[0].material != own_preview:
+            raise AssertionError("Choosing the imported material again did not restore its preview")
+        for preview_mesh in preview_meshes:
+            bpy.data.objects.remove(preview_mesh, do_unlink=True)
+        print("[PASS] Material assignment swaps the mesh's preview material")
+
         initial_instant_props = bpy.context.scene.xiv_ie_instant_edit_props
         initial_settings = bpy.context.scene.xiv_ie_settings
         initial_scope = initial_instant_props.export_scope
@@ -1554,7 +2664,7 @@ def run() -> None:
                 try:
                     bpy.ops.xiv_ie.simple_export()
                 except RuntimeError as error:
-                    if "XIV Instant Edit Collection" not in str(error):
+                    if "Context Collection" not in str(error):
                         raise
                 else:
                     raise AssertionError("Simple Export accepted XIV Instant Edit Collection without a Context")
@@ -1883,20 +2993,90 @@ def run() -> None:
             raise AssertionError("Hidden Context did not use the deterministic next visible fallback")
         context_collection.hide_viewport = True
         instant_module._switch_hidden_export_context()
-        if instant_props.export_destination != "NONE":
-            raise AssertionError("No-visible-Context state did not clear the Context selector")
+        if instant_props.export_destination != context_id:
+            raise AssertionError("Hiding every Context changed or cleared the selection")
         context_collection.hide_viewport = False
         instant_module._switch_hidden_export_context()
         if instant_props.export_destination != context_id:
-            raise AssertionError("A newly visible Context was not selected automatically")
+            raise AssertionError("Showing the selected Context again changed the selection")
         mashup_collection.hide_viewport = False
+
+        context_parts = [item for item in context_collection.objects if item.type == "MESH"]
+        hidden_before = {item.as_pointer(): item.hide_get() for item in context_parts}
+        try:
+            for item in context_parts:
+                item.hide_set(True)
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != mashup_context_id:
+                raise AssertionError("Hiding every part of a Context did not switch to the Context still showing parts")
+            mashup_obj.hide_set(True)
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != mashup_context_id:
+                raise AssertionError("Hiding every part changed the selection with no other Context showing parts")
+            mashup_obj.hide_set(False)
+
+            # A new mod's mashup Context has no meshes: it stays selected and is never switched to.
+            meshless = context_module.create_collection(bpy.context.scene, {
+                "context_id": "smoke-meshless-context",
+                "source_game_path": "chara/equipment/e0003/model/c0101e0003_top.mdl",
+            })
+            try:
+                instant_props.export_destination = "smoke-meshless-context"
+                instant_module._switch_hidden_export_context()
+                if instant_props.export_destination != "smoke-meshless-context":
+                    raise AssertionError("A Context without meshes was switched away from")
+                instant_props.export_destination = mashup_context_id
+                mashup_obj.hide_set(True)
+                instant_module._switch_hidden_export_context()
+                if instant_props.export_destination != mashup_context_id:
+                    raise AssertionError("A Context without meshes was picked as a switch target")
+            finally:
+                mashup_obj.hide_set(False)
+                bpy.data.collections.remove(meshless)
+        finally:
+            for item in context_parts:
+                item.hide_set(hidden_before[item.as_pointer()])
         instant_props.export_destination = context_id
-        print("[PASS] Context visibility switching handles layer state, selection, fallback, empty visibility, and recovery")
+
+        # Showing the picked Context's parts again goes back to it with its Penumbra target,
+        # unless another Context was picked in between.
+        try:
+            instant_props.variant_target = "RACE_MODEL"
+            for item in context_parts:
+                item.hide_set(True)
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != mashup_context_id:
+                raise AssertionError("Hiding every part of the picked Context did not switch")
+            for item in context_parts:
+                item.hide_set(False)
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != context_id or instant_props.variant_target != "RACE_MODEL":
+                raise AssertionError(
+                    "Showing the picked Context's parts did not go back to it with its target: "
+                    f"destination={instant_props.export_destination!r}, target={instant_props.variant_target!r}"
+                )
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != context_id:
+                raise AssertionError("Going back to the picked Context did not stay there")
+            for item in context_parts:
+                item.hide_set(True)
+            instant_module._switch_hidden_export_context()
+            instant_props.export_destination = "NONE"
+            for item in context_parts:
+                item.hide_set(False)
+            instant_module._switch_hidden_export_context()
+            if instant_props.export_destination != "NONE":
+                raise AssertionError("A pick made after the switch was replaced by the earlier Context")
+        finally:
+            for item in context_parts:
+                item.hide_set(hidden_before[item.as_pointer()])
+        instant_props.export_destination = context_id
+        print("[PASS] Context visibility switching handles layer state, hidden parts, selection, fallback, and recovery")
 
         original_scope_for_mashup = instant_props.export_scope
         instant_props.export_scope = "VISIBLE"
         show, enabled, message = instant_ops.mashup_target_state(bpy.context)
-        if not show or enabled or "Dependency capture failed" not in message:
+        if not show or enabled or "Could not collect required files" not in message:
             raise AssertionError("Failed mashup capture did not request a re-import")
 
         context_module._set(mashup_collection, "resource_manifest_version", 2)
@@ -1909,12 +3089,76 @@ def run() -> None:
         show, enabled, message = instant_ops.mashup_target_state(bpy.context)
         if not show or not enabled or message:
             raise AssertionError(f"Valid multi-mod Contexts did not enable Create Mashup: {message}")
+        mashup_obj.name = "1.9 Mashup"
+        try:
+            show, enabled, message = instant_ops.mashup_target_state(bpy.context)
+            _objects, _refs, _materials, shared_contexts = instant_ops.mashup_export_selection(bpy.context)
+        finally:
+            mashup_obj.name = "3.0 Mashup"
+        if not show or not enabled or message:
+            raise AssertionError(f"A mesh group shared by two Contexts blocked Create Mashup: {message}")
+        if shared_contexts[mashup_obj.as_pointer()] != shared_contexts[added_group.as_pointer()]:
+            raise AssertionError("A part in another Context's mesh group did not take that group's material")
+
+        # The group's material comes from the Context that imported it, even when
+        # the first part belongs to another Context.
+        first_part = added_group.copy()
+        first_part.data = added_group.data.copy()
+        first_part.name = "20.0 First Part"
+        later_part = added_group.copy()
+        later_part.data = added_group.data.copy()
+        later_part.name = "20.5 Later Part"
+        for part, imported in ((first_part, "mt_c0801f0002_fac_c.mtrl [aaaaaaaa]"),
+                               (later_part, "mt_c0801f0002_etc_d.mtrl [bbbbbbbb]")):
+            bpy.context.scene.collection.objects.link(part)
+            part["original_material"] = imported
+        metal = "/mt_c0801f0002_etc_d.mtrl"
+        try:
+            sources = instant_ops._group_material_sources(
+                (first_part, later_part),
+                (SimpleNamespace(context_id="A", mesh_objects=(first_part,)),
+                 SimpleNamespace(context_id="B", mesh_objects=(later_part,))),
+                {first_part.as_pointer(): ("A", metal), later_part.as_pointer(): ("B", metal)})
+        finally:
+            for part in (first_part, later_part):
+                bpy.data.objects.remove(part, do_unlink=True)
+        if set(sources.values()) != {("B", metal)}:
+            raise AssertionError(f"The group's material did not come from the Context that has it: {sources}")
 
         readiness_clean = instant_ops.export_target_issues(
             bpy.context, ref, material_coverage_warning=False
         )
         if readiness_clean:
             raise AssertionError(f"Valid export selection was not reported clean: {readiness_clean}")
+
+        # A game model's first export creates its mod, so no option or group name is asked for:
+        # readiness mustn't refuse it on the (hidden, empty) variant fields.
+        pending_ref = dataclasses.replace(ref, destination_state="new_mod_required")
+        pending_names = (instant_props.variant_name, instant_props.variant_group_name)
+        instant_props.variant_name = ""
+        instant_props.variant_group_name = ""
+        try:
+            pending_issues = [
+                message for severity, message in instant_ops.export_target_issues(
+                    bpy.context, pending_ref, material_coverage_warning=False)
+                if severity == "ERROR"]
+            if pending_issues:
+                raise AssertionError(f"A not-yet-created mod's export was not reported ready: {pending_issues}")
+            pending_started = []
+            with patch.object(instant_ops, "export_destination_context", lambda *_args, **_kwargs: pending_ref), \
+                    patch.object(instant_ops.steps, "start",
+                                 lambda *args, **kwargs: pending_started.append(args) or {"FINISHED"}):
+                try:
+                    pending_result = bpy.ops.xiv_ie.instant_export("EXEC_DEFAULT")
+                except RuntimeError as pending_error:
+                    raise AssertionError(
+                        f"Quick Export refused a not-yet-created mod's export: {pending_error}") from None
+            if pending_result != {"FINISHED"} or len(pending_started) != 1:
+                raise AssertionError(
+                    f"Quick Export did not start a not-yet-created mod's export: {pending_result} {pending_started}")
+        finally:
+            instant_props.variant_name, instant_props.variant_group_name = pending_names
+        print("[PASS] Quick Export of a not-yet-created mod gets past readiness without a variant name")
 
         readiness_objects = []
         readiness_original_scope = instant_props.export_scope
@@ -1961,6 +3205,22 @@ def run() -> None:
                 raise AssertionError(
                     f"Malformed export selection did not produce only errors: {readiness_issues}"
                 )
+
+            # Quick Export refuses with the same errors and sends nothing.
+            readiness_started = []
+            with patch.object(instant_ops.steps, "start", lambda *args, **kwargs: readiness_started.append(args)):
+                for readiness_mode in ("INVOKE_DEFAULT", "EXEC_DEFAULT"):
+                    try:
+                        readiness_result = bpy.ops.xiv_ie.instant_export(readiness_mode)
+                        readiness_text = ""
+                    except RuntimeError as readiness_error:
+                        readiness_result, readiness_text = {"CANCELLED"}, str(readiness_error)
+                    if (readiness_result != {"CANCELLED"} or readiness_started
+                            or "Duplicate mesh IDs" not in readiness_text):
+                        raise AssertionError(
+                            f"Quick Export ({readiness_mode}) did not refuse on the readiness errors: "
+                            f"{readiness_result} {readiness_text!r} {readiness_started}")
+            print("[PASS] Quick Export refuses with the readiness errors and sends nothing")
 
             instant_props.export_scope = "CURRENT_COLLECTION"
             scoped_issues = instant_ops.export_target_issues(
@@ -2081,6 +3341,27 @@ def run() -> None:
         ) or any(severity == "ERROR" for severity, _message in coverage_issues):
             raise AssertionError(
                 f"Material coverage did not name the missing material: {coverage_issues}")
+        with instant_ops._material_coverage_lock:
+            for coverage_key, (_expires, coverage_missing) in list(instant_ops._material_coverage_cache.items()):
+                instant_ops._material_coverage_cache[coverage_key] = (0.0, coverage_missing)
+        if not instant_ops.material_coverage_warning_state(bpy.context):
+            raise AssertionError("An expired material coverage warning disappeared during its re-check")
+        if not instant_ops.material_coverage_probe_pending():
+            raise AssertionError("An expired material coverage answer was not re-checked")
+        if not instant_ops._material_coverage_answer_known(bpy.context, ref):
+            raise AssertionError("An expired material coverage answer showed the checking notice again")
+        # A fresh answer drops answers expired more than one cache period ago and keeps recent ones.
+        with instant_ops._material_coverage_lock:
+            coverage_period = instant_ops.MATERIAL_COVERAGE_CACHE_SECONDS
+            instant_ops._material_coverage_cache["smoke-long-expired"] = (
+                time.monotonic() - 2 * coverage_period, ())
+            instant_ops._material_coverage_cache["smoke-just-expired"] = (
+                time.monotonic() - coverage_period / 2, ())
+        await_material_coverage(2, True)
+        with instant_ops._material_coverage_lock:
+            coverage_keys = set(instant_ops._material_coverage_cache)
+        if "smoke-long-expired" in coverage_keys or "smoke-just-expired" not in coverage_keys:
+            raise AssertionError(f"A fresh coverage answer did not drop only long-expired answers: {coverage_keys}")
         instant_props.variant_target = instant_ops.MASHUP_TARGET
         mashup_readiness = instant_ops.export_target_issues(
             bpy.context, ref, material_coverage_warning=True
@@ -2098,13 +3379,13 @@ def run() -> None:
         instant_props.export_scope = "VISIBLE_NO_MANNEQUIN"
         if instant_ops.material_coverage_warning_state(bpy.context):
             raise AssertionError("Material coverage cache was not invalidated when Export Parts changed")
-        await_material_coverage(2, False)
+        await_material_coverage(3, False)
         instant_props.export_scope = "VISIBLE"
         material_coverage_warning = True
         instant_ops.reset_material_coverage_state()
         if instant_ops.material_coverage_warning_state(bpy.context):
             raise AssertionError("Reset material coverage reused a stale warning")
-        await_material_coverage(3, True)
+        await_material_coverage(4, True)
         instant_props.variant_targets.clear()
         smoke_group_target = instant_props.variant_targets.add()
         smoke_group_target.selection_id = "smoke-group-target"
@@ -2121,7 +3402,7 @@ def run() -> None:
         invalid_target_name_issues = instant_ops.export_target_issues(
             bpy.context, ref, material_coverage_warning=False
         )
-        if not any("Enter a variant name." in message for _severity, message in invalid_target_name_issues):
+        if not any("Enter an option name." in message for _severity, message in invalid_target_name_issues):
             raise AssertionError(
                 f"Invalid new option name was not reported: {invalid_target_name_issues}"
             )
@@ -2267,7 +3548,7 @@ def run() -> None:
         context_module._set(context_collection, "resource_manifest_version", 0)
         context_module._set(context_collection, "resource_manifest_status", "capture_failed")
         show, enabled, message = instant_ops.save_new_mod_target_state(bpy.context)
-        if not show or enabled or "Dependency capture failed" not in message:
+        if not show or enabled or "Could not collect required files" not in message:
             raise AssertionError("Missing single-context dependency capture did not disable Save to new mod")
         context_module._set(context_collection, "resource_manifest_version", 2)
         context_module._set(context_collection, "resource_manifest_status", "ready")
@@ -2279,12 +3560,25 @@ def run() -> None:
                 AssertionError("mashup output unexpectedly re-imported its model")))
         original_finish_job = instant_ops.finish_job
         instant_ops.finish_job = lambda _job: None
+        scope_before_new_mod = instant_props.export_scope
+        source_tags = ("xiv_material", "instant_edit_xiv_material",
+                       instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY, instant_ops.MASHUP_ALIAS_CONTEXT_PROPERTY)
+        tags_before_new_mod = {item.as_pointer(): tuple(item.get(name) for name in source_tags)
+                               for item in (obj, second, added_group)}
+        # A hair rig goes out built fresh, whatever the keep boxes say, in place of the EST entries.
+        new_mod_rig = {"race": "c0801", "bones": [], "chains": []}
+        build_skeleton_before = instant_props.build_hair_skeleton
+        instant_props.build_hair_skeleton = False
         try:
-            single_mod_target = instant_ops.perform_mashup_export(
-                bpy.context, "NEW_MOD", "Smoke Single Mod", allow_single_context=True)
+            with patch.object(instant_ops, "hair_skeleton_payload", return_value=(new_mod_rig, "")):
+                single_mod_target = instant_ops.perform_mashup_export(
+                    bpy.context, "NEW_MOD", "Smoke Single Mod", allow_single_context=True)
         finally:
+            instant_props.build_hair_skeleton = build_skeleton_before
             instant_ops.finish_job = original_finish_job
             instant_ops.ModelImport.from_file = original_model_import
+        if mashup_export_payloads[-1].get("hairSkeleton") != new_mod_rig or "estEntries" in mashup_export_payloads[-1]:
+            raise AssertionError("Save to new mod did not send the hair rig as built, without EST entries")
         if not mashup_plan_payloads or len(mashup_plan_payloads[-1]["contributors"]) != 1:
             raise AssertionError("Save to new mod did not submit one contributor")
         if mashup_plan_payloads[-1].get("destination") != "new_mod":
@@ -2296,24 +3590,200 @@ def run() -> None:
         if mashup_export_payloads[-1].get("bundleExternalDependencies") is not False:
             raise AssertionError("Save to new mod unexpectedly enabled external dependency bundling")
         output_ref = context_module.validate_context("smoke-output-context", bpy.context.scene)
-        if instant_props.export_destination != "smoke-output-context" or \
-                instant_props.export_scope != "CURRENT_COLLECTION":
-            raise AssertionError("New-mod mashup did not select its output context and collection scope")
-        if len(output_ref.mesh_objects) != 3:
-            raise AssertionError("New-mod mashup output context did not duplicate the exported meshes")
-        if sorted(context_module.mesh_ids_from_name(item) for item in output_ref.mesh_objects) != sorted(
-                context_module.mesh_ids_from_name(item) for item in (obj, second, added_group)):
-            raise AssertionError("New-mod mashup output meshes did not retain valid YAA mesh IDs")
-        output_aliases = {item.get("xiv_material") for item in output_ref.mesh_objects}
-        expected_output_aliases = {
-            active_assignments[(context_id, original_material_properties[obj.as_pointer()][0].casefold())],
-            active_assignments[(context_id, original_material_properties[second.as_pointer()][0].casefold())],
-            active_assignments[(context_id, original_material_properties[added_group.as_pointer()][0].casefold())],
-        }
-        if output_aliases != expected_output_aliases:
-            raise AssertionError("New-mod mashup output meshes did not receive material aliases")
-        if not all(item.name in bpy.data.objects for item in (obj, second, added_group)):
-            raise AssertionError("New-mod mashup handoff removed source contributor objects")
+        if instant_props.export_destination != "smoke-output-context":
+            raise AssertionError("New-mod mashup did not select its output context")
+        if instant_props.export_scope != scope_before_new_mod:
+            raise AssertionError("New-mod mashup changed Export Parts")
+        if output_ref.mesh_objects:
+            raise AssertionError("New-mod mashup copied meshes into its output context")
+        if not all(item.name in bpy.data.objects for item in (obj, second, added_group)) or any(
+                context_module.context_id_for_object(item) != context_id for item in (obj, second, added_group)):
+            raise AssertionError("New-mod mashup handoff moved or removed source contributor objects")
+        if {item.as_pointer(): tuple(item.get(name) for name in source_tags)
+                for item in (obj, second, added_group)} != tags_before_new_mod:
+            raise AssertionError("New-mod mashup changed the source meshes' materials")
+        mashup_saved = instant_ops._use_mashup_source_materials((obj, second, added_group), "smoke-output-context")
+        try:
+            for item in (obj, second, added_group):
+                source_material = original_material_properties[item.as_pointer()][0]
+                if item.get("xiv_material") != active_assignments[(context_id, source_material.casefold())]:
+                    raise AssertionError("An export to the new mod's Context did not use its aliases")
+        finally:
+            instant_ops._restore_object_materials(mashup_saved)
+        if instant_ops._use_mashup_source_materials((obj,), context_id):
+            raise AssertionError("The new mod's aliases reached an export to the source Context")
+        # A mesh the mashup didn't include has no material in the new mod: readiness names it and the export refuses it.
+        source_before = obj.get(instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY)
+        materials_before = (obj.get("xiv_material"), obj.get("instant_edit_xiv_material"))
+        original_scope_objects = instant_ops.export_objects_for_scope
+        obj[instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY] = "/mt_c0101e0001_top_z.mtrl"
+        try:
+            try:
+                instant_ops._use_mashup_source_materials((obj, second), "smoke-output-context")
+            except ValueError as error:
+                if obj.name not in str(error) or second.name in str(error):
+                    raise AssertionError(f"The unaliased-mesh refusal named the wrong meshes: {error}")
+            else:
+                raise AssertionError("An export to the new mod's Context took a mesh without an alias")
+            if (obj.get("xiv_material"), obj.get("instant_edit_xiv_material")) != materials_before:
+                raise AssertionError("A refused new-mod export changed a mesh's material")
+            instant_ops.export_objects_for_scope = lambda _ref, _scope: [obj, second]
+            alias_issues = [message for severity, message in instant_ops.export_target_issues(
+                bpy.context, output_ref, material_coverage_warning=False) if severity == "ERROR"]
+            if not any(message.startswith(instant_ops.MASHUP_MISSING_ALIAS) and obj.name in message
+                       and second.name not in message for message in alias_issues):
+                raise AssertionError(f"Readiness did not name the mesh without an alias: {alias_issues}")
+        finally:
+            instant_ops.export_objects_for_scope = original_scope_objects
+            if source_before is None:
+                del obj[instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY]
+            else:
+                obj[instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY] = source_before
+        instant_ops.export_objects_for_scope = lambda _ref, _scope: [obj, second]
+        try:
+            if any(message.startswith(instant_ops.MASHUP_MISSING_ALIAS) for _severity, message in instant_ops.export_target_issues(
+                    bpy.context, output_ref, material_coverage_warning=False)):
+                raise AssertionError("Readiness flagged meshes the new mod's Context has aliases for")
+        finally:
+            instant_ops.export_objects_for_scope = original_scope_objects
+        # Quick Export to the new mod's Context writes the meshes with its aliases and puts theirs back.
+        alias_writes = []
+        original_alias_export_result = instant_ops.export_result
+
+        def capture_alias_export(path, file_format, export_objects=None):
+            alias_writes.append({item.name: item.get("xiv_material") for item in export_objects or ()})
+            return original_alias_export_result(path, file_format, export_objects=export_objects)
+
+        target_before_alias_export = instant_props.variant_target
+        payloads_before = len(export_payloads)
+        instant_ops.export_result = capture_alias_export
+        instant_props.variant_target = instant_ops.IN_PLACE_TARGET
+        try:
+            instant_ops.perform_instant_export(bpy.context)
+        finally:
+            instant_ops.export_result = original_alias_export_result
+            instant_props.variant_target = target_before_alias_export
+        expected_alias_writes = {
+            item.name: active_assignments[(context_id, original_material_properties[item.as_pointer()][0].casefold())]
+            for item in (obj, second, added_group)}
+        if alias_writes != [expected_alias_writes]:
+            raise AssertionError(f"Quick Export to the new mod's Context wrote other materials: {alias_writes}")
+        if [payload.get("contextId") for payload in export_payloads[payloads_before:]] != ["smoke-output-context"]:
+            raise AssertionError("Quick Export to the new mod's Context did not send to that Context")
+        if {item.as_pointer(): tuple(item.get(name) for name in source_tags)
+                for item in (obj, second, added_group)} != tags_before_new_mod:
+            raise AssertionError("Quick Export to the new mod's Context left its aliases on the meshes")
+        print("[PASS] Quick Export to a new mod's mashup Context writes the meshes with its aliases")
+
+        # New Group on the new mod's Context: a part from another Context joins the mashup as a new
+        # option group, and the Context keeps its aliases and adds the new part's.
+        extra_context_id = "smoke-extra-context"
+        extra_collection = context_module.create_collection(bpy.context.scene, {
+            "context_id": extra_context_id,
+            "schema": context_module.SCHEMA,
+            "version": context_module.VERSION,
+            "plugin_instance_id": "smoke-plugin",
+            "capability": "smoke-extra-capability",
+            "source_game_path": "chara/equipment/e0003/model/c0101e0003_top.mdl",
+            "managed_destination": "C:/Penumbra/ExtraSmoke",
+            "target_file_path": "C:/Penumbra/ExtraSmoke/model.mdl",
+            "source_mod_directory": "ExtraSmokeMod",
+            "source_mod_name": "Extra Smoke Mod",
+            "backup_target_id": "d" * 64,
+            "backup_directory": "C:/Cache/Backups/" + "d" * 64,
+            "resource_manifest_version": 2,
+            "resource_manifest_status": "ready",
+            "callback_port": 42428,
+        })
+        extra_material = "/mt_c0101e0003_top_a.mtrl"
+        extra_part = added_group.copy()
+        extra_part.data = added_group.data.copy()
+        extra_part.name = "4.0 Extra Part"
+        extra_collection.objects.link(extra_part)
+        context_module.tag_object(extra_part, {
+            **imported_metadata,
+            "context_id": extra_context_id,
+            "xiv_material": extra_material,
+            "mesh_index": 4,
+        })
+        for name in (instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY, instant_ops.MASHUP_ALIAS_CONTEXT_PROPERTY):
+            extra_part.pop(name, None)
+        output_collection = output_ref.collection
+        aliases_before = context_module._value(output_collection, context_module.MASHUP_ALIASES_FIELD, "")
+        manifest_before = (context_module._value(output_collection, "resource_manifest_version"),
+                           context_module._value(output_collection, "resource_manifest_status"))
+        context_module._set(output_collection, "resource_manifest_version", 2)
+        context_module._set(output_collection, "resource_manifest_status", "ready")
+        scope_before_alias_mashup = instant_props.export_scope
+        target_before_alias_mashup = instant_props.variant_target
+        instant_props.export_destination = "smoke-output-context"
+        instant_props.export_scope = "VISIBLE"
+        try:
+            show, enabled, message = instant_ops.mashup_target_state(bpy.context)
+            if not show or not enabled or message:
+                raise AssertionError(f"Create Mashup wasn't offered on a new mod's Context with a new part: {message}")
+            extra_part.hide_set(True)
+            if instant_ops.mashup_target_state(bpy.context)[0]:
+                raise AssertionError("Create Mashup was offered on a new mod's Context without a new part")
+            extra_part.hide_set(False)
+            current_ref = context_module.validate_context("smoke-output-context", bpy.context.scene)
+            instant_props.variant_target = "NEW_GROUP"
+            if not any(message.startswith(instant_ops.MASHUP_MISSING_ALIAS) and extra_part.name in message
+                       for _severity, message in instant_ops.export_target_issues(
+                           bpy.context, current_ref, material_coverage_warning=False)):
+                raise AssertionError("Quick Export to a new mod's Context took a part it has no alias for")
+            instant_props.variant_target = instant_ops.MASHUP_TARGET
+            if any(message.startswith(instant_ops.MASHUP_MISSING_ALIAS) for _severity, message in
+                   instant_ops.export_target_issues(bpy.context, current_ref, material_coverage_warning=False)):
+                raise AssertionError("Create Mashup readiness refused the part it adds to a new mod's Context")
+            instant_props.variant_target = target_before_alias_mashup
+            # Export Parts' Context Collection on the new mod's Context means the meshes it has aliases for.
+            if set(instant_ops.export_objects_for_scope(current_ref, "CURRENT_COLLECTION")) != {obj, second, added_group}:
+                raise AssertionError("Context Collection on a new mod's Context wasn't its aliased meshes")
+
+            plans_before = len(mashup_plan_payloads)
+            exports_before = len(mashup_export_payloads)
+            instant_ops.perform_mashup_export(bpy.context, "ACTIVE_MOD", "Smoke Alias Group")
+            plan = mashup_plan_payloads[plans_before]
+            contributors = {item["contextId"]: item["materials"] for item in plan["contributors"]}
+            kept = json.loads(aliases_before)
+            if plan["contextId"] != "smoke-output-context" or plan["destination"] != "active_mod" or \
+                    sorted(contributors) != sorted(["smoke-output-context", extra_context_id]) or \
+                    {item.casefold() for item in contributors["smoke-output-context"]} != \
+                    {alias.casefold() for alias in kept.values()} or contributors[extra_context_id] != [extra_material]:
+                raise AssertionError(f"New Group on a new mod's Context planned the wrong contributors: {plan}")
+            if len(mashup_export_payloads) != exports_before + 1 or \
+                    mashup_export_payloads[-1]["destination"] != "active_mod":
+                raise AssertionError("New Group on a new mod's Context didn't export into its mod")
+            stored = json.loads(context_module._value(output_collection, context_module.MASHUP_ALIASES_FIELD, ""))
+            added = {key: value for key, value in stored.items() if key not in kept}
+            if any(stored[key] != value for key, value in kept.items()) or not added or \
+                    not all(key.startswith(extra_context_id + "|") for key in added):
+                raise AssertionError(f"New Group on a new mod's Context didn't keep its aliases and add the new part's: {stored}")
+            if {item.as_pointer(): tuple(item.get(name) for name in source_tags)
+                    for item in (obj, second, added_group)} != tags_before_new_mod or \
+                    instant_ops.MASHUP_ALIAS_CONTEXT_PROPERTY in extra_part or \
+                    extra_part.get("xiv_material") != extra_material:
+                raise AssertionError("New Group on a new mod's Context changed the meshes' materials")
+            extra_saved = instant_ops._use_mashup_source_materials((extra_part,), "smoke-output-context")
+            try:
+                if extra_part.get("xiv_material") != next(iter(added.values())):
+                    raise AssertionError("An export to the new mod's Context didn't give the new part its alias")
+            finally:
+                instant_ops._restore_object_materials(extra_saved)
+            if set(instant_ops.export_objects_for_scope(current_ref, "CURRENT_COLLECTION")) != \
+                    {obj, second, added_group, extra_part}:
+                raise AssertionError("Context Collection on a new mod's Context left out the part New Group added")
+        finally:
+            instant_props.variant_target = target_before_alias_mashup
+            instant_props.export_scope = scope_before_alias_mashup
+            for name, value in ((context_module.MASHUP_ALIASES_FIELD, aliases_before),
+                                ("resource_manifest_version", manifest_before[0]),
+                                ("resource_manifest_status", manifest_before[1])):
+                context_module._set(output_collection, name, value)
+            bpy.data.objects.remove(extra_part, do_unlink=True)
+            bpy.data.collections.remove(extra_collection)
+        print("[PASS] New Group on a new mod's mashup Context adds a part and keeps its aliases")
         importlib.import_module(f"{addon.__name__}.instant_edit.cache").remove_job(
             Path(single_mod_target).parent)
         output_ref.collection.hide_viewport = True
@@ -2384,6 +3854,8 @@ def run() -> None:
         print("[PASS] Simple Export honors every Export Parts mode and requires Context for its collection")
 
         assert_simple_import_folder(addon)
+        assert_simple_import_shares_armatures()
+        assert_import_files_endpoint(addon)
 
         cache_module = importlib.import_module(f"{addon.__name__}.instant_edit.cache")
         original_auto_cleanup = cache_module.automatic_cleanup_enabled()
@@ -2473,13 +3945,13 @@ def run() -> None:
         payloads_before = len(export_payloads)
         try:
             scaled_issues = instant_ops.export_target_issues(bpy.context, ref, material_coverage_warning=False)
-            if not any(severity == "ERROR" and "can't go into a c0101 model" in message and obj.name in message and
+            if not any(severity == "ERROR" and "can't be exported to a c0101 model" in message and obj.name in message and
                        "Save as c0801 Model" in message for severity, message in scaled_issues):
                 raise AssertionError(f"Export readiness did not report the racially scaled mesh: {scaled_issues}")
             try:
                 instant_ops.perform_instant_export(bpy.context)
             except ValueError as error:
-                if "can't go into a c0101 model" not in str(error):
+                if "can't be exported to a c0101 model" not in str(error):
                     raise AssertionError(f"Quick Export refused a racially scaled mesh for another reason: {error}")
             else:
                 raise AssertionError("Quick Export wrote a racially scaled mesh into another race's model")
@@ -2536,6 +4008,35 @@ def run() -> None:
             context_module._set(context_collection, "plugin_instance_id", "smoke-plugin")
             context_module._remove_metadata(context_collection, ("import_id",))
         print("[PASS] Quick Export reattaches a restarted plugin's context off the main thread and resends")
+        # A mesh added without an armature exports with the Context's, its own transforms applied.
+        unrigged = second.copy()
+        unrigged.data = second.data.copy()
+        unrigged.name = "0.2 Smoke Unrigged"
+        unrigged.parent = None
+        unrigged.modifiers.clear()
+        bpy.context.collection.objects.link(unrigged)
+        unrigged.location = (0.2, -0.1, 0.3)
+        unrigged.rotation_euler = (0.1, 0.2, -0.3)
+        unrigged.scale = (1.3, 0.9, 1.1)
+        bpy.context.view_layer.update()
+        unrigged_world = [unrigged.matrix_world @ vertex.co for vertex in unrigged.data.vertices]
+        unrigged_issues = instant_ops.export_target_issues(bpy.context, ref, material_coverage_warning=False)
+        if any("No armature" in message or "No bone weights" in message for _severity, message in unrigged_issues):
+            raise AssertionError(f"Readiness refused a mesh export gives the Context's armature: {unrigged_issues}")
+        payloads_before = len(export_payloads)
+        try:
+            instant_ops.perform_instant_export(bpy.context)
+            if len(export_payloads) != payloads_before + 1:
+                raise AssertionError("Quick Export did not send the model with the unrigged mesh")
+            if [(modifier.type, modifier.object) for modifier in unrigged.modifiers] != [("ARMATURE", armature)]:
+                raise AssertionError(f"The unrigged mesh did not get the Context's armature: {list(unrigged.modifiers)}")
+            if tuple(unrigged.scale) != (1.0, 1.0, 1.0) or tuple(unrigged.location) != (0.0, 0.0, 0.0) or any(
+                    (unrigged.matrix_world @ vertex.co - point).length > 1e-5
+                    for vertex, point in zip(unrigged.data.vertices, unrigged_world)):
+                raise AssertionError("Quick Export did not apply the unrigged mesh's transforms in place")
+        finally:
+            bpy.data.objects.remove(unrigged, do_unlink=True)
+        print("[PASS] Quick Export gives a mesh without an armature the Context's and applies its transforms")
         # Magic Fit's Hair Weights tags: every part agrees on one hair skeleton.
         for tagged in (obj, second, added_group):
             tagged["xiv_est_hair"] = 160
@@ -2569,8 +4070,11 @@ def run() -> None:
                 f"Quick Export did not restore armature scale: "
                 f"actual={tuple(armature.scale)} expected={tuple(original_armature_scale)}"
             )
-        if any(tuple(mesh_obj.scale) != tuple(scale) for mesh_obj, scale in original_mesh_scales.items()):
-            raise AssertionError("Quick Export did not restore mesh scales")
+        # Quick Export applies the meshes' own transforms: their scale is in their vertices now.
+        if any(tuple(mesh_obj.scale) != (1.0, 1.0, 1.0) for mesh_obj in original_mesh_scales):
+            raise AssertionError("Quick Export did not apply the mesh scales")
+        expected_shape_delta = tuple(
+            delta * scale for delta, scale in zip(expected_shape_delta, original_mesh_scales[obj]))
         if armature.data.pose_position != "POSE" or any(
             abs(actual - expected) > 1e-5
             for actual_row, expected_row in zip(pose_bone.matrix_basis, original_pose)
@@ -2579,7 +4083,7 @@ def run() -> None:
             raise AssertionError("Quick Export did not restore armature pose")
         if abs(smoke_shape.value - 0.65) > 1e-6:
             raise AssertionError(f"Quick Export did not restore shape-key value: {smoke_shape.value}")
-        print("[PASS] Quick Export temporarily resets and restores pose, scale, and shape keys")
+        print("[PASS] Quick Export temporarily resets and restores pose, armature scale, and shape keys; applies mesh scale")
 
         model_module = importlib.import_module(f"{addon.__name__}.xivpy.model")
         quick_model = model_module.XIVModel.from_file(quick_target)
@@ -2651,6 +4155,53 @@ def run() -> None:
             raise AssertionError("Shape-key value was not restored after a failed export")
         print("[PASS] Failed export restores shape-key values")
 
+        # An export needs a mesh for LOD 0, and a submesh holds its attributes in a 32-bit mask.
+        with tempfile.TemporaryDirectory(prefix="xiv-instant-edit-limits-") as limits_dir:
+            for case, expected in (("lod1", "No mesh could be exported"), ("attributes", "at most 32")):
+                probe = obj.copy()
+                probe.data = obj.data.copy()
+                bpy.context.scene.collection.objects.link(probe)
+                try:
+                    if case == "lod1":
+                        probe.name = "0.0 Smoke LOD1"
+                    else:
+                        for index in range(33):
+                            probe[f"atrx_limit{index}"] = True
+                    try:
+                        export_module.export_result(Path(limits_dir) / case, "MDL", export_objects=[probe])
+                    except Exception as error:
+                        if expected not in str(error):
+                            raise
+                    else:
+                        raise AssertionError(f"An export with {case} was not refused")
+                finally:
+                    probe_mesh = probe.data
+                    bpy.data.objects.remove(probe, do_unlink=True)
+                    bpy.data.meshes.remove(probe_mesh)
+            if any(Path(limits_dir).iterdir()):
+                raise AssertionError("A refused export left a file behind")
+        print("[PASS] A model with no LOD 0 mesh, or more than 32 attributes, is refused instead of written broken")
+
+        # FBX and glTF are written by Blender's scene exporters, which take every visible object: the meshes
+        # left out of the export's scope (second, added_group) must stay out of the file and come back visible.
+        with tempfile.TemporaryDirectory(prefix="xiv-instant-edit-scope-") as scope_dir:
+            visible_before = [item.name for item in (second, added_group) if item.visible_get()]
+            export_module.export_result(Path(scope_dir) / "scoped", "FBX", export_objects=[obj])
+            before_import = set(bpy.data.objects)
+            bpy.ops.import_scene.fbx(filepath=str(Path(scope_dir) / "scoped.fbx"))
+            in_file = [item for item in bpy.data.objects if item not in before_import]
+            file_meshes = [item for item in in_file if item.type == "MESH"]
+            for item in in_file:
+                item_data = item.data
+                bpy.data.objects.remove(item, do_unlink=True)
+                if item_data is not None and item_data.users == 0 and isinstance(item_data, bpy.types.Mesh):
+                    bpy.data.meshes.remove(item_data)
+            if len(file_meshes) != 1:
+                raise AssertionError(f"The FBX holds {len(file_meshes)} meshes, not the one exported: {[m.name for m in file_meshes]}")
+            if [item.name for item in (second, added_group) if item.visible_get()] != visible_before:
+                raise AssertionError("A mesh hidden for the FBX export did not come back visible")
+        print("[PASS] An FBX export holds only the meshes of its scope, and the others stay visible afterwards")
+
         for selected in bpy.context.selected_objects:
             selected.select_set(False)
         obj.select_set(True)
@@ -2661,7 +4212,6 @@ def run() -> None:
             settings.export_directory = temp_dir
             settings.export_name = "smoke"
             settings.model_format = "MDL"
-            settings.backup_models_on_export = True
             result = bpy.ops.xiv_ie.simple_export()
             target = Path(temp_dir) / "smoke.mdl"
             if result != {"FINISHED"} or not target.is_file() or target.stat().st_size == 0:
@@ -2702,7 +4252,6 @@ def run() -> None:
             if not adjacent_backup.exists():
                 raise AssertionError("Managed backup clearing removed an existing adjacent backup")
             print("[PASS] Backup restore preserves the selected history and clear removes backups")
-            settings.backup_models_on_export = False
 
             heels_objects = [obj, second, added_group]
             settings.calculate_heels_offset = True
@@ -2761,9 +4310,11 @@ def run() -> None:
                 )
             print(f"[PASS] Modifier-only skeleton export produced {modifier_target.stat().st_size} bytes")
 
+        assert_save_to_stash(addon, (obj, second, added_group))
         assert_mesh_studio(addon, obj, second, added_group)
         assert_mesh_part_gap_handling(addon)
         assert_untangle_mesh_groups(addon)
+        assert_copied_parts_follow_their_slots(addon)
         assert_mesh_drag_plan(addon)
         assert_mesh_list_geometry(addon)
         assert_backface_duplicate(addon)
@@ -2781,6 +4332,8 @@ def run() -> None:
         if props_module._export_destination_items(None, bpy.context)[0][0] != "NONE":
             raise AssertionError("Context deletion removed the permanent selector sentinel")
         print("[PASS] Context deletion keeps the Blender panel selector valid")
+        # Last: its undo reloads every datablock, which the references above would not survive.
+        assert_split_by_material(addon)
 
 
 if __name__ == "__main__":

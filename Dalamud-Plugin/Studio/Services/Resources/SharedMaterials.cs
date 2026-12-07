@@ -24,12 +24,12 @@ internal static class SharedMaterials
     /// <summary>Common body mod materials in that folder, for the note; anything else there is skin.</summary>
     private static readonly Exclusion[] Notes =
     {
-        new(new Regex(@"/[^/]*pube[^/]*\.mtrl$", Options),  "pubes material: the player's body mod provides it"),
-        new(new Regex(@"/[^/]*pierc[^/]*\.mtrl$", Options), "piercings material: the player's body mod provides it"),
-        new(new Regex(@"/[^/]*_ya(?:finger|toe)[^/]*\.mtrl$", Options), "nails material: the player's body mod provides it"),
+        new(new Regex(@"/[^/]*pube[^/]*\.mtrl$", Options),  "pubes material: provided by the player's body mod"),
+        new(new Regex(@"/[^/]*pierc[^/]*\.mtrl$", Options), "piercings material: provided by the player's body mod"),
+        new(new Regex(@"/[^/]*_ya(?:finger|toe)[^/]*\.mtrl$", Options), "nails material: provided by the player's body mod"),
     };
 
-    private const string SkinNote = "skin material: the player's body mod provides it";
+    private const string SkinNote = "skin material: provided by the player's body mod";
 
     /// <summary>Why a material the mod and the game both lack is still not missing, or null when it is.</summary>
     public static string? NoteFor(string gamePath)

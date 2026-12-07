@@ -36,6 +36,7 @@ internal sealed partial class ModCheck
         MaterialProblemFindings();
         RaceFindings();
         LiveFindings();
+        HairSkeletonFindings();
         LeftoverFindings();
 
         foreach (var repair in _repairs)
@@ -57,7 +58,7 @@ internal sealed partial class ModCheck
             {
                 MetaIssueKind.NonStringMapping => ("S002", "Redirection doesn't point at a file"),
                 MetaIssueKind.EscapingPath     => ("S003", "Redirection points outside the mod folder"),
-                MetaIssueKind.InvalidGamePath  => ("S004", "Redirection has a game path that isn't one"),
+                MetaIssueKind.InvalidGamePath  => ("S004", "Redirection has an invalid game path"),
                 MetaIssueKind.BadGroup         => ("S007", "Option group is broken"),
                 _                              => ("S008", "Manipulation is broken"),
             };
@@ -103,7 +104,7 @@ internal sealed partial class ModCheck
             AddFinding($"F001:{group.Key}", "F001", CheckCategory.Structure, Severity.Error, $"File is not {FileSniffer.Describe(wanted)}",
                 $"{group.Key} is {FileSniffer.Describe(state.Kind)}, but it is used as {paths}. The game can't load it.",
                 mismatched[0].Key, manual: wanted == FileKind.Tex
-                    ? "Turn the image into a .tex file, with Penumbra's texture import in Advanced Editing for example."
+                    ? "Convert the image to .tex, for example with Penumbra's texture import in Advanced Editing."
                     : "Replace the file with a valid one exported from Penumbra, TexTools or a model editor.");
         }
     }
@@ -175,7 +176,7 @@ internal sealed partial class ModCheck
                 case ResolutionSource.Unresolved or ResolutionSource.Exclusive when request.Kind == RequestKind.Shader:
                     AddFinding(key, "C005", CheckCategory.Materials, Severity.Error, "Material uses a shader that doesn't exist",
                         $"{requesters} uses {request.Path}, which is neither a game shader nor part of this mod. The material fails to load.",
-                        request.Path, request.Root, "Pick a shader package that exists in Penumbra's material editor.");
+                        request.Path, request.Root, "Pick a valid shader package in Penumbra's material editor.");
                     break;
                 case ResolutionSource.Unresolved or ResolutionSource.Exclusive:
                 {
@@ -185,7 +186,7 @@ internal sealed partial class ModCheck
                         ? details[0]
                         : $"not redirected by {string.Join(" or ", members.SelectMany(m => Active(m.Worst.Root, m.Worst.Via)).Distinct().Select(c => c.DisplayName))}, and not a game file";
                     var finding = AddFinding(key, request.Kind == RequestKind.Material ? "C001" : "C002", CheckCategory.Materials, Severity.Error,
-                        exclusive ? $"{what} only exists in an option that can't be on" : $"{what} is missing",
+                        exclusive ? $"{what} only exists in an option that can't be active" : $"{what} is missing",
                         exclusive
                             ? $"{requesters} needs {request.Path}, but only {string.Join(", ", providers)} provide{(providers.Count == 1 ? "s" : string.Empty)} it, and those options are never active together with {roots}."
                             : $"{requesters} needs {request.Path}, which is {detail}{(_input.Collection is null ? string.Empty : " and no mod in your collection provides it")}. The {(request.Kind == RequestKind.Material ? "model" : "material")} fails to load, so the item is invisible.",
@@ -209,7 +210,7 @@ internal sealed partial class ModCheck
                     var finding = AddFinding(key, "C006", CheckCategory.Materials, Severity.Warning, $"{what} depends on another option",
                         missing is null
                             ? $"{requesters} needs {request.Path}, which only {string.Join(", ", providers)} provide{(providers.Count == 1 ? "s" : string.Empty)}. Without {(providers.Count == 1 ? "that option" : "one of those options")} the {asking} fails to load and the item is invisible."
-                            : $"{requesters} needs {request.Path}, which every {gapGroup} option provides except {string.Join(", ", missing.Select(m => $"\"{m}\""))}. With {(missing.Count == 1 ? "that one" : "one of those")} picked the {asking} fails to load and the item is invisible.",
+                            : $"{requesters} needs {request.Path}, which every {gapGroup} option provides except {string.Join(", ", missing.Select(m => $"\"{m}\""))}. With {(missing.Count == 1 ? "that one" : "one of those")} selected, the {asking} fails to load and the item is invisible.",
                         request.Path, request.Root);
                     foreach (var asker in askers)
                     {
@@ -220,8 +221,8 @@ internal sealed partial class ModCheck
                             $"Also provide {ShortName(asker.Path)} in {into.DisplayName}",
                             "Copy the redirection so it no longer depends on the other option. "
                             + (askerMissing is null
-                                ? $"{string.Join(", ", shown)} still win{(shown.Count == 1 ? "s" : string.Empty)} when on."
-                                : $"The {askerGap} options that provide it still win when picked."),
+                                ? $"{string.Join(", ", shown)} still take{(shown.Count == 1 ? "s" : string.Empty)} priority when enabled."
+                                : $"The {askerGap} options that provide it still take priority when selected."),
                             Candidates(asker, into).Select(c => c with { Confidence = RepairConfidence.Medium }).ToList(), forceOptIn: true);
                     }
                     break;
@@ -352,7 +353,7 @@ internal sealed partial class ModCheck
 
         foreach (var prefix in Prefixes(request.Target))
             if (FileAt(prefix + path) is { } exact)
-                found.Add((exact, RepairConfidence.High, "The file already sits at the requested path", null));
+                found.Add((exact, RepairConfidence.High, "File already exists at the requested path", null));
 
         var sameName = SameNameFiles(path);
         foreach (var file in sameName)
@@ -360,8 +361,9 @@ internal sealed partial class ModCheck
 
         var extension = Path.GetExtension(path);
         foreach (var file in AllFiles().Where(f => f.EndsWith(extension, StringComparison.OrdinalIgnoreCase)).Take(60))
-            found.Add((file, RepairConfidence.Low, "Pick it by hand", null));
+            found.Add((file, RepairConfidence.Low, "Choose manually", null));
 
+        var role = RoleOf(path);
         var merged = found.GroupBy(c => c.RelPath, StringComparer.OrdinalIgnoreCase)
             .Select(g =>
             {
@@ -370,7 +372,8 @@ internal sealed partial class ModCheck
                     Reason: string.Join("; ", g.Where(c => c.Confidence == best).Select(c => c.Reason).Distinct()),
                     Supersedes: g.Select(c => c.Supersedes).FirstOrDefault(s => s is not null));
             })
-            .OrderBy(c => c.Confidence).ThenByDescending(c => alike.Contains(c.RelPath)).ThenBy(c => c.RelPath, StringComparer.OrdinalIgnoreCase)
+            .OrderBy(c => c.Confidence).ThenByDescending(c => role >= 0 && RoleOf(c.RelPath) == role)
+            .ThenByDescending(c => alike.Contains(c.RelPath)).ThenBy(c => c.RelPath, StringComparer.OrdinalIgnoreCase)
             .ToList();
         var result = new List<RepairCandidate>();
         foreach (var candidate in merged)
@@ -382,6 +385,22 @@ internal sealed partial class ModCheck
                 _supersededBy.TryAdd(dead, $"fix:{into.Option.Serialize()}:{path}");
         }
         return result;
+    }
+
+    /// <summary>
+    /// The texture role a file's name ends in (an index into <see cref="SuffixSynonyms"/>), read from its last word that
+    /// names one, so "x_b_base_diffuse.tex" is a diffuse; -1 when none does.
+    /// </summary>
+    internal static int RoleOf(string path)
+    {
+        var words = Path.GetFileNameWithoutExtension(path).TrimStart('-').Split('_');
+        for (int i = words.Length - 1; i > 0; i--)
+        {
+            var group = Array.FindIndex(SuffixSynonyms, names => names.Contains(words[i], StringComparer.OrdinalIgnoreCase));
+            if (group >= 0)
+                return group;
+        }
+        return -1;
     }
 
     /// <summary>Folder, stem and canonical texture suffix, so "x_norm.tex" and "x_normal.tex" compare equal.</summary>

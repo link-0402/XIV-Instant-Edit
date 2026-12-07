@@ -18,6 +18,9 @@ internal sealed class AnimationSendDialog
     /// <summary> The main window, as the owner of the dialogs its own rows open. </summary>
     public const string MainOwner = "main";
 
+    /// <summary> The Timeline window, as the owner of the dialogs its Playing now page's rows open. </summary>
+    public const string TimelineOwner = "timeline";
+
     private sealed class AnimationSendState(CancellationToken lifetime) : IDisposable
     {
         private readonly CancellationTokenSource cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
@@ -121,7 +124,7 @@ internal sealed class AnimationSendDialog
             var service = _animations.Service;
             if (service is null)
             {
-                Widgets.Banner("##animation-send-unavailable", FeedbackSeverity.Error, _animations.Unavailable);
+                Lu.Banner("##animation-send-unavailable", LinkUi.Severity.Error, _animations.Unavailable);
                 if (ImGui.Button("Close")) CloseAnimationSend();
                 return;
             }
@@ -139,8 +142,8 @@ internal sealed class AnimationSendDialog
     private void DrawFileSend(AnimationSendState state, AnimationEditService service)
     {
         var file = state.File!;
-        Widgets.SectionHeader(file.DisplayName, file.ModName);
-        Widgets.PathText(file.GamePath, file.FilePath);
+        Lu.SectionHeader(file.DisplayName, file.ModName);
+        LocalWidgets.PathText(file.GamePath, file.FilePath);
         ImGui.Spacing();
         var inspection = state.Inspection!;
         if (!inspection.IsCompleted)
@@ -151,7 +154,7 @@ internal sealed class AnimationSendDialog
         }
         if (!inspection.IsCompletedSuccessfully)
         {
-            Widgets.Banner("##animation-file-error", FeedbackSeverity.Error,
+            Lu.Banner("##animation-file-error", LinkUi.Severity.Error,
                 "This file could not be read as an animation: " + ErrorText(inspection.Exception));
             DrawSendButtons(state, service, null);
             return;
@@ -172,12 +175,12 @@ internal sealed class AnimationSendDialog
             else
             {
                 var pick = state.Clip;
-                if (ComboWheel.Scroll(ref pick, clips.Length))
+                if (LinkUi.ComboWheel.Scroll(ref pick, clips.Length))
                     state.Clip = pick;
             }
         }
         if (clips.Length > 1)
-            Widgets.HintWrapped("This file holds several clips, such as a loop and its start. Each is sent as its own action.");
+            Lu.HintWrapped("This file holds several clips, such as a loop and its start. Each is sent as its own action.");
         var clip = clips[state.Clip];
         if (!ReferenceEquals(clip, state.ResolvedClip))
         {
@@ -192,14 +195,14 @@ internal sealed class AnimationSendDialog
         if (!resolution.IsCompleted)
             Waiting("Finding the skeleton this animation was made for");
         else if (!resolution.IsCompletedSuccessfully)
-            Widgets.Banner("##animation-file-skeleton-error", FeedbackSeverity.Error,
+            Lu.Banner("##animation-file-skeleton-error", LinkUi.Severity.Error,
                 "No skeleton could be matched: " + ErrorText(resolution.Exception));
         else
             skeleton = DrawSkeletonChoice(resolution.Result, state.Chosen, candidate => state.Chosen = candidate, state.Sent && service.Busy);
 
         ImGui.Spacing();
-        Widgets.HintWrapped($"Blender keys the clip onto \"{_delivery.AnimationArmature}\" at its own frame rate. " +
-                            "Physics bones keep their rest pose; use Record in the Timeline window to include them.");
+        Lu.HintWrapped($"Keys the clip onto \"{_delivery.AnimationArmature}\" in Blender. Physics " +
+                            "bones stay at rest; use Record in the Timeline window to include them.");
         DrawSendButtons(state, service, skeleton is null ? null : () => service.SendFileToBlender(clip, skeleton, _delivery.DeliverAnimationAsync));
     }
 
@@ -209,15 +212,15 @@ internal sealed class AnimationSendDialog
         var clip = capture is null ? null : state.Startup ? capture.Startup : capture.Clip;
         if (capture is null || clip is null)
         {
-            Widgets.Banner("##animation-detected-gone", FeedbackSeverity.Warning,
-                "The listener no longer lists this animation, for example after a character change. Play it again.");
+            Lu.Banner("##animation-detected-gone", LinkUi.Severity.Warning,
+                "This animation is no longer available, for example after a character change. Play it again.");
             DrawSendButtons(state, service, null);
             return;
         }
-        Widgets.SectionHeader(AnimationPresentation.AnimationName(capture, state.Startup),
+        Lu.SectionHeader(AnimationPresentation.AnimationName(capture, state.Startup),
             capture.Playing && !state.Startup ? "playing" : "recent");
         var source = capture.Sources.FirstOrDefault(s => s.GamePath == clip.GamePath);
-        Widgets.PathText(clip.GamePath, source?.ResolvedPath ?? clip.GamePath);
+        LocalWidgets.PathText(clip.GamePath, source?.ResolvedPath ?? clip.GamePath);
         ImGui.TextColored(Theme.Muted, "Source: " + (source?.ModName ?? source?.ModDirectory ?? "Vanilla game"));
         ImGui.Spacing();
 
@@ -228,20 +231,20 @@ internal sealed class AnimationSendDialog
                 Waiting(clip.Resolution?.Reason ?? "Finding the skeleton this animation was made for");
                 break;
             case { State: SkeletonResolutionState.Incompatible } incompatible:
-                Widgets.Banner("##animation-detected-incompatible", FeedbackSeverity.Warning,
-                    incompatible.Reason ?? "No compatible source skeleton was found. Rebuild the skeleton library in Settings after installing skeleton mods.");
+                Lu.Banner("##animation-detected-incompatible", LinkUi.Severity.Warning,
+                    incompatible.Reason ?? "No compatible skeleton found. Rebuild the skeleton library in Settings after installing skeleton mods.");
                 break;
             case var resolution:
                 skeleton = DrawSkeletonChoice(resolution, null, candidate =>
                 {
-                    try { service.Observer.ChooseSkeleton(clip, candidate); }
+                    try { service.Observer.ChooseSkeleton(capture.ActorId, clip, candidate); }
                     catch (InvalidOperationException e) { _feed.SetStatus(e.Message, FeedbackSeverity.Warning); }
                 }, state.Sent && service.Busy);
                 break;
         }
         ImGui.Spacing();
-        Widgets.HintWrapped($"Blender keys the animation onto \"{_delivery.AnimationArmature}\" at its own frame rate. " +
-                            "Physics bones keep their rest pose; use Record live pose to include them.");
+        Lu.HintWrapped($"Keys the animation onto \"{_delivery.AnimationArmature}\" in Blender. " +
+                            "Physics bones stay at rest; use Record live pose to include them.");
         DrawSendButtons(state, service, skeleton is null ? null : () => service.SendToBlender(capture, state.Startup, _delivery.DeliverAnimationAsync));
     }
 
@@ -254,7 +257,7 @@ internal sealed class AnimationSendDialog
     {
         if (resolution.State == SkeletonResolutionState.Incompatible || resolution.Candidates.IsDefaultOrEmpty)
         {
-            Widgets.Banner("##animation-skeleton-incompatible", FeedbackSeverity.Warning,
+            Lu.Banner("##animation-skeleton-incompatible", LinkUi.Severity.Warning,
                 resolution.Reason ?? "No installed skeleton fits this animation.");
             return null;
         }
@@ -273,7 +276,7 @@ internal sealed class AnimationSendDialog
         using (ImRaii.Disabled(locked))
         {
             ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(320), ImGui.GetContentRegionAvail().X));
-            using var combo = ImRaii.Combo("##animation-skeleton", selected is null ? "Choose the skeleton it was made for" : SkeletonLabel(selected));
+            using var combo = ImRaii.Combo("##animation-skeleton", selected is null ? "Choose a skeleton" : SkeletonLabel(selected));
             if (combo.Success)
             {
                 foreach (var candidate in resolution.Candidates)
@@ -283,11 +286,11 @@ internal sealed class AnimationSendDialog
                     if (ImGui.IsItemHovered()) ImGui.SetTooltip(candidate.Rationale + "\n" + candidate.Source.Resource.ResolvedPath);
                 }
             }
-            else if (ComboWheel.Scroll(resolution.Candidates, selected!, out var picked))
+            else if (LinkUi.ComboWheel.Scroll(resolution.Candidates, selected!, out var picked))
                 choose(picked);
         }
         if (selected is null)
-            Widgets.HintWrapped(resolution.Reason ?? "Several skeletons fit. Choose the one this animation was made for.");
+            Lu.HintWrapped(resolution.Reason ?? "Several skeletons fit. Choose the one this animation was made for.");
         return selected;
     }
 
@@ -303,7 +306,7 @@ internal sealed class AnimationSendDialog
         {
             if (service.Busy)
             {
-                Widgets.Spinner();
+                Lu.Spinner();
                 ImGui.SameLine();
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(service.Status);
@@ -336,7 +339,7 @@ internal sealed class AnimationSendDialog
 
     private static void Waiting(string text)
     {
-        Widgets.Spinner();
+        Lu.Spinner();
         ImGui.SameLine();
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, text);

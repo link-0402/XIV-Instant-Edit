@@ -18,6 +18,26 @@ internal static class PhysicsBumpScenarios
         CheckBrokenLinks();
         CheckConnectors();
         CheckNames();
+        CheckReadNames();
+    }
+
+    /// <summary> A shape named in a mod's file with a letter a new name can't hold (Latin-1 "Äbc"). </summary>
+    private static void CheckReadNames()
+    {
+        var field = new byte[PhybName.Size];
+        field[0] = 0xC4;
+        field[1] = 0x62;
+        field[2] = 0x63;
+        var file = new PhybFile();
+        file.Collision.Capsules.Add(new PhybCapsule { Name = PhybName.Read(field), StartBone = PhybName.From("j_te_l"), EndBone = PhybName.From("j_te_l") });
+        file.Simulators.Add(new PhybSimulator { Group = 1, Chains = [Chain("j_mune_l", 0)] });
+        var added = PhysicsCollisions.Add(file, [(0, 0)], "Äbc");
+        var written = new byte[PhybName.Size];
+        file.Simulators[0].Collisions.Single().Name.CopyTo(written);
+        Require(added && PhysicsCollisions.State(file, [(0, 0)], "Äbc") == PhysicsBumps.All && written.SequenceEqual(field) && file.ToBytes().Length > 0,
+            "physics bumps: a shape whose name isn't ASCII can be ticked, and the simulator lists it with the file's own bytes");
+        Require(!PhysicsCollisions.CanAdd(file, [(0, 0)], "Öther") && !PhysicsCollisions.Add(file, [(0, 0)], "Öther"),
+            "physics bumps: a name that is neither in the file nor a valid new name is refused, not thrown");
     }
 
     private static PhybCollisionRef Ref(string name) => new() { Name = PhybName.From(name), Type = PhybCollisionType.Outside };

@@ -21,6 +21,7 @@ internal static partial class MaterialEditorScenarios
     {
         const string material = "chara/equipment/e5033/material/v0008/mt_c0101e5033_met_a.mtrl";
         const string normal = "chara/equipment/e5033/texture/v01_c0101e5033_met_n.tex";
+        const string diffuse = "chara/equipment/e5033/texture/v01_c0101e5033_met_d.tex";
         var root = Path.Combine(Path.GetTempPath(), "ie-material-beside-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -43,6 +44,23 @@ internal static partial class MaterialEditorScenarios
                     && InstantEdit.Services.PenumbraMods.ModMetadata.MappedFileBeside(root, material, "red/a.mtrl", "chara/x.tex") == null
                     && InstantEdit.Services.PenumbraMods.ModMetadata.MappedFileBeside(Path.Combine(root, "missing"), material, "red/a.mtrl", normal) == null,
                 "a mod material's texture comes from its own option, else the mod's first mapping, else nothing");
+
+            // Make dyeable read a plain white diffuse from a design option that was off (one part at every strictness, in game 2026-11-28)
+            meta["Groups"]!.AsArray().Add(new System.Text.Json.Nodes.JsonObject
+            {
+                ["Type"] = "Single", ["Name"] = "Design",
+                ["Options"] = new System.Text.Json.Nodes.JsonArray(
+                    new System.Text.Json.Nodes.JsonObject { ["Name"] = "Plain", ["Files"] = new System.Text.Json.Nodes.JsonObject { [diffuse] = "plain\\d.tex" } },
+                    new System.Text.Json.Nodes.JsonObject { ["Name"] = "Print", ["Files"] = new System.Text.Json.Nodes.JsonObject { [diffuse] = "print\\d.tex" } }),
+            });
+            File.WriteAllText(Path.Combine(root, "meta.json"), meta.ToJsonString());
+            string? Beside(string gamePath, string? loaded) => InstantEdit.Services.PenumbraMods.ModMetadata.MappedFileBeside(root, material, "red/a.mtrl", gamePath, loaded);
+            Require(Beside(diffuse, Path.Combine(root, "print", "d.tex")) == "print/d.tex"
+                    && Beside(diffuse, null) == "plain/d.tex"
+                    && Beside(diffuse, diffuse) == "plain/d.tex"
+                    && Beside(diffuse, Path.Combine(root + "-other", "print", "d.tex")) == "plain/d.tex"
+                    && Beside(normal, Path.Combine(root, "base", "n.tex")) == "red/n.tex",
+                "a texture the material's option doesn't map comes from the option the character loads, else the mod's first mapping");
         }
         finally
         {
@@ -79,6 +97,14 @@ internal static partial class MaterialEditorScenarios
         Require(InstantEdit.Services.Materials.MaterialSession.FreeTexturePath(derived, taken.Contains) == "chara/equipment/e6001/texture/v01_c0201e6001_top_id_ie2.tex"
                 && InstantEdit.Services.Materials.MaterialSession.FreeTexturePath(derived, _ => false) == derived,
             "a made index takes the derived path only while nothing uses it, else the first free _ie name beside it");
+
+        // An image dropped on a slot always gets a new path, even when the slot's file doesn't exist, so the
+        // drop changes the material; a second drop goes beside the first one's, not after its _ie.
+        const string diffuse = "chara/equipment/e6001/texture/v01_c0201e6001_top_base.tex";
+        const string first = "chara/equipment/e6001/texture/v01_c0201e6001_top_base_ie.tex";
+        Require(MaterialSession.DroppedTexturePath(diffuse, _ => false) == first
+                && MaterialSession.DroppedTexturePath(first, path => path == first) == "chara/equipment/e6001/texture/v01_c0201e6001_top_base_ie2.tex",
+            "a dropped texture never takes the slot's own path or its base, and a second drop takes the next _ie number");
     }
 
     /// <summary>A BGRA image of one colour: the index texture's red picks the pair, green blends its rows.</summary>

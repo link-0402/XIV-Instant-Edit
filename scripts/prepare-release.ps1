@@ -207,7 +207,7 @@ if (-not (Test-Path -LiteralPath $blenderManifest -PathType Leaf)) {
 }
 
 if (-not $AllowDirty) {
-    $dirty = & git -C $repoRoot status --porcelain -- Blender-Addon Dalamud-Plugin Tools ':(exclude)Blender-Addon/blender_repo'
+    $dirty = & git -C $repoRoot status --porcelain -- Blender-Addon Dalamud-Plugin LinkUi Tools ':(exclude)Blender-Addon/blender_repo'
     if ($LASTEXITCODE -ne 0) {
         throw 'git status failed.'
     }

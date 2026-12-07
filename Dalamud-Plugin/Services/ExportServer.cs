@@ -62,6 +62,7 @@ public sealed partial class ExportServer : IDisposable
         [JsonPropertyName("variantTargetId")]
         public string? VariantTargetId { get; set; }
 
+        /// <summary>Read and ignored: an export over an existing file is always backed up.</summary>
         [JsonPropertyName("backupExisting")]
         public bool BackupExisting { get; set; }
 
@@ -80,6 +81,14 @@ public sealed partial class ExportServer : IDisposable
         /// <summary>EST entries the meshes need; null leaves the mod's alone, empty takes back the plugin's own.</summary>
         [JsonPropertyName("estEntries")]
         public List<EstEntryRequest>? EstEntries { get; set; }
+
+        /// <summary>The race the meshes are reshaped for (801 for c0801), when racially scaled; see <see cref="ScaledModelRace"/>.</summary>
+        [JsonPropertyName("racialScalingRace")]
+        public int? RacialScalingRace { get; set; }
+
+        /// <summary>A custom hair skeleton for the hair model; null takes back the one an earlier export made.</summary>
+        [JsonPropertyName("hairSkeleton")]
+        public HairSkeletonRequest? HairSkeleton { get; set; }
     }
 
     private sealed class ReattachRequest
@@ -100,7 +109,7 @@ public sealed partial class ExportServer : IDisposable
         public string? Capability { get; set; }
     }
 
-    private sealed class MashupContributorRequest
+    internal sealed class MashupContributorRequest
     {
         [JsonPropertyName("contextId")]
         public string? ContextId { get; set; }
@@ -112,7 +121,7 @@ public sealed partial class ExportServer : IDisposable
         public List<string>? Materials { get; set; }
     }
 
-    private sealed class MashupExportRequest
+    internal sealed class MashupExportRequest
     {
         [JsonPropertyName("schema")]
         public string? Schema { get; set; }
@@ -155,6 +164,10 @@ public sealed partial class ExportServer : IDisposable
 
         [JsonPropertyName("estEntries")]
         public List<EstEntryRequest>? EstEntries { get; set; }
+
+        /// <summary>A custom hair skeleton for the mashup's hair model, built fresh: the model is new to its mod.</summary>
+        [JsonPropertyName("hairSkeleton")]
+        public HairSkeletonRequest? HairSkeleton { get; set; }
     }
 
     private sealed class MashupPlanRequest
@@ -323,7 +336,6 @@ public sealed partial class ExportServer : IDisposable
     private readonly MashupService _mashups;
     private readonly ModResourceScanner _scanner;
     private readonly ExportContextRegistry _contexts;
-    private readonly bool _ownsContexts;
     private readonly IPluginLog       _log;
     private readonly CancellationTokenSource _cts = new();
     private const int MaxRequestBytes = 256 * 1024;
@@ -365,17 +377,8 @@ public sealed partial class ExportServer : IDisposable
         _mashups = mashups;
         _scanner = scanner;
         _contexts = contexts;
-        _ownsContexts = false;
         _log      = log;
     }
-
-    /// <summary> Compatibility constructor for hosts that do not provide a shared registry. </summary>
-    internal ExportServer(Configuration config, ModelExportService modelExports, RaceExportService raceExports,
-        SizesExportService sizesExports, ModelBackupService modelBackups, MashupService mashups, ModResourceScanner scanner,
-        IPluginLog log)
-        : this(config, modelExports, raceExports, sizesExports, modelBackups, mashups, scanner,
-            new ExportContextRegistry(Guid.NewGuid().ToString("N")), log)
-        => _ownsContexts = true;
 
     public void Start()
     {
@@ -512,7 +515,7 @@ public sealed partial class ExportServer : IDisposable
                         "http_request",
                         "request_receipt",
                         error?.Code ?? ResultCode.MalformedHttpRequest,
-                        browser ? "The plugin only accepts requests from local applications." : error?.Message ?? "The plugin could not read the bridge request.",
+                        browser ? "The plugin only accepts requests from local applications." : error?.Message ?? "The plugin could not read the request.",
                         browser ? "Send requests from Blender or Substance Painter, not a web page." : "Update both XIV Instant Edit components and retry.");
                     WriteResponse(stream, failure.Status, failure.Body);
                     return;
@@ -538,8 +541,8 @@ public sealed partial class ExportServer : IDisposable
                         "http_request",
                         "processing",
                         ResultCode.InternalError,
-                        "The Dalamud bridge encountered an unexpected server error.",
-                        "Retry the operation and review the Dalamud plugin log if it fails again.",
+                        "The Dalamud plugin hit an unexpected error.",
+                        "Retry. If it fails again, check the Dalamud plugin log.",
                         exception: e);
                     WriteResponse(stream, failure.Status, failure.Body);
                 }
@@ -960,23 +963,7 @@ public sealed partial class ExportServer : IDisposable
         if (!string.Equals(plan.Fingerprint, mashup.PlanFingerprint, StringComparison.OrdinalIgnoreCase))
             return Error(409, ResultCode.MashupPlanMismatch, "The mashup material plan changed; retry the export.");
 
-        var fingerprintSource = JsonSerializer.Serialize(new
-        {
-            mashup.Destination,
-            mashup.BundleExternalDependencies,
-            mashup.Name,
-            mashup.PlanFingerprint,
-            contributors = mashup.Contributors!.Select(item => new
-                {
-                    item.ContextId,
-                    materials = item.Materials,
-                }),
-            mashup.CreateAttributeGroups,
-            mashup.AttributeTags,
-            mashup.AttributeMasks,
-            mashup.EstEntries,
-        }, JsonOpts);
-        var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(fingerprintSource)));
+        var fingerprint = MashupExportRequestFingerprint(mashup);
         if (!_contexts.TryBeginExport(
                 mashup.PluginInstanceId!, mashup.ContextId!, mashup.ExportId!, mashup.Capability!,
                 mashup.FilePath!, mashup.Size, mashup.Sha256!, out var reservation, out var registryCode,
@@ -1010,7 +997,8 @@ public sealed partial class ExportServer : IDisposable
                     mashup.CreateAttributeGroups,
                     mashup.AttributeTags,
                     mashup.AttributeMasks,
-                    mashup.EstEntries).ConfigureAwait(false);
+                    mashup.EstEntries,
+                    mashup.HairSkeleton).ConfigureAwait(false);
                 if (result.Success && result.PathRemap is { } pathRemap)
                     _contexts.RemapModPaths(
                         pathRemap.ModDirectory,
@@ -1027,8 +1015,8 @@ public sealed partial class ExportServer : IDisposable
                         result.TargetFilePath is null)
                     {
                         warnings.Add(
-                            "The mashup mod was created, but its Blender export context could not be registered: " +
-                            "the Penumbra output paths were incomplete.");
+                            "The mashup mod was created, but Blender could not link to it: Penumbra's " +
+                            "output paths were incomplete.");
                     }
                     else
                     {
@@ -1053,7 +1041,7 @@ public sealed partial class ExportServer : IDisposable
                         {
                             _log.Error(error, "Mashup mod was created, but its Blender export context could not be registered.");
                             warnings.Add(
-                                "The mashup mod was created, but its Blender export context could not be registered.");
+                                "The mashup mod was created, but Blender could not link to it.");
                         }
                     }
                 }
@@ -1071,7 +1059,7 @@ public sealed partial class ExportServer : IDisposable
         catch (Exception e)
         {
             _log.Error(e, "Mashup processing failed.");
-            receipt = new ExportReceipt(false, ResultCode.InternalError, "mashup processing failed");
+            receipt = new ExportReceipt(false, ResultCode.InternalError, "Mashup export failed.");
         }
         finally
         {
@@ -1146,18 +1134,19 @@ public sealed partial class ExportServer : IDisposable
                         export.VariantTarget,
                         export.VariantTargetId,
                         export.SetupInPenumbra,
-                        export.BackupExisting,
                         export.NewModName,
                         export.CreateAttributeGroups,
                         export.AttributeTags,
                         export.AttributeMasks,
-                        export.EstEntries).ConfigureAwait(false);
+                        export.EstEntries,
+                        ScaledModelRace(target, export.RacialScalingRace),
+                        export.HairSkeleton).ConfigureAwait(false);
                 }
             }
             catch (Exception e)
             {
                 _log.Error(e, "Export processing failed.");
-                receipt = new ExportReceipt(false, ResultCode.InternalError, "export processing failed");
+                receipt = new ExportReceipt(false, ResultCode.InternalError, "Export failed.");
             }
             finally
             {
@@ -1176,28 +1165,30 @@ public sealed partial class ExportServer : IDisposable
             string? variantTarget,
             string? variantTargetId,
             bool setupVariantInPenumbra,
-            bool backupExisting,
             string? newModName,
             bool createAttributeGroups,
             IReadOnlyList<string>? attributeTags,
             IReadOnlyDictionary<string, int>? attributeMasks,
-            IReadOnlyList<EstEntryRequest>? estEntries)
+            IReadOnlyList<EstEntryRequest>? estEntries,
+            int? racialScalingRace,
+            HairSkeletonRequest? hairSkeleton)
         {
             if (target.DestinationState == InstantEditImportContext.NewModRequiredDestination)
             {
                 if (string.IsNullOrWhiteSpace(newModName))
-                    return new ExportReceipt(false, ResultCode.MissingNewModName, "enter a name for the new Penumbra mod");
-                if (setupVariantInPenumbra || variantName is not null || variantTarget is not null || backupExisting)
-                    return new ExportReceipt(false, ResultCode.InvalidPendingExport, "a first vanilla export cannot target variants or backups");
+                    return new ExportReceipt(false, ResultCode.MissingNewModName, "Enter a name for the new Penumbra mod.");
+                if (FirstVanillaRefusal(export) is { } refusal)
+                    return refusal;
                 return await CreateGameModelModAsync(
-                    target, filePath, newModName, createAttributeGroups, attributeTags, attributeMasks, estEntries)
+                    target, filePath, newModName, createAttributeGroups, attributeTags, attributeMasks, estEntries,
+                    hairSkeleton: hairSkeleton)
                     .ConfigureAwait(false);
             }
             if (newModName is not null)
-                return new ExportReceipt(false, ResultCode.UnexpectedNewModName, "this import already has a Penumbra destination");
+                return new ExportReceipt(false, ResultCode.UnexpectedNewModName, "This import already has a Penumbra destination.");
             if (string.IsNullOrWhiteSpace(target.TargetFilePath) ||
                 string.IsNullOrWhiteSpace(target.SourceModDirectory))
-                return new ExportReceipt(false, ResultCode.MissingSourceTarget, "the import has no original Penumbra mod destination");
+                return new ExportReceipt(false, ResultCode.MissingSourceTarget, "This import has no original Penumbra mod to export to.");
 
             var result = await _modelExports.ApplySourceExportAsync(
                 target.SourceModDirectory!,
@@ -1211,7 +1202,6 @@ public sealed partial class ExportServer : IDisposable
                 variantTarget,
                 variantTargetId,
                 setupVariantInPenumbra,
-                backupExisting,
                 target.SourceOption,
                 target.SourceOptionStatus,
                 target.SourceModStableId,
@@ -1220,7 +1210,9 @@ public sealed partial class ExportServer : IDisposable
                 attributeMasks,
                 target.ResolvedGamePath,
                 AttributeGroupService.KnownManipulations(target),
-                estEntries).ConfigureAwait(false);
+                estEntries,
+                racialScalingRace,
+                hairSkeleton).ConfigureAwait(false);
             return new ExportReceipt(
                 result.Success,
                 result.Code,
@@ -1242,10 +1234,12 @@ public sealed partial class ExportServer : IDisposable
         IReadOnlyList<string>? attributeTags,
         IReadOnlyDictionary<string, int>? attributeMasks,
         IReadOnlyList<EstEntryRequest>? estEntries,
-        int? race = null)
+        int? race = null,
+        HairSkeletonRequest? hairSkeleton = null)
     {
         var created = await _modelExports.CreateGameModelModAsync(
-                target, filePath, newModName, createAttributeGroups, attributeTags, attributeMasks, estEntries, race)
+                target, filePath, newModName, createAttributeGroups, attributeTags, attributeMasks, estEntries, race,
+                hairSkeleton)
             .ConfigureAwait(false);
         if (!created.Result.Success)
             return new ExportReceipt(false, created.Result.Code, created.Result.Message, created.Result.WarningList);
@@ -1262,7 +1256,7 @@ public sealed partial class ExportServer : IDisposable
                 true,
                 ResultCode.VanillaModCreatedWithWarnings,
                 created.Result.Message,
-                created.Result.WarningList.Concat(["The mod was created, but the Blender export context could not be promoted."]).ToArray(),
+                created.Result.WarningList.Concat(["The mod was created, but Blender could not link to it."]).ToArray(),
                 created.Result.TargetFilePath,
                 created.Result.DestinationName);
         return new ExportReceipt(
@@ -1274,6 +1268,12 @@ public sealed partial class ExportServer : IDisposable
             created.Result.DestinationName,
             promoted);
     }
+
+    /// <summary>Why a first vanilla export is refused: the mod it creates has no options yet. Null when it can go.</summary>
+    internal static ExportReceipt? FirstVanillaRefusal(ExportRequest export)
+        => export.SetupInPenumbra || export.VariantName is not null || export.VariantTarget is not null
+            ? new ExportReceipt(false, ResultCode.InvalidPendingExport, "The first export of a vanilla model cannot target variants.")
+            : null;
 
     internal static string ExportRequestFingerprint(ExportRequest request)
         => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
@@ -1291,7 +1291,28 @@ public sealed partial class ExportServer : IDisposable
             request.AttributeTags,
             request.AttributeMasks,
             request.EstEntries,
+            request.RacialScalingRace,
+            request.HairSkeleton,
         })));
+
+    internal static string MashupExportRequestFingerprint(MashupExportRequest mashup)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+        {
+            mashup.Destination,
+            mashup.BundleExternalDependencies,
+            mashup.Name,
+            mashup.PlanFingerprint,
+            contributors = mashup.Contributors!.Select(item => new
+                {
+                    item.ContextId,
+                    materials = item.Materials,
+                }),
+            mashup.CreateAttributeGroups,
+            mashup.AttributeTags,
+            mashup.AttributeMasks,
+            mashup.EstEntries,
+            mashup.HairSkeleton,
+        }, JsonOpts))));
 
     private T? DeserializeRequest<T>(
         byte[] bodyBytes,
@@ -1352,6 +1373,8 @@ public sealed partial class ExportServer : IDisposable
             return ResultCode.InvalidSha256;
         if (request.Version == 1 && request.NewModName is not null)
             return ResultCode.UnsupportedField;
+        if (request.NewModName is not null)
+            request.NewModName = PathRules.PlainDashes(request.NewModName);
         if (request.NewModName is not null && !ModPaths.IsSafeNewModName(request.NewModName))
             return ResultCode.InvalidModName;
         if (request.VariantName is not null && !IsSafeVariantName(request.VariantName))
@@ -1367,9 +1390,13 @@ public sealed partial class ExportServer : IDisposable
         if (request.SetupInPenumbra && request.VariantTarget is not "new_group" &&
             string.IsNullOrWhiteSpace(request.VariantTargetId))
             return ResultCode.MissingVariantTarget;
+        // A hair skeleton sets the hair EST entries itself.
+        if (request.HairSkeleton is not null && request.EstEntries is not null)
+            return ResultCode.InvalidHairSkeleton;
         return ValidateAttributeGroupEnvelope(
                    request.CreateAttributeGroups, request.AttributeTags, request.AttributeMasks) ??
-               EstEntryService.ValidateEstEntryRequests(request.EstEntries);
+               EstEntryService.ValidateEstEntryRequests(request.EstEntries) ??
+               HairSkeletonRequest.Validate(request.HairSkeleton);
     }
 
     /// <summary>Shared preamble for envelopes with exactly one supported schema/version pair.</summary>
@@ -1434,7 +1461,7 @@ public sealed partial class ExportServer : IDisposable
             : null;
     }
 
-    private static ResultCode? ValidateMashupEnvelope(MashupExportRequest request)
+    internal static ResultCode? ValidateMashupEnvelope(MashupExportRequest request)
     {
         if (ValidateSchemaVersion(request.Schema, "instant-edit.mashup-export", request.Version, 2) is { } schemaError)
             return schemaError;
@@ -1458,9 +1485,13 @@ public sealed partial class ExportServer : IDisposable
                 contributor.Materials.Any(material => string.IsNullOrWhiteSpace(material) || material.Length > 512))
                 return ResultCode.InvalidContributors;
         }
+        // A hair skeleton sets the hair EST entries itself.
+        if (request.HairSkeleton is not null && request.EstEntries is not null)
+            return ResultCode.InvalidHairSkeleton;
         return ValidateAttributeGroupEnvelope(
                    request.CreateAttributeGroups, request.AttributeTags, request.AttributeMasks) ??
-               EstEntryService.ValidateEstEntryRequests(request.EstEntries);
+               EstEntryService.ValidateEstEntryRequests(request.EstEntries) ??
+               HairSkeletonRequest.Validate(request.HairSkeleton);
     }
 
     private static ResultCode? ValidateAttributeGroupEnvelope(
@@ -1586,30 +1617,30 @@ public sealed partial class ExportServer : IDisposable
         try
         {
             if (string.IsNullOrWhiteSpace(filePath) || filePath.Length > 4096 || filePath.Contains('\0') ||
-                !Path.IsPathRooted(filePath) || filePath.StartsWith("\\\\", StringComparison.Ordinal) ||
+                !Path.IsPathRooted(filePath) || PathRules.IsNetworkPath(filePath) ||
                 !string.Equals(Path.GetExtension(filePath), ".mdl", StringComparison.OrdinalIgnoreCase) ||
                 filePath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries).Any(segment => segment is "." or ".."))
-                return (null, (ResultCode.UnsafeFilePath, "filePath must be a local absolute .mdl path"));
+                return (null, (ResultCode.UnsafeFilePath, "The export file must be a local .mdl file."));
 
             fullPath = Path.GetFullPath(filePath);
             var parent = Path.GetDirectoryName(fullPath);
             if (!File.Exists(fullPath))
-                return (null, (ResultCode.FileNotFound, "export file was not found"));
+                return (null, (ResultCode.FileNotFound, "The export file was not found."));
             if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0 ||
                 (parent is not null && HasReparsePointInPath(parent)))
-                return (null, (ResultCode.UnsafeFilePath, "filePath must not be a reparse point"));
+                return (null, (ResultCode.UnsafeFilePath, "The export file cannot be a link or junction."));
 
             var info = new FileInfo(fullPath);
             if (info.Length != expectedSize)
-                return (null, (ResultCode.SizeMismatch, "export file size did not match the request"));
+                return (null, (ResultCode.SizeMismatch, "The export file size did not match the request."));
             if (info.Length > MaxExportBytes)
-                return (null, (ResultCode.InvalidSize, "export file is too large"));
+                return (null, (ResultCode.InvalidSize, "The export file is too large."));
 
             var stagingRoot = Path.Combine(Path.GetTempPath(), "InstantEdit", "plugin-exports");
             Directory.CreateDirectory(stagingRoot);
             if ((File.GetAttributes(stagingRoot) & FileAttributes.ReparsePoint) != 0 ||
                 HasReparsePointInPath(Path.GetDirectoryName(stagingRoot)!))
-                return (null, (ResultCode.InternalError, "plugin export staging directory is unsafe"));
+                return (null, (ResultCode.InternalError, "The temporary export folder is unsafe."));
             var stagingDirectory = Path.Combine(stagingRoot, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(stagingDirectory);
             staged = new StagedExport(Path.Combine(stagingDirectory, "model.mdl"), stagingDirectory);
@@ -1639,7 +1670,7 @@ public sealed partial class ExportServer : IDisposable
                 copied += read;
                 if (copied > MaxExportBytes)
                 {
-                    return (null, (ResultCode.InvalidSize, "export file is too large"));
+                    return (null, (ResultCode.InvalidSize, "The export file is too large."));
                 }
                 sha.AppendData(buffer, 0, read);
                 await destination.WriteAsync(buffer.AsMemory(0, read)).ConfigureAwait(false);
@@ -1648,27 +1679,27 @@ public sealed partial class ExportServer : IDisposable
 
             if (copied != expectedSize)
             {
-                return (null, (ResultCode.SizeMismatch, "export file size changed during staging"));
+                return (null, (ResultCode.SizeMismatch, "The export file changed while being copied."));
             }
             var actual = Convert.ToHexString(sha.GetHashAndReset());
             if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
             {
-                return (null, (ResultCode.HashMismatch, "export file hash did not match the request"));
+                return (null, (ResultCode.HashMismatch, "The export file hash did not match the request."));
             }
             retainStaged = true;
             return (staged, null);
         }
         catch (UnauthorizedAccessException)
         {
-            return (null, (ResultCode.UnsafeFilePath, "export file is not readable"));
+            return (null, (ResultCode.UnsafeFilePath, "The export file could not be read."));
         }
         catch (IOException)
         {
-            return (null, (ResultCode.FileNotReadable, "export file could not be staged"));
+            return (null, (ResultCode.FileNotReadable, "The export file could not be copied."));
         }
         catch (ArgumentException)
         {
-            return (null, (ResultCode.UnsafeFilePath, "filePath is invalid"));
+            return (null, (ResultCode.UnsafeFilePath, "The export file path is invalid."));
         }
         finally
         {
@@ -1690,13 +1721,23 @@ public sealed partial class ExportServer : IDisposable
             return null;
         var target = targetRace is { } race ? $"a c{race:D4} model" : "this model";
         return new ExportReceipt(false, ResultCode.RacialScalingMismatch,
-            $"This model was sent to Blender racially scaled (c{record.ModelRace:D4} to {GameRaces.Label(record.CharacterRace)}), " +
-            $"so it can't go into {target}. Pick Save as c{record.CharacterRace:D4} Model as the target.");
+            $"This model was sent to Blender racially scaled (c{record.ModelRace:D4} to {GameRaces.Label(record.CharacterRace)}), so it can't go " +
+            $"into {target}. Pick Save as c{record.CharacterRace:D4} Model.");
     }
 
     /// <summary>The race of a context's model game path (201 for c0201e6000_top.mdl), or null.</summary>
     internal static ushort? GamePathRace(InstantEditImportContext context)
         => ModelSkeletonPaths.Parse(context.GamePath) is { Human: true } key ? key.GenderRace : null;
+
+    /// <summary>
+    /// The race whose own model an export of racially scaled meshes writes, so its EQDP model flag gets
+    /// turned on: the race of the context's game path, when the meshes are shaped for it (the add-on's
+    /// <paramref name="requestRace"/>, or the plugin's own scaled import). Null otherwise.
+    /// </summary>
+    internal static int? ScaledModelRace(InstantEditImportContext context, int? requestRace)
+        => GamePathRace(context) is { } race && (requestRace == race || context.RacialScaling?.CharacterRace == race)
+            ? race
+            : null;
 
     internal static void CleanupStagedExport(StagedExport? staged)
     {
@@ -1787,14 +1828,27 @@ public sealed partial class ExportServer : IDisposable
 
     private string EnrichErrorResponse(string path, int status, string body)
     {
+        var (code, cause) = ErrorCause(body);
+        return StructuredError(
+            status,
+            OperationForPath(path),
+            StageForCode(code),
+            code,
+            cause,
+            RemedyForCode(code)).Body;
+    }
+
+    /// <summary> The code and reason a handler's error body gives, from its "code" and "error" fields. </summary>
+    internal static (ResultCode Code, string Cause) ErrorCause(string body)
+    {
         var code = ResultCode.RequestRejected;
-        var cause = "The Dalamud plugin rejected the bridge request.";
+        var cause = "The Dalamud plugin rejected the request.";
         try
         {
             using var document = JsonDocument.Parse(body);
             if (document.RootElement.ValueKind == JsonValueKind.Object)
             {
-                // Every error body comes from Error(), so its code is always one of ours.
+                // Every error body comes from Error() here or in PainterJobService, so its code is always one of ours.
                 if (document.RootElement.TryGetProperty("code", out var codeValue) &&
                     codeValue.ValueKind == JsonValueKind.String && ResultCodes.TryParse(codeValue.GetString(), out var parsed))
                     code = parsed;
@@ -1809,14 +1863,7 @@ public sealed partial class ExportServer : IDisposable
             code = ResultCode.InvalidErrorResponse;
             cause = "The Dalamud plugin produced an invalid error response.";
         }
-
-        return StructuredError(
-            status,
-            OperationForPath(path),
-            StageForCode(code),
-            code,
-            cause,
-            RemedyForCode(code)).Body;
+        return (code, cause);
     }
 
     private static string OperationForPath(string path)
@@ -1856,9 +1903,10 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.InvalidStage or ResultCode.InvalidErrorCode or ResultCode.InvalidCause or
             ResultCode.InvalidRemedy or ResultCode.InvalidDiagnosticId or ResultCode.InvalidExportFile or
             ResultCode.InvalidContributors or ResultCode.InvalidAttributeGroups or ResultCode.InvalidEstEntries or
-            ResultCode.InvalidBackupName or ResultCode.InvalidBackupClear or ResultCode.InvalidRace or
-            ResultCode.InvalidSizes or ResultCode.InvalidSizeName or ResultCode.InvalidDefaultSize or
-            ResultCode.InvalidModelPath or ResultCode.InvalidContext or ResultCode.InvalidCapability or
+            ResultCode.InvalidHairSkeleton or ResultCode.InvalidBackupName or ResultCode.InvalidBackupClear or
+            ResultCode.InvalidRace or ResultCode.InvalidSizes or ResultCode.InvalidSizeName or
+            ResultCode.InvalidDefaultSize or ResultCode.InvalidModelPath or ResultCode.InvalidContext or
+            ResultCode.InvalidCapability or
             ResultCode.InvalidCallbackPort or ResultCode.InvalidExportId or ResultCode.InvalidPendingExport or
             ResultCode.InvalidDestinationState or ResultCode.InvalidVariant or ResultCode.InvalidVariantGroup or
             ResultCode.InvalidRestore or ResultCode.InvalidBackupTarget or ResultCode.InvalidMashup or
@@ -1883,7 +1931,8 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.ApplyFailed or ResultCode.DestinationUnsafe or ResultCode.MissingNewModName or
             ResultCode.UnexpectedNewModName or ResultCode.MissingSourceTarget or ResultCode.StaleVariantTarget or
             ResultCode.AmbiguousSourceOption or ResultCode.SourceOptionUnavailable or ResultCode.WriteFailed or
-            ResultCode.PenumbraRootMissing or ResultCode.PenumbraRootUnsafe or ResultCode.PenumbraUnavailable or
+            ResultCode.HairSkeletonFailed or ResultCode.PenumbraRootMissing or ResultCode.PenumbraRootUnsafe or
+            ResultCode.PenumbraUnavailable or
             ResultCode.VanillaModCreated or ResultCode.VanillaModCreatedWithWarnings or
             ResultCode.VanillaModCreateFailed or ResultCode.RaceModelExported or
             ResultCode.RaceModelExportedWithWarnings or ResultCode.SizesExported or
@@ -1914,16 +1963,16 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.LegacyHttpError => "external_service",
     };
 
-    private const string RemedyEndpoint = "Update both XIV Instant Edit components and verify the configured plugin port.";
+    private const string RemedyEndpoint = "Update both XIV Instant Edit components and check the plugin port.";
     private const string RemedyUpdate = "Update and restart both XIV Instant Edit components, then retry.";
     private const string RemedyReimport = "Re-import the model from the current plugin session and retry.";
-    private const string RemedyCache = "Retry the export and verify the Blender cache directory is accessible.";
-    private const string RemedyExportAgain = "Export the model again; the staged file changed before the plugin could read it.";
+    private const string RemedyCache = "Retry the export and check that the Blender cache folder is accessible.";
+    private const string RemedyExportAgain = "Export the model again. The exported file changed before the plugin read it.";
     private const string RemedyDestination = "Select or create a valid Penumbra destination, then retry.";
     private const string RemedyMashupPlan = "Refresh the mashup plan and retry the export.";
     private const string RemedySizesNeedMod = "Export once with Magic Fit Sizes off to create the mod, then export the sizes.";
     private const string RemedyRacialScaling = "Export it as a model of the race it was scaled for, or re-import it with racial scaling off.";
-    private const string RemedyInternal = "Retry the operation and review the Dalamud plugin log if it fails again.";
+    private const string RemedyInternal = "Retry. If it fails again, check the Dalamud plugin log.";
     private const string RemedyReview = "Review the reported Penumbra or request details, correct them, and retry.";
 
     private static string RemedyForCode(ResultCode code) => code switch
@@ -1950,8 +1999,9 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.InvalidOperation or ResultCode.InvalidStage or ResultCode.InvalidErrorCode or
             ResultCode.InvalidCause or ResultCode.InvalidRemedy or ResultCode.InvalidDiagnosticId or
             ResultCode.InvalidExportFile or ResultCode.InvalidContributors or ResultCode.InvalidAttributeGroups or
-            ResultCode.InvalidEstEntries or ResultCode.InvalidBackupName or ResultCode.InvalidBackupClear or
-            ResultCode.DuplicateContext or ResultCode.InvalidRace or ResultCode.InvalidSizes or
+            ResultCode.InvalidEstEntries or ResultCode.InvalidHairSkeleton or ResultCode.InvalidBackupName or
+            ResultCode.InvalidBackupClear or ResultCode.DuplicateContext or ResultCode.InvalidRace or
+            ResultCode.InvalidSizes or
             ResultCode.InvalidSizeName or ResultCode.InvalidDefaultSize or ResultCode.InvalidModelPath or
             ResultCode.Accepted or ResultCode.InvalidContext or ResultCode.InvalidCallbackPort or
             ResultCode.ServerStopped or ResultCode.ContextReattached or ResultCode.ContextRevoked or
@@ -1962,7 +2012,8 @@ public sealed partial class ExportServer : IDisposable
             ResultCode.MissingNewModName or ResultCode.UnexpectedNewModName or ResultCode.InvalidPendingExport or
             ResultCode.InvalidDestinationState or ResultCode.MissingSourceTarget or ResultCode.InvalidVariant or
             ResultCode.InvalidVariantGroup or ResultCode.StaleVariantTarget or ResultCode.AmbiguousSourceOption or
-            ResultCode.SourceOptionUnavailable or ResultCode.WriteFailed or ResultCode.PenumbraRootMissing or
+            ResultCode.SourceOptionUnavailable or ResultCode.WriteFailed or ResultCode.HairSkeletonFailed or
+            ResultCode.PenumbraRootMissing or
             ResultCode.PenumbraRootUnsafe or ResultCode.PenumbraUnavailable or ResultCode.VanillaModCreated or
             ResultCode.VanillaModCreatedWithWarnings or ResultCode.VanillaModCreateFailed or
             ResultCode.RaceModelUnavailable or ResultCode.RaceModelExported or
@@ -2053,7 +2104,7 @@ public sealed partial class ExportServer : IDisposable
         }
 
         if (headerEnd < 0)
-            return (null, new(ResultCode.RequestHeadersInvalid, "request headers are missing or too large"));
+            return (null, new(ResultCode.RequestHeadersInvalid, "Request headers are missing or too large."));
 
         var header = Encoding.ASCII.GetString(bytes.ToArray(), 0, headerEnd);
         var lines = header.Split("\r\n");
@@ -2061,7 +2112,7 @@ public sealed partial class ExportServer : IDisposable
             ? lines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries)
             : Array.Empty<string>();
         if (requestLine.Length < 2)
-            return (null, new(ResultCode.RequestLineInvalid, "invalid request line"));
+            return (null, new(ResultCode.RequestLineInvalid, "Invalid request line."));
 
         var contentLength = 0;
         foreach (var line in lines.Skip(1))
@@ -2073,21 +2124,21 @@ public sealed partial class ExportServer : IDisposable
 
             var value = line["Content-Length:".Length..].Trim();
             if (!int.TryParse(value, out contentLength) || contentLength < 0)
-                return (null, new(ResultCode.ContentLengthInvalid, "invalid content length"));
+                return (null, new(ResultCode.ContentLengthInvalid, "Invalid content length."));
             if (contentLength > MaxRequestBytes)
-                return (null, new(ResultCode.RequestBodyTooLarge, "request body is too large"));
+                return (null, new(ResultCode.RequestBodyTooLarge, "Request body is too large."));
         }
 
         var bodyStart = headerEnd + 4;
         var requiredBytes = bodyStart + contentLength;
         if (requiredBytes > MaxHeaderBytes + MaxRequestBytes)
-            return (null, new(ResultCode.RequestTooLarge, "request is too large"));
+            return (null, new(ResultCode.RequestTooLarge, "Request is too large."));
 
         while (bytes.Count < requiredBytes)
         {
             var read = stream.Read(buffer, 0, Math.Min(buffer.Length, requiredBytes - bytes.Count));
             if (read == 0)
-                return (null, new(ResultCode.RequestBodyIncomplete, "request body ended early"));
+                return (null, new(ResultCode.RequestBodyIncomplete, "Request body ended early."));
             bytes.AddRange(buffer.AsSpan(0, read).ToArray());
         }
 
@@ -2181,8 +2232,6 @@ public sealed partial class ExportServer : IDisposable
         _cts.Cancel();
         StopListener();
         _cts.Dispose();
-        if (_ownsContexts)
-            _contexts.Dispose();
     }
 
     private void StopListener()

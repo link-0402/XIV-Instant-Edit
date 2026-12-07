@@ -77,6 +77,9 @@ internal sealed class GameFileBrowserService : IDisposable
         }
     }
 
+    /// <summary><see cref="Names"/>, read now when the background read hasn't finished: blocks while the sheets are read, so only off the game thread.</summary>
+    public GameFileNames ReadNames() => sheets.Value.Names;
+
     /// <summary>The game data's version, as the export manifest records it.</summary>
     public string GameVersion
     {

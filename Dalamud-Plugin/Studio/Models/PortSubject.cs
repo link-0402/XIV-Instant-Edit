@@ -6,10 +6,10 @@ using InstantEdit.Studio.Services;
 namespace InstantEdit.Studio.Models;
 
 /// <summary>What an item of the modpack replaces.</summary>
-public enum SubjectKind { Gear, Hair, Face, Tail, Ear, Weapon, Animation }
+public enum SubjectKind { Gear, Hair, Face, Tail, Ear, Weapon, Animation, Minion, Mount }
 
 /// <summary>What a saved item key names, by its top bits (see <see cref="PortSubject.KeyTag"/>).</summary>
-public enum KeyTagKind { Gear, OffHand, Emote, Timeline, Feature, Unknown }
+public enum KeyTagKind { Gear, OffHand, Emote, Timeline, Feature, Unknown, Minion, Mount }
 
 /// <summary>
 /// The thing a port replaces — a piece of gear, or a character feature — and the answer to
@@ -68,7 +68,7 @@ internal abstract class PortSubject
 
     /// <summary>Why a model without a vanilla counterpart may never be loaded, for its badge.</summary>
     public virtual string NoVanillaModelHint
-        => $"This race does not ship this {KindLabel.ToLowerInvariant()}, so the game may never ask for the file.";
+        => $"This race has no {KindLabel.ToLowerInvariant()} in the game, so the file may never load.";
 
     public abstract bool UsesEqdp { get; }
     public abstract bool UsesImc  { get; }
@@ -81,7 +81,7 @@ internal abstract class PortSubject
     /// <summary>
     /// What a saved key names. Feature keys set the top bit; below it, the top byte tags the rest:
     /// 0 for an item row (gear, or a main-hand weapon), 0x40 an off-hand weapon, 0x20 an emote,
-    /// 0x21 another animation timeline. Any other tag names nothing this version knows.
+    /// 0x21 another animation timeline, 0x30 a minion, 0x31 a mount. Any other tag names nothing this version knows.
     /// </summary>
     public static KeyTagKind KeyTag(uint key)
     {
@@ -93,6 +93,8 @@ internal abstract class PortSubject
             0x40 => KeyTagKind.OffHand,
             0x20 => KeyTagKind.Emote,
             0x21 => KeyTagKind.Timeline,
+            0x30 => KeyTagKind.Minion,
+            0x31 => KeyTagKind.Mount,
             _    => KeyTagKind.Unknown,
         };
     }
@@ -115,6 +117,8 @@ internal abstract class PortSubject
                 return gameData.GetWeapon(key & ~WeaponSubject.OffHandBit, offHand: true) is { } off ? new WeaponSubject(off) : null;
             case KeyTagKind.Emote or KeyTagKind.Timeline:
                 return gameData.GetAnimationTarget(key) is { } target ? new AnimationSubject(target) : null;
+            case KeyTagKind.Minion or KeyTagKind.Mount:
+                return gameData.GetCreature(key) is { } creature ? new CreatureSubject(creature) : null;
             default:
                 return null;
         }
@@ -204,7 +208,74 @@ internal sealed class WeaponSubject : PortSubject
     public override IEnumerable<string> VanillaMaterialPaths(string referencedName, RaceGender race)
         => WeaponNaming.VanillaMaterialCandidates(Model.Id, Model.Body, Model.Variant, referencedName.TrimStart('/'));
 
-    public override string NoVanillaModelHint => "The game has no model for this weapon, so it may never ask for the file.";
+    public override string NoVanillaModelHint => "The game has no model for this weapon, so the file may never load.";
+}
+
+/// <summary>
+/// A minion or mount model (one part of it for a demihuman). Like a weapon: one model for everyone,
+/// materials and textures in the model's own folder, and IMC overrides pointing every variant at
+/// v0001, so colour variants sharing the model (a black chocobo chick) get the same look. Where
+/// Penumbra takes no IMC entries for the model, materials go to the folder its own variant reads.
+///
+/// Key layout: <c>tag &lt;&lt; 24 | (part + 1) &lt;&lt; 16 | row</c>, tag 0x30 for minions and 0x31 for
+/// mounts, part 0 for a monster model.
+/// </summary>
+internal sealed class CreatureSubject : PortSubject
+{
+    public const uint MinionTag = 0x3000_0000;
+    public const uint MountTag  = 0x3100_0000;
+
+    public CreatureSubject(CreatureModel model) => Model = model;
+
+    public CreatureModel Model { get; }
+
+    public static uint KeyOf(CreatureModel model)
+        => (model.Kind == CreatureKind.Minion ? MinionTag : MountTag) | (model.Part is { } part ? ((uint)part + 1) << 16 : 0) | (model.RowId & 0xFFFF);
+
+    public override uint        Key         => KeyOf(Model);
+    public override SubjectKind Kind        => Model.Kind == CreatureKind.Minion ? SubjectKind.Minion : SubjectKind.Mount;
+    public override string      DisplayName => Model.Part is { } part ? $"{Model.Name} ({SlotInfo.DisplayLabelMap[part].ToLowerInvariant()})" : Model.Name;
+    public override string      IdDisplay   => Model.IdDisplay;
+    public override bool        MultiRace   => false;
+    public override RaceGender? BaseRace    => null;
+    public override bool        UsesEqdp    => false;
+    public override bool        UsesImc     => CreatureNaming.TakesImc(Model);
+    public override bool        HasRaces    => false;
+    public override string      KindLabel   => Model.Kind == CreatureKind.Minion ? "Minion" : "Mount";
+
+    /// <summary>The folder the build writes materials to: v0001, or the variant's own where Penumbra takes no IMC entries.</summary>
+    private int MaterialSet => UsesImc ? 1 : Model.MaterialSet;
+
+    public override string ModelGamePath(RaceGender rg) => CreatureNaming.ModelGamePath(Model);
+
+    public override string MaterialGamePath(string materialName, RaceGender? race)
+        => $"{MaterialFolder(race)}/{MaterialNaming.SanitizeFileName(materialName)}.mtrl";
+
+    public override string TextureGamePath(string textureName)
+        => $"{TextureFolder}/{MaterialNaming.SanitizeFileName(textureName)}.tex";
+
+    public override string MaterialFolder(RaceGender? race) => CreatureNaming.MaterialFolder(Model, MaterialSet);
+    public override string TextureFolder => CreatureNaming.TextureFolder(Model);
+
+    public override string DefaultMaterialName(int letter, RaceGender? race = null) => CreatureNaming.DefaultMaterialName(Model, letter);
+
+    private static readonly IReadOnlyList<RaceGender?> Shared = new RaceGender?[] { null };
+
+    public override IReadOnlyList<RaceGender?> MaterialRaces(IReadOnlyList<RaceModelEntry> models) => Shared;
+
+    public override string VanillaMaterialPath(string referencedName, RaceGender race)
+        => VanillaMaterialPaths(referencedName, race).First();
+
+    /// <summary>The folder the minion's own variant reads, then v0001.</summary>
+    public override IEnumerable<string> VanillaMaterialPaths(string referencedName, RaceGender race)
+    {
+        var name = $"{MaterialNaming.SanitizeFileName(referencedName.TrimStart('/'))}.mtrl";
+        var own = $"{CreatureNaming.MaterialFolder(Model, Model.MaterialSet)}/{name}";
+        var shared = $"{CreatureNaming.MaterialFolder(Model, 1)}/{name}";
+        return own == shared ? new[] { own } : new[] { own, shared };
+    }
+
+    public override string NoVanillaModelHint => $"The game has no model for this {KindLabel.ToLowerInvariant()}, so the file may never load.";
 }
 
 /// <summary>A piece of gear: everything delegates to the existing equipment path helpers.</summary>

@@ -92,7 +92,7 @@ internal static class HeelsMeasure
     public static HeelsMeasurement Measure(byte[] model, RacialDeformer? deformer, uint? enabledAttributes, uint enabledShapes)
     {
         if (model.Length < 4 || BinaryPrimitives.ReadUInt32LittleEndian(model) != ModelInfo.V6)
-            throw new NotSupportedException("The model isn't a Dawntrail model, which the measurement needs.");
+            throw new NotSupportedException("Only Dawntrail models can be measured.");
         var bytes = deformer is { BoneCount: > 0 } ? RacialScalingModel.Apply(model, deformer) : model;
         var mesh = ModelMeshReader.Read(bytes, shapes: enabledShapes != 0);
 
@@ -249,14 +249,14 @@ internal static class HeelsFix
     {
         if (measurement.Lowest > MaxAboveGround)
             return new HeelsFixPlan(HeelsFixAction.Refuse, string.Empty,
-                $"The {slot.Name()} model's lowest point is {Centimetres(measurement.Lowest)} above the ground, so it doesn't stand on the ground and no offset fits it.");
+                $"The {slot.Name()} model's lowest point is {Centimetres(measurement.Lowest)} above the ground, so no offset fits it.");
         if (measurement.Lowest < -MaxBelowGround)
             return new HeelsFixPlan(HeelsFixAction.Refuse, string.Empty,
                 $"The {slot.Name()} model reaches {Centimetres(-measurement.Lowest)} below the ground, deeper than any heel. Check it for stray vertices.");
         if (measurement.OffsetAttributes == 1 && measurement.ModelOffset is { } stored && MathF.Abs(stored.Value - measurement.Offset) < Tolerance)
-            return new HeelsFixPlan(HeelsFixAction.None, string.Empty, $"The model's offset, {stored.Attribute}, is right already.");
+            return new HeelsFixPlan(HeelsFixAction.None, string.Empty, $"The model's offset ({stored.Attribute}) is already correct.");
         if (measurement.OffsetAttributes == 0 && MathF.Abs(measurement.Offset) < Tolerance && MathF.Abs(hiddenOffset ?? 0) < Tolerance)
-            return new HeelsFixPlan(HeelsFixAction.None, string.Empty, $"The {slot.Name()} model stands on the ground already and needs no offset.");
+            return new HeelsFixPlan(HeelsFixAction.None, string.Empty, $"The {slot.Name()} model is already on the ground and needs no offset.");
         return new HeelsFixPlan(HeelsFixAction.Write, HeelsModelOffset.AttributeFor(measurement.Offset), string.Empty);
     }
 

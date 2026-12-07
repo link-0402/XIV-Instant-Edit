@@ -90,10 +90,6 @@ internal sealed class TmbFile
         Pointers.TryGetValue(magic, out var layouts) && layouts.Where(l => l.Kind == Kind.String).Select(l => l.Offset).FirstOrDefault(-1) is var offset
             ? offset : -1;
 
-    /// <summary>Where a kind keeps its vector pointers (offset, then count).</summary>
-    public static ImmutableArray<int> VectorOffsets(string magic) =>
-        Pointers.TryGetValue(magic, out var layouts) ? [.. layouts.Where(l => l.Kind == Kind.Vector).Select(l => l.Offset)] : [];
-
     private sealed class Field(Layout layout)
     {
         public Layout Layout { get; } = layout;
@@ -142,6 +138,14 @@ internal sealed class TmbFile
             : [];
         /// <summary>The block a filter pointer at <paramref name="offset"/> holds; null when unset.</summary>
         public byte[]? Block(int offset) => item.At(offset) is { Layout.Kind: Kind.Filter, Present: true } f ? f.Data.ToArray() : null;
+        /// <summary>
+        /// A fade's (C094) filter block: whether it is on, and the objects it applies to (character 1, weapon 2,
+        /// off hand 4, summon 8); null when the entry has no filter block.
+        /// </summary>
+        public (int Enable, int Flags)? FilterFlags() =>
+            item.Fields.FirstOrDefault(f => f.Layout.Kind == Kind.Filter) is { Present: true, Data.Length: >= 8 } f
+                ? (BinaryPrimitives.ReadInt32LittleEndian(f.Data), BinaryPrimitives.ReadInt32LittleEndian(f.Data.AsSpan(4)))
+                : null;
         private ReadOnlySpan<byte> Span(int offset, int length) =>
             offset >= 0 && offset <= item.Bytes.Length - length ? item.Bytes.AsSpan(offset, length)
                 : throw new InvalidDataException($"Offset {offset} is outside the {Magic} entry.");
@@ -188,12 +192,12 @@ internal sealed class TmbFile
         var cursor = start + HeaderSize;
         for (var i = 0; i < count; i++)
         {
-            if (cursor > end - 8) throw new InvalidDataException("Truncated animation timeline entry.");
+            if (cursor > end - 8) throw new InvalidDataException("Incomplete animation timeline entry.");
             var magic = Magic(bytes, cursor);
             var size = ReadInt(bytes, cursor + 4);
-            var expected = FixedSize(magic) ?? throw new InvalidDataException($"The timeline has an entry of unknown kind {magic}.");
+            var expected = FixedSize(magic) ?? throw new InvalidDataException($"The timeline has an unknown entry type ({magic}).");
             if (size != expected) throw new InvalidDataException($"The timeline's {magic} entry has size {size} instead of {expected}.");
-            if (size > end - cursor) throw new InvalidDataException("Truncated animation timeline entry.");
+            if (size > end - cursor) throw new InvalidDataException("Incomplete animation timeline entry.");
             items.Add((new Item(magic, bytes[cursor..(cursor + size)]), cursor));
             cursor += size;
         }
@@ -223,7 +227,7 @@ internal sealed class TmbFile
                         break;
                     case Kind.List:
                         if (number is < 0 or > 4096 || at > end - number * 2)
-                            throw new InvalidDataException($"Invalid {item.Magic} timeline id list.");
+                            throw new InvalidDataException($"Invalid {item.Magic} timeline ID list.");
                         for (var n = 0; n < number; n++) field.Ids.Add(BinaryPrimitives.ReadInt16LittleEndian(bytes.AsSpan(at + n * 2)));
                         break;
                     case Kind.Vector:
@@ -246,8 +250,8 @@ internal sealed class TmbFile
                 }
             }
             // Every entry copies the data it points at, and a crafted timeline can point many entries at
-            // one large range; real ones never share data between entries.
-            copied += item.Fields.Sum(f => (long)f.Data.Length);
+            // one large range; real ones never share data between entries. Id lists count too.
+            copied += item.Fields.Sum(f => (long)f.Data.Length + 2L * f.Ids.Count);
             if (copied > length) throw new InvalidDataException("The animation's timeline entries share data.");
         }
 
@@ -270,12 +274,12 @@ internal sealed class TmbFile
     {
         var ids = new Dictionary<short, Item>();
         foreach (var item in actors.Concat(tracks).Concat(entries))
-            if (!ids.TryAdd(item.Id, item)) throw new InvalidDataException($"The timeline has two entries with id {item.Id}.");
+            if (!ids.TryAdd(item.Id, item)) throw new InvalidDataException($"The timeline has two entries with ID {item.Id}.");
         bool Names(Item owner, Func<Item, bool> kind) =>
             owner.List.Ids.All(id => ids.TryGetValue(id, out var target) && kind(target));
         if (!Names(actorList, i => i.Magic == "TMAC") || actors.Any(a => !Names(a, i => i.Magic == "TMTR")) ||
             tracks.Any(t => !Names(t, i => i.IsEntry)))
-            throw new InvalidDataException("The timeline's lists name a missing entry.");
+            throw new InvalidDataException("The timeline references a missing entry.");
     }
 
     // ---- Read access ----
@@ -421,7 +425,7 @@ internal sealed class TmbFile
     /// <summary>
     /// Adds a copy of entry <paramref name="sourceId"/> to the track that plays it, after that
     /// track's last entry: a run of faces on one track, as mods lay them out (19 faces on one
-    /// track in NFLB's Cow Taming). Entries that use a curve, or are on no track, are refused.
+    /// track in one emote mod). Entries that use a curve, or are on no track, are refused.
     /// Returns the copy's id, temporary like every model id until the file is written.
     /// </summary>
     public short CloneOnTrack(short sourceId)
@@ -430,7 +434,7 @@ internal sealed class TmbFile
                      ?? throw new InvalidDataException("The entry to copy is no longer in the timeline.");
         if (CurveUsers.Contains(source.Magic)) throw new InvalidDataException($"A {source.Magic} entry uses a curve and cannot be copied.");
         var track = tracks.FirstOrDefault(t => t.List.Ids.Contains(sourceId))
-                    ?? throw new InvalidDataException("The entry to copy is on no track.");
+                    ?? throw new InvalidDataException("The entry to copy isn't on a track.");
         var copy = new Item(source.Magic, source.Bytes.ToArray());
         foreach (var field in source.Fields)
             copy.Fields.Add(new Field(field.Layout) { Present = field.Present, Text = field.Text, Data = field.Data.ToArray() });
@@ -444,7 +448,7 @@ internal sealed class TmbFile
 
     private short AddEntry(string magic, ReadOnlySpan<byte> fixedBytes, Item? player)
     {
-        var size = TmbEntrySchema.Find(magic)?.Size ?? throw new InvalidDataException($"Cannot add an entry of kind {magic}.");
+        var size = TmbEntrySchema.Find(magic)?.Size ?? throw new InvalidDataException($"Cannot add an entry of type {magic}.");
         if (fixedBytes.Length != size) throw new InvalidDataException($"A {magic} entry is {size} bytes, not {fixedBytes.Length}.");
         var bytes = fixedBytes.ToArray();
         Encoding.ASCII.GetBytes(magic).CopyTo(bytes, 0);
@@ -711,7 +715,7 @@ internal sealed class TmbFile
 
     private static byte[] Slice(byte[] bytes, int start, int length, int end)
     {
-        if (length < 0 || start > end - length) throw new InvalidDataException("A timeline pointer runs past the timeline.");
+        if (length < 0 || start > end - length) throw new InvalidDataException("A timeline pointer goes past the end of the timeline.");
         return bytes[start..(start + length)];
     }
 

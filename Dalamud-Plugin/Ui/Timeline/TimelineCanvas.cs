@@ -1,12 +1,17 @@
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Keys;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
+using InstantEdit.Ui.Pose;
 
 namespace InstantEdit.Ui.Timeline;
+
+/// <summary> Which items the Edit menu shows for the selection (see <see cref="TimelineCanvas.SelectionMenuOf"/>). </summary>
+internal enum SelectionMenu : byte { None, Events, Layer, Cut }
 
 /// <summary>
 /// The lanes: one child with one invisible button over it. Input goes to the editor model (hits,
@@ -14,12 +19,16 @@ namespace InstantEdit.Ui.Timeline;
 /// view. Labels, prop groups and tick texts are cached per document.
 /// </summary>
 internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing, TimelineClipBand clipBand, TimelinePickers pickers,
-    SoundFiles soundFiles, TimelineTexts texts)
+    SoundFiles soundFiles, TimelineTexts texts, ShortcutKeys keys, LayerMenu layerMenu)
 {
     private const string CanvasMenu = "##timeline-canvas-menu";
+    private const string MatchMenu = "##timeline-match-menu";
+    private const string AddLayerMenu = "##timeline-add-layer";
+    private static readonly string AddGlyph = FontAwesomeIcon.Plus.ToIconString();
+    private static readonly string SavedGlyph = FontAwesomeIcon.Save.ToIconString();
 
     private static readonly string[] LaneGlyphs = [.. TimelineUi.LaneIcons.Select(icon => icon.ToIconString())];
-    // Offset, amplitude and pose layers.
+    // One per layer kind, as TimelineUi.LayerIcons.
     private static readonly string[] LayerGlyphs = [.. TimelineUi.LayerIcons.Select(icon => icon.ToIconString())];
     // A layer's bone rows, folded and unfolded.
     private static readonly string FoldedGlyph = FontAwesomeIcon.CaretRight.ToIconString();
@@ -32,13 +41,20 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
     private float scrollY;
     private bool rightPressed;
     private TimelineHit menuHit;
+    // The percent Scale timing last used, offered again.
+    private int scalePercent = 100;
     private int menuFrame;
+    // The pose match a right-click opened its menu on, and the playhead it matched then.
+    private (PoseMatch Match, int Playhead)? menuMatch;
     private TimelineLayout? groupLayout;
     private readonly List<GroupSpan> groupSpans = [];
     private readonly Dictionary<long, string> tickLabels = [];
 
     /// <summary> Scrolls the lanes back to the top, for another clip. </summary>
     public void ResetScroll() => scrollY = 0;
+
+    /// <summary>The names' column at the left of a strip <paramref name="width"/> wide, so the curve view's frames line up with the lanes'.</summary>
+    public static float LegendWidth(float width) => Math.Min(Theme.Scaled(118), width * .35f);
 
     private static string LaneGlyph(TimelineLane lane) => LaneGlyphs[Math.Min((int)lane, LaneGlyphs.Length - 1)];
 
@@ -60,14 +76,15 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         var area = Vector2.Max(ImGui.GetContentRegionAvail(), Vector2.One);
         var row = ImGui.GetFrameHeight() + Theme.Scaled(4);
         var ruler = ImGui.GetFrameHeight() + Theme.Scaled(2);
-        var legend = Math.Min(Theme.Scaled(118), area.X * .35f);
+        var legend = LegendWidth(area.X);
         current.SnapTolerance = Theme.Scaled(8);
         current.SetWidth(Math.Max(1, area.X - legend));
-        // Only a clip the game loops has a seam to blend or fix.
-        current.Loops = session.Source is { } loaded && session.Fresh(loaded).Clip.IsLoop && !current.Document.Expression;
+        // Only a clip the game loops has a seam to blend or fix. A prop's view plays its clip, as its clip's editor last knew it.
+        current.Loops = current.Owner is { } owner ? owner.Loops
+            : session.Source is { } loaded && session.Fresh(loaded).Clip.IsLoop && current.Document.HasClip;
         var clip = TimelineClipBand.Height(current.Document, row);
         ClampScroll(current, row, ruler + clip, area.Y);
-        var geometry = new TimelineGeometry(legend, ruler, row, Theme.Scaled(5), Theme.Scaled(9), scrollY, Theme.Scaled(18), clip);
+        var geometry = new TimelineGeometry(legend, ruler, row, Theme.Scaled(5), Theme.Scaled(9), scrollY, Theme.Scaled(18), clip, current.Layout);
 
         ImGui.InvisibleButton("##canvas", area,
             ImGuiButtonFlags.MouseButtonLeft | ImGuiButtonFlags.MouseButtonRight | ImGuiButtonFlags.MouseButtonMiddle);
@@ -77,27 +94,57 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         var local = io.MousePos - origin;
         var hit = hovered || active ? current.HitTest(geometry, local) : TimelineHit.None();
 
-        HandlePointer(current, hit, local.X - legend, hovered, active, activated, readOnly, row);
+        // A weight point's drag reads the pointer's height on its own layer's row, wherever the pointer is.
+        var weight = current.WeightRow is { } weightRow ? geometry.WeightValue(weightRow, local.Y) : float.NaN;
+        HandlePointer(current, hit, local.X - legend, weight, hovered, active, activated, readOnly, row);
         // The input above may have changed the document, the view or the scroll.
         clip = TimelineClipBand.Height(current.Document, row);
         ClampScroll(current, row, ruler + clip, area.Y);
-        geometry = geometry with { ScrollY = scrollY, Clip = clip };
+        geometry = geometry with { ScrollY = scrollY, Clip = clip, Layout = current.Layout };
         if (hovered && !active)
             hit = current.HitTest(geometry, local);
 
         DrawTimeline(current, origin, area, geometry, hit, hovered);
         DrawTooltip(current, hit, hovered && !active, readOnly);
+        // While a Motion keys key is dragged: where it is and was, and what retimes.
+        if (current.MotionKeyDrag is { } keyDrag)
+            ImGui.SetTooltip(TimelineWindowViews.MotionKeyDragText(keyDrag.Frame, keyDrag.Was, keyDrag.Bone));
+        // While a sound's cut is dragged: where it now starts or ends in the file.
+        if (current.CuttingSound is { } cutting && current.Document.SoundEdits.GetValueOrDefault(cutting.Key) is var cutEdit)
+            ImGui.SetTooltip(TimelineWindowViews.SoundCutDragText(current.Gesture == TimelineGesture.SoundCutStart, cutEdit, cutting.Full));
+        else if (hovered && !active && !readOnly && hit.Part is TimelinePart.LeftEdge or TimelinePart.RightEdge && hit.Key is { } edgeKey &&
+                 TimelineEdits.Find(current.Document, edgeKey) is { Magic: "C063", Duration: <= 0 })
+            ImGui.SetTooltip("Drag to trim the sound.");
         DrawCanvasMenu(current, readOnly);
+        DrawMatchMenu(current, readOnly);
+        using var addLayer = ImRaii.Popup(AddLayerMenu);
+        if (addLayer.Success)
+            layerMenu.Draw(current);
     }
 
     private void ClampScroll(TimelineEditor current, float row, float ruler, float height) =>
-        scrollY = Math.Clamp(scrollY, 0, Math.Max(0, current.Layout.RowCount * row - Math.Max(0, height - ruler)));
+        scrollY = Math.Clamp(scrollY, 0, Math.Max(0, current.Layout.RowsHeight(row) - Math.Max(0, height - ruler)));
 
-    /// <summary> Mouse input: presses, drags and releases to the editor; pan, zoom and the context menu here. </summary>
-    private void HandlePointer(TimelineEditor current, TimelineHit hit, float trackX, bool hovered, bool active, bool activated,
+    /// <summary>
+    /// Mouse input: presses, drags and releases to the editor; pan, zoom and the context menu here. A right-click on a weight
+    /// point deletes it.
+    /// </summary>
+    private void HandlePointer(TimelineEditor current, TimelineHit hit, float trackX, float weight, bool hovered, bool active, bool activated,
         bool readOnly, float row)
     {
         var io = ImGui.GetIO();
+        // A scale drag (S) follows the mouse with no button held: a click or Enter applies it, Escape or a right click puts it back.
+        if (current.Gesture == TimelineGesture.ScaleKeys)
+        {
+            if (keys.Pressed(ImGuiKey.Escape, VirtualKey.ESCAPE) || ImGui.IsMouseClicked(ImGuiMouseButton.Right))
+                current.Cancel();
+            else if (ImGui.IsMouseClicked(ImGuiMouseButton.Left) || ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter))
+                current.Release();
+            else
+                current.Drag(current.View.FrameAt(trackX));
+            ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEw);
+            return;
+        }
         if (activated)
         {
             if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
@@ -108,12 +155,12 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
 
         if (current.Gesture != TimelineGesture.None)
         {
-            if (ImGui.IsKeyPressed(ImGuiKey.Escape))
+            if (keys.Pressed(ImGuiKey.Escape, VirtualKey.ESCAPE))
                 current.Cancel();
             else if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
                 current.Release();
             else if (current.Gesture == TimelineGesture.Scrub || ImGui.IsMouseDragging(ImGuiMouseButton.Left, Theme.Scaled(3)))
-                current.Drag(current.View.FrameAt(trackX), io.KeyAlt);
+                current.Drag(current.View.FrameAt(trackX), io.KeyAlt, hit.Row, weight);
         }
 
         if (active && ImGui.IsMouseDown(ImGuiMouseButton.Middle))
@@ -142,7 +189,21 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         {
             rightPressed = false;
             // A click, not a drag: the delta stays zero below the drag threshold.
-            if (hovered && current.Gesture == TimelineGesture.None && hit.Part != TimelinePart.None &&
+            if (hovered && current.Gesture == TimelineGesture.None && ImGui.GetMouseDragDelta(ImGuiMouseButton.Right) == Vector2.Zero &&
+                hit.Part is TimelinePart.WeightPoint or TimelinePart.MouthKey)
+            {
+                if (!readOnly && hit.Part == TimelinePart.WeightPoint)
+                    current.DeleteWeight(hit);
+                else if (!readOnly)
+                    current.DeleteMouthKey(hit);
+            }
+            else if (hovered && current.Gesture == TimelineGesture.None && ImGui.GetMouseDragDelta(ImGuiMouseButton.Right) == Vector2.Zero &&
+                clipBand.MarkAt(io.MousePos) is { } match)
+            {
+                menuMatch = (match, current.Playhead);
+                ImGui.OpenPopup(MatchMenu);
+            }
+            else if (hovered && current.Gesture == TimelineGesture.None && hit.Part != TimelinePart.None &&
                 ImGui.GetMouseDragDelta(ImGuiMouseButton.Right) == Vector2.Zero)
             {
                 menuHit = hit;
@@ -157,12 +218,15 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
 
         var resizing = current.Gesture is TimelineGesture.ResizeLeft or TimelineGesture.ResizeRight or TimelineGesture.Length or
             TimelineGesture.LayerLeft or TimelineGesture.LayerRight or TimelineGesture.LayerFadeIn or TimelineGesture.LayerFadeOut or TimelineGesture.LayerKey or
-            TimelineGesture.BoneKey or TimelineGesture.TrimLeft or TimelineGesture.TrimRight or TimelineGesture.BlendLength or TimelineGesture.EaseLength;
+            TimelineGesture.BoneKey or TimelineGesture.LayerKeys or TimelineGesture.TrimLeft or TimelineGesture.TrimRight or TimelineGesture.BlendLength or TimelineGesture.EaseLength or
+            TimelineGesture.Stretch or TimelineGesture.PartMove or TimelineGesture.SoundCutStart or TimelineGesture.SoundCutEnd;
         if (!readOnly && (resizing || hovered && current.Gesture == TimelineGesture.None &&
                 hit.Part is TimelinePart.LeftEdge or TimelinePart.RightEdge or TimelinePart.LengthHandle or TimelinePart.LayerLeft or
                     TimelinePart.LayerRight or TimelinePart.LayerFadeIn or TimelinePart.LayerFadeOut or TimelinePart.LayerKey or TimelinePart.BoneKey or
                     TimelinePart.ClipLeft or TimelinePart.ClipRight or TimelinePart.JoinEdge or TimelinePart.SeamEdge or TimelinePart.EaseEdge))
             ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEw);
+        else if (current.Gesture == TimelineGesture.LayerOrder && ImGui.IsMouseDragging(ImGuiMouseButton.Left, Theme.Scaled(3)))
+            ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeNs);
     }
 
     /// <summary>
@@ -178,21 +242,54 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             current.SelectCut(new TimelineCutSelection(TimelineCutTarget.Seam, -1));
             return;
         }
+        // A pose match's mark moves the playhead to it, which then marks the frames matching that one.
+        if (clipBand.MarkAt(io.MousePos) is { } match)
+        {
+            current.Playhead = match.Frame;
+            return;
+        }
+        // A key pose's tick goes there and shows the Motion keys layer; read-only, it only moves the playhead. The clip
+        // band's trim and blend edges keep their presses: the end ticks sit on them.
+        if (!OnBandEdge(hit) && clipBand.KeyPoseAt(io.MousePos) is { } pose)
+        {
+            if (readOnly)
+                current.Playhead = pose.Frame;
+            else
+                current.EditMotionKeys(pose.Frame);
+            return;
+        }
+        // "+ Add layer", the name of the row under the layers, opens the layer menu.
+        if (IsAddLayer(current, hit))
+        {
+            if (!readOnly)
+                ImGui.OpenPopup(AddLayerMenu);
+            return;
+        }
         if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left) && !readOnly &&
             hit.Part is TimelinePart.Lane or TimelinePart.Legend && hit.Lane is { } lane && TimelineWindowViews.AddKind(lane) is { } kind)
         {
             pickers.Request(kind, hit.Part == TimelinePart.Legend ? current.Playhead : current.SnappedFrame(hit.Frame, io.KeyAlt), null);
             return;
         }
-        // A double click on the empty bone row adds an offset section there.
+        // A double click on a mouth shapes layer's bar adds a key there.
+        if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left) && !readOnly && hit.Part == TimelinePart.LayerBody &&
+            MotionEdits.Find(current.Document, hit.Layer) is { Mouth: not null })
+        {
+            current.AddMouthKey(hit, io.KeyAlt);
+            return;
+        }
+        // A double click on the empty bone row adds an offset layer.
         if (ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left) && !readOnly && hit.Part == TimelinePart.MotionLane && hit.Layer == null)
         {
-            AddLayerAt(current, MotionLayerKind.Offset, current.SnappedFrame(hit.Frame, io.KeyAlt));
+            AddLayer(current, MotionLayerKind.Offset);
             return;
         }
         // A bone's row picks that bone for the panel and the Bones window; Ctrl adds it.
         if (hit.Bone is { } bone && hit.Layer != null && hit.Part is TimelinePart.BoneKey or TimelinePart.BoneLane or TimelinePart.Legend)
             posing.Selection.Click(bone, io.KeyCtrl && hit.Part != TimelinePart.BoneKey);
+        // The Motion lane's name stands for the clip: a click there clears the selection, so the side panel shows the clip.
+        if (hit.Part == TimelinePart.Legend && hit.Lane == TimelineLane.Motion && hit.Layer == null && !io.KeyCtrl && !io.KeyShift)
+            current.ClearSelection();
         if (!readOnly)
         {
             current.Press(hit, io.KeyCtrl, io.KeyShift, io.KeyAlt);
@@ -210,27 +307,21 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             current.SelectLayer(hit.Layer);
         else if (hit.Part is TimelinePart.ClipPart or TimelinePart.ClipLeft or TimelinePart.ClipRight && hit.Cut >= 0)
             current.SelectCut(new TimelineCutSelection(TimelineCutTarget.Part, hit.Cut));
-        else if (hit.Part is TimelinePart.Join or TimelinePart.JoinEdge && hit.Cut >= 0)
-            current.SelectCut(new TimelineCutSelection(TimelineCutTarget.Join, hit.Cut));
-        else if (hit.Part is TimelinePart.Seam or TimelinePart.SeamEdge)
-            current.SelectCut(new TimelineCutSelection(TimelineCutTarget.Seam, -1));
+        else if (hit.Part is TimelinePart.Join or TimelinePart.JoinEdge && hit.Cut >= 0 || hit.Part is TimelinePart.Seam or TimelinePart.SeamEdge)
+            current.ClickBlend(hit);
         else if (!io.KeyCtrl && !io.KeyShift)
             current.ClearSelection();
     }
 
     /// <summary>
-    /// Adds a bone layer section starting at <paramref name="frame"/>: a second long, or to the end of the
-    /// clip, moved back when the clip ends sooner.
+    /// Adds a bone layer over the whole clip.
     /// </summary>
-    private static void AddLayerAt(TimelineEditor current, MotionLayerKind kind, int frame)
-    {
-        var length = Math.Max(TimelineDocument.MinLength, current.Document.Length);
-        var start = Math.Clamp(frame, 0, length - 1);
-        var end = Math.Min(length, start + MotionEdits.SectionLength);
-        if (end - start < MotionEdits.SectionLength)
-            start = Math.Max(0, end - MotionEdits.SectionLength);
-        current.AddLayer(kind, start, end);
-    }
+    private static void AddLayer(TimelineEditor current, MotionLayerKind kind) =>
+        current.AddLayer(kind, 0, Math.Max(TimelineDocument.MinLength, current.Document.Length));
+
+    /// <summary>Whether <paramref name="hit"/> is the name of the row under the layers, "+ Add layer".</summary>
+    private static bool IsAddLayer(TimelineEditor current, TimelineHit hit) =>
+        hit is { Part: TimelinePart.Legend, Lane: null, Layer: null, Bone: null } && current.Layout.MotionRowAt(hit.Row) is { Layer: < 0 };
 
     private void RefreshGroups(TimelineDocument doc, TimelineLayout layout)
     {
@@ -272,7 +363,9 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         var doc = current.Document;
         var layout = current.Layout;
         var view = current.View;
-        texts.Refresh(doc);
+        // A prop's view has no events to label, and the texts stay the clip's: the save row asks for them with the clip's document.
+        if (doc.Prop == null)
+            texts.Refresh(doc);
         RefreshGroups(doc, layout);
         var min = origin;
         var max = origin + area;
@@ -298,8 +391,26 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(min.X + Theme.Scaled(3), bottom), TimelineUi.U32(colour));
             var textY = top + (geometry.Row - fontSize) / 2;
             drawList.PushClipRect(new Vector2(min.X, top), new Vector2(trackLeft - Theme.Scaled(3), bottom), true);
-            drawList.AddText(UiBuilder.IconFont, fontSize, new Vector2(min.X + Theme.Scaled(9), textY), TimelineUi.U32(colour), LaneGlyph(lane.Lane));
+            using (LinkUi.Fonts.Icons())
+                drawList.AddText(ImGui.GetFont(), fontSize, new Vector2(min.X + Theme.Scaled(9), textY), TimelineUi.U32(colour), LaneGlyph(lane.Lane));
             drawList.AddText(new Vector2(min.X + Theme.Scaled(30), textY), TimelineUi.U32(Theme.Label), TimelineWindowViews.LaneName(lane.Lane));
+            drawList.PopClipRect();
+        }
+        // A prop's view: the Motion band in place of the lanes, named as the Motion lane is, lit while it is the selection.
+        var band = layout.IsMotionBand(TimelineLayout.MotionBandRow) ? session.Prop : null;
+        if (band != null)
+        {
+            var top = min.Y + geometry.RowTop(TimelineLayout.MotionBandRow);
+            var bottom = top + geometry.RowHeight(TimelineLayout.MotionBandRow);
+            var colour = TimelineWindowViews.LaneColour(TimelineLane.Motion);
+            drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(max.X, bottom), TimelineUi.U32(Theme.PanelBg));
+            drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(min.X + Theme.Scaled(3), bottom), TimelineUi.U32(colour));
+            var textY = top + (bottom - top - fontSize) / 2;
+            drawList.PushClipRect(new Vector2(min.X, top), new Vector2(trackLeft - Theme.Scaled(3), bottom), true);
+            using (LinkUi.Fonts.Icons())
+                drawList.AddText(ImGui.GetFont(), fontSize, new Vector2(min.X + Theme.Scaled(9), textY), TimelineUi.U32(colour), LaneGlyph(TimelineLane.Motion));
+            drawList.AddText(new Vector2(min.X + Theme.Scaled(30), textY), TimelineUi.U32(current.BandSelected ? Theme.Accent : Theme.Label),
+                TimelineWindowViews.LaneName(TimelineLane.Motion));
             drawList.PopClipRect();
         }
         DrawLayerLegend(drawList, current, doc, layout, geometry, min, max, trackLeft, rowsTop, hovered ? hit : TimelineHit.None());
@@ -317,8 +428,15 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         if (endX < max.X)
             drawList.AddRectFilled(new Vector2(Math.Max(endX, trackLeft), rowsTop), max, TimelineUi.U32(Theme.PastEnd));
         DrawGroups(drawList, geometry, view, min, max, trackLeft);
-        DrawEvents(drawList, current, doc, layout, geometry, view, min, max, trackLeft, rowsTop, hovered && hit.OnEvent ? hit.Key : null);
-        TimelinePainter.DrawLayers(drawList, current, doc, layout, geometry, view, min, max, trackLeft, rowsTop, hovered ? hit : TimelineHit.None());
+        DrawEvents(drawList, current, doc, layout, geometry, view, min, max, trackLeft, rowsTop, hovered && hit.OnEvent ? hit.Key : null,
+            hovered ? hit : TimelineHit.None());
+        if (band != null)
+            TimelinePainter.DrawMotionBand(drawList, geometry, view, min, max, trackLeft, doc.Length, PropRows.BaseName(band.ShownBase, band.Partner),
+                current.BandSelected, hovered && hit.Part == TimelinePart.MotionBand);
+        // A Near keys band wraps where the evaluator wraps the keys: the motion's own end, which may be a frame off the timeline's.
+        var loop = session.Source is { } loaded ? BonePosing.LoopFrames(session.Fresh(loaded), doc) : 0;
+        TimelinePainter.DrawLayers(drawList, current, doc, layout, geometry, view, min, max, trackLeft, rowsTop, loop, hovered ? hit : TimelineHit.None(),
+            session.LayerShare?.SyncIds());
         if (doc.LengthChanged)
         {
             var ghost = TimelineUi.Crisp(trackLeft + view.X(doc.SourceLength));
@@ -338,10 +456,11 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             var x = TimelineUi.Crisp(trackLeft + view.X(guide));
             drawList.AddLine(new Vector2(x, min.Y), new Vector2(x, max.Y), TimelineUi.U32(Theme.SnapGuide), line);
         }
-        var playheadX = TimelineUi.Crisp(trackLeft + view.X(current.Playhead));
+        // Past this clip's end the shared frame's playhead runs on, faded, while this clip stands on its last frame.
+        var playheadX = TimelineUi.Crisp(trackLeft + view.X(current.ShownPlayhead));
         if (playheadX >= trackLeft - 1 && playheadX <= max.X + 1)
         {
-            var playhead = TimelineUi.U32(Theme.Playhead);
+            var playhead = TimelineUi.U32(current.PastEnd ? Theme.WithAlpha(Theme.Playhead, .5f) : Theme.Playhead);
             var size = Theme.Scaled(6);
             drawList.AddLine(new Vector2(playheadX, min.Y), new Vector2(playheadX, max.Y), playhead, line);
             drawList.AddTriangleFilled(new Vector2(playheadX - size, min.Y), new Vector2(playheadX + size, min.Y),
@@ -383,6 +502,22 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         var grip = Theme.Scaled(3);
         drawList.AddRectFilled(new Vector2(endX - grip, min.Y + geometry.Ruler * .15f), new Vector2(endX + grip, rowsTop),
             TimelineUi.U32(handleHot ? Theme.Accent : Theme.Muted), Theme.Scaled(2));
+        // Another actor's longer clip plays on the same playhead: the ruler goes on, greyed, to its end, with a mark where
+        // each other shorter clip ends.
+        if (current.GroupEnd is { } groupEnd)
+        {
+            var groupX = TimelineUi.Crisp(trackLeft + view.X(groupEnd));
+            drawList.AddLine(new Vector2(groupX, min.Y), new Vector2(groupX, rowsTop), TimelineUi.U32(Theme.WithAlpha(Theme.Muted, .6f)), line);
+        }
+        var mark = Theme.Scaled(5);
+        foreach (var (frame, actor) in current.GroupEnds)
+        {
+            var x = TimelineUi.Crisp(trackLeft + view.X(frame));
+            drawList.AddTriangleFilled(new Vector2(x - mark, rowsTop), new Vector2(x + mark, rowsTop), new Vector2(x, rowsTop - mark * 1.4f),
+                TimelineUi.U32(Theme.Hint));
+            if (ImGui.IsMouseHoveringRect(new Vector2(x - mark * 1.5f, min.Y), new Vector2(x + mark * 1.5f, rowsTop)))
+                ImGui.SetTooltip($"{actor} ends here");
+        }
         drawList.PopClipRect();
     }
 
@@ -408,7 +543,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
     }
 
     private void DrawEvents(ImDrawListPtr drawList, TimelineEditor current, TimelineDocument doc, TimelineLayout layout, TimelineGeometry geometry,
-        TimelineView view, Vector2 min, Vector2 max, float trackLeft, float rowsTop, string? hotKey)
+        TimelineView view, Vector2 min, Vector2 max, float trackLeft, float rowsTop, string? hotKey, TimelineHit hit)
     {
         var events = doc.Events.IsDefault ? [] : doc.Events;
         // Markers are drawn wider than their frame; keep the ones whose glyph still reaches the view.
@@ -419,18 +554,58 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         for (var index = 0; index < events.Length && index < texts.Labels.Length; index++)
         {
             var ev = layout.Shown(index);
-            var top = min.Y + geometry.RowTop(layout.RowOf(index));
-            if (top + geometry.Row < rowsTop || top > max.Y)
+            var row = layout.RowOf(index);
+            var top = min.Y + geometry.RowTop(row);
+            var height = geometry.RowHeight(row);
+            if (top + height < rowsTop || top > max.Y)
                 continue;
             var end = layout.EndOf(index);
             if (end < first || ev.Start > last)
                 continue;
-            TimelinePainter.DrawEvent(drawList, current, ev, texts.Labels[index], end, geometry, view, trackLeft, top + pad, top + geometry.Row - pad,
-                hotKey != null && string.Equals(ev.Key, hotKey, StringComparison.Ordinal), SoundMarkOf(doc, ev));
+            TimelinePainter.DrawEvent(drawList, current, ev, texts.Labels[index], end, geometry, view, trackLeft, top + pad, top + height - pad,
+                hotKey != null && string.Equals(ev.Key, hotKey, StringComparison.Ordinal), SoundMarkOf(current, doc, ev), FaceMarkOf(doc, ev));
+            // Lips' weight over their bar, full while it is edited, faint otherwise.
+            var weighing = current.WeightLips == ev.Key;
+            if (events[index] is { LipsOf: not null } lips && (weighing || lips.Weights != null))
+                TimelinePainter.DrawLipWeight(drawList, lips, geometry, view, row, min.Y, trackLeft, max.X, weighing, hit);
         }
     }
 
-    private TimelinePainter.SoundMark? SoundMarkOf(TimelineDocument doc, TimelineEvent ev)
+    /// <summary>A face's fades into and out of the faces it overlaps; null when it has none.</summary>
+    private static TimelinePainter.FaceMark? FaceMarkOf(TimelineDocument doc, TimelineEvent ev)
+    {
+        if (ev.Lane != TimelineLane.Expression)
+            return null;
+        var fadeOut = doc.FadeOut(ev);
+        var fadeIn = doc.FadeIn(ev);
+        return fadeOut == null && fadeIn == null ? null
+            : new TimelinePainter.FaceMark(fadeOut?.From ?? -1, fadeOut?.To ?? -1, fadeIn?.From ?? -1, fadeIn?.To ?? -1);
+    }
+
+    private TimelinePainter.SoundMark? SoundMarkOf(TimelineEditor current, TimelineDocument doc, TimelineEvent ev)
+    {
+        if (SoundMarkBase(doc, ev) is not { } mark || TimelineSoundKey.Of(ev) is not { } key)
+            return null;
+        var edit = doc.SoundEdits.GetValueOrDefault(key);
+        // A fade drawn as a slope over the bar's last stretch.
+        if (edit?.FadeOut is > 0f and var fade && mark.SolidEnd < int.MaxValue && soundFiles.ShownIfRead(doc, key) is { Seconds.IsEmpty: false } faded)
+            mark = mark with { FadeFrom = ev.Start + SoundCutEdits.Frames(faded.Seconds.Max() - fade) };
+        // While its cut is dragged, the audio being cut off shows hatched.
+        if (current.CuttingSound is { } dragged && dragged.Key == key && edit != null &&
+            // Each bar as long as it shows: its pinned alternative, else the longest.
+            dragged with { Alternative = ev.Pin is { } pin && soundFiles.ShownIfRead(doc, key) is { } pinned && pinned.Ids.IndexOf(pin) is >= 0 and var at ? at : null }
+                is var cut)
+            mark = current.Gesture == TimelineGesture.SoundCutStart
+                ? mark with { CutFrom = Math.Max(0, ev.Start - SoundCutEdits.Frames(edit.PlayFrom ?? 0)), CutTo = ev.Start }
+                : mark with
+                {
+                    CutFrom = ev.Start + SoundCutEdits.PlayedFrames(cut, edit),
+                    CutTo = ev.Start + SoundCutEdits.PlayedFrames(cut, edit with { PlayTo = null }),
+                };
+        return mark;
+    }
+
+    private TimelinePainter.SoundMark? SoundMarkBase(TimelineDocument doc, TimelineEvent ev)
     {
         if (ev.Magic != "C063" || TimelineSoundKey.Of(ev) is not { } key)
             return null;
@@ -447,7 +622,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
     /// <summary>
     /// The bone layer rows below the event lanes: each layer's kind and name over a band in its colour,
     /// with an arrow at the right that unfolds a row per bone; each bone row its bone's name, indented;
-    /// or "Bones" over the empty row a first layer goes into. A line sets them apart from the events.
+    /// and "+ Add layer" over the row under them. A line sets them apart from the events.
     /// </summary>
     private void DrawLayerLegend(ImDrawListPtr drawList, TimelineEditor current, TimelineDocument doc, TimelineLayout layout,
         TimelineGeometry geometry, Vector2 min, Vector2 max, float trackLeft, float rowsTop, TimelineHit hit)
@@ -456,10 +631,14 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             return;
         var fontSize = ImGui.GetFontSize();
         var layerBand = 0;
+        // After a save with layers: a disk after the name of each layer the saved file has as it is, a dot on one changed since.
+        var layersSaved = session.Source?.MotionTarget.BaseMotion != null;
+        var saved = current.History.Saved;
         for (var row = layout.MotionFirstRow; row < layout.MotionFirstRow + layout.MotionRows; row++)
         {
             var top = min.Y + geometry.RowTop(row);
-            var bottom = top + geometry.Row;
+            var height = geometry.RowHeight(row);
+            var bottom = top + height;
             var entry = layout.MotionRowAt(row)!.Value;
             if (entry.Bone == null)
                 layerBand++;
@@ -468,7 +647,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             var layer = entry.Layer >= 0 ? doc.Motion[entry.Layer] : null;
             var colour = layer == null ? Theme.Muted : TimelineWindowViews.LayerColour(layer.Kind);
             var band = TimelineUi.U32(layerBand % 2 == 1 ? Theme.RowAlt : Theme.PanelBg);
-            var textY = top + (geometry.Row - fontSize) / 2;
+            var textY = top + (height - fontSize) / 2;
             if (entry.Bone is { } bone && layer != null)
             {
                 drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(max.X, bottom), band);
@@ -485,19 +664,36 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(max.X, bottom), band);
             drawList.AddRectFilled(new Vector2(min.X, top), new Vector2(min.X + Theme.Scaled(3), bottom), TimelineUi.U32(colour));
             var unfolds = layer != null && TimelineLayout.Unfolds(layer);
-            var nameRight = trackLeft - Theme.Scaled(3) - (unfolds ? geometry.Unfold : 0);
+            var inFile = layer != null ? MotionEdits.InSavedFile(layer, saved, layersSaved) : null;
+            var markWidth = inFile != null ? fontSize + Theme.Scaled(4) : 0;
+            var nameRight = trackLeft - Theme.Scaled(3) - (unfolds ? geometry.Unfold : 0) - markWidth;
+            // The row under the layers: "+ Add layer", lit while the pointer is on it.
+            var adding = layer == null && hit.Part == TimelinePart.Legend && hit.Row == row;
             drawList.PushClipRect(new Vector2(min.X, top), new Vector2(nameRight, bottom), true);
-            drawList.AddText(UiBuilder.IconFont, fontSize, new Vector2(min.X + Theme.Scaled(9), textY), TimelineUi.U32(Theme.WithAlpha(colour, layer?.Enabled == false ? .5f : 1)),
-                LayerGlyph(layer?.Kind ?? MotionLayerKind.Offset));
-            var name = layer == null ? Theme.Hint : !layer.Enabled ? Theme.Muted : current.SelectedLayer == layer.Key ? Theme.Accent : Theme.Label;
-            drawList.AddText(new Vector2(min.X + Theme.Scaled(30), textY), TimelineUi.U32(name), layer?.Name ?? TimelineWindowViews.BonesLaneName);
+            using (LinkUi.Fonts.Icons())
+                drawList.AddText(ImGui.GetFont(), fontSize, new Vector2(min.X + Theme.Scaled(9), textY),
+                    TimelineUi.U32(layer == null ? adding ? Theme.Text : Theme.Hint : Theme.WithAlpha(colour, !layer.Enabled ? .5f : 1)),
+                    layer == null ? AddGlyph : LayerGlyph(layer.Kind));
+            var name = layer == null ? adding ? Theme.Text : Theme.Hint : !layer.Enabled ? Theme.Muted : current.SelectedLayer == layer.Key ? Theme.Accent : Theme.Label;
+            drawList.AddText(new Vector2(min.X + Theme.Scaled(30), textY), TimelineUi.U32(name), layer?.Name ?? TimelineWindowViews.AddLayerName);
             drawList.PopClipRect();
+            if (inFile == true)
+            {
+                var markSize = fontSize * .85f;
+                using (LinkUi.Fonts.Icons())
+                    drawList.AddText(ImGui.GetFont(), markSize, new Vector2(nameRight + Theme.Scaled(2), top + (height - markSize) / 2),
+                        TimelineUi.U32(Theme.WithAlpha(Theme.Success, layer!.Enabled ? .85f : .45f)), SavedGlyph);
+            }
+            else if (inFile == false)
+                drawList.AddCircleFilled(new Vector2(nameRight + Theme.Scaled(2) + fontSize / 2, top + height / 2), fontSize * .22f,
+                    TimelineUi.U32(Theme.Warning));
             if (unfolds)
             {
                 var hot = hit.Part == TimelinePart.LayerUnfold && hit.Row == row;
                 var glyph = current.IsUnfolded(layer!.Key) ? UnfoldedGlyph : FoldedGlyph;
-                drawList.AddText(UiBuilder.IconFont, fontSize, new Vector2(trackLeft - geometry.Unfold + Theme.Scaled(3), textY),
-                    TimelineUi.U32(hot ? Theme.Accent : Theme.Muted), glyph);
+                using (LinkUi.Fonts.Icons())
+                    drawList.AddText(ImGui.GetFont(), fontSize, new Vector2(trackLeft - geometry.Unfold + Theme.Scaled(3), textY),
+                        TimelineUi.U32(hot ? Theme.Accent : Theme.Muted), glyph);
             }
         }
         var y = TimelineUi.Crisp(min.Y + geometry.RowTop(layout.MotionFirstRow));
@@ -505,46 +701,113 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             drawList.AddLine(new Vector2(min.X, y), new Vector2(max.X, y), TimelineUi.U32(Theme.WithAlpha(Theme.TreeLine, .8f)), Math.Max(1, MathF.Floor(Theme.Scale)));
     }
 
+    /// <summary>Whether <paramref name="hit"/> is on one of the clip band's trim or blend edges, which key pose ticks give way to.</summary>
+    private static bool OnBandEdge(TimelineHit hit) =>
+        hit.Part is TimelinePart.ClipLeft or TimelinePart.ClipRight or TimelinePart.JoinEdge or TimelinePart.SeamEdge or TimelinePart.EaseEdge;
+
     private void DrawTooltip(TimelineEditor current, TimelineHit hit, bool hovering, bool readOnly)
     {
         if (!hovering || current.Gesture != TimelineGesture.None)
             return;
-        if (hit.OnLayer && MotionEdits.Find(current.Document, hit.Layer) is { } layer)
+        if (hit.Part == TimelinePart.WeightPoint && MotionEdits.Find(current.Document, hit.Layer) is { } weighted &&
+            MotionEdits.WeightIndex(weighted, hit.KeyFrame) is var point and >= 0)
         {
-            if (!Widgets.HoverDelay($"layer:{layer.Key}:{hit.Part}:{hit.KeyFrame}:{hit.Bone}"))
+            if (!Lu.HoverDelay($"weight:{weighted.Key}:{hit.KeyFrame}"))
                 return;
-            DrawLayerTooltip(layer, hit, readOnly);
+            using var tooltip = ImRaii.Tooltip();
+            ImGui.TextUnformatted(TimelineWindowViews.WeightText(weighted.Weights[point]));
+            if (!readOnly)
+                ImGui.TextColored(Theme.Hint, "Drag to move. Right-click to delete.");
             return;
         }
-        if (hit.Part == TimelinePart.LayerUnfold && hit.Layer is { } folding && Widgets.HoverDelay("layer-unfold:" + folding))
+        if (hit is { Part: TimelinePart.WeightPoint, Layer: null, Key: { } lipsKey } && TimelineEdits.Find(current.Document, lipsKey) is { } lips &&
+            LipWeights.Index(lips, hit.KeyFrame) is var lipPoint and >= 0)
         {
-            ImGui.SetTooltip(current.IsUnfolded(folding) ? "Hide the bone rows." : "Show a row per bone, to move one bone's keys on their own.");
+            if (!Lu.HoverDelay($"lip-weight:{lips.Key}:{hit.KeyFrame}"))
+                return;
+            using var tooltip = ImRaii.Tooltip();
+            var held = lips.Weights!.Value[lipPoint];
+            ImGui.TextUnformatted(TimelineWindowViews.WeightText(new MotionWeight(lips.Start + held.Frame, held.Value)));
+            if (!readOnly)
+                ImGui.TextColored(Theme.Hint, "Drag to move. Right-click to delete.");
+            return;
+        }
+        if (hit.Part == TimelinePart.MouthKey && MotionEdits.Find(current.Document, hit.Layer) is { Mouth: { } mouth } shaped &&
+            MotionEdits.MouthKeyIndex(shaped, hit.KeyFrame) is var mouthKey and >= 0)
+        {
+            if (!Lu.HoverDelay($"mouth:{shaped.Key}:{hit.KeyFrame}"))
+                return;
+            using var tooltip = ImRaii.Tooltip();
+            ImGui.TextUnformatted(MouthShapesViews.KeyText(mouth.Keys[mouthKey]));
+            if (!readOnly)
+                ImGui.TextColored(Theme.Hint, "Drag to move. Right-click to delete.");
+            return;
+        }
+        if (hit.Part == TimelinePart.WeightLane)
+        {
+            if (!readOnly && Lu.HoverDelay("weight-lane:" + (hit.Layer ?? hit.Key)))
+                ImGui.SetTooltip("Click to add a weight point.");
+            return;
+        }
+        if (hit.OnLayer && MotionEdits.Find(current.Document, hit.Layer) is { } layer)
+        {
+            if (!Lu.HoverDelay($"layer:{layer.Key}:{hit.Part}:{hit.KeyFrame}:{hit.Bone}"))
+                return;
+            DrawLayerTooltip(MotionEdits.Shown(layer, current.Document.Length), hit, readOnly, current.KeyPlan);
+            return;
+        }
+        if (hit.Part == TimelinePart.LayerUnfold && hit.Layer is { } folding && Lu.HoverDelay("layer-unfold:" + folding))
+        {
+            ImGui.SetTooltip(current.IsUnfolded(folding) ? "Hide bone rows." : "Show a row for each bone so you can move its keys on their own.");
+            return;
+        }
+        if (!readOnly && hit is { Part: TimelinePart.Legend, Layer: { } named, Bone: null } && current.Document.Motion.Length > 1 &&
+            Lu.HoverDelay("layer-name:" + named))
+        {
+            ImGui.SetTooltip("Drag up or down to reorder layers.");
             return;
         }
         if (hit.Part is TimelinePart.BoneLane or TimelinePart.Legend && hit.Bone is { } boneRow &&
-            MotionEdits.Find(current.Document, hit.Layer) is { } owner && Widgets.HoverDelay($"bone-row:{owner.Key}:{boneRow}"))
+            MotionEdits.Find(current.Document, hit.Layer) is { } owner && Lu.HoverDelay($"bone-row:{owner.Key}:{boneRow}"))
         {
             using var tooltip = ImRaii.Tooltip();
             ImGui.TextColored(Theme.Label, AnimationPresentation.BoneName(boneRow));
-            ImGui.TextUnformatted(TimelineWindowViews.BoneKeysText(owner, boneRow));
+            ImGui.TextUnformatted(TimelineWindowViews.BoneKeysText(owner, boneRow, current.KeyPlan));
             if (!readOnly)
-                ImGui.TextColored(Theme.Hint, "Click to pick this bone. Ctrl+click adds it.");
+                ImGui.TextColored(Theme.Hint, "Click to select this bone. Ctrl+click to add it.");
             return;
         }
-        if (TimelineClipBand.DrawTooltip(hit, readOnly))
-            return;
-        if (hit.Part == TimelinePart.MotionLane && hit.Layer == null && !readOnly && Widgets.HoverDelay("timeline-bones-lane"))
+        if (clipBand.MarkAt(ImGui.GetIO().MousePos) is { } match)
         {
-            ImGui.SetTooltip("Double-click to add a bone layer here.");
+            ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+            if (!Lu.HoverDelay($"pose-match:{current.Playhead}:{match.Frame}"))
+                return;
+            using var tooltip = ImRaii.Tooltip();
+            ImGui.TextUnformatted(TimelineWindowViews.MatchText(match, current.Playhead));
+            ImGui.TextColored(Theme.Hint, readOnly ? "Click to go here." : TimelineWindowViews.MatchHint);
+            return;
+        }
+        if (!OnBandEdge(hit) && clipBand.DrawKeyPoseTooltip(readOnly))
+            return;
+        if (TimelineClipBand.DrawTooltip(hit, CutEdits.CutsOf(current.Document), readOnly))
+            return;
+        if (hit.Part == TimelinePart.MotionLane && hit.Layer == null && !readOnly && Lu.HoverDelay("timeline-bones-lane"))
+        {
+            ImGui.SetTooltip("Right-click to add a layer. Double-click to add an offset layer.");
+            return;
+        }
+        if (IsAddLayer(current, hit) && !readOnly && Lu.HoverDelay("timeline-add-layer"))
+        {
+            ImGui.SetTooltip("Add a layer over the whole clip.");
             return;
         }
         if (hit.OnEvent && TimelineEdits.Find(current.Document, hit.Key) is { } ev)
         {
             // Event keys are unique in the document, so they serve as the hover id.
-            if (!Widgets.HoverDelay(ev.Key))
+            if (!Lu.HoverDelay(ev.Key))
                 return;
             using var tooltip = ImRaii.Tooltip();
-            ImGui.TextColored(Theme.Label, TimelineWindowViews.EventLabel(ev));
+            ImGui.TextColored(Theme.Label, TimelineWindowViews.EventLabel(ev, current.Document));
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(Theme.Muted, TimelineWindowViews.KindName(ev.Magic));
             ImGui.TextUnformatted("Starts at " + TimelineWindowViews.FrameText(ev.Start));
@@ -554,10 +817,20 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
                 ImGui.TextUnformatted(TimelineDocument.Loops(ev) ? TimelineWindowViews.LoopText(ev) : TimelineWindowViews.KeptText);
             else if (current.Document.PlayedFrames(ev, current.MotionFrames) is var played and > 0)
                 ImGui.TextUnformatted("Lasts " + TimelineWindowViews.DurationText(played));
+            if (current.Document.FadeIn(ev) is { } fadeIn)
+                ImGui.TextUnformatted(TimelineWindowViews.FadeInText(TimelineWindowViews.EventLabel(fadeIn.Over, current.Document), fadeIn.From, fadeIn.To,
+                    ev.Start + ev.Duration));
+            if (current.Document.FadeOut(ev) is { } fadeOut)
+            {
+                var by = TimelineWindowViews.EventLabel(fadeOut.By, current.Document);
+                ImGui.TextUnformatted(TimelineWindowViews.FadeOutText(by, fadeOut.To - fadeOut.From));
+                if (fadeOut.By.Start + fadeOut.By.Duration < fadeOut.To)
+                    ImGui.TextColored(Theme.Warning, $"Doesn't come back after {by}");
+            }
             if (ev.Path.Length > 0)
                 ImGui.TextColored(Theme.Hint, ev.Path);
             if (TimelinePainter.FromPack(current, ev))
-                ImGui.TextUnformatted($"From the {current.Document.FacePack} expressions.");
+                ImGui.TextUnformatted($"From the {TimelineEdits.PackOf(current.Document, ev, current.ResidentMotions)} expressions.");
             if (ev.LockReason is { Length: > 0 } reason)
                 ImGui.TextColored(Theme.Warning, (ev.Access == TimelineAccess.Locked ? "Locked: " : "Move only: ") + reason);
             if (ev.Conditional)
@@ -565,26 +838,43 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             if (ev.Look != null)
                 ImGui.TextColored(Theme.Accent, "Look changed.");
             if (soundFiles.CrossesCut(current.Document, ev, false))
-                ImGui.TextColored(Theme.Warning, TimelineWindowViews.CrossesCutTip);
+                ImGui.TextColored(Theme.Warning, soundFiles.CrossesRepeat(current.Document, ev, false) ? TimelineWindowViews.CrossesRepeatTip : TimelineWindowViews.CrossesCutTip);
             return;
         }
-        if (hit.Part == TimelinePart.LengthHandle && Widgets.HoverDelay("timeline-length-handle"))
-            ImGui.SetTooltip(readOnly || current.FixedLength ? "The end of the clip." : "Drag to change the length.");
+        if (hit.Part == TimelinePart.LengthHandle && Lu.HoverDelay("timeline-length-handle"))
+            ImGui.SetTooltip(readOnly || current.KeepsLength ? "The end of the clip." : TimelineWindowViews.LengthHandleTip(current.PlayOnLength && current.Document.HasClip));
     }
 
-    /// <summary> A bone layer's or key's tooltip: what it is, where it lies and what dragging the part under the pointer does. </summary>
-    private static void DrawLayerTooltip(MotionLayer layer, TimelineHit hit, bool readOnly)
+    /// <summary>
+    /// A bone layer's or key's tooltip: what it is, where it lies and what dragging the part under the pointer does. The Motion keys
+    /// layer's keys, with <paramref name="keys"/> found, retime the motion, with a value or without.
+    /// </summary>
+    private void DrawLayerTooltip(MotionLayer layer, TimelineHit hit, bool readOnly, MotionKeyPlan? keys)
     {
         using var tooltip = ImRaii.Tooltip();
         ImGui.TextColored(Theme.Label, layer.Name);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Muted, MotionEdits.KindName(layer.Kind) + (layer.Enabled ? "" : " · off"));
+        if (session.LayerShare?.SyncedWith(layer.Sync) is { Count: > 0 } twins)
+            ImGui.TextColored(Theme.Success, "Synced with " + string.Join(", ", twins.Select(twin => twin.Name)));
+        if (keys != null && MotionEdits.IsMotionKeys(layer) && hit.OnKey)
+        {
+            var keyBone = hit.Part == TimelinePart.BoneKey ? hit.Bone : null;
+            ImGui.TextUnformatted(keyBone != null
+                ? $"{AnimationPresentation.BoneName(keyBone)} at {TimelineWindowViews.FrameText(hit.KeyFrame)}"
+                : $"Key pose at {TimelineWindowViews.FrameText(hit.KeyFrame)}");
+            if (MotionEdits.KeyIndex(layer, hit.KeyFrame) is var valued and >= 0)
+                ImGui.TextUnformatted(TimelineWindowViews.KeyEaseText(layer, layer.Keys[valued]));
+            if (!readOnly)
+                ImGui.TextColored(Theme.Hint, keyBone != null ? "Drag to retime only this bone." : "Drag to retime the motion around it.");
+            return;
+        }
         if (hit.Part == TimelinePart.BoneKey && hit.Bone is { } bone && MotionEdits.KeyIndex(layer, hit.KeyFrame) is var own and >= 0)
         {
             ImGui.TextUnformatted($"{AnimationPresentation.BoneName(bone)} at {TimelineWindowViews.FrameText(hit.KeyFrame)}");
             ImGui.TextUnformatted(TimelineWindowViews.KeyEaseText(layer, layer.Keys[own]));
             if (!readOnly)
-                ImGui.TextColored(Theme.Hint, "Drag to move this bone's key alone. It joins a key it lands on.");
+                ImGui.TextColored(Theme.Hint, "Drag to move only this bone's key. Merges with any key it lands on.");
             return;
         }
         if (hit.Part == TimelinePart.LayerKey && MotionEdits.KeyIndex(layer, hit.KeyFrame) is var at and >= 0)
@@ -596,20 +886,49 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
                 ImGui.TextColored(Theme.Hint, "Drag to move the key.");
             return;
         }
+        // The Motion keys layer's bar covers the whole clip and doesn't move: its summary line, once its keys are found.
+        if (MotionEdits.IsMotionKeys(layer))
+        {
+            if (keys != null)
+                ImGui.TextUnformatted(TimelineWindowViews.MotionKeysSummary(keys.Bones.Count, keys.Poses.Length, layer, keys.Loops));
+            return;
+        }
         ImGui.TextUnformatted($"From {TimelineWindowViews.FrameText(layer.Start)} to {TimelineWindowViews.FrameText(layer.End)}");
         if (layer.FadeIn > 0 || layer.FadeOut > 0)
             ImGui.TextUnformatted($"Fades in {TimelineText.Seconds(layer.FadeIn)}, out {TimelineText.Seconds(layer.FadeOut)}");
-        ImGui.TextUnformatted(TimelineWindowViews.LayerContent(layer));
+        ImGui.TextUnformatted(TimelineWindowViews.LayerContent(layer, session.PartnerName));
         if (readOnly)
             return;
+        // An anchored layer's inner edge sets its length: the left one, or for a close loop placed After the right one.
+        var anchored = MotionEdits.IsAnchored(layer);
+        var after = layer.Fix is { Kind: MotionFixKind.CloseLoop, Placement: JoinPlacement.After };
         ImGui.TextColored(Theme.Hint, hit.Part switch
         {
+            TimelinePart.LayerLeft when anchored && !after => "Drag to change the blend length.",
+            TimelinePart.LayerRight when after => "Drag to change the blend length.",
+            _ when after => "Starts on the clip's first frame.",
+            _ when anchored => "Ends on the clip's last frame.",
             TimelinePart.LayerLeft => "Drag to change where it starts.",
             TimelinePart.LayerRight => "Drag to change where it ends.",
-            TimelinePart.LayerFadeIn => "Drag to change how long it fades in.",
-            TimelinePart.LayerFadeOut => "Drag to change how long it fades out.",
-            _ => "Drag to move it with its keys.",
+            TimelinePart.LayerFadeIn => "Drag to change the fade-in length.",
+            TimelinePart.LayerFadeOut => "Drag to change the fade-out length.",
+            _ => "Drag to move the layer and its keys.",
         });
+    }
+
+    /// <summary> A pose match's right-click menu: keep only the frames from the playhead to it, or go to it. </summary>
+    private void DrawMatchMenu(TimelineEditor current, bool readOnly)
+    {
+        using var popup = ImRaii.Popup(MatchMenu);
+        if (!popup.Success || menuMatch is not { } chosen)
+            return;
+        int from = Math.Min(chosen.Playhead, chosen.Match.Frame), to = Math.Max(chosen.Playhead, chosen.Match.Frame);
+        if (ImGui.MenuItem(TimelineWindowViews.KeepLoop, "", false, !readOnly))
+            current.KeepOnly(from, to);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(TimelineWindowViews.KeepLoopTip(from, to));
+        if (ImGui.MenuItem($"Go to frame {chosen.Match.Frame}"))
+            current.Playhead = chosen.Match.Frame;
     }
 
     /// <summary> The right-click menu: actions on the event under the pointer, or adds and the length at that frame. </summary>
@@ -634,7 +953,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         {
             ImGui.TextColored(Theme.Label, AnimationPresentation.BoneName(bone));
             ImGui.Separator();
-            if (ImGui.MenuItem("Take out of this layer", "", false, !readOnly))
+            if (ImGui.MenuItem("Remove from this layer", "", false, !readOnly))
                 current.Commit(MotionEdits.ClearBone(current.Document, owner.Key, bone));
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip("Delete this bone's keys in this layer.");
@@ -644,31 +963,28 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         }
         if (menuHit.Part == TimelinePart.MotionLane || menuHit.Part == TimelinePart.Legend && current.Layout.IsMotionRow(menuHit.Row))
         {
-            foreach (var kind in TimelineWindowViews.LayerKinds)
-            {
-                if (ImGui.MenuItem($"Add {MotionEdits.KindName(kind).ToLowerInvariant()} layer here", "", false, !readOnly))
-                    AddLayerAt(current, kind, menuFrame);
-                if (ImGui.IsItemHovered())
-                    ImGui.SetTooltip(TimelineWindowViews.LayerKindHint(kind));
-            }
+            layerMenu.Draw(current);
             ImGui.Separator();
-            if (ImGui.MenuItem("Fit", "F"))
+            if (ImGui.MenuItem("Copy all layers", "", false, !current.Document.Motion.IsEmpty))
+                current.CopyLayers();
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Copy all bone layers to paste into another animation.");
+            DrawPasteLayers(current, readOnly);
+            ImGui.Separator();
+            if (ImGui.MenuItem("Fit", "Shift+F"))
                 current.Fit();
             return;
         }
         if (menuHit.OnEvent && TimelineEdits.Find(current.Document, menuHit.Key) is { } ev)
         {
-            ImGui.TextColored(Theme.Label, TimelineWindowViews.EventLabel(ev));
-            ImGui.Separator();
-            var (editable, movable) = SelectionAccess(current);
-            if (ImGui.MenuItem("Duplicate", "Ctrl+D", false, !readOnly && editable))
-                current.DuplicateSelection();
-            if (ImGui.MenuItem("Delete", "Del", false, !readOnly && movable))
-                current.DeleteSelection();
-            if (ImGui.MenuItem("Move to playhead", "", false, !readOnly && TimelineEdits.CanMove(ev)))
-                current.MoveSelectionTo(current.Playhead);
-            if (ImGui.MenuItem("Copy", "Ctrl+C", false, editable))
-                current.Copy();
+            DrawEventItems(current, ev, readOnly);
+            return;
+        }
+        // A prop's view has no events to add or paste and no length of its own to set.
+        if (current.Document.Prop != null)
+        {
+            if (ImGui.MenuItem("Fit", "Shift+F"))
+                current.Fit();
             return;
         }
         for (var index = 0; index < TimelineWindowViews.AddKinds.Length; index++)
@@ -682,47 +998,232 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         }
         if (ImGui.MenuItem("Set length here", "", false, !readOnly && !current.FixedLength && menuFrame >= TimelineDocument.MinLength))
             current.SetLength(menuFrame);
-        if (ImGui.MenuItem("Fit", "F"))
+        if (ImGui.MenuItem("Fit", "Shift+F"))
             current.Fit();
     }
 
+    /// <summary>
+    /// The selected events' items under <paramref name="ev"/>'s name: Duplicate, Delete, Move to playhead (when
+    /// <paramref name="ev"/> can move) and Copy. The right-click menu and the Edit menu draw them.
+    /// </summary>
+    private void DrawEventItems(TimelineEditor current, TimelineEvent ev, bool readOnly)
+    {
+        ImGui.TextColored(Theme.Label, TimelineWindowViews.EventLabel(ev, current.Document));
+        ImGui.Separator();
+        var (editable, movable) = SelectionAccess(current);
+        if (ImGui.MenuItem("Duplicate", "Ctrl+D", false, !readOnly && current.CanDuplicateSelection))
+            current.DuplicateSelection();
+        if (LipSyncLinks.CanAdd(current.Document, ev))
+        {
+            var shown = TimelineSoundKey.Of(ev) is { } key ? soundFiles.ShownIfRead(current.Document, key) : null;
+            var state = LipSyncRows.State(false, shown != null, shown?.Model, TimelineSoundKey.Of(ev)?.Sound ?? 0,
+                LipSyncSource.Alternative(shown?.Ids ?? [], ev.Pin));
+            if (ImGui.MenuItem("Add lip sync", "", false, !readOnly && state != LipSyncRowState.Unreadable))
+                current.AddLipSync(ev.Key);
+            TimelineUi.Tip(state == LipSyncRowState.Unreadable ? "This sound's format can't be read." : "Moves the mouth with this sound.");
+        }
+        if (ImGui.MenuItem("Delete", "Del", false, !readOnly && movable))
+            current.DeleteSelection();
+        if (ImGui.MenuItem("Move to playhead", "", false, !readOnly && TimelineEdits.CanMove(ev)))
+            current.MoveSelectionTo(current.Playhead);
+        if (ImGui.MenuItem("Copy", "Ctrl+C", false, editable))
+            current.Copy();
+    }
+
+    /// <summary> What the Edit menu shows items for: a selected cut first, then a selected bone layer, then selected events, else nothing. </summary>
+    public static SelectionMenu SelectionMenuOf(TimelineEditor current) =>
+        current.SelectedCut != null ? SelectionMenu.Cut
+        : current.SelectedLayerValue != null ? SelectionMenu.Layer
+        : current.PrimaryEvent != null ? SelectionMenu.Events
+        : SelectionMenu.None;
+
+    /// <summary>
+    /// The Edit menu's part for the selection, drawn by the same code as the right-click menus: a bone layer's menu (with its
+    /// key items while keys are picked), the events' items, the clip row's items at the playhead, or "Nothing selected".
+    /// </summary>
+    public void DrawSelectionItems(TimelineEditor current, bool readOnly)
+    {
+        switch (SelectionMenuOf(current))
+        {
+            case SelectionMenu.Layer:
+                DrawLayerMenu(current, current.SelectedLayerValue!, readOnly);
+                break;
+            case SelectionMenu.Events:
+                DrawEventItems(current, current.PrimaryEvent!, readOnly);
+                break;
+            case SelectionMenu.Cut:
+                clipBand.DrawMenu(current, readOnly, current.Playhead);
+                break;
+            default:
+                ImGui.MenuItem("Nothing selected", "", false, false);
+                break;
+        }
+    }
+
     /// <summary> A bone layer's menu: its key under the pointer, turning it on or off, copying, ordering and deleting it. </summary>
-    private static void DrawLayerMenu(TimelineEditor current, MotionLayer layer, bool readOnly)
+    private void DrawLayerMenu(TimelineEditor current, MotionLayer layer, bool readOnly)
     {
         ImGui.TextColored(Theme.Label, layer.Name);
         ImGui.Separator();
         var doc = current.Document;
         var index = MotionEdits.IndexOf(doc, layer.Key);
-        if (current.SelectedKey is { } frame && MotionEdits.KeyIndex(layer, frame) is var at and >= 0)
+        // The Motion keys layer's keys are its plan's, with a value or without; only a key with a value has an ease of its own.
+        var at = current.SelectedKey is { } valued ? MotionEdits.KeyIndex(layer, valued) : -1;
+        var planned = MotionEdits.IsMotionKeys(layer) && current.KeyPlan is { } plan && current.SelectedKey is { } keyFrame &&
+                      (current.SelectedBone is { } keyBone ? plan.KeyAt(keyBone, keyFrame) != null : plan.PoseAt(keyFrame) != null);
+        if (current.SelectedKey != null && (at >= 0 || planned))
         {
-            if (ImGui.MenuItem(current.SelectedBone is { } bone ? $"Delete {AnimationPresentation.BoneName(bone)}'s key" : "Delete key", "Del", false, !readOnly))
+            var label = current.SelectedKeys.Count > 1 ? $"Delete {current.SelectedKeys.Count} selected keys"
+                : current.SelectedBone is { } bone ? $"Delete key for {AnimationPresentation.BoneName(bone)}" : "Delete key";
+            if (ImGui.MenuItem(label, "Del", false, !readOnly))
                 current.DeleteLayerSelection();
-            DrawEaseMenu(current, layer, layer.Keys[at], readOnly);
+            if (ImGui.MenuItem("Copy keys", "Ctrl+C"))
+                current.CopyKeys();
+            if (ImGui.MenuItem("Duplicate keys at playhead", "Ctrl+D", false, !readOnly))
+                current.DuplicateKeys();
+            DrawScaleMenu(current, readOnly);
+            if (ImGui.MenuItem("Reverse timing", "", false, !readOnly && current.PickedKeys.Frames.Count > 1))
+                current.ReverseTiming();
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip("Play the selected keys backwards. Each keeps its values and ease.");
+            if (at >= 0)
+                DrawEaseMenu(current, layer, layer.Keys[at], readOnly);
             ImGui.Separator();
         }
+        if (TimelineEditor.CanPasteKeys && ImGui.MenuItem("Paste keys at playhead", "Ctrl+V", false, !readOnly))
+        {
+            current.SelectLayer(layer.Key);
+            current.PasteKeys();
+        }
+        DrawCopyShown(current);
         if (TimelineLayout.Unfolds(layer) && ImGui.MenuItem(current.IsUnfolded(layer.Key) ? "Hide bone rows" : "Show bone rows"))
             current.SetUnfolded(layer.Key, !current.IsUnfolded(layer.Key));
         if (ImGui.MenuItem(layer.Enabled ? "Turn off" : "Turn on", "", false, !readOnly))
             current.Commit(MotionEdits.SetEnabled(doc, layer.Key, !layer.Enabled));
-        if (ImGui.MenuItem("Duplicate", "Ctrl+D", false, !readOnly))
+        // With a key picked, Ctrl+D duplicates the keys.
+        if (ImGui.MenuItem("Duplicate", current.SelectedKey == null ? "Ctrl+D" : "", false, !readOnly))
             current.DuplicateLayer();
+        DrawShareMenus(current, layer, readOnly);
+        if (ImGui.MenuItem("Copy layer"))
+            current.CopyLayers(layer.Key);
+        if (ImGui.MenuItem("Copy all layers"))
+            current.CopyLayers();
+        DrawPasteLayers(current, readOnly);
         if (ImGui.MenuItem("Apply earlier", "", false, !readOnly && index > 0))
             current.Commit(MotionEdits.Reorder(doc, layer.Key, -1));
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Move it up: layers apply from the top down.");
+            ImGui.SetTooltip("Move layer up. Layers apply from top to bottom.");
         if (ImGui.MenuItem("Apply later", "", false, !readOnly && index < doc.Motion.Length - 1))
             current.Commit(MotionEdits.Reorder(doc, layer.Key, 1));
         if (ImGui.MenuItem("Delete layer", "", false, !readOnly))
             current.Commit(MotionEdits.Remove(doc, layer.Key));
     }
 
+    /// <summary>
+    /// Duplicate to and Sync with: a copy of the layer after another actor's layers, kept the same as this one or not; Stop syncing
+    /// ends it here and on the twins.
+    /// </summary>
+    private void DrawShareMenus(TimelineEditor current, MotionLayer layer, bool readOnly)
+    {
+        // A prop's layers stay the prop's: no other actor has its bones.
+        if (session.LayerShare is not { } share || current.Document.Prop != null)
+            return;
+        var actors = share.Actors().ToList();
+        var synced = share.SyncedWith(layer.Sync);
+        // A face clip is never synced: its layers stay its own.
+        var shareable = !readOnly && actors.Count > 0 && LayerShare.Shareable(layer) && current.Document.Face == null;
+        DrawSendMenu("Duplicate to", false);
+        DrawSendMenu("Sync with", true);
+        if (ImGui.MenuItem("Stop syncing", "", false, !readOnly && layer.Sync != null))
+            share.Stop(current, layer);
+
+        void DrawSendMenu(string label, bool sync)
+        {
+            using var menu = ImRaii.Menu(label, shareable);
+            if (actors.Count == 0 && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip("Open a clip on another actor first.");
+            if (!menu.Success)
+                return;
+            foreach (var (workspace, name) in actors)
+            {
+                var twin = sync && synced.Any(other => other.Key == workspace.Key);
+                // A link or look at this actor would follow itself on its own clip.
+                var follows = LayerShare.PointsAt(layer, workspace.Key);
+                if (ImGui.MenuItem(name, "", twin, !twin && !follows && workspace.Settled))
+                    current.Refused(share.Send(current, layer, workspace, sync));
+                if (follows && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip("This layer follows this actor.");
+            }
+        }
+    }
+
+    /// <summary> Scale timing: the picked keys' timing about the playhead, by a typed percent. </summary>
+    private void DrawScaleMenu(TimelineEditor current, bool readOnly)
+    {
+        using var menu = ImRaii.Menu("Scale timing", !readOnly);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Scale the selected keys around the playhead. Press S to scale with the mouse.");
+        if (!menu.Success)
+            return;
+        ImGui.SetNextItemWidth(Theme.Scaled(90));
+        ImGui.InputInt("%##scale-timing", ref scalePercent, 0, 0);
+        var entered = ImGui.IsItemDeactivatedAfterEdit() && (ImGui.IsKeyPressed(ImGuiKey.Enter) || ImGui.IsKeyPressed(ImGuiKey.KeypadEnter));
+        var percent = Math.Clamp(scalePercent, KeyTiming.MinPercent, KeyTiming.MaxPercent);
+        if (ImGui.MenuItem($"Scale to {percent}%") || entered)
+        {
+            scalePercent = percent;
+            current.ScaleTiming(percent);
+            ImGui.CloseCurrentPopup();
+        }
+    }
+
+    /// <summary> Copy what you see: every bone as the lowest pose layer leaves it at the playhead, for Paste pose. </summary>
+    private void DrawCopyShown(TimelineEditor current)
+    {
+        var lowest = PoseEdits.LowestPose(current.Document);
+        if (ImGui.MenuItem("Copy what you see", "", false, lowest != null && session.Source != null) && lowest != null && session.Source is { } loaded)
+        {
+            var frames = posing.FramesAt(loaded, current.Document, lowest, current.Playhead);
+            // A prop's view poses the prop's skeleton.
+            var data = session.PropShown ? session.Prop!.Data : null;
+            var shown = session.PropShown ? data?.Skeleton : session.EditingSkeleton(loaded);
+            if (frames == null || shown is not { } skeleton || frames.Through.Length != skeleton.Bones.Length)
+                current.Note("Still loading the motion. Try again in a moment.");
+            else
+            {
+                // The bones the clip has tracks for and the layers through the lowest pose move, not the whole skeleton; on a prop
+                // the bones its Bones window lists, which its base moves.
+                var at = MotionEdits.IndexOf(current.Document, lowest.Key);
+                var moving = data != null
+                    ? MotionEvaluator.Index(skeleton) is var index ? PropRows.ListedBones(data.Layout).Where(index.ContainsKey).Select(bone => index[bone]).ToHashSet() : null
+                    : MotionSymmetry.Animated(skeleton, posing.DecodedTracks(skeleton), current.Document.Motion, at + 1);
+                var copy = PoseEdits.Shown(lowest, current.Playhead, skeleton, frames.Through, moving);
+                // Both clipboards, so Paste pose and Paste keys (Ctrl+V) each key the whole pose.
+                BoneEditor.CopyPose(copy);
+                current.CopyKeys(PoseEdits.AsKeys(copy));
+                current.Note($"Copied {copy.Bones.Count} bones from this frame. Paste into {lowest.Name} to apply this pose.");
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(lowest == null ? "Add a pose layer first to paste into."
+                : $"Copy all moving bones at the playhead. Paste into {lowest.Name} to apply this pose at another frame.");
+    }
+
+    private static void DrawPasteLayers(TimelineEditor current, bool readOnly)
+    {
+        if (ImGui.MenuItem("Paste layers", "", false, !readOnly && TimelineEditor.CanPasteLayers))
+            current.PasteLayers();
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Add the copied bone layers to this animation. Whole-clip layers span the entire clip.");
+    }
+
     /// <summary> The key's ease to the next key: the layer's way or one of the presets. Its own curve is made in the panel. </summary>
     private static void DrawEaseMenu(TimelineEditor current, MotionLayer layer, MotionKey key, bool readOnly)
     {
-        using var menu = ImRaii.Menu("To the next key", !readOnly);
+        using var menu = ImRaii.Menu("Ease to next key", !readOnly);
         if (!menu.Success)
             return;
-        if (ImGui.MenuItem($"The layer's ({TimelineWindowViews.EaseName(layer.Interpolation)})", "", key.Ease == null))
+        if (ImGui.MenuItem($"Layer default ({TimelineWindowViews.EaseName(layer.Interpolation)})", "", key.Ease == null))
             current.Commit(MotionEdits.SetEase(current.Document, layer.Key, key.Frame, null));
         foreach (var mode in TimelineWindowViews.LayerEases)
         {
@@ -743,88 +1244,112 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             if (!current.IsSelected(ev.Key))
                 continue;
             editable |= TimelineEdits.CanEdit(ev);
-            movable |= TimelineEdits.CanMove(ev);
+            // Delete takes a stroke hit off with every hit of its layer (StrokeHits.Release), though it doesn't move.
+            movable |= TimelineEdits.CanMove(ev) || ev.HitsOf != null;
         }
         return (editable, movable);
     }
 
     /// <summary>
     /// Shortcuts, only while this window is focused, no text is being typed, no control is active
-    /// and no menu is open. Space is left to the game (it jumps), so it never plays.
+    /// and no menu is open. Space calls <paramref name="togglePlay"/>; taken from the game, it doesn't jump.
+    /// Shift+F fits the view. In GPose with no window focused (a click on the character), the Ctrl shortcuts work too.
     /// </summary>
-    public void HandleKeys(TimelineEditor current)
+    public void HandleKeys(TimelineEditor current, Action togglePlay)
     {
         if (!ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
+        {
+            // Plain keys stay the game's there: the GPose and free camera use them.
+            if (ShortcutKeys.GameHasKeyboardInGPose() && !ImGui.IsAnyItemActive() && keys.Ctrl)
+                CtrlKey(current);
             return;
+        }
         var io = ImGui.GetIO();
         if (io.WantTextInput)
             return;
         ImGui.SetNextFrameWantCaptureKeyboard(true);
+        keys.Claim();
+        // No shortcut uses Up or Down, but the game would tilt the GPose camera with them.
+        keys.Hold(VirtualKey.UP);
+        keys.Hold(VirtualKey.DOWN);
         if (ImGui.IsAnyItemActive() || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
             return;
         var readOnly = session.ReadOnly;
-        var ctrl = io.KeyCtrl;
-        var shift = io.KeyShift;
-        var alt = io.KeyAlt;
-        if (ctrl && ImGui.IsKeyPressed(ImGuiKey.Z))
-        {
-            if (!readOnly)
-                current.Key(shift ? TimelineKey.Redo : TimelineKey.Undo);
-        }
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.Y))
-        {
-            if (!readOnly)
-                current.Key(TimelineKey.Redo);
-        }
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.D))
-        {
-            if (!readOnly)
-                current.Key(TimelineKey.Duplicate);
-        }
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.C))
-            current.Key(TimelineKey.Copy);
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.V))
-        {
-            if (!readOnly)
-                current.Key(TimelineKey.Paste);
-        }
-        else if (ctrl && ImGui.IsKeyPressed(ImGuiKey.A))
-            current.Key(TimelineKey.SelectAll);
-        else if (!ctrl && (ImGui.IsKeyPressed(ImGuiKey.Delete) || ImGui.IsKeyPressed(ImGuiKey.Backspace)))
+        var ctrl = keys.Ctrl;
+        var shift = keys.Shift;
+        var alt = keys.Alt;
+        if (ctrl && CtrlKey(current))
+            return;
+        if (!ctrl && (keys.Pressed(ImGuiKey.Delete, VirtualKey.DELETE, ctrl: false) || keys.Pressed(ImGuiKey.Backspace, VirtualKey.BACK, ctrl: false)))
         {
             if (!readOnly)
                 current.Key(TimelineKey.Delete);
         }
-        else if (ImGui.IsKeyPressed(ImGuiKey.LeftArrow, true))
+        else if (keys.Pressed(ImGuiKey.LeftArrow, VirtualKey.LEFT, true))
         {
             if (!alt || !readOnly)
                 current.Key(TimelineKey.Left, shift, alt);
         }
-        else if (ImGui.IsKeyPressed(ImGuiKey.RightArrow, true))
+        else if (keys.Pressed(ImGuiKey.RightArrow, VirtualKey.RIGHT, true))
         {
             if (!alt || !readOnly)
                 current.Key(TimelineKey.Right, shift, alt);
         }
-        else if (ImGui.IsKeyPressed(ImGuiKey.Home))
+        else if (keys.Pressed(ImGuiKey.Home, VirtualKey.HOME))
             current.Key(TimelineKey.Home);
-        else if (ImGui.IsKeyPressed(ImGuiKey.End))
+        else if (keys.Pressed(ImGuiKey.End, VirtualKey.END))
             current.Key(TimelineKey.End);
-        else if (!ctrl && ImGui.IsKeyPressed(ImGuiKey.F))
-            current.Key(TimelineKey.Fit);
-        else if (!ctrl && !alt && ImGui.IsKeyPressed(ImGuiKey.C))
+        else if (!ctrl && !alt && keys.Pressed(ImGuiKey.S, VirtualKey.S, ctrl: false))
+        {
+            // Asked about with no key picked too, so S never walks the character while the Timeline has the keyboard.
+            if (!readOnly && current.SelectedKey != null)
+                current.Key(TimelineKey.ScaleTiming);
+        }
+        else if (!ctrl && !alt && keys.Pressed(ImGuiKey.F, VirtualKey.F, ctrl: false))
+        {
+            // Asked about without Shift too, so the game never takes F while the Timeline has the keyboard.
+            if (shift)
+                current.Key(TimelineKey.Fit);
+        }
+        else if (!ctrl && !alt && keys.Pressed(ImGuiKey.Space, VirtualKey.SPACE, ctrl: false))
+            togglePlay();
+        else if (!ctrl && !alt && keys.Pressed(ImGuiKey.B, VirtualKey.B, ctrl: false))
         {
             if (!readOnly)
-                current.Key(TimelineKey.Cut);
+                current.Key(TimelineKey.Blend);
         }
-        else if (!ctrl && !alt && ImGui.IsKeyPressed(ImGuiKey.Q))
+    }
+
+    /// <summary> The Ctrl shortcuts, with Ctrl held; whether one was pressed. </summary>
+    private bool CtrlKey(TimelineEditor current)
+    {
+        var readOnly = session.ReadOnly;
+        if (keys.Pressed(ImGuiKey.Z, VirtualKey.Z, ctrl: true))
         {
             if (!readOnly)
-                current.Key(TimelineKey.RemoveBefore);
+                current.Key(keys.Shift ? TimelineKey.Redo : TimelineKey.Undo);
         }
-        else if (!ctrl && !alt && ImGui.IsKeyPressed(ImGuiKey.W))
+        else if (keys.Pressed(ImGuiKey.Y, VirtualKey.Y, ctrl: true))
         {
             if (!readOnly)
-                current.Key(TimelineKey.RemoveAfter);
+                current.Key(TimelineKey.Redo);
         }
+        else if (keys.Pressed(ImGuiKey.D, VirtualKey.D, ctrl: true))
+        {
+            if (!readOnly)
+                current.Key(TimelineKey.Duplicate);
+        }
+        else if (keys.Pressed(ImGuiKey.C, VirtualKey.C, ctrl: true))
+            current.Key(TimelineKey.Copy);
+        else if (keys.Pressed(ImGuiKey.V, VirtualKey.V, ctrl: true))
+        {
+            if (!readOnly)
+                current.Key(TimelineKey.Paste);
+        }
+        else if (keys.Pressed(ImGuiKey.A, VirtualKey.A, ctrl: true))
+            current.Key(TimelineKey.SelectAll);
+        else
+            return false;
+        return true;
     }
 }

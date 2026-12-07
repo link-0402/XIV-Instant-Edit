@@ -102,20 +102,29 @@ internal static class MotionSymmetry
     /// <summary>
     /// The bones the layer at <paramref name="at"/> in <paramref name="layers"/> counts as moving, for
     /// <see cref="Plan"/>: the ones the clip has tracks for and every bone an earlier layer that is on
-    /// moves (an offset's or pose's keyed bones, a symmetry's targets), since those have motion to copy
+    /// moves (an offset's or pose's keyed bones, a symmetry's targets, a link's chain), since those have motion to copy
     /// and get a track when saved. Null when the clip's tracks are unknown, which counts every bone.
-    /// Bones the skeleton lacks are left out; applying the layers reports them.
+    /// Bones the skeleton lacks are left out; applying the layers reports them. <paramref name="byLayers"/>, when given, gets
+    /// every bone those layers move, whether the clip tracks it or not.
     /// </summary>
-    public static HashSet<int>? Animated(SkeletonDescription skeleton, IReadOnlyCollection<short>? tracks, IReadOnlyList<MotionLayer> layers, int at)
+    public static HashSet<int>? Animated(SkeletonDescription skeleton, IReadOnlyCollection<short>? tracks, IReadOnlyList<MotionLayer> layers, int at,
+        HashSet<int>? byLayers = null)
     {
         if (tracks == null || tracks.Count == 0)
             return null;
         var animated = tracks.Select(track => (int)track).ToHashSet();
+        void Add(int bone)
+        {
+            animated.Add(bone);
+            byLayers?.Add(bone);
+        }
         var index = MotionEvaluator.Index(skeleton);
         for (var i = 0; i < Math.Min(at, layers.Count); i++)
         {
             var layer = layers[i];
-            if (!MotionEvaluator.Active(layer))
+            // A link, a look at a partner, a pin on one or a penetration, counts while it may move its bones, track or not: a hand it follows with while off just copies the hand's own motion.
+            if (!MotionEvaluator.Active(layer) && !MotionLinks.MayChange(layer) && !MotionLooks.MayChange(layer) && !MotionPins.MayChange(layer) &&
+                !MotionPenetrations.MayChange(layer))
                 continue;
             switch (layer.Kind)
             {
@@ -123,13 +132,89 @@ internal static class MotionSymmetry
                     foreach (var key in layer.Keys)
                         foreach (var name in key.Bones.Keys)
                             if ((layer.Bones.IsEmpty || layer.Bones.Contains(name)) && index.TryGetValue(name, out var bone))
-                                animated.Add(bone);
+                                Add(bone);
+                    break;
+                case MotionLayerKind.Idle:
+                    foreach (var name in MotionIdles.Moved(layer))
+                        if (index.TryGetValue(name, out var moved))
+                            Add(moved);
+                    break;
+                case MotionLayerKind.CopyMotion:
+                    foreach (var name in MotionCopies.Moved(layer))
+                        if (index.TryGetValue(name, out var copied))
+                            Add(copied);
+                    break;
+                case MotionLayerKind.ExpressionMix:
+                    foreach (var name in MotionExpressionMixes.Moved(layer))
+                        if (index.TryGetValue(name, out var mixed))
+                            Add(mixed);
+                    break;
+                case MotionLayerKind.MouthShapes:
+                    foreach (var name in MotionMouths.Moved(layer, skeleton))
+                        if (index.TryGetValue(name, out var shaped))
+                            Add(shaped);
+                    break;
+                case MotionLayerKind.Swing:
+                    foreach (var name in layer.Bones)
+                        if (index.TryGetValue(name, out var turned))
+                            Add(turned);
+                    // The chains that bend to keep its held ends in place.
+                    try
+                    {
+                        foreach (var bent in HipSolver.Turned(MotionSwings.Anchors(skeleton, layer, index).AsSpan()))
+                            Add(bent);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // Applying the layers reports the missing bone.
+                    }
+                    break;
+                case MotionLayerKind.Noise:
+                case MotionLayerKind.LookAt:
+                case MotionLayerKind.Repeat:
+                    foreach (var name in layer.Bones)
+                        if (index.TryGetValue(name, out var swung))
+                            Add(swung);
                     break;
                 case MotionLayerKind.Symmetry:
                     try
                     {
                         foreach (var pair in Plan(skeleton, layer, animated).Pairs)
-                            animated.Add(pair.Target);
+                            Add(pair.Target);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // Applying the layers reports the missing bone.
+                    }
+                    break;
+                case MotionLayerKind.Pin:
+                    foreach (var pin in PinChains.Acting(layer))
+                        try
+                        {
+                            foreach (var bent in PinChains.Changed(skeleton, pin))
+                                Add(bent);
+                        }
+                        catch (InvalidDataException)
+                        {
+                            // Applying the layers reports the missing bone.
+                        }
+                    break;
+                case MotionLayerKind.Link:
+                    try
+                    {
+                        foreach (var followed in MotionLinks.Moved(skeleton, layer))
+                            Add(followed);
+                    }
+                    catch (InvalidDataException)
+                    {
+                        // Applying the layers reports the missing bone.
+                    }
+                    break;
+                case MotionLayerKind.Penetration:
+                    try
+                    {
+                        foreach (var aimed in MotionPenetrations.Moved(skeleton, layer))
+                            Add(aimed);
                     }
                     catch (InvalidDataException)
                     {

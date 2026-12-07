@@ -31,7 +31,7 @@ def save_flattened_tga():
     filename = doc.fileName()
     if not filename:
         QMessageBox.warning(None, "Save Flattened TGA",
-                             "This document has never been saved/exported to a file.")
+                             "This document has not been saved or exported to a file.")
         return
 
     if not filename.lower().endswith(".tga"):

@@ -16,10 +16,11 @@ its own armature, as a single import does. Given the character bone the game hol
 place relative to that bone, that armature hangs from the bone and follows its pose. Exports put
 such an armature back at the origin, where its own skeleton puts the model.
 
-A send's armatures and model collections live in one collection per character. A new send of the
-same character first removes the previous one: its collections, the objects imported into them,
-and its Instant Edit contexts, which the plugin is told to forget. Objects that someone put into
-those collections themselves are moved to the scene's own collection instead.
+A send's armatures and model collections live in one collection per character. Once a new send of
+the same character has bound a model, it removes the previous one: its collections, the objects
+imported into them, and its Instant Edit contexts, which the plugin is told to forget. Objects that
+someone put into those collections themselves are moved to the scene's own collection instead. A
+model that fails to import leaves the previous send as it was.
 
 A send shows the character as the game draws it now. The entry names the attributes the game
 enables on each copy of the model it draws and the shape keys it has on, by the model's own
@@ -107,15 +108,15 @@ def _armature_name(value) -> str:
 def _offset(value) -> list[float]:
     if (not isinstance(value, list) or len(value) != STRIDE
             or not all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value)):
-        raise ValueError("the weapon's place on its bone is invalid")
+        raise ValueError("the weapon's placement on its bone is invalid")
     try:
         values = [float(item) for item in value]
     except OverflowError as error:
-        raise ValueError("the weapon's place on its bone is not finite") from error
+        raise ValueError("the weapon's placement on its bone has invalid numbers") from error
     if not all(math.isfinite(item) for item in values):
-        raise ValueError("the weapon's place on its bone is not finite")
+        raise ValueError("the weapon's placement on its bone has invalid numbers")
     if abs(math.sqrt(sum(item * item for item in values[3:7])) - 1.0) > 0.01:
-        raise ValueError("the weapon's rotation on its bone is not a unit quaternion")
+        raise ValueError("the weapon's rotation on its bone is invalid")
     if any(abs(item) < 1e-6 for item in values[7:10]):
         raise ValueError("the weapon's scale on its bone is zero")
     return values
@@ -132,17 +133,17 @@ def parse_request(value) -> dict | None:
     if value is None:
         return None
     if not isinstance(value, dict):
-        raise ValueError("character is not an object")
+        raise ValueError("character data must be an object")
     send_id = value.get("sendId")
     if not isinstance(send_id, str) or not _SEND_ID.fullmatch(send_id):
-        raise ValueError("the character send id is invalid")
+        raise ValueError("the character send ID is invalid")
     role = value.get("role")
     if role not in ROLES:
         raise ValueError("the character model role is invalid")
     attach = value.get("attach")
     if attach is not None:
         if role != WEAPON or not isinstance(attach, dict):
-            raise ValueError("only weapons hang from a character bone")
+            raise ValueError("only weapons can be attached to a character bone")
         attach = {
             "bone": _text(attach.get("bone"), "attach bone", MAX_BONE_NAME_LENGTH),
             "offset": _offset(attach.get("offset")),
@@ -150,10 +151,10 @@ def parse_request(value) -> dict | None:
     attributes = value.get("enabledAttributes")
     if attributes is not None and (not isinstance(attributes, list) or len(attributes) > MAX_MASKS
                                    or not all(_is_mask(mask) for mask in attributes)):
-        raise ValueError("the attributes the game enables on the model are invalid")
+        raise ValueError("the model's enabled attributes are invalid")
     shapes = value.get("enabledShapes")
     if shapes is not None and not _is_mask(shapes):
-        raise ValueError("the shape keys the game has on for the model are invalid")
+        raise ValueError("the model's enabled shape keys are invalid")
     return {
         "sendId": send_id,
         "key": _text(value.get("key"), "key", MAX_KEY_LENGTH),
@@ -205,6 +206,10 @@ def _is_character_collection(collection) -> bool:
     return collection.get(KIND_PROPERTY) == COLLECTION_KIND
 
 
+def _holder_name(character: CharacterImport) -> str:
+    return f"XIV Instant Edit Character [{character.name}]"
+
+
 def character_collection(scene, character: CharacterImport, *, create: bool = True):
     """The collection holding this send's armatures and model collections, made on first use."""
     import bpy
@@ -216,7 +221,7 @@ def character_collection(scene, character: CharacterImport, *, create: bool = Tr
             return collection
     if not create:
         return None
-    collection = bpy.data.collections.new(f"XIV Instant Edit Character [{character.name}]")
+    collection = bpy.data.collections.new(_holder_name(character))
     scene.collection.children.link(collection)
     collection[KIND_PROPERTY] = COLLECTION_KIND
     collection[NAME_PROPERTY] = character.name
@@ -256,24 +261,93 @@ def _remove_objects(objects) -> None:
             data_blocks.remove(data)
 
 
-def _revoke(context_collections) -> None:
-    """Tell the plugin to forget removed contexts; a context that can't be queued is left to it."""
-    if not context_collections:
+def revoke_records(records) -> None:
+    """Tell the plugin to forget removed contexts (see replace_previous); a record that can't be
+    queued is left to the plugin."""
+    if not records:
         return
-    from .revocation import queue_context_revocations, schedule_revocations
+    from .revocation import queue_revocation_records, schedule_revocations
 
     queued = 0
-    for collection in context_collections:
+    for record in records:
         try:
-            queued += queue_context_revocations([collection])
+            queued += queue_revocation_records([record])
         except Exception as error:
             print(f"XIV Instant Edit: could not queue the revocation of a replaced context: {error}")
     if queued:
         schedule_revocations()
 
 
-def replace_previous(scene, character: CharacterImport) -> int:
-    """Remove the earlier sends of this character from the scene. Returns how many were removed."""
+def _revocation_records(context_collections) -> list[dict]:
+    from .revocation import revocation_records
+
+    records = []
+    for collection in context_collections:
+        try:
+            records.extend(revocation_records([collection]))
+        except Exception as error:
+            print(f"XIV Instant Edit: could not read the revocation of a replaced context: {error}")
+    return records
+
+
+# A cheap summary of an imported mesh, kept on the object, so a later send can tell whether the
+# mesh was edited since it was imported.
+FINGERPRINT_PROPERTY = "xiv_ie_import_fingerprint"
+
+
+def mesh_fingerprint(obj) -> str:
+    """The vertex count and a hash of what the user may edit on the mesh: vertex positions, vertex
+    group names and weights, UV maps, colour attributes, shape keys (not how far they are on) and
+    material slots. Not for a mesh in Edit Mode (see edited_in_previous)."""
+    from array import array
+    import hashlib
+
+    import numpy as np
+
+    mesh = obj.data
+    # blake2b: Blender's Python hashes it about twice as fast as sha1.
+    digest = hashlib.blake2b(digest_size=20)
+
+    def add(label, collection, attribute, size, dtype=np.float32):
+        values = np.empty(size, dtype=dtype)
+        collection.foreach_get(attribute, values)
+        digest.update(label.encode("utf-8") + b"\0")
+        digest.update(values)
+
+    vertices, corners = len(mesh.vertices), len(mesh.loops)
+    add("co", mesh.vertices, "co", vertices * 3)
+    add("material_index", mesh.polygons, "material_index", len(mesh.polygons), np.int32)
+    for layer in mesh.uv_layers:
+        add(f"uv {layer.name}", layer.uv, "vector", corners * 2)
+    for attribute in mesh.color_attributes:
+        size = corners if attribute.domain == "CORNER" else vertices
+        add(f"colour {attribute.name} {attribute.domain}", attribute.data, "color", size * 4)
+    keys = mesh.shape_keys
+    for key in keys.key_blocks if keys is not None else ():
+        add(f"key {key.name} {key.relative_key.name}", key.data, "co", vertices * 3)
+    # No bulk getter reads vertex weights: this loop is most of the cost (about 0.6 s for 300k
+    # vertices; bmesh's deform layer is only 20-30% faster once a mesh has keys and colours).
+    weights = array("f")
+    for vertex in mesh.vertices if obj.vertex_groups else ():
+        for group in vertex.groups:
+            weights.extend((group.group, group.weight))
+        weights.append(-1.0)
+    digest.update(weights)
+    digest.update("\n".join(group.name for group in obj.vertex_groups).encode("utf-8"))
+    digest.update(b"\0" + "\n".join(
+        slot.material.name if slot.material is not None else "" for slot in obj.material_slots).encode("utf-8"))
+    return f"{vertices}:{digest.hexdigest()}"
+
+
+def stamp_fingerprints(objects) -> None:
+    """Remember how a send's meshes were imported."""
+    for obj in objects:
+        if obj.type == "MESH":
+            obj[FINGERPRINT_PROPERTY] = mesh_fingerprint(obj)
+
+
+def _previous_sends(scene, character: CharacterImport) -> list[tuple]:
+    """(holder, tree, context collections, imported objects, kept objects) of each earlier send."""
     import bpy
     from .context import _in_scene, _value
 
@@ -282,6 +356,7 @@ def replace_previous(scene, character: CharacterImport) -> int:
         if _is_character_collection(collection) and collection.get(KEY_PROPERTY) == character.key
         and collection.get(SEND_PROPERTY) != character.send_id and _in_scene(scene, collection)
     ]
+    sends = []
     for holder in stale:
         send_id = holder.get(SEND_PROPERTY)
         tree = [holder, *holder.children_recursive]
@@ -291,7 +366,53 @@ def replace_previous(scene, character: CharacterImport) -> int:
         for obj in holder.all_objects:
             ours = obj.get(SEND_PROPERTY) == send_id or _value(obj, "context_id", "") in context_ids
             (imported if ours else kept).append(obj)
-        _revoke(contexts)
+        sends.append((holder, tree, contexts, imported, kept))
+    return sends
+
+
+def edited_in_previous(scene, character: CharacterImport) -> list[str]:
+    """Names of the meshes of the character's earlier sends that differ from how they were
+    imported. A mesh from a send made before fingerprints existed counts as unchanged. A mesh in
+    Edit Mode counts as edited: Edit Mode holds its edits until it is left, and Blender reads no
+    UVs or colours of a mesh in Edit Mode."""
+    edited = []
+    for _holder, _tree, _contexts, imported, _kept in _previous_sends(scene, character):
+        for obj in imported:
+            was = obj.get(FINGERPRINT_PROPERTY)
+            if obj.type == "MESH" and was and (obj.data.is_editmode or was != mesh_fingerprint(obj)):
+                edited.append(obj.name)
+    return edited
+
+
+# What the user answered when asked to replace a send with edits, by the new send's id.
+_replace_decisions: dict[str, bool] = {}
+
+
+def decide_replace(send_id: str, replace: bool) -> None:
+    """Record the answer for a send. The first answer stands, so a late click can't split a send
+    whose first models were already imported or refused."""
+    _replace_decisions.setdefault(send_id, replace)
+
+
+def replace_decision(send_id: str) -> bool | None:
+    return _replace_decisions.get(send_id)
+
+
+def replace_previous(scene, character: CharacterImport, defer_revocations: list | None = None) -> int:
+    """Remove the earlier sends of this character from the scene. Returns how many were removed.
+
+    The plugin is told to forget the removed contexts right away, or, given a list, the records
+    are appended to it for revoke_records, once the new import has been committed."""
+    import bpy
+
+    sends = _previous_sends(scene, character)
+    stale = [send[0] for send in sends]
+    for holder, tree, contexts, imported, kept in sends:
+        records = _revocation_records(contexts)
+        if defer_revocations is None:
+            revoke_records(records)
+        else:
+            defer_revocations.extend(records)
         for obj in kept:
             # Something the user put there, and nowhere else: keep it in the scene.
             if all(collection in tree for collection in obj.users_collection):
@@ -300,7 +421,22 @@ def replace_previous(scene, character: CharacterImport) -> int:
         for collection in reversed(tree):
             if collection.name in bpy.data.collections:
                 bpy.data.collections.remove(collection)
+    # The new send's collection was made while a replaced one still held its name.
+    new_holder = character_collection(scene, character, create=False) if stale else None
+    if new_holder is not None:
+        new_holder.name = _holder_name(character)
     return len(stale)
+
+
+def claim_armature_name(armature, character: CharacterImport) -> str:
+    """Give a send's new armature the name the plugin asks for, which a replaced send may have
+    held while it was built. Returns a note for the status line, or ""."""
+    armature.name = character.armature_name
+    if armature.name == character.armature_name:
+        return ""
+    # Blender suffixes a name another object holds; animations sent by name find that object.
+    return (f'the armature was named "{armature.name}" because another object already uses "{character.armature_name}"; '
+            'animations sent to that name will go to the other object')
 
 
 def discard_if_empty(scene, character: CharacterImport) -> None:
@@ -321,17 +457,13 @@ def bind_body(context, character: CharacterImport, collection, mesh_objects, bon
     scene = context.scene
     holder = character_collection(scene, character)
     armature = body_armature(scene, character.send_id)
-    renamed = ""
     if armature is None:
+        # Named by claim_armature_name once a replaced send no longer holds the name.
         armature, report = create_armature(context, holder, character.armature_name, bone_names, mesh_objects,
                                            skeleton, created_objects=created_objects)
         _tag(armature, character, BODY)
         # As for single imports, the bones stay out of the viewport; the armature still deforms.
         armature.hide_set(True)
-        if armature.name != character.armature_name:
-            # Blender suffixes a name another object holds; animations sent by name find that object.
-            renamed = (f'the armature is named "{armature.name}" since another object is named '
-                       f'"{character.armature_name}"; animations sent to that name go to the other object')
     else:
         report = add_bones(context, armature, bone_names, mesh_objects, skeleton)
     adopt_collection(scene, character, collection)
@@ -340,7 +472,7 @@ def bind_body(context, character: CharacterImport, collection, mesh_objects, bon
         modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
         modifier.object = armature
         _tag(obj, character)
-    return "; ".join(part for part in (report.summary(), renamed) if part)
+    return report.summary()
 
 
 def _offset_matrix(offset):
@@ -363,7 +495,7 @@ def hang_weapon(context, character: CharacterImport, armature, mesh_objects=()) 
     for obj in mesh_objects:
         _tag(obj, character)
     if not character.attach_bone:
-        return "the game named no bone holding the weapon, so it stays at the origin"
+        return "the game did not specify a bone for the weapon, so it stays at the origin"
     body = body_armature(scene, character.send_id)
     if body is None:
         return "the character's armature is missing, so the weapon stays at the origin"
@@ -424,8 +556,8 @@ def apply_draw_state(model, mesh_objects, character: CharacterImport) -> str:
                 obj[GAME_SHAPES_PROPERTY] = "\n".join(key.name for key in turned_on)
     if not hidden:
         return ""
-    return ("1 part the character doesn't show now is hidden" if hidden == 1
-            else f"{hidden} parts the character doesn't show now are hidden")
+    return ("1 part not currently shown on the character is hidden" if hidden == 1
+            else f"{hidden} parts not currently shown on the character are hidden")
 
 
 def is_game_hidden(obj) -> bool:

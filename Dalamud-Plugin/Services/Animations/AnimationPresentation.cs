@@ -28,7 +28,7 @@ internal static class AnimationPresentation
         ["j_f_uago"] = "Upper Lip A", ["j_f_ulip"] = "Upper Lip B", ["j_f_ulip_a"] = "Upper Lip A", ["j_f_ulip_b"] = "Upper Lip B",
         ["j_f_dlip"] = "Lower Lip", ["j_f_dlip_a"] = "Lower Lip A", ["j_f_dlip_b"] = "Lower Lip B",
         // Gear and weapon bones.
-        ["mh_n_root"] = "Main Hand Root", ["mh_n_hara"] = "Main Hand Center", ["oh_n_root"] = "Off Hand Root", ["oh_n_hara"] = "Off Hand Center",
+        ["mh_n_root"] = "Main Hand Root", ["mh_n_hara"] = "Main Hand Centre", ["oh_n_root"] = "Off Hand Root", ["oh_n_hara"] = "Off Hand Centre",
         ["j_ex_met_va"] = "Visor A", ["j_ex_met_vb"] = "Visor B", ["j_ex_met_a"] = "Hat A", ["j_ex_met_b"] = "Hat B",
         ["j_ex_top_a"] = "Coat Tail A", ["j_ex_top_b"] = "Coat Tail B", ["j_ex_top_c"] = "Coat Tail C", ["j_ex_top_d"] = "Coat Tail D",
     }.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase);
@@ -192,9 +192,16 @@ internal static class AnimationPresentation
     {
         var provider = candidate.Source.Resource.ModName ?? candidate.Source.Resource.ModDirectory ??
                        (candidate.Source.Kind == SkeletonSourceKind.Game ? "Vanilla game" : "Current collection");
-        var bones = candidate.Source.LeadingBones > 0 ? $"its first {candidate.Skeleton.Bones.Length} bones" : $"{candidate.Skeleton.Bones.Length} bones";
+        var bones = candidate.Source.LeadingBones > 0 ? $"first {candidate.Skeleton.Bones.Length} bones" : $"{candidate.Skeleton.Bones.Length} bones";
         return $"{SourceModelName(candidate)} · {provider} · {bones}";
     }
+
+    /// <summary>
+    /// <see cref="SkeletonLabel"/> for a file a save repaired onto <paramref name="standard"/>, which reads back as
+    /// <paramref name="candidate"/>'s smaller skeleton: the race, the standard and, when found, its bone count.
+    /// </summary>
+    internal static string SkeletonLabel(SkeletonCandidate candidate, SkeletonStandard standard, SkeletonDescription? skeleton) =>
+        $"{SourceModelName(candidate)} · {AnimationBones.StandardName(standard)}" + (skeleton == null ? "" : $" · {skeleton.Bones.Length} bones");
 
     private static string ModelLabel(string? model, string fallback)
     {
@@ -220,7 +227,7 @@ internal static class AnimationPresentation
         var prefix = !string.IsNullOrWhiteSpace(source?.ModName) ? source.ModName! : AnimationName(capture);
         const string suffix = " - Instant Edit";
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var clean = new string(prefix.Trim().Select(c => char.IsControl(c) || invalid.Contains(c) || c is '/' or '\\' ? '-' : c).ToArray()).Trim(' ', '.');
+        var clean = new string(PathRules.PlainDashes(prefix.Trim()).Select(c => char.IsControl(c) || invalid.Contains(c) || c is '/' or '\\' ? '-' : c).ToArray()).Trim(' ', '.');
         if (string.IsNullOrWhiteSpace(clean) || clean is "." or "..") clean = "Animation";
         return clean[..Math.Min(clean.Length, 128 - suffix.Length)] + suffix;
     }

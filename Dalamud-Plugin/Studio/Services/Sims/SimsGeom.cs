@@ -10,6 +10,12 @@ public sealed class SimsGeomMesh
 {
     public uint Version;
 
+    /// <summary>
+    /// The shader of the embedded material, 0 for none. Hairs pair an alpha-card mesh
+    /// (SimGlass, 0x5EDA9CDE) with a solid cap under it (SimSkin, 0x548394B9).
+    /// </summary>
+    public uint ShaderHash;
+
     public Vector3[] Positions = Array.Empty<Vector3>();
     public Vector3[] Normals   = Array.Empty<Vector3>();
 
@@ -109,6 +115,7 @@ public static class SimsGeom
         br.ReadUInt32();                                  // TGI list size
 
         uint embeddedId = br.ReadUInt32();
+        mesh.ShaderHash = embeddedId;
         if (embeddedId != 0)
         {
             // An embedded MTNF material block — skipped wholesale via its own size field.
@@ -122,7 +129,7 @@ public static class SimsGeom
         int vertexCount  = br.ReadInt32();
         int elementCount = br.ReadInt32();
         if (vertexCount < 0 || vertexCount > 4_000_000 || elementCount < 0 || elementCount > 64)
-            throw new InvalidDataException("GEOM declares an implausible vertex or element count.");
+            throw new InvalidDataException("GEOM declares an invalid vertex or element count.");
 
         var elements = new (uint Usage, uint SubType, byte Size)[elementCount];
         for (int i = 0; i < elementCount; i++)
@@ -161,7 +168,7 @@ public static class SimsGeom
         int externalCount = br.ReadInt32();
         int internalCount = br.ReadInt32();
         if (externalCount < 0 || internalCount <= 0 || externalCount > 4096 || internalCount > 4096)
-            throw new InvalidDataException("RCOL container declares an implausible chunk count.");
+            throw new InvalidDataException("RCOL container declares an invalid chunk count.");
 
         ms.Position += (long)(internalCount + externalCount) * 16;   // resource key lists
 
@@ -322,13 +329,17 @@ public static class SimsGeom
         return highest + 1;
     }
 
+    /// <summary>Two million triangles; a Sims 4 hair or outfit LOD has tens of thousands.</summary>
+    private const int MaxFaceIndices = 6_000_000;
+
     private static void ReadFaces(BinaryReader br, SimsGeomMesh mesh)
     {
         int itemCount = br.ReadInt32();
         if (itemCount < 0 || itemCount > 1024)
-            throw new InvalidDataException("GEOM declares an implausible face-block count.");
+            throw new InvalidDataException("GEOM declares an invalid face-block count.");
 
         var indices = new List<int>();
+        long total = 0;
 
         for (int i = 0; i < itemCount; i++)
         {
@@ -340,6 +351,11 @@ public static class SimsGeom
                 throw new InvalidDataException($"GEOM uses an unsupported index size of {bytesPerIndex} bytes.");
             if ((long)indexCount * bytesPerIndex > br.BaseStream.Length - br.BaseStream.Position)
                 throw new InvalidDataException("GEOM face data runs past the end of the resource.");
+            // One byte of the file becomes a four-byte index, so a resource that inflates from a few hundred
+            // kilobytes to 256 MB would otherwise take gigabytes here before anything looked at it.
+            total += indexCount;
+            if (total > MaxFaceIndices)
+                throw new InvalidDataException("GEOM declares more face points than a game mesh can have.");
 
             for (int f = 0; f < indexCount; f++)
             {

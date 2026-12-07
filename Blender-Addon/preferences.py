@@ -20,7 +20,7 @@ def _update_listen_port(self, _context) -> None:
 class XIVIE_OT_clean_cache(Operator):
     bl_idname = "xiv_ie.clean_cache"
     bl_label = "Clean Blender Cache Now"
-    bl_description = "Remove owned model cache jobs and reports, plus managed backups older than the days set in game (7 until it sends them)"
+    bl_description = "Remove cached model files and reports, plus backups older than the limit set in game (7 days by default)"
 
     def execute(self, _context):
         try:
@@ -33,7 +33,7 @@ class XIVIE_OT_clean_cache(Operator):
                 stage="cache_cleanup",
                 code="cache_cleanup_failed",
                 cause="Blender could not clean the XIV Instant Edit cache.",
-                remedy="Choose a writable cache directory or remove only the owned cache folder after closing Blender.",
+                remedy="Choose a writable cache folder, or close Blender and delete the XIV Instant Edit cache folder.",
                 endpoint="/settings/cache/cleanup",
                 exception=error,
             )
@@ -59,7 +59,7 @@ def _open_folder(operator: Operator, folder, label: str):
 class XIVIE_OT_open_cache_folder(Operator):
     bl_idname = "xiv_ie.open_cache_folder"
     bl_label = "Open Cache"
-    bl_description = "Open the configured XIV Instant Edit cache folder"
+    bl_description = "Open the XIV Instant Edit cache folder"
 
     def execute(self, _context):
         return _open_folder(self, ensure_cache_root, "the XIV Instant Edit cache folder")
@@ -88,7 +88,7 @@ class XIVIEPreferences(AddonPreferences):
 
     instant_edit_plugin_port: IntProperty(
         name="Plugin Callback Port",
-        description="Fallback callback port used to reconnect saved import contexts",
+        description="Fallback port used to reconnect saved Contexts",
         default=42428,
         min=1,
         max=65535,
@@ -101,8 +101,8 @@ class XIVIEPreferences(AddonPreferences):
         layout.prop(self, "instant_edit_plugin_port")
         layout.separator()
         layout.label(text="XIV Instant Edit Cache")
-        layout.label(text="Cache directory and automatic cleanup are configured in the in-game plugin settings.")
-        layout.label(text=f"Managed folder: {cache_root()}")
+        layout.label(text="Cache folder and automatic cleanup are set in the in-game plugin settings.")
+        layout.label(text=f"Cache folder: {cache_root()}")
         layout.label(text=f"Diagnostics: {diagnostics_root()}")
         layout.operator("xiv_ie.clean_cache", icon="TRASH")
         layout.separator()

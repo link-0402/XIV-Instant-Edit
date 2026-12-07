@@ -9,6 +9,8 @@ public sealed class VanillaModelInfo
 {
     public uint Version;
     public float Radius;
+    public ushort MeshCount;
+    public byte LodCount;
     public float ModelClipOutDistance;
     public float ShadowClipOutDistance;
     public VanillaElementId[] ElementIds = Array.Empty<VanillaElementId>();
@@ -127,7 +129,7 @@ public static class VanillaModelReader
         br.ReadUInt16();                    // ShapeCount
         br.ReadUInt16();                    // ShapeMeshCount
         br.ReadUInt16();                    // ShapeValueCount
-        br.ReadByte();                      // LodCount
+        byte lodCount = br.ReadByte();
         br.ReadByte();                      // Flags1 (unused)
         ushort elementIdCount = br.ReadUInt16();
         byte terrainShadowMeshCount = br.ReadByte();
@@ -236,6 +238,8 @@ public static class VanillaModelReader
         {
             Version = version,
             Radius = radius,
+            MeshCount = meshCount,
+            LodCount = lodCount,
             ModelClipOutDistance = modelClipOutDistance,
             ShadowClipOutDistance = shadowClipOutDistance,
             ElementIds = elementIds,

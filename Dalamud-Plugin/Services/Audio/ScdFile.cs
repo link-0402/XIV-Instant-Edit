@@ -246,7 +246,7 @@ internal sealed class ScdFile
         {
             int track = I16(bytes, at + i * stride), index = I16(bytes, at + i * stride + 2);
             if (track < -1 || track >= trackCount || index < -1 || index >= audio.Length)
-                throw new InvalidDataException("An SCD sound entry names a track or audio entry that does not exist.");
+                throw new InvalidDataException("An SCD sound entry points to a missing track or audio entry.");
             pairs.Add((track, index));
             if (index >= 0)
                 seconds = Math.Max(seconds, audio[index].Seconds);

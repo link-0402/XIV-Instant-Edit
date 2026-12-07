@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Text.RegularExpressions;
+using InstantEdit.Services.FaceAsymmetry;
 using InstantEdit.Services.Skeletons;
 
 namespace InstantEdit.Services.NeckSeam;
@@ -30,6 +31,8 @@ internal sealed record NeckSeamInput(NeckSeamModelInput? Face, IReadOnlyList<Nec
     public string? FaceProblem { get; init; }
     /// <summary> Loaded gear models without skin, whose clothing can cover a seam (their materials aren't read). </summary>
     public IReadOnlyList<NeckSeamModelInput> Clothing { get; init; } = [];
+    /// <summary> How much of a one-side face texture's width the game's own face model uses (see <see cref="FaceAsymmetryPlanner.Check"/>). </summary>
+    public float FaceOneSideExtent { get; init; } = 1f;
 }
 
 internal enum NeckSeamSeverity
@@ -106,6 +109,10 @@ internal static class NeckSeamAnalyzer
     private const float TieDistance = 0.00001f;
     /// <summary> Normal-mapped normals smoothed over 1 cm that differ by more than this across the neck show as a seam. </summary>
     private const float NormalMapLimit = 1.5f;
+    /// <summary> Smoothed diffuse colours that differ by more than 1 of 255 show as a seam: a 1.5-of-255 step on smooth skin was visible in game. </summary>
+    internal const float ColourLimit = 1f / 255;
+    /// <summary> Skin tone influence scales the diffuse by up to about its own size on dark skin, so it gets the colour's limit: 0.007 at the sides measured 1.5 of 255. </summary>
+    private const float InfluenceLimit = ColourLimit;
     private const float DensityBand = 0.03f;
     private const int BodyTextureEdge = 1024;
     private static readonly Regex FaceModel = new(@"^chara/human/c(?<race>\d{4})/obj/face/f\d{4}/model/c\d{4}f\d{4}_fac\.mdl$",
@@ -210,7 +217,7 @@ internal static class NeckSeamAnalyzer
             }
         }
         if (best is not { } body || body.Distance > 0.02f)
-            throw new InvalidDataException("No body skin mesh has a neck opening where the face ends. The neck may be covered by gear.");
+            throw new InvalidDataException("No body skin mesh meets the face at the neck. Gear may be covering it.");
 
         var seam = BuildSeam(face, body.Side);
         var findings = new List<NeckSeamFinding>();
@@ -219,8 +226,8 @@ internal static class NeckSeamAnalyzer
         var (vertexGap, vertexAngle, weightDiff, colorDiff) = CompareRings(face, body.Side);
         findings.Add(new NeckSeamFinding("Neck ring fit", $"{face.Ring.Length} vertices", $"{body.Side.Ring.Length} vertices",
             vertexGap.Max > SnapRadius ? NeckSeamSeverity.Problem : vertexGap.Max > 0.0005f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
-            $"The body's neck edge lies {Mm(vertexGap.Mean)} from the face's on average ({Mm(vertexGap.Max)} at most)." +
-            (vertexGap.Max > SnapRadius ? " That is beyond the game's 5 mm connection snap, so the edges cannot be joined; the body or face mod reshapes the neck." : ""),
+            $"The body's neck edge is {Mm(vertexGap.Mean)} from the face's on average (up to {Mm(vertexGap.Max)})." +
+            (vertexGap.Max > SnapRadius ? " That exceeds the game's 5 mm snap limit, so the edges can't join; the body or face mod reshapes the neck." : ""),
             NeckSeamFixKind.None));
 
         var hasMorphs = faceModel.NeckMorphs.Count > 0;
@@ -228,39 +235,46 @@ internal static class NeckSeamAnalyzer
         findings.Add(new NeckSeamFinding("Neck connection data", hasMorphs ? $"{faceModel.NeckMorphs.Count} entries" : "Missing", "—",
             hasMorphs ? NeckSeamSeverity.Ok : morphs.Count > 0 ? NeckSeamSeverity.Problem : NeckSeamSeverity.Warning,
             hasMorphs
-                ? "The face model carries the connection vertices the game snaps the body's neck edge to."
+                ? "The face model has the connection data the game uses to snap the body's neck edge to it."
                 : morphs.Count > 0
-                    ? "The face model has no neck morph table, so the game cannot snap the body's neck edge onto the face. The fix adds one built from the face's own neck edge."
-                    : "The face model has no neck morph table, and one can't be built: its bone table lacks j_kubi or j_sebo_c.",
+                    ? "The face model has no neck connection data, so the game can't snap the body's neck to the face. The fix adds it."
+                    : "The face model has no neck connection data, and it can't be built because the model lacks the j_kubi or j_sebo_c bone.",
             morphs.Count > 0 ? NeckSeamFixKind.NeckMorph : NeckSeamFixKind.None));
 
         findings.Add(new NeckSeamFinding("Vertex normals at the edge", Deg(vertexAngle.Mean) + " avg", Deg(vertexAngle.Max) + " max",
             hasMorphs ? NeckSeamSeverity.Ok : vertexAngle.Max > 1.5f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Info,
             hasMorphs
                 ? "The connection snap gives both edges the face's normals in game."
-                : "Without connection data each side keeps its own normals along the edge; adding the data makes them identical.",
+                : "Without connection data each side keeps its own normals; adding it makes them match.",
             hasMorphs ? NeckSeamFixKind.None : NeckSeamFixKind.NeckMorph));
 
         findings.Add(new NeckSeamFinding("Skin weights at the edge", "", Percent(weightDiff),
             weightDiff > 0.05f ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
             weightDiff > 0.05f
-                ? "The face and body weight the neck edge to different bones, so the edges can separate when the head moves. This needs a model edit in Blender."
+                ? "The face and body weight the neck edge to different bones, so the edges can separate when the head moves. Fix this in Blender."
                 : "Both edges follow the same bones, so they stay together when the head moves.",
             NeckSeamFixKind.None));
 
         if (colorDiff.X > 0.05f || colorDiff.Z > 0.05f || colorDiff.W > 0.05f)
             findings.Add(new NeckSeamFinding("Vertex colour at the edge", "", $"R {colorDiff.X:0.00} · B {colorDiff.Z:0.00} · A {colorDiff.W:0.00}",
                 NeckSeamSeverity.Info,
-                "Vertex colour scales the skin shader at the edge: red how much muscle tone sharpens the normal map, blue the specular strength, alpha the detail tile. Differences need a model edit in Blender.",
+                "Vertex colour at the edge: red is muscle tone, blue is specular strength, alpha is the detail tile. Fix differences in Blender.",
                 NeckSeamFixKind.None));
 
         // ---- Textures: the face's whole, the body's at a smaller mip (it is only sampled at the seam) ----
         var faceTextures = new Dictionary<uint, (string, byte[])>();
         var faceImages = new Dictionary<uint, SeamImage>();
         var bodyImages = new Dictionary<uint, SeamImage>();
+        // A face split down the middle whose textures are still made for one side: its UVs read the wrong places in them,
+        // so its textures are neither compared nor blended until Make asymmetric mirrors them.
+        var oneSide = FaceAsymmetryPlanner.TexturesStillOneSide(faceInput, input.FaceOneSideExtent);
+        if (oneSide)
+            findings.Add(new NeckSeamFinding("Face textures", "One side", "—", NeckSeamSeverity.Problem,
+                "The face model has separate sides, but its textures only cover one side. Make the face asymmetric, then measure again.",
+                NeckSeamFixKind.None));
         foreach (var sampler in new[] { SkinMaterial.DiffuseSampler, SkinMaterial.NormalSampler, SkinMaterial.MaskSampler })
         {
-            if (TextureBytes(faceMaterialInput, faceMaterial, sampler) is { } faceTex)
+            if (!oneSide && TextureBytes(faceMaterialInput, faceMaterial, sampler) is { } faceTex)
             {
                 faceTextures[sampler] = faceTex;
                 faceImages[sampler] = SeamTextures.Decode(faceTex.Bytes, faceMaterial.FlagsFor(sampler));
@@ -285,13 +299,13 @@ internal static class NeckSeamAnalyzer
             scaleOff = ratio is < 0.7f or > 1.4f;
             findings.Add(new NeckSeamFinding("Skin detail tile size", $"{faceTiles:0} per m", $"{bodyTiles:0} per m",
                 scaleOff ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"The skin pore tile repeats {Ratio(ratio)} on the face at the neck (face g_TileScale {Join(faceScale)} over {faceDensity:0.00} UV/m, " +
-                $"body {Join(bodyScale)} over {bodyDensity:0.00} UV/m)." + (scaleOff ? " The fix brings both to the same size; choose where they meet." : ""),
+                $"The pore tile repeats {Ratio(ratio)} on the face at the neck (face: g_TileScale {Join(faceScale)} at {faceDensity:0.00} UV/m; " +
+                $"body: {Join(bodyScale)} at {bodyDensity:0.00} UV/m)." + (scaleOff ? " The fix matches both sizes; choose where they meet." : ""),
                 scaleOff ? NeckSeamFixKind.Material : NeckSeamFixKind.None));
         }
         if (!face.Mesh.HasUv2)
             findings.Add(new NeckSeamFinding("Face second UV set", "Missing", "—", NeckSeamSeverity.Warning,
-                "The face samples the skin detail tile with its second UV set, which this face model doesn't have.", NeckSeamFixKind.None));
+                "The face samples the skin detail tile with its second UV map, which this face model doesn't have.", NeckSeamFixKind.None));
 
         // Tile strength: TileAlpha × normal.b × vertex alpha on both sides, and × normal.a on the body.
         var bodyNormalA = bodyImages.TryGetValue(SkinMaterial.NormalSampler, out var bodyNormalMap)
@@ -302,7 +316,7 @@ internal static class NeckSeamAnalyzer
         var alphaOff = MathF.Abs(faceAlpha - bodyAlpha) > 0.05f;
         findings.Add(new NeckSeamFinding("Skin detail tile strength", $"{faceAlpha:0.00}", $"{bodyAlpha:0.00}",
             alphaOff ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
-            "How strongly the pore tile shows (g_TileAlpha; on the body also times the normal map's alpha at the neck).",
+            "How strongly the pore tile shows: g_TileAlpha (multiplied by the normal map's alpha on the body at the neck).",
             alphaOff ? NeckSeamFixKind.Material : NeckSeamFixKind.None));
 
         var faceIndex = faceMaterial.Constant(SkinMaterial.TileIndex)[0];
@@ -310,7 +324,7 @@ internal static class NeckSeamAnalyzer
         var indexOff = MathF.Abs(faceIndex - bodyIndex) > 0.01f;
         if (indexOff)
             findings.Add(new NeckSeamFinding("Skin detail tile pattern", $"{faceIndex:0}", $"{bodyIndex:0}", NeckSeamSeverity.Problem,
-                "The face and body use different pore patterns (g_TileIndex). A pattern can't be blended, so the fix gives both the pattern of the side the settings meet closer to.",
+                "The face and body use different pore patterns (g_TileIndex). Since patterns can't be blended, both take the pattern of whichever side the settings sit closer to.",
                 NeckSeamFixKind.Material));
 
         var other = new Dictionary<uint, (float[], float[])>();
@@ -328,7 +342,7 @@ internal static class NeckSeamAnalyzer
         }
         if (other.Count > 0)
             findings.Add(new NeckSeamFinding("Other skin settings", $"{other.Count} differ", "", NeckSeamSeverity.Warning,
-                "The fix brings them together: " + string.Join("; ", other.Select(o => $"{SkinMaterial.Names[o.Key]} face {Join(o.Value.Item1)}, body {Join(o.Value.Item2)}")) + ".",
+                "The fix matches these: " + string.Join("; ", other.Select(o => $"{SkinMaterial.Names[o.Key]} face {Join(o.Value.Item1)}, body {Join(o.Value.Item2)}")) + ".",
                 NeckSeamFixKind.Material));
         var match = new NeckSeamMaterialMatch
         {
@@ -340,9 +354,12 @@ internal static class NeckSeamAnalyzer
         // ---- Textures along the seam -------------------------------------------------------------
         var channels = CompareTextures(seam, faceImages, bodyImages, snapped: true);
         var blend = new HashSet<uint>();
-        void Channel(string title, uint sampler, float faceValue, float bodyValue, float threshold, string detail, string format = "0.000")
+        // Judged where the two sides differ most, not by the ring's averages: a difference at the sides or back alone shows there.
+        void Channel(string title, uint sampler, Pair pair, float threshold, string detail, string format = "0.000")
         {
-            var off = MathF.Abs(faceValue - bodyValue) > threshold;
+            var (faceValue, bodyValue) = (pair.Face, pair.Body);
+            var off = pair.MaxDifference > threshold;
+            detail += $" Values are averaged around the neck (max difference: {pair.MaxDifference.ToString(format)}).";
             if (off)
                 blend.Add(sampler);
             findings.Add(new NeckSeamFinding(title, faceValue.ToString(format), bodyValue.ToString(format),
@@ -350,23 +367,23 @@ internal static class NeckSeamAnalyzer
         }
         if (channels.Diffuse is { } diffuse)
         {
-            var off = diffuse.MaxDifference > 0.02f;
+            var off = diffuse.MaxDifference > ColourLimit;
             if (off)
                 blend.Add(SkinMaterial.DiffuseSampler);
             findings.Add(new NeckSeamFinding("Skin colour at the seam", Rgb(diffuse.Face), Rgb(diffuse.Body),
                 off ? NeckSeamSeverity.Problem : NeckSeamSeverity.Ok,
-                $"Diffuse colour on both sides of the neck, smoothed over 1 cm; the largest difference along the seam is {diffuse.MaxDifference * 255:0} of 255.",
+                $"Diffuse colour across the neck, smoothed over 1 cm (max difference: {diffuse.MaxDifference * 255:0.#} of 255).",
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         if (channels.SkinInfluence is { } influence)
-            Channel("Skin tone influence", SkinMaterial.NormalSampler, influence.Face, influence.Body, 0.03f,
-                "How much the character's skin colour tints the diffuse (normal map blue). A difference makes the seam show with some skin colours only.");
+            Channel("Skin tone influence", SkinMaterial.NormalSampler, influence, InfluenceLimit,
+                "How strongly skin colour tints the diffuse (normal map blue). A mismatch may only show on certain skin tones.");
         if (channels.Specular is { } specular)
-            Channel("Specular strength", SkinMaterial.MaskSampler, specular.Face, specular.Body, 0.03f, "Mask red at the seam.");
+            Channel("Specular strength", SkinMaterial.MaskSampler, specular, 0.03f, "Mask red at the seam.");
         if (channels.Roughness is { } roughness)
-            Channel("Roughness", SkinMaterial.MaskSampler, roughness.Face, roughness.Body, 0.03f, "Mask green at the seam; a difference changes how sharp and bright highlights are on either side.");
+            Channel("Roughness", SkinMaterial.MaskSampler, roughness, 0.03f, "Mask green at the seam; a difference changes highlight sharpness and brightness.");
         if (channels.Subsurface is { } subsurface)
-            Channel("Subsurface scattering", SkinMaterial.MaskSampler, subsurface.Face, subsurface.Body, 0.03f, "Mask blue at the seam.");
+            Channel("Subsurface scattering", SkinMaterial.MaskSampler, subsurface, 0.03f, "Mask blue at the seam.");
         if (channels.Normal is { } normal)
         {
             var off = normal.Max > NormalMapLimit;
@@ -374,9 +391,8 @@ internal static class NeckSeamAnalyzer
                 blend.Add(SkinMaterial.NormalSampler);
             findings.Add(new NeckSeamFinding("Surface normal at the seam", Deg(normal.Mean) + " avg", Deg(normal.Max) + " max",
                 normal.Max > 2 * NormalMapLimit ? NeckSeamSeverity.Problem : off ? NeckSeamSeverity.Warning : NeckSeamSeverity.Ok,
-                "The angle between the face's and the body's normal-mapped surface along the seam, as the shader builds it (with the connection snap applied), " +
-                "smoothed over 1 cm so single pores don't count. " +
-                $"The normal maps tilt the surface {Deg(normal.FaceTilt)} (face) and {Deg(normal.BodyTilt)} (body) away from the mesh there.",
+                "Angle between the face and body normal-mapped surfaces along the seam, smoothed over 1 cm (normal map tilt: " +
+                $"{Deg(normal.FaceTilt)} face, {Deg(normal.BodyTilt)} body).",
                 off ? NeckSeamFixKind.Textures : NeckSeamFixKind.None));
         }
         if (channels.LipMask > 0.05f)
@@ -657,7 +673,8 @@ internal static class NeckSeamAnalyzer
 
     // ---- Texture comparison ------------------------------------------------------------------------
 
-    internal readonly record struct Pair(float Face, float Body);
+    /// <param name="MaxDifference">The largest difference along the seam, both sides smoothed: a difference on one side of the neck shows here though the averages agree.</param>
+    internal readonly record struct Pair(float Face, float Body, float MaxDifference = 0f);
     internal readonly record struct ColourPair(Vector3 Face, Vector3 Body, float MaxDifference);
     internal readonly record struct NormalStats(float Mean, float Max, float FaceTilt, float BodyTilt);
 
@@ -687,7 +704,16 @@ internal static class NeckSeamAnalyzer
         }
 
         Pair? Channel(Vector4[]? f, Vector4[]? b, Func<Vector4, float> pick)
-            => f is null || b is null ? null : new Pair(f.Average(pick), b.Average(pick));
+        {
+            if (f is null || b is null)
+                return null;
+            var faceSmooth = Smooth(seam, f);
+            var bodySmooth = Smooth(seam, b);
+            var max = 0f;
+            for (var i = 0; i < f.Length; i++)
+                max = Math.Max(max, MathF.Abs(pick(faceSmooth[i]) - pick(bodySmooth[i])));
+            return new Pair(f.Average(pick), b.Average(pick), max);
+        }
 
         NormalStats? normal = null;
         if (faceNormal is not null && bodyNormal is not null)

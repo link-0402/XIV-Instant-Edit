@@ -7,8 +7,8 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
 
 namespace InstantEdit.Studio.Windows.Panels;
 
@@ -26,8 +26,8 @@ internal sealed class ItemBrowserPanel
 {
     private static readonly TimeSpan SearchDelay = TimeSpan.FromMilliseconds(150);
 
-    /// <summary>Weapons are offered in Build mode only: Edit mode's mods are opened from their game files, which it lists by gear and feature.</summary>
-    private readonly SubjectKind[] _kinds;
+    private readonly SubjectKind[] _kinds =
+        { SubjectKind.Gear, SubjectKind.Weapon, SubjectKind.Minion, SubjectKind.Mount, SubjectKind.Hair, SubjectKind.Face, SubjectKind.Tail, SubjectKind.Ear, SubjectKind.Animation };
     private readonly string[] _kindLabels;
 
     private readonly StudioHost _host;
@@ -39,6 +39,12 @@ internal sealed class ItemBrowserPanel
     private string[] _weaponCategories = { "All weapons" };
     private int _weaponCategory;
     private List<WeaponModel> _filteredWeapons = new();
+
+    // ── Minions and mounts ───────────────────────────────────────────────────
+    private List<CreatureModel> _filteredCreatures = new();
+
+    private bool IsCreatureKind => _kind is SubjectKind.Minion or SubjectKind.Mount;
+    private CreatureKind CreatureKindShown => _kind == SubjectKind.Mount ? CreatureKind.Mount : CreatureKind.Minion;
 
     // ── Animations ───────────────────────────────────────────────────────────
     private static readonly string[] AnimationLists = { "Emotes", "Other animations" };
@@ -52,6 +58,18 @@ internal sealed class ItemBrowserPanel
     private int _slotIndex;
     private List<GameDataService.GameItem> _allItems = new();
     private List<GameDataService.GameItem> _filtered = new();
+
+    // ── Free set finder (Gear) ───────────────────────────────────────────────
+    private bool _findFree;
+    private bool _freeAccessory;
+    private readonly HashSet<EquipSlot> _freeSlots = new() { EquipSlot.Body };
+    private bool _onlyFree;
+    private readonly List<FreeRow> _freeRows = new();
+    private int _freeSetCount;
+    private int _freeRevision = -1;
+
+    /// <summary>A row of the finder's list: a set's header, or one item of a slot asked for.</summary>
+    private readonly record struct FreeRow(ItemSet Set, GameDataService.GameItem? Item);
 
     // ── Features ─────────────────────────────────────────────────────────────
     private string _featureRace;
@@ -71,11 +89,6 @@ internal sealed class ItemBrowserPanel
         _host  = host;
         _session = session;
         _slotLabels = _allSlots.Select(s => SlotInfo.DisplayLabelMap[s]).ToArray();
-
-        bool build = session is PortSession;
-        _kinds = build
-            ? new[] { SubjectKind.Gear, SubjectKind.Weapon, SubjectKind.Hair, SubjectKind.Face, SubjectKind.Tail, SubjectKind.Ear, SubjectKind.Animation }
-            : new[] { SubjectKind.Gear, SubjectKind.Hair, SubjectKind.Face, SubjectKind.Tail, SubjectKind.Ear };
         _kindLabels = _kinds.Select(KindTab).ToArray();
 
         var cfg = host.Configuration;
@@ -90,8 +103,8 @@ internal sealed class ItemBrowserPanel
     {
         if (!_host.GameData.IsItemCacheReady)
         {
-            Gui.SectionHeader("Replace");
-            Waiting("Reading the game's item list");
+            Lu.SectionHeader("Replace");
+            Waiting("Loading game items");
             return;
         }
 
@@ -100,16 +113,22 @@ internal sealed class ItemBrowserPanel
             // The last pick may be an animation, which resolves from the emote list read on a worker.
             if (!ModpackLoading.CanResolve(new[] { _host.Configuration.LastItemRowId }, _host.GameData.AnimationScanStatus))
             {
-                Gui.SectionHeader("Replace");
+                Lu.SectionHeader("Replace");
                 Waiting("Reading the game's emotes");
                 return;
             }
             FirstLoad();
         }
 
-        Gui.SectionHeader("Browse the game", _session is PortSession
-            ? "Press + on anything, or drag it onto the modpack list on the left, to add it. Set-ups are saved per item, so removing and re-adding one keeps its work."
-            : $"Press + on gear or a feature, or drag it onto the list on the left, to add it to the {_session.ShelfName}: its game files are listed there, ready for files of your own.");
+        var occupied = _host.Library.Occupied;
+        occupied.Need(_host.Library.PlayerCollection());
+        if (_findFree && _kind == SubjectKind.Gear && occupied.Revision != _freeRevision)
+            RefreshFreeSets();
+
+        Lu.SectionHeader("Browse the game");
+        Lu.Tooltip(_session is PortSession
+            ? "Click + or drag an item to the modpack list on the left."
+            : $"Click + or drag an item to the list on the left to add it to the {_session.ShelfName}.");
         DrawKindSwitch();
         ImGui.Spacing();
 
@@ -117,6 +136,7 @@ internal sealed class ItemBrowserPanel
         {
             SubjectKind.Gear      => DrawGearFilters(),
             SubjectKind.Weapon    => DrawWeaponFilters(),
+            SubjectKind.Minion or SubjectKind.Mount => true,
             SubjectKind.Animation => DrawAnimationFilters(),
             _                     => DrawFeatureFilters(),
         };
@@ -132,8 +152,10 @@ internal sealed class ItemBrowserPanel
         {
             switch (_kind)
             {
+                case SubjectKind.Gear when _findFree: DrawFreeSetList(); break;
                 case SubjectKind.Gear:      DrawGearList();      break;
                 case SubjectKind.Weapon:    DrawWeaponList();    break;
+                case SubjectKind.Minion or SubjectKind.Mount: DrawCreatureList(); break;
                 case SubjectKind.Animation: DrawAnimationList(); break;
                 default:                    DrawFeatureList();   break;
             }
@@ -142,15 +164,17 @@ internal sealed class ItemBrowserPanel
 
         var (shown, total) = _kind switch
         {
+            SubjectKind.Gear when _findFree => (_freeSetCount, _freeSetCount),
             SubjectKind.Gear      => (_filtered.Count, _allItems.Count),
             SubjectKind.Weapon    => (_filteredWeapons.Count, WeaponsInCategory().Count()),
+            SubjectKind.Minion or SubjectKind.Mount => (_filteredCreatures.Count, _host.GameData.GetCreatures(CreatureKindShown).Count),
             SubjectKind.Animation => (_filteredAnimations.Count, _host.GameData.AnimationTargets(_animationList == 0)?.Count ?? 0),
             _                     => (_featureIds.Count, AllIdsForRace().Count),
         };
-        Gui.Hint(shown == total ? $"{total} {Noun(total)}" : $"{shown} of {total} {Noun(total)}");
+        Lu.Hint(shown == total ? $"{total} {Noun(total)}" : $"{shown} of {total} {Noun(total)}");
         ImGui.SameLine();
         var inPack = $"{_session.ShelfCount} in the {_session.ShelfName}";
-        Gui.AlignRight(ImGui.CalcTextSize(inPack).X);
+        Lu.AlignRight(ImGui.CalcTextSize(inPack).X);
         ImGui.TextColored(Theme.Accent, inPack);
     }
 
@@ -164,16 +188,20 @@ internal sealed class ItemBrowserPanel
 
     private string Noun(int n) => _kind switch
     {
-        SubjectKind.Gear      => "items",
+        SubjectKind.Gear      => _findFree ? "sets" : "items",
         SubjectKind.Weapon    => "weapon models",
+        SubjectKind.Minion    => "minions",
+        SubjectKind.Mount     => "mount models",
         SubjectKind.Animation => _animationList == 0 ? "emotes" : "animations",
-        _                     => $"{FeatureNaming.KindLabel(_kind).ToLowerInvariant()} ids",
+        _                     => $"{FeatureNaming.KindLabel(_kind).ToLowerInvariant()} IDs",
     };
 
     private static string KindTab(SubjectKind kind) => kind switch
     {
         SubjectKind.Gear      => "Gear",
         SubjectKind.Weapon    => "Weapons",
+        SubjectKind.Minion    => "Minions",
+        SubjectKind.Mount     => "Mounts",
         SubjectKind.Ear       => "Ears",
         SubjectKind.Animation => "Animations",
         _                     => FeatureNaming.KindLabel(kind),
@@ -181,9 +209,9 @@ internal sealed class ItemBrowserPanel
 
     private static void Waiting(string text)
     {
-        Gui.Icon(FontAwesomeIcon.Hourglass, Theme.Muted);
+        Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Muted);
         ImGui.SameLine();
-        Gui.Hint(text);
+        Lu.Hint(text);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -192,12 +220,18 @@ internal sealed class ItemBrowserPanel
 
     private void DrawKindSwitch()
     {
+        // As many buttons per row as fit their longest label; the rest wrap to an even second row.
         float spacing = ImGui.GetStyle().ItemSpacing.X * 0.5f;
-        float w = (ImGui.GetContentRegionAvail().X - spacing * (_kinds.Length - 1)) / _kinds.Length;
+        float avail = ImGui.GetContentRegionAvail().X;
+        float least = _kindLabels.Max(l => ImGui.CalcTextSize(l).X) + ImGui.GetStyle().FramePadding.X * 2;
+        int fit = Math.Clamp((int)((avail + spacing) / (least + spacing)), 1, _kinds.Length);
+        int rows = (_kinds.Length + fit - 1) / fit;
+        int perRow = (_kinds.Length + rows - 1) / rows;
+        float w = (avail - spacing * (perRow - 1)) / perRow;
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(spacing, ImGui.GetStyle().ItemSpacing.Y));
         for (int i = 0; i < _kinds.Length; i++)
         {
-            if (i > 0) ImGui.SameLine();
+            if (i % perRow != 0) ImGui.SameLine();
             bool active = _kind == _kinds[i];
             ImGui.PushStyleColor(ImGuiCol.Button, active ? Theme.Accent with { W = 0.45f } : Theme.Band);
             ImGui.PushStyleColor(ImGuiCol.Text,   active ? new Vector4(1, 1, 1, 1) : Theme.Muted);
@@ -214,22 +248,92 @@ internal sealed class ItemBrowserPanel
 
     private bool DrawGearFilters()
     {
-        ImGui.SetNextItemWidth(-1);
-        if (ComboWheel.Combo("##Slot", ref _slotIndex, _slotLabels))
+        float button = ImGui.GetFrameHeight();
+        if (_findFree)
         {
-            Reload();
-            SaveBrowserState();
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Accent, "Free item sets");
+            ImGui.SameLine();
+            Lu.AlignRight(button);
         }
-        Gui.Tooltip("Equipment slot");
+        else
+        {
+            ImGui.SetNextItemWidth(-(button + ImGui.GetStyle().ItemSpacing.X));
+            if (Lu.Combo("##Slot", ref _slotIndex, _slotLabels))
+            {
+                Reload();
+                SaveBrowserState();
+            }
+            Lu.Tooltip("Equipment slot");
+            ImGui.SameLine();
+        }
+
+        ImGui.PushStyleColor(ImGuiCol.Text, _findFree ? Theme.Accent : Theme.Muted);
+        if (Lu.IconButton("FindFree", FontAwesomeIcon.LayerGroup, _findFree ? "Back to the slot list" : "Find item sets with free slots"))
+        {
+            _findFree = !_findFree;
+            ApplyFilter();
+        }
+        ImGui.PopStyleColor();
+
+        if (_findFree && DrawFreeSetFilters())
+            ApplyFilter();
         return true;
     }
+
+    /// <summary>The finder's slot boxes, gear on one row and accessories on the next, and "Only these free". Returns whether one changed.</summary>
+    private bool DrawFreeSetFilters()
+    {
+        bool changed = SlotBoxes(FreeSets.GearSlots, accessory: false);
+        changed |= SlotBoxes(FreeSets.AccessorySlots, accessory: true);
+        changed |= ImGui.Checkbox("Only these free##OnlyFree", ref _onlyFree);
+        Lu.Tooltip("Show only sets whose other slots are all modded.");
+        return changed;
+    }
+
+    /// <summary>One group's slot boxes; ticking one clears the other group, as gear and accessory ids are counted apart.</summary>
+    private bool SlotBoxes(EquipSlot[] slots, bool accessory)
+    {
+        bool changed = false;
+        for (int i = 0; i < slots.Length; i++)
+        {
+            var slot = slots[i];
+            var label = $"{FreeSlotLabel(slot)}##free{slot}";
+            if (i > 0)
+            {
+                float width = ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + ImGui.CalcTextSize(FreeSlotLabel(slot)).X;
+                ImGui.SameLine();
+                if (ImGui.GetContentRegionAvail().X < width)
+                    ImGui.NewLine();
+            }
+            bool on = _freeAccessory == accessory && _freeSlots.Contains(slot);
+            if (!ImGui.Checkbox(label, ref on))
+                continue;
+            if (_freeAccessory != accessory)
+            {
+                _freeSlots.Clear();
+                _freeAccessory = accessory;
+            }
+            if (on) _freeSlots.Add(slot);
+            else    _freeSlots.Remove(slot);
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static string FreeSlotLabel(EquipSlot slot) => slot switch
+    {
+        EquipSlot.Earring                       => "Ears",
+        EquipSlot.RingRight or EquipSlot.RingLeft => "Ring",
+        _                                       => SlotInfo.DisplayLabelMap[slot],
+    };
 
     private bool DrawWeaponFilters()
     {
         ImGui.SetNextItemWidth(-1);
-        if (ComboWheel.Combo("##WeaponCategory", ref _weaponCategory, _weaponCategories))
+        if (Lu.Combo("##WeaponCategory", ref _weaponCategory, _weaponCategories))
             ApplyFilter();
-        Gui.Tooltip("Weapon class");
+        Lu.Tooltip("Weapon class");
         return true;
     }
 
@@ -237,9 +341,9 @@ internal sealed class ItemBrowserPanel
     private bool DrawAnimationFilters()
     {
         ImGui.SetNextItemWidth(-1);
-        if (ComboWheel.Combo("##AnimationList", ref _animationList, AnimationLists))
+        if (Lu.Combo("##AnimationList", ref _animationList, AnimationLists))
             ApplyFilter();
-        Gui.Tooltip("Emotes come with their start and end. Other animations are every other action timeline the game has, by name.");
+        Lu.Tooltip("Emotes include start and end animations. Other animations are all remaining action timelines by name.");
 
         var targets = _host.GameData.AnimationTargets(_animationList == 0);
         if (targets == null)
@@ -272,7 +376,7 @@ internal sealed class ItemBrowserPanel
         }
         if (ids.Count == 0)
         {
-            Gui.HintWrapped($"No {FeatureNaming.KindLabel(_kind).ToLowerInvariant()} models were found in the game files.");
+            Lu.HintWrapped($"No {FeatureNaming.KindLabel(_kind).ToLowerInvariant()} models were found in the game files.");
             return false;
         }
 
@@ -287,14 +391,14 @@ internal sealed class ItemBrowserPanel
 
         var labels = races.Select(rg => rg.DisplayName).ToArray();
         ImGui.SetNextItemWidth(-1);
-        if (ComboWheel.Combo("##FeatureRace", ref raceIdx, labels))
+        if (Lu.Combo("##FeatureRace", ref raceIdx, labels))
         {
             _featureRace = races[raceIdx].RaceCode;
             ApplyFilter();
             SaveBrowserState();
         }
-        Gui.Tooltip(_kind == SubjectKind.Hair
-            ? "Race the hairstyle is opened for. More races can be added in the item's set-up."
+        Lu.Tooltip(_kind == SubjectKind.Hair
+            ? "Race to open this hairstyle for. You can add more races in the item's set-up."
             : "Race and gender this feature belongs to.");
         return true;
     }
@@ -303,9 +407,9 @@ internal sealed class ItemBrowserPanel
     {
         var hint = _kind switch
         {
-            SubjectKind.Gear or SubjectKind.Weapon => "Search name or model id",
+            SubjectKind.Gear or SubjectKind.Weapon or SubjectKind.Minion or SubjectKind.Mount => "Search name or model ID",
             SubjectKind.Animation                  => "Search name, command or animation key",
-            _                                      => "Search id",
+            _                                      => "Search ID",
         };
         ImGui.SetNextItemWidth(-(ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X));
         if (ImGui.InputTextWithHint("##Search", hint, ref _search, 256))
@@ -315,7 +419,7 @@ internal sealed class ItemBrowserPanel
         }
         ImGui.SameLine();
         ImGui.PushStyleColor(ImGuiCol.Text, _configuredOnly ? Theme.Accent : Theme.Muted);
-        if (Gui.IconButton(FontAwesomeIcon.Star, "ConfiguredOnly",
+        if (Lu.IconButton("ConfiguredOnly", FontAwesomeIcon.Star,
                 _configuredOnly ? "Showing only what you have set up — click to show all" : "Show only what you have set up"))
         {
             _configuredOnly = !_configuredOnly;
@@ -339,25 +443,67 @@ internal sealed class ItemBrowserPanel
     {
         if (_filtered.Count == 0)
         {
-            Gui.Hint(_configuredOnly ? "(no set-up items in this slot)" : "(no items match)");
+            Lu.Hint(_configuredOnly ? "(no items set up in this slot)" : "(no items match)");
             return;
         }
 
         int selected = _scrollToSelection ? _filtered.FindIndex(i => i.RowId == SelectedKey) : -1;
-        DrawTiles(_filtered.Count, selected, i =>
+        DrawTiles(_filtered.Count, selected, i => DrawGearTile(_filtered[i]));
+    }
+
+    private void DrawGearTile(GameDataService.GameItem item)
+        => DrawTile(item.RowId, item.Name, $"{SlotInfo.DisplayLabelMap[item.Slot]} · {item.ModelIdDisplay}", _session.HasWork(item.RowId),
+            () => new GearSubject(item), item.Icon,
+            $"{item.Name}\nModel {item.ModelIdDisplay}", item.Name);
+
+    /// <summary>The finder's results: each set's header, then the items of the slots asked for.</summary>
+    private void DrawFreeSetList()
+    {
+        var occupied = _host.Library.Occupied;
+        if (!occupied.Ready)
         {
-            var item = _filtered[i];
-            DrawTile(item.RowId, item.Name, $"{SlotInfo.DisplayLabelMap[item.Slot]} · {item.ModelIdDisplay}", _session.HasWork(item.RowId),
-                () => new GearSubject(item), item.Icon,
-                $"{item.Name}\nModel {item.ModelIdDisplay}");
+            Waiting(occupied.Unknown || _host.Library.PlayerCollection() == null ? "Penumbra isn't responding" : "Reading what your mods change");
+            return;
+        }
+        if (_freeSlots.Count == 0)
+        {
+            Lu.Hint("(tick a slot)");
+            return;
+        }
+        if (_freeRows.Count == 0)
+        {
+            Lu.Hint("(no sets match)");
+            return;
+        }
+
+        float header = ImGui.GetFrameHeight(), tile = Tile.Height();
+        var heights = _freeRows.Select(r => r.Item == null ? header : tile).ToList();
+        VirtualRows.Draw(heights, i =>
+        {
+            var row = _freeRows[i];
+            if (row.Item is { } item)
+                DrawGearTile(item);
+            else
+                DrawSetHeader(row.Set);
         });
+    }
+
+    private void DrawSetHeader(ItemSet set)
+    {
+        int free = set.Slots.Count(s => !s.Taken);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Accent, set.IdDisplay);
+        ImGui.SameLine();
+        Lu.Hint($"{free} of {set.Slots.Count} slots free");
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(string.Join("\n", set.Slots.Select(s => $"{FreeSlotLabel(s.Slot)}: {(s.Taken ? "modded" : "free")}")));
     }
 
     private void DrawWeaponList()
     {
         if (_filteredWeapons.Count == 0)
         {
-            Gui.Hint(_configuredOnly ? "(no set-up weapons here)" : "(no weapons match)");
+            Lu.Hint(_configuredOnly ? "(no weapons set up here)" : "(no weapons match)");
             return;
         }
 
@@ -369,15 +515,49 @@ internal sealed class ItemBrowserPanel
             DrawTile(subject.Key, subject.DisplayName,
                 $"{(weapon.Category.Length > 0 ? weapon.Category : "Weapon")} · {weapon.IdDisplay}{(weapon.OffHand ? " · off hand" : "")}",
                 _session.HasWork(subject.Key), () => subject, weapon.Icon,
-                $"{subject.DisplayName}\n{subject.ModelGamePath(default)}");
+                $"{subject.DisplayName}\n{subject.ModelGamePath(default)}", weapon.Name);
         });
+    }
+
+    private void DrawCreatureList()
+    {
+        if (_filteredCreatures.Count == 0)
+        {
+            Lu.Hint(_configuredOnly ? "(nothing set up here)" : "No matches");
+            return;
+        }
+
+        int selected = _scrollToSelection ? _filteredCreatures.FindIndex(c => CreatureSubject.KeyOf(c) == SelectedKey) : -1;
+        DrawTiles(_filteredCreatures.Count, selected, i =>
+        {
+            var creature = _filteredCreatures[i];
+            var subject = new CreatureSubject(creature);
+            var variant = creature.Variant > 1 ? $" · v{creature.Variant}" : string.Empty;
+            DrawTile(subject.Key, subject.DisplayName, $"{subject.KindLabel} · {creature.IdDisplay}{variant}", _session.HasWork(subject.Key),
+                () => subject, creature.Icon, $"{subject.DisplayName}\n{subject.ModelGamePath(default)}",
+                extraBadge: SharedModelBadge(_host.GameData, subject));
+        });
+    }
+
+    /// <summary>A badge naming the other minions and mounts a creature's model also changes; null for anything else.</summary>
+    internal static Badge? SharedModelBadge(GameDataService gameData, PortSubject subject)
+    {
+        if (subject is not CreatureSubject creature)
+            return null;
+        var others = gameData.CreaturesSharing(creature.Model);
+        if (others.Count == 0)
+            return null;
+        const int shown = 6;
+        var names = string.Join(", ", others.Take(shown).Select(c => new CreatureSubject(c).DisplayName));
+        var more = others.Count > shown ? $" and {others.Count - shown} more" : string.Empty;
+        return new Badge("shared model", Theme.Warn, $"Also changes {names}{more}.");
     }
 
     private void DrawAnimationList()
     {
         if (_filteredAnimations.Count == 0)
         {
-            Gui.Hint(_configuredOnly ? "(nothing set up here)" : "(nothing matches)");
+            Lu.Hint(_configuredOnly ? "(nothing set up here)" : "No matches");
             return;
         }
 
@@ -399,7 +579,7 @@ internal sealed class ItemBrowserPanel
     {
         if (_featureIds.Count == 0)
         {
-            Gui.Hint(_configuredOnly ? "(nothing set up for this race)" : "(no ids match)");
+            Lu.Hint(_configuredOnly ? "(nothing set up for this race)" : "(no IDs match)");
             return;
         }
 
@@ -439,16 +619,24 @@ internal sealed class ItemBrowserPanel
     /// its set-up); adding takes the + button or a drag onto the modpack list, so a stray click never
     /// changes the modpack.
     /// </summary>
-    private void DrawTile(uint key, string name, string subtitle, bool configured, Func<PortSubject> subject, uint icon, string tooltip)
+    private void DrawTile(uint key, string name, string subtitle, bool configured, Func<PortSubject> subject, uint icon, string tooltip,
+        string? itemName = null, Badge? extraBadge = null)
     {
         bool inPack = _session.OnShelf(key);
         bool sel = key == _picked || key == SelectedKey;
+        // Gear and weapons: the mods of the player's collection that already change this item.
+        var changedBy = itemName != null ? _host.Library.Occupied.ModsChanging(itemName, OwnMod) : Array.Empty<ModRef>();
+        var modded = changedBy.Count > 0 ? ChangedByText(changedBy) : null;
 
         var badges = new List<Badge>();
         if (inPack)
             badges.Add(new Badge($"in the {_session.ShelfName}", Theme.Good));
         else if (configured)
-            badges.Add(new Badge("set up before", Theme.Accent, "You have a set-up saved for this; adding it again brings it back."));
+            badges.Add(new Badge("set up before", Theme.Accent, "You have a saved set-up for this. Adding it again restores it."));
+        if (modded != null)
+            badges.Add(new Badge("modded", Theme.Bad, modded));
+        if (extraBadge is { } extra)
+            badges.Add(extra);
 
         var add = new TileAction(inPack ? FontAwesomeIcon.ArrowRight : FontAwesomeIcon.Plus,
             inPack ? $"In this {_session.ShelfName} — open it" : $"Add to this {_session.ShelfName}",
@@ -463,12 +651,14 @@ internal sealed class ItemBrowserPanel
         {
             Id          = $"k{key}",
             Title       = name,
-            TitleColor  = configured && !inPack ? Theme.Accent : null,
+            TitleColor  = modded != null ? Theme.Bad : configured && !inPack ? Theme.Accent : null,
             Subtitle    = subtitle,
             Icon        = _kind switch
             {
                 SubjectKind.Gear      => FontAwesomeIcon.Tshirt,
                 SubjectKind.Weapon    => FontAwesomeIcon.ShieldAlt,
+                SubjectKind.Minion    => FontAwesomeIcon.Paw,
+                SubjectKind.Mount     => FontAwesomeIcon.Horse,
                 SubjectKind.Animation => FontAwesomeIcon.Running,
                 _                     => FontAwesomeIcon.User,
             },
@@ -478,7 +668,8 @@ internal sealed class ItemBrowserPanel
             Actions     = new[] { add },
             Selected    = sel,
             AfterButton = () => SubjectDrop.Source(subject(), inPack, _session.ShelfName),
-            Tooltip     = tooltip + (inPack ? $"\n\nAlready in the {_session.ShelfName}." : "\n\nAdd it with + or by dragging it onto the list on the left."),
+            Tooltip     = tooltip + (modded != null ? $"\n\n{modded}" : string.Empty)
+                        + (inPack ? $"\n\nAlready in the {_session.ShelfName}." : "\n\nAdd it with + or by dragging it onto the list on the left."),
         }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height()));
 
         if (result.Clicked)
@@ -488,6 +679,17 @@ internal sealed class ItemBrowserPanel
         }
         if (result.DoubleClicked)
             _session.AddToShelf(subject());
+    }
+
+    /// <summary>The mod open in Edit mode, whose own changes don't count as another mod's; null in Build mode.</summary>
+    private string? OwnMod => (_session as ModSession)?.Project?.FolderName;
+
+    private string ChangedByText(IReadOnlyList<ModRef> mods)
+    {
+        const int shown = 8;
+        var lines = string.Join("\n", mods.Take(shown).Select(m => $"• {m.Name}"));
+        var more = mods.Count > shown ? $"\nand {mods.Count - shown} more" : string.Empty;
+        return $"Changed in {_host.Library.Occupied.CollectionName} by:\n{lines}{more}";
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -512,6 +714,9 @@ internal sealed class ItemBrowserPanel
                 break;
             case WeaponSubject when Array.IndexOf(_kinds, SubjectKind.Weapon) >= 0:
                 _kind = SubjectKind.Weapon;
+                break;
+            case CreatureSubject creature when Array.IndexOf(_kinds, creature.Kind) >= 0:
+                _kind = creature.Kind;
                 break;
             case AnimationSubject animation when Array.IndexOf(_kinds, SubjectKind.Animation) >= 0:
                 _kind = SubjectKind.Animation;
@@ -579,13 +784,26 @@ internal sealed class ItemBrowserPanel
             return;
         }
 
+        if (IsCreatureKind)
+        {
+            IEnumerable<CreatureModel> creatures = _host.GameData.GetCreatures(CreatureKindShown);
+            if (_configuredOnly)
+                creatures = creatures.Where(c => _session.HasWork(CreatureSubject.KeyOf(c)));
+            if (q.Length > 0)
+                creatures = creatures.Where(c => ItemSearch.Matches(c.Name, q)
+                                              || c.IdDisplay.Contains(q, StringComparison.OrdinalIgnoreCase))
+                                     .OrderBy(c => c.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase) ? 0 : 1);
+            _filteredCreatures = creatures.ToList();
+            return;
+        }
+
         if (_kind == SubjectKind.Weapon)
         {
             IEnumerable<WeaponModel> weapons = WeaponsInCategory();
             if (_configuredOnly)
                 weapons = weapons.Where(w => _session.HasWork(new WeaponSubject(w).Key));
             if (q.Length > 0)
-                weapons = weapons.Where(w => w.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+                weapons = weapons.Where(w => ItemSearch.Matches(w.Name, q)
                                           || w.IdDisplay.Contains(q, StringComparison.OrdinalIgnoreCase))
                                  .OrderBy(w => w.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase) ? 0 : 1);
             _filteredWeapons = weapons.ToList();
@@ -604,6 +822,12 @@ internal sealed class ItemBrowserPanel
             return;
         }
 
+        if (_findFree)
+        {
+            RefreshFreeSets();
+            return;
+        }
+
         IEnumerable<GameDataService.GameItem> source = _allItems;
         if (_configuredOnly)
             source = source.Where(i => _session.HasWork(i.RowId));
@@ -614,12 +838,18 @@ internal sealed class ItemBrowserPanel
             return;
         }
 
+        if (ItemSearch.TryParseSetVariant(q, out var set, out var variant))
+        {
+            _filtered = source.Where(i => i.ModelId == set && i.Variant == variant).OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ToList();
+            return;
+        }
+
         bool StartsWithQ(GameDataService.GameItem i) =>
             i.Name.StartsWith(q, StringComparison.OrdinalIgnoreCase) ||
             i.ModelIdPadded.StartsWith(q, StringComparison.OrdinalIgnoreCase) ||
             i.ModelIdDisplay.StartsWith(q, StringComparison.OrdinalIgnoreCase);
         bool ContainsQ(GameDataService.GameItem i) =>
-            i.Name.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+            ItemSearch.Matches(i.Name, q) ||
             i.ModelIdPadded.Contains(q, StringComparison.OrdinalIgnoreCase) ||
             i.ModelIdDisplay.Contains(q, StringComparison.OrdinalIgnoreCase);
 
@@ -627,6 +857,47 @@ internal sealed class ItemBrowserPanel
         var starts   = list.Where(StartsWithQ).OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
         var contains = list.Where(i => !StartsWithQ(i) && ContainsQ(i)).OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase);
         _filtered = starts.Concat(contains).ToList();
+    }
+
+    /// <summary>Finds the free sets again: the slots asked for, the search (a set id or an item name), and what the mods change now.</summary>
+    private void RefreshFreeSets()
+    {
+        var occupied = _host.Library.Occupied;
+        _freeRevision = occupied.Revision;
+        _freeRows.Clear();
+        _freeSetCount = 0;
+        if (!occupied.Ready)
+            return;
+
+        var own = OwnMod;
+        var q = _search.Trim();
+        var sets = FreeSets.Find(_allSlots.SelectMany(s => _host.GameData.GetAllItemsForSlot(s)), _freeAccessory, _freeSlots, _onlyFree,
+            item => occupied.IsChanged(item.Name, own));
+        bool bySetVariant = ItemSearch.TryParseSetVariant(q, out var setId, out var variant);
+        foreach (var set in sets)
+        {
+            if (bySetVariant)
+            {
+                var items = set.SetId == setId
+                    ? set.Slots.Where(s => _freeSlots.Contains(s.Slot)).SelectMany(s => s.Items).Where(i => i.Variant == variant).ToList()
+                    : null;
+                if (items is not { Count: > 0 })
+                    continue;
+                _freeSetCount++;
+                _freeRows.Add(new FreeRow(set, null));
+                foreach (var item in items)
+                    _freeRows.Add(new FreeRow(set, item));
+                continue;
+            }
+            if (q.Length > 0 && !set.IdDisplay.Contains(q, StringComparison.OrdinalIgnoreCase) && !set.SetId.ToString().Contains(q, StringComparison.Ordinal)
+                && !set.Slots.Any(s => s.Items.Any(i => ItemSearch.Matches(i.Name, q))))
+                continue;
+            _freeSetCount++;
+            _freeRows.Add(new FreeRow(set, null));
+            foreach (var slot in set.Slots.Where(s => _freeSlots.Contains(s.Slot)))
+                foreach (var item in slot.Items)
+                    _freeRows.Add(new FreeRow(set, item));
+        }
     }
 
     private void SaveBrowserState()

@@ -21,6 +21,7 @@
     <Deterministic>true</Deterministic>
   </PropertyGroup>
 
+
   <PropertyGroup>
     <DalamudDevPath Condition="Exists('$(APPDATA)\XIVLauncher\addon\Hooks\dev\Dalamud.dll')">$(APPDATA)\XIVLauncher\addon\Hooks\dev</DalamudDevPath>
     <DalamudDevPath Condition="'$(DalamudDevPath)' == ''">$(APPDATA)\XIVLauncher\addon\Hooks</DalamudDevPath>
@@ -54,12 +55,18 @@
     <PackageReference Include="SixLabors.ImageSharp" Version="3.1.12" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\LinkUi\LinkUi\LinkUi.csproj" />
+  </ItemGroup>
+
   <!--
     ImageSharp 4 needs a paid license key to build, so the Mod Browser stays on 3.1 (Six Labors
-    Split License, free for open source). Its open advisories are in TIFF encoding, BigTIFF and ICC
-    profile decoding, and histogram equalization. The plugin never encodes TIFF or equalizes, and it
-    decodes only through Studio/Services/StudioImages.cs: no TIFF decoder, and metadata (ICC
-    profiles included) skipped. Drop these suppressions when moving to a version without them.
+    Split License, free for open source). Its open advisories are in TIFF encoding and decoding
+    (GHSA-v76p-62qx-wwq2 is the tiled fax TIFF decoder), BigTIFF and ICC profile decoding, and histogram
+    equalization. The plugin never encodes TIFF or equalizes, and it decodes only through
+    Studio/Services/StudioImages.cs: no TIFF decoder, and metadata (ICC profiles included) skipped.
+    Every Image.Load/Identify in the plugin passes that configuration; keep it that way.
+    Drop these suppressions when moving to a version without them.
   -->
   <ItemGroup>
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-gwg2-r3hj-4w44" />
@@ -67,6 +74,7 @@
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-j9gm-c75j-xc9q" />
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-wmxv-xphr-5c9g" />
     <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-jjfr-hcj7-qf5w" />
+    <NuGetAuditSuppress Include="https://github.com/advisories/GHSA-v76p-62qx-wwq2" />
   </ItemGroup>
 
   <ItemGroup>
@@ -122,6 +130,8 @@
     <EmbeddedResource Include="Services\Animations\TmbLayouts.json" />
     <!-- The Bones window's body artwork, from Brio (GPL-3.0); see THIRD-PARTY-NOTICES.md. -->
     <EmbeddedResource Include="Resources\Pose\*.png" LogicalName="InstantEdit.Pose.%(Filename)%(Extension)" />
+    <!-- The GPose icon that opens the Timeline: images\icon.png at 96 px. -->
+    <EmbeddedResource Include="Resources\GPoseIcon.png" LogicalName="InstantEdit.GPoseIcon.png" />
     <!-- The Substance Painter plugin, installed from Settings. Its PLUGIN_VERSION is its own version (see ComponentVersions). -->
     <EmbeddedResource Include="..\Tools\SubstancePainter\xiv_instant_edit\*.py" LogicalName="InstantEdit.PainterPlugin.%(Filename)%(Extension)" />
     <!-- Run by setup in a windowless Blender to add the GitHub extension repository and install the add-on. -->

@@ -33,7 +33,7 @@ internal sealed class ModBrowserTab
     {
         if (_library is null)
         {
-            Widgets.EmptyState(FontAwesomeIcon.FolderOpen, "Mod Browser unavailable", "It could not be started. See the log for why.");
+            Lu.EmptyState(FontAwesomeIcon.FolderOpen, "Mod Browser unavailable", "Could not start Mod Browser. Check the log for details.");
             return;
         }
         _library.Draw();
@@ -53,7 +53,7 @@ internal sealed class ModBrowserTab
             var root = _penumbra.GetModDirectory();
             if (string.IsNullOrWhiteSpace(root))
             {
-                _feed.SetStatus("Penumbra's mod folder is unknown, so the mod can't be opened.", FeedbackSeverity.Warning);
+                _feed.SetStatus("Can't open the mod because Penumbra's mod folder is unknown.", FeedbackSeverity.Warning);
                 return;
             }
             folder = Path.Combine(root, modDirectory);

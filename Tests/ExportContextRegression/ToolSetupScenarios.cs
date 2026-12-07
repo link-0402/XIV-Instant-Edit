@@ -9,6 +9,7 @@ internal static class ToolSetupScenarios
     public static void Run(string testRoot)
     {
         SteamLibrariesParse();
+        BlenderLauncherIsACandidate();
         CommandLinesAndVersions();
         VersionRangesAreEnforced(testRoot);
         PainterLogNamesItsFolders();
@@ -41,6 +42,17 @@ internal static class ToolSetupScenarios
         var libraries = InstalledSoftware.ParseSteamLibraryFolders(vdf);
         Require(libraries.SequenceEqual([@"C:\Program Files (x86)\Steam", @"D:\SteamLibrary"]),
             "Steam's libraryfolders.vdf yields every library path, unescaped");
+    }
+
+    private static void BlenderLauncherIsACandidate()
+    {
+        // The .blend file association names blender-launcher.exe; detection must keep it to map it to blender.exe.
+        string In(string file) => Path.Combine("D:", "Tools", "blender-4.5", file);
+        Require(BlenderSetup.IsBlenderProgram(In("blender-launcher.exe")) &&
+                BlenderSetup.IsBlenderProgram(In("BLENDER.EXE")) &&
+                !BlenderSetup.IsBlenderProgram(In("blender-softwaregl-launcher.exe")) &&
+                !BlenderSetup.IsBlenderProgram(In("notepad.exe")),
+            "Blender detection keeps blender.exe and the launcher beside it, and nothing else");
     }
 
     private static void CommandLinesAndVersions()
@@ -89,13 +101,22 @@ internal static class ToolSetupScenarios
         var refused = BlenderSetup.InstallAsync(Blender("4.4"), replace: false).GetAwaiter().GetResult();
         Require(!refused.Ok && refused.Error.StartsWith("Too old"), "installing into an unsupported Blender is refused before Blender starts");
 
+        Require(BlenderSetup.MagicFitUnsupportedReason(Blender("4.5")).StartsWith("Magic Fit needs Blender 5.2") &&
+                BlenderSetup.MagicFitUnsupportedReason(Blender("5.1")).Length > 0 &&
+                BlenderSetup.MagicFitUnsupportedReason(Blender("5.2")) == "" &&
+                BlenderSetup.MagicFitUnsupportedReason(Blender("9.0")) == "" &&
+                BlenderSetup.MagicFitUnsupportedReason(Blender("unknown")).Length > 0,
+            "Magic Fit needs Blender 5.2 and has no upper limit");
+        var magicRefused = BlenderSetup.InstallAsync(Blender("4.5"), replace: false, BlenderSetup.MagicFitPackage).GetAwaiter().GetResult();
+        Require(!magicRefused.Ok && magicRefused.Error.StartsWith("Magic Fit needs"), "Magic Fit is refused before Blender starts in a Blender below 5.2");
+
         var folder = Path.Combine(testRoot, "HandAddedBlender");
         Directory.CreateDirectory(folder);
         File.WriteAllText(Path.Combine(folder, "blender.exe"), "not a program");
         File.WriteAllText(Path.Combine(folder, "notes.exe"), "not a program");
         Require(BlenderSetup.FromExecutable(Path.Combine(folder, "missing", "blender.exe"), true).Error.StartsWith("Choose blender.exe") &&
                 BlenderSetup.FromExecutable(Path.Combine(folder, "notes.exe"), true).Error.StartsWith("Choose blender.exe") &&
-                BlenderSetup.FromExecutable(Path.Combine(folder, "blender.exe"), true).Error.Contains("no version"),
+                BlenderSetup.FromExecutable(Path.Combine(folder, "blender.exe"), true).Error.Contains("Couldn't read the version"),
             "a hand-picked program must be a blender.exe that carries its version");
         Require(!BlenderSetup.Detect([Path.Combine(folder, "blender.exe")]).Any(install => install.AddedByHand),
             "hand-added programs that aren't a usable Blender stay off the list");
@@ -155,6 +176,9 @@ internal static class ToolSetupScenarios
             "id = \"xiv_instant_edit\"\r\nversion = '1.3.0'\r\n");
         Directory.CreateDirectory(Path.Combine(extensions, ".cache", "xiv_instant_edit"));
         Directory.CreateDirectory(Path.Combine(extensions, "blender_org", "other_addon"));
+        Directory.CreateDirectory(Path.Combine(extensions, "raw_githubusercontent_com", "magic_fit"));
+        File.WriteAllText(Path.Combine(extensions, "raw_githubusercontent_com", "magic_fit", "blender_manifest.toml"),
+            "id = \"magic_fit\"\nversion = \"1.1.5\"\n");
 
         var copies = BlenderSetup.InstalledCopies(extensions).OrderBy(copy => copy.Repository, StringComparer.Ordinal).ToList();
         Require(copies.Count == 2 &&
@@ -162,6 +186,8 @@ internal static class ToolSetupScenarios
                 copies[1] == new BlenderAddonCopy("user_default", "1.2.4"),
             "the add-on's copies are found per repository with their manifest versions");
         Require(copies[1].FromFile && !copies[0].FromFile, "a copy in User Default came from a file and doesn't update itself");
+        Require(BlenderSetup.InstalledCopies(extensions, BlenderSetup.MagicFitPackage).SequenceEqual([new BlenderAddonCopy("raw_githubusercontent_com", "1.1.5")]),
+            "Magic Fit's copies are found by its own package, apart from the add-on's");
 
         var ok = BlenderSetup.ParseResult("""{"ok": true, "installedVersion": "1.3.0", "enableWarning": "loads next start", "otherCopies": []}""");
         Require(ok is { Ok: true, InstalledVersion: "1.3.0", Warning: "loads next start", Error: "" } && ok.OtherCopies.Count == 0,
@@ -180,6 +206,10 @@ internal static class ToolSetupScenarios
         var url = Regex.Match(script, "REPOSITORY_URL = \"([^\"]+)\"");
         Require(url.Success && url.Groups[1].Value == BlenderSetup.RepositoryUrl, "the script installs from the repository Settings shows");
         Require(Regex.IsMatch(script, $"PACKAGE = \"{BlenderSetup.AddonPackage}\""), "the script installs the add-on's package");
+
+        Require(script.Contains($"\"{BlenderSetup.MagicFitRepositoryUrl}\"", StringComparison.Ordinal) &&
+                script.Contains($"\"{BlenderSetup.MagicFitPackage}\": {{", StringComparison.Ordinal),
+            "the script knows Magic Fit's repository and package");
 
         var readme = File.ReadAllText(Path.Combine(RepositoryRoot(), "README.md"));
         Require(readme.Contains(BlenderSetup.RepositoryUrl, StringComparison.Ordinal), "the README documents the same repository URL");

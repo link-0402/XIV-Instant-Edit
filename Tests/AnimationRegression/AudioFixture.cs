@@ -376,7 +376,7 @@ internal static class AudioFixture
     }
 
     /// <summary>A one-sound SCD with a Vorbis entry whose data holds two fake Ogg pages; the last one's granule is the length.</summary>
-    private static byte[] VorbisScd(short mode, long granule)
+    internal static byte[] VorbisScd(short mode, long granule)
     {
         var bytes = Template();
         var header = new byte[40];

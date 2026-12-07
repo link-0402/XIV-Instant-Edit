@@ -1,0 +1,21 @@
+# playback trace 1
+start | timeline=3182 loop liveerror
+0 QueuePreview | available actor=201 drawn shown target displayerror clip(match=Matched key=Same decoded newmotion face playhead=0 sought=0 clipline=605 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job liveerror | 
+0 Worker | - | - | ShowMod@StartPreview(201 1files)
+1 Poll | available actor=201 drawn shown target modbusy displayerror building clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job liveerror | 
+32 Worker | - | - | Redraw@StartPreview(201)
+33 Poll | actor=201 mod displayerror building redrawn clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job liveerror | 
+116 Poll | available actor=201 drawn target mod displayerror building redrawn clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job liveerror | 
+149 Job.BuildPlay | available actor=201 drawn shown target mod displayerror building redrawn clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop job started liveerror | Play@StartPreview(605 A 201 face)
+150 Poll | available actor=201 drawn shown target active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop started liveerror | 
+150 Group.TakeStarted | available actor=201 drawn shown target active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop liveerror | 
+176 Poll | actor=201 active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop liveerror | 
+234 Poll | available actor=201 drawn target active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop liveerror | 
+267 Poll | available actor=201 drawn shown target active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | print=A timeline=605 actor=201 face loop liveerror | 
+3366 Stop | available actor=201 drawn shown target active timeline=605 mod displayerror redrawn built clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | StopPlayback@Stop(); StopMod@StopAndRedraw()
+3368 Poll | available actor=201 drawn shown target mod modbusy displayerror stopping clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | 
+3384 Worker | - | - | Redraw@StopAndRedraw(201)
+3385 Poll | actor=201 displayerror stopping clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | 
+3401 Poll | actor=201 displayerror clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | 
+3467 Poll | available actor=201 drawn target displayerror clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | 
+3500 Poll | available actor=201 drawn shown target displayerror clip(match=Matched key=Same decoded newmotion face playhead=0 sought=-1 clipline=605 bound=A clipbound=A filebound=A) | timeline=605 loop liveerror | 

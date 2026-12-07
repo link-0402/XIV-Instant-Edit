@@ -2,7 +2,7 @@
 from bpy.types           import Object
 from collections         import defaultdict
 
-from .validators         import remove_loose_verts, split_seams
+from .validators         import remove_loose_verts
 from ..com.exceptions    import XIVMeshIDError
 from ....xivpy.model     import is_model_attribute_name
 from ....mesh.transforms import apply_transforms
@@ -32,15 +32,10 @@ PREPARED_PROPERTY = "xiv_ie_export_prepared"
 
 def prepare_export_mesh(obj: Object) -> None:
     """Put an export copy in the topology the MDL writer reads: in world space, without loose
-    vertices, split along UV seams and sharp edges."""
+    vertices. The writer splits a vertex only where its corners differ (create_corner_vertex_map);
+    an edge split here would recompute normals along UV seams."""
     apply_transforms(obj)
     remove_loose_verts(obj)
-    # Shape-key export follows Yet Another Addon's vertex-domain contract:
-    # split UV seams and sharp edges before reading shape-key coordinates.
-    # The stream accessor remains corner-aware for meshes passed directly
-    # to it, but the normal model-export path must use this canonicalized
-    # topology so shape indices and shape vertices stay aligned.
-    split_seams(obj)
 
 
 def prepare_submeshes(export_obj: list[Object], model_attributes: list[str], lod_level: int) -> list[list[Object]]:

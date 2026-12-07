@@ -22,6 +22,62 @@ internal static partial class ModCleanUpScenarios
         AFileUsedAgainSinceThePlanIsKept(testRoot);
         AFailedReloadAfterMovingStillLeavesABackup(testRoot);
         AFailedCopyLeavesNoTempFile(testRoot);
+        AFileMappedInAnotherSpellingIsNotUnused(testRoot);
+        AFileAnEntryGoesBackToIsNotUnused();
+    }
+
+    private static void AFileMappedInAnotherSpellingIsNotUnused(string testRoot)
+    {
+        // Penumbra drops leading slashes and trailing spaces from a stored value; Windows folds "." and "..".
+        using var mod = new TestModFolder();
+        foreach (var name in new[] { "a", "b", "c", "d", "spare" })
+            mod.File($"chara/{name}.bin", System.Text.Encoding.UTF8.GetBytes(name));
+        mod.Meta(new JObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"] = "Spellings",
+            ["DefaultData"] = new JObject
+            {
+                ["Files"] = new JObject
+                {
+                    ["chara/a.bin"] = @"\chara\a.bin",
+                    ["chara/b.bin"] = "chara/b.bin ",
+                    ["chara/c.bin"] = "./chara/c.bin",
+                    ["chara/d.bin"] = "chara/../chara/d.bin",
+                },
+            },
+        }.ToString());
+        var plan = FileLocations.Plan(PenumbraModMeta.Load(mod.Path), mod.Path, new HashSet<string>());
+        Require(plan.Moves.Count == 0 && plan.Obsolete.SequenceEqual(new[] { "chara/spare.bin" }),
+            $"only the file no value reaches is unused, however the values are spelled ({string.Join(", ", plan.Obsolete)})");
+        Require(PendingCleanup.ReferencedBy(mod.Path) is { } used && new[] { "a", "b", "c", "d" }.All(name => used.Contains($"chara/{name}.bin")),
+            "the check before a delete counts those files as used too");
+
+        using var slashed = new TestModFolder().File("old/a.bin", "payload"u8.ToArray()).File("old/c.bin", "other"u8.ToArray())
+            .File("old/spare.bin", "spare"u8.ToArray());
+        slashed.Meta(new JObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"] = "Slashed",
+            ["DefaultData"] = new JObject { ["Files"] = new JObject { ["chara/a.bin"] = @"\old\a.bin", ["chara/c.bin"] = "./old/c.bin" } },
+        }.ToString());
+        var result = Tidy(slashed, testRoot);
+        var files = (JObject)JObject.Parse(slashed.ReadMeta())["DefaultData"]!["Files"]!;
+        Require(result.Changed == 2 && slashed.Exists("chara/a.bin") && PathNormalizer.SameRel(files["chara/a.bin"]!.Value<string>()!, "chara/a.bin")
+                && slashed.Exists("chara/c.bin") && files["chara/c.bin"]!.Value<string>()!.Replace('\\', '/') == "chara/c.bin"
+                && !slashed.Exists("old/spare.bin"),
+            $"a file mapped with a leading slash or ./ moves with its mapping instead of being deleted ({result.Changed})");
+    }
+
+    private static void AFileAnEntryGoesBackToIsNotUnused()
+    {
+        using var mod = SimpleMod("chara/a.bin", "payload");
+        mod.File("own/original.bin", "original"u8.ToArray()).File("own/spare.bin", "spare"u8.ToArray());
+        var project = ModProject.Load(mod.Path);
+        project.Sidecar.Ledger.Files.Add(new LedgerFile { GamePath = "chara/a.bin", RelPath = "chara/a.bin", OriginalRelPath = @"own\original.bin" });
+        var plan = FileLocations.Plan(project.Meta, mod.Path, FileLocations.LedgerKeys(project));
+        Require(plan.Obsolete.SequenceEqual(new[] { "own/spare.bin" }),
+            $"the file an entry goes back to once its replacement is removed stays ({string.Join(", ", plan.Obsolete)})");
     }
 
     private static TestModFolder SimpleMod(string relPath, string contents)

@@ -14,10 +14,12 @@ internal static class PhysicsTuneScenarios
     public static void Run()
     {
         CheckKnobs();
+        CheckBonelessTip();
         CheckBust();
         CheckProfile();
         CheckReferencePose();
         CheckClearance();
+        CheckClearanceReach();
         CheckFit();
         CheckSliderScale();
     }
@@ -71,6 +73,57 @@ internal static class PhysicsTuneScenarios
         new PhysicsBone("j_mune_l", "j_sebo_b", new Vector3(0.05731833f, 0.004540924f, 0.033198476f), new Quaternion(-0.72570795f, -0.6785303f, -0.07961082f, 0.08128255f)),
     ]);
 
+    /// <summary> Bone names as a chain's points, an empty name for a point without a bone. </summary>
+    private static PhybChain Points(params string[] bones)
+        => new() { Nodes = bones.Select(bone => new PhybNode { Bone = PhybName.From(bone) }).ToList() };
+
+    /// <summary>
+    /// A chest chain, as VFXEditor makes it: the breast bone, a tip without a bone 12 cm out, and
+    /// iv_c_mune_l after it, resting on the breast bone. Its spring pulls the tip past where it rests.
+    /// </summary>
+    internal static (PhybSimulator Simulator, PhysicsSkeleton Skeleton) BonelessTipChest()
+    {
+        var skeleton = new PhysicsSkeleton([..GameChest().Body, new PhysicsBone("iv_c_mune_l", "j_mune_l", Vector3.Zero, Quaternion.Identity)]);
+        var chain = new PhybChain
+        {
+            LastBoneOffset = new Vector3(0.12f, 0, 0),
+            Nodes =
+            [
+                new PhybNode { Bone = PhybName.From("j_mune_l"), ConeMaxAngle = 0.2f, ConeAxisOffset = new Vector3(0.1f, 0, 0) },
+                new PhybNode { Radius = 0.05f, GravityScale = 0.1f, ConeMaxAngle = MathF.PI },
+                new PhybNode { Bone = PhybName.From("iv_c_mune_l"), Radius = 0.02f, GravityScale = 0.3f, ConeMaxAngle = MathF.PI },
+            ],
+        };
+        var bone = skeleton.Get("j_mune_l")!;
+        var simulator = new PhybSimulator { Group = PhysicsAreas.ChestGroup, Chains = [chain] };
+        simulator.Attracts.Add(new PhybAttract
+        {
+            Bone = PhybName.From("j_sebo_b"), Chain = 0, Node = 1, Stiffness = 0.015f,
+            Offset = bone.Position + Vector3.Transform(chain.LastBoneOffset, Quaternion.Normalize(bone.Rotation)) * PhysicsTemplates.SpringReach,
+        });
+        return (simulator, skeleton);
+    }
+
+    /// <summary> A chain whose tip is a point without a bone before its last point: its sliders, spring name and Add spring. </summary>
+    private static void CheckBonelessTip()
+    {
+        var (simulator, skeleton) = BonelessTipChest();
+        var tipped = simulator.Chains[0];
+        Require(PhysicsKnobs.TipIndex(tipped) == 1 && PhysicsKnobs.TipIndex(Points("a", "")) == 1 &&
+                PhysicsKnobs.TipIndex(Points("a", "b", "c", "")) == 3 && PhysicsKnobs.TipIndex(Points("a", "b", "c")) == 2,
+            "physics knobs: the tip is the first point without a bone, else the last point");
+        Require(PhysicsKnobs.Read(simulator, 0, PhysicsKnob.Size) is { } size && MathF.Abs(size - 5f) < 1e-4f &&
+                PhysicsKnobs.Read(simulator, 0, PhysicsKnob.Weight) is { } weight && MathF.Abs(weight - 0.1f) < 1e-6f,
+            "physics knobs: tip size reads the boneless tip");
+        PhysicsKnobs.Write(simulator, 0, PhysicsKnob.Size, 3f);
+        Require(MathF.Abs(tipped.Nodes[1].Radius - 0.03f) < 1e-6f && MathF.Abs(tipped.Nodes[2].Radius - 0.02f) < 1e-6f,
+            "physics knobs: tip size writes the tip and leaves points after it alone");
+        Require(PhysicsKnobs.SpringName(simulator, simulator.Attracts[0], skeleton) == "Firmness",
+            "physics knobs: a spring on the boneless tip, aimed at rest, reads Firmness");
+        Require(PhysicsTemplates.RestSpring(tipped, 0, skeleton, 0.04f) is { Node: 1 },
+            "physics templates: Add spring works on a chain whose tip is point 2 of 3");
+    }
+
     private static void CheckSpringAim()
     {
         var skeleton = GameChest();
@@ -115,6 +168,103 @@ internal static class PhysicsTuneScenarios
         Require(PhysicsKnobs.SpringAim(chest, new PhybAttract { Bone = PhybName.From("missing"), Chain = 0, Node = 1 }, skeleton) is null &&
                 PhysicsKnobs.SpringAim(chest, new PhybAttract { Bone = PhybName.From("n_root"), Chain = 1, Node = 1 }, skeleton) is null,
             "physics knobs: a spring on a bone or chain that isn't there has no aim");
+        CheckAimAtRest();
+    }
+
+    /// <summary> Breast tip place: a chest spring left aimed at an old tip turns back to where the tip rests, on request, as one undo step. </summary>
+    private static void CheckAimAtRest()
+    {
+        var skeleton = GameChest();
+        var file = new PhybFile();
+        file.Simulators.Add(new PhybSimulator { Group = PhysicsAreas.ChestGroup, Chains = [Chain("j_mune_l", 0.1449f)] });
+        var chest = file.Simulators[0];
+        var game = new PhybAttract { Bone = PhybName.From("j_sebo_b"), Offset = new Vector3(0.075f, 0.1929f, 0.077f), Chain = 0, Node = 1, Stiffness = 0.075f };
+        Require(!PhysicsKnobs.CanAimAtRest(chest, game, skeleton), "physics aim at rest: the game's spring, aimed at the rest place, offers nothing");
+
+        // The saved mod's spring: 0.0005 toward j_sebo_b, 58° off where the tip rests.
+        var bone = skeleton.Get("j_mune_l")!.Position;
+        var aimed = new PhybAttract { Bone = game.Bone, Offset = game.Offset, Chain = 0, Node = 1, Stiffness = 0.0005f };
+        PhysicsKnobs.AimAtRest(chest, aimed, skeleton);
+        var aim = aimed.Offset - bone;
+        var off = new PhybAttract
+        {
+            Bone = game.Bone, Chain = 0, Node = 1, Stiffness = 0.0005f,
+            Offset = bone + Vector3.Transform(aim, Quaternion.CreateFromAxisAngle(Vector3.Normalize(Vector3.Cross(aim, Vector3.UnitZ)), PhysicsTemplates.Radians(58))),
+        };
+        chest.Attracts.Add(off);
+        Require(PhysicsKnobs.SpringAim(chest, off, skeleton) is > 57.5f and < 58.5f && PhysicsKnobs.SpringName(chest, off, skeleton) != "Firmness" &&
+                PhysicsKnobs.CanAimAtRest(chest, off, skeleton),
+            $"physics aim at rest: a spring {PhysicsKnobs.SpringAim(chest, off, skeleton):F0}° off is named for its pull and offers the action");
+
+        var before = off.Offset;
+        var document = new PhysicsDocument(file, new PhysicsSource(PhysicsSourceKind.File, "Chest", "chest.phyb"), 801);
+        document.Checkpoint("Aim at rest");
+        var spring = document.File.Simulators[0].Attracts[0];
+        Require(PhysicsKnobs.AimAtRest(document.File.Simulators[0], spring, skeleton), "physics aim at rest: the spring turns");
+        document.Changed();
+        Require(PhysicsKnobs.SpringName(document.File.Simulators[0], spring, skeleton) == "Firmness" &&
+                PhysicsKnobs.SpringAim(document.File.Simulators[0], spring, skeleton) is < 0.05f && spring.Stiffness == 0.0005f &&
+                MathF.Abs((spring.Offset - bone).Length() - (before - bone).Length()) < 1e-5f &&
+                !PhysicsKnobs.CanAimAtRest(document.File.Simulators[0], spring, skeleton),
+            "physics aim at rest: the spring now pulls at the rest place, as Firmness, with its strength and distance kept, and offers nothing more");
+        var undo = document.NextUndo();
+        var lines = undo is null ? Array.Empty<string>() : PhysicsChanges.Describe(document.File, undo.File);
+        Require(undo is { Name: "Aim at rest" } && lines.Count == 1 && lines[0].Contains(", j_mune_l spring: Point (", StringComparison.Ordinal),
+            $"physics aim at rest: undo names the step and the spring's point it moves back ({string.Join(" | ", lines)})");
+        Require(document.Undo() && document.File.Simulators[0].Attracts[0].Offset == before && document.NextUndo() is null &&
+                PhysicsKnobs.SpringName(document.File.Simulators[0], document.File.Simulators[0].Attracts[0], skeleton) != "Firmness",
+            "physics aim at rest: one undo puts the spring back where it was");
+
+        // A lift pushes away from its point: aimed at rest, its point goes behind, so it still pushes the tip out to where it rests.
+        var lift = new PhybAttract { Bone = PhybName.From("n_root"), Offset = new Vector3(0, 1, 0), Chain = 0, Node = 1, Stiffness = -0.001f };
+        Require(PhysicsKnobs.AimAtRest(chest, lift, skeleton) && lift.Stiffness == -0.001f && PhysicsKnobs.SpringAim(chest, lift, skeleton) is < 0.05f,
+            "physics aim at rest: a negative spring keeps its sign and pushes toward the rest place");
+        CheckSpringPlace();
+    }
+
+    /// <summary> The Spring group's place: from where the tip rests, out, up and forward, the same numbers on both sides being the mirror. </summary>
+    private static void CheckSpringPlace()
+    {
+        // Both breasts in the game's model space (+X the character's left, +Y up, +Z forward), bones pointing forward, springs on a turned back bone.
+        var forward = Quaternion.CreateFromAxisAngle(Vector3.UnitY, -MathF.PI / 2);
+        var body = new PhysicsSkeleton(
+        [
+            new PhysicsBone("n_root", "", Vector3.Zero, Quaternion.Identity),
+            new PhysicsBone("j_sebo_b", "n_root", new Vector3(0, 1.05f, 0), Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 2)),
+            new PhysicsBone("j_mune_l", "n_root", new Vector3(0.05f, 1.18f, 0.03f), forward),
+            new PhysicsBone("j_mune_r", "n_root", new Vector3(-0.05f, 1.18f, 0.03f), forward),
+        ]);
+        var chest = new PhybSimulator { Chains = [Chain("j_mune_l", 0.145f), Chain("j_mune_r", 0.145f)] };
+        var left = new PhybAttract { Bone = PhybName.From("j_sebo_b"), Chain = 0, Node = 1, Stiffness = 0.01f };
+        var right = new PhybAttract { Bone = PhybName.From("j_sebo_b"), Chain = 1, Node = 1, Stiffness = 0.01f };
+        chest.Attracts.AddRange([left, right]);
+        var place = new Vector3(0.02f, -0.04f, 0.03f);
+        Require(PhysicsKnobs.SetSpringPlace(chest, left, body, place) && PhysicsKnobs.SetSpringPlace(chest, right, body, place),
+            "physics spring place: a spring takes a place");
+        // In model space: the left tip rests at (0.05, 1.18, 0.175), the right at (-0.05, 1.18, 0.175).
+        var sebo = PhysicsFrame.Rest(new Vector3(0, 1.05f, 0), Quaternion.CreateFromAxisAngle(Vector3.UnitZ, MathF.PI / 2));
+        Require(Vector3.Distance(sebo.Place(left.Offset), new Vector3(0.07f, 1.14f, 0.205f)) < 1e-5f &&
+                Vector3.Distance(sebo.Place(right.Offset), new Vector3(-0.07f, 1.14f, 0.205f)) < 1e-5f,
+            $"physics spring place: out is away from the middle on each side, so the same place on both is the mirror ({sebo.Place(left.Offset)}, {sebo.Place(right.Offset)})");
+        Require(PhysicsKnobs.SpringPlace(chest, left, body) is { } read && Vector3.Distance(read, place) < 1e-5f &&
+                PhysicsKnobs.SpringPlace(chest, right, body) is { } mirrored && Vector3.Distance(mirrored, place) < 1e-5f,
+            "physics spring place: it reads back as it was set");
+        PhysicsKnobs.AimAtRest(chest, left, body);
+        Require(PhysicsKnobs.SpringPlace(chest, left, body) is { } aimed && MathF.Abs(aimed.X) < 1e-4f && MathF.Abs(aimed.Y) < 1e-4f && aimed.Z > 0,
+            $"physics spring place: a spring aimed at rest reads a place along the bone past the tip ({PhysicsKnobs.SpringPlace(chest, left, body)})");
+        var lost = new PhybAttract { Bone = PhybName.From("missing"), Chain = 0, Node = 1 };
+        Require(PhysicsKnobs.SpringPlace(chest, lost, body) is null && !PhysicsKnobs.SetSpringPlace(chest, lost, body, place) &&
+                PhysicsKnobs.SpringPlace(chest, new PhybAttract { Bone = left.Bone, Chain = 5, Node = 1 }, body) is null,
+            "physics spring place: a spring on a bone or chain that isn't there has no place");
+
+        // The cone: Chain() aims it along +X of n_root (the character's left) while the bone points forward, so it's tilted 90°.
+        var cone = chest.Chains[0];
+        Require(PhysicsKnobs.ConeTilt(cone, body) is > 89.9f and < 90.1f, $"physics cone: a cone off the bone reads its tilt ({PhysicsKnobs.ConeTilt(cone, body)})");
+        Require(PhysicsKnobs.StraightenCone(cone, body) && PhysicsKnobs.ConeTilt(cone, body) is < 0.01f &&
+                MathF.Abs(cone.Nodes[0].ConeAxisOffset.Length() - 0.1f) < 1e-6f,
+            "physics cone: Straighten points it along the bone and keeps its length");
+        Require(PhysicsKnobs.ConeTilt(Chain("missing"), body) is null && !PhysicsKnobs.StraightenCone(Chain("missing"), body),
+            "physics cone: a bone the skeleton is missing has no tilt");
     }
 
     private static void CheckBust()
@@ -195,6 +345,34 @@ internal static class PhysicsTuneScenarios
         Require(Vector3.Distance(spread["iv_c_mune_l"].Scale, new Vector3(2)) < 1e-5f &&
                 Vector3.Distance(spread["iv_c_mune_l"].Position - spread["j_mune_l"].Position, new Vector3(0.1f, 0, 0)) < 1e-5f,
             "physics pose: a scale that carries grows the bones under it and their distance from the bone");
+
+        // The overlay takes the profile back off the drawn pose, since the game applies it after physics.
+        var profile = new Dictionary<string, PhysicsPlusBone>
+        {
+            ["j_kosi"] = new(Vector3.Zero, Vector3.Zero, new Vector3(1, 1.12f, 1.15f), Vector3.One, false, false, false, true),
+            ["j_sebo_b"] = new(new Vector3(0.01f, 0, 0), new Vector3(10, 0, 5), new Vector3(1.1f, 1, 1), new Vector3(1.2f, 1.2f, 1.2f), true, true, true, true),
+            ["j_mune_l"] = new(new Vector3(0.032f, 0, 0), new Vector3(0, 0, -4), new Vector3(1.13f, 1.56f, 1.54f), Vector3.One, false, true, false, false),
+            ["j_asi_a_l"] = new(Vector3.Zero, new Vector3(0, 20, 0), Vector3.One, Vector3.One, false, false, true, false),
+        };
+        bool Same(IReadOnlyDictionary<string, PhysicsFrame> a, IReadOnlyDictionary<string, PhysicsFrame> b)
+            => a.Count == b.Count && a.All(pair => b.TryGetValue(pair.Key, out var other) && Vector3.Distance(pair.Value.Position, other.Position) < 1e-5f &&
+                MathF.Abs(Quaternion.Dot(pair.Value.Rotation, other.Rotation)) > 0.99999f && Vector3.Distance(pair.Value.Scale, other.Scale) < 1e-5f);
+        var undone = PhysicsPose.Reference(skeleton, profile, Vector3.One);
+        PhysicsPose.Unshape(undone, skeleton.ParentOf, profile);
+        // An animated pose with a bone from another skeleton (a hair bone under the chest): the profile is undone on it too.
+        string ParentOf(string bone) => bone == "j_ex_h0001" ? "j_mune_l" : skeleton.ParentOf(bone);
+        var posed = PhysicsBody.RestPose(skeleton);
+        posed["j_ex_h0001"] = new PhysicsFrame(posed["j_mune_l"].Position + new Vector3(0, 0.1f, 0), Quaternion.Identity, Vector3.One);
+        var bend = Quaternion.CreateFromAxisAngle(Vector3.Normalize(new Vector3(1, 0, 1)), 0.6f);
+        foreach (var bone in new[] { "j_mune_l", "iv_c_mune_l", "j_ex_h0001" })
+            posed[bone] = new PhysicsFrame(posed["j_sebo_b"].Position + Vector3.Transform(posed[bone].Position - posed["j_sebo_b"].Position, bend),
+                Quaternion.Normalize(bend * posed[bone].Rotation), Vector3.One);
+        var shaped = new Dictionary<string, PhysicsFrame>(posed);
+        PhysicsPose.Shape(shaped, ParentOf, profile);
+        var moves = Vector3.Distance(shaped["j_ex_h0001"].Position, posed["j_ex_h0001"].Position) > 0.01f;
+        PhysicsPose.Unshape(shaped, ParentOf, profile);
+        Require(Same(undone, PhysicsBody.RestPose(skeleton)) && moves && Same(shaped, posed),
+            "physics pose: a Customize+ profile taken off a shaped pose (animated, with another skeleton's bones under it) gives the pose physics has");
     }
 
     /// <summary>
@@ -256,6 +434,27 @@ internal static class PhysicsTuneScenarios
         simulator.Chains[0].Nodes[0].ConeAxisOffset = Vector3.Transform(new Vector3(0, 0, 0.1f), Quaternion.CreateFromAxisAngle(Vector3.UnitX, 1.2f));
         Require(PhysicsClearance.Degrees(body, skeleton, torso, simulator, 0) >= 71,
             "physics clearance: the limit always holds the bone's rest place, however far its cone's axis points from it");
+    }
+
+    /// <summary> Hips skin near the origin and one stray point five metres off, as a broken mod's vertex. </summary>
+    private static void CheckClearanceReach()
+    {
+        var skeleton = new PhysicsSkeleton([new PhysicsBone("j_kosi", "", Vector3.Zero, Quaternion.Identity)], []);
+        Vector3[] points = [Vector3.Zero, new(0.1f, 0, 0), new(0, 0.1f, 0), new(5, 5, 5)];
+        var bones = new int[points.Length * PhysicsBody.Influences];
+        var weights = new float[points.Length * PhysicsBody.Influences];
+        Array.Fill(bones, -1);
+        for (var i = 0; i < points.Length; i++)
+        {
+            bones[i * PhysicsBody.Influences] = 0;
+            weights[i * PhysicsBody.Influences] = 1;
+        }
+        var body = PhysicsBody.Of(["j_kosi"], points, bones, weights, Enumerable.Repeat(1e-4f, points.Length).ToArray(), PhysicsBody.RestPose(skeleton),
+            Enumerable.Repeat(Vector3.UnitZ, points.Length).ToArray());
+        var refused = false;
+        try { PhysicsClearance.TorsoOf(body, skeleton); }
+        catch (InvalidDataException) { refused = true; }
+        Require(refused, "physics clearance: torso skin spread metres wide is refused instead of sizing the grid in gigabytes");
     }
 
     private static void CheckFit()

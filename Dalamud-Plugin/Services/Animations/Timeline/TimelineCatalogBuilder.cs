@@ -21,6 +21,10 @@ internal enum TimelineCatalogOrigin : byte
     Item,
     /// <summary>Mapped by the mod the clip comes from.</summary>
     Mod,
+    /// <summary>An expression library a mod on in the collection adds (<see cref="FaceLibraryIndex"/>).</summary>
+    Installed,
+    /// <summary>A file of a sound or effect library the user registered.</summary>
+    Library,
 }
 
 /// <summary>Something the timeline editor can place.</summary>
@@ -35,6 +39,9 @@ internal sealed record TimelineCatalogItem(string Label, string Path, TimelineCa
 {
     /// <summary>The add request that places this item at <paramref name="start"/>.</summary>
     public TimelineAddRequest Request(TimelineAddKind kind, int start, int duration = 0) => new(kind, start, Path, duration, Pack, Prop);
+
+    /// <summary>The library is off in the collection, or the file is only in options switched off.</summary>
+    public bool Off { get; init; }
 
     /// <summary>
     /// Every expression library that has the motion, <see cref="Pack"/> (the one it prefers) first; empty
@@ -148,6 +155,13 @@ internal sealed record TimelineCatalogData(
         ? null
         : Expressions.Concat(LipShapes).Where(item => item.Pack == null).Select(item => item.Path).ToImmutableHashSet(StringComparer.Ordinal);
 
+    /// <summary>Every expression library each expression and lip shape is in, by motion name; the always loaded ones have none.</summary>
+    public ImmutableDictionary<string, ImmutableArray<string>> MotionPacks { get; } = Expressions.IsDefault || LipShapes.IsDefault
+        ? ImmutableDictionary<string, ImmutableArray<string>>.Empty
+        : Expressions.Concat(LipShapes).Where(item => !item.Packs.IsEmpty).GroupBy(item => item.Path, StringComparer.Ordinal)
+            .ToImmutableDictionary(group => group.Key, group => group.SelectMany(item => item.Packs).Distinct(StringComparer.OrdinalIgnoreCase).ToImmutableArray(),
+                StringComparer.Ordinal);
+
     /// <summary>
     /// <paramref name="items"/> with every motion listed once: a face many emotes' libraries hold keeps
     /// the first one's label and library, and knows them all (<see cref="TimelineCatalogItem.Packs"/>).
@@ -215,7 +229,7 @@ internal sealed class TimelineCatalogBuilder(Func<string, bool> exists, Func<str
                     expressions.Add(new(FaceLabel(entry.Name, facialNames), entry.Name, TimelineCatalogOrigin.Resident, "Always loaded", Frames: length));
             }
         }
-        else notes.Add($"No face animations for {key.Face}, so no expressions.");
+        else notes.Add($"No face animations found for {key.Face}; expressions are unavailable.");
 
         // The vanilla emotes: their sounds, effects, props and expression libraries.
         var harvest = new Harvest();

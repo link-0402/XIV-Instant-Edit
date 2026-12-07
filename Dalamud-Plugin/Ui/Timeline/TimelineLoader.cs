@@ -11,32 +11,51 @@ namespace InstantEdit.Ui.Timeline;
 /// <summary>
 /// The loader: any emote, idle, sitting or lying pose, movement track, expression or other timeline,
 /// played on the GPose actor. Once the listener hears it, its timeline opens (<paramref name="open"/>).
-/// Only GPose actors are touched, and Stop or leaving GPose puts them back as the preview does.
+/// Only GPose actors are touched, and Stop or leaving GPose puts them back as the preview does. Its search and group are the
+/// window's (<see cref="WindowLayout"/>), the same for every actor.
 /// </summary>
 /// <param name="open">Opens the timeline of a capture's clip, or of its startup.</param>
-internal sealed class TimelineLoader(TimelineSession session, TimelinePreview timelinePreview, Action<AnimationCapture, bool> open)
+/// <param name="afterStop">Told after the loader's play stopped the preview whether that ended Live, which then ends on every actor.</param>
+internal sealed class TimelineLoader(TimelineSession session, TimelinePreview timelinePreview, WindowLayout layout, Action<AnimationCapture, bool> open,
+    Action<bool> afterStop)
 {
-    private const string LoaderPopup = "##timeline-loader";
     // How long the loader waits before it says the listener hasn't heard the animation.
     private static readonly TimeSpan LoaderPatience = TimeSpan.FromSeconds(6);
 
     private Task<ImmutableArray<AnimationLibraryItem>>? libraryTask;
     private ImmutableArray<AnimationLibraryItem> library = [];
     private string? libraryError;
-    private AnimationLibraryGroup loaderGroup = AnimationLibraryGroup.Emotes;
-    private string loaderSearch = string.Empty;
     // The list shown for one library, group and search.
     private (ImmutableArray<AnimationLibraryItem> Library, AnimationLibraryGroup Group, string Search, AnimationLibraryItem[] Rows)? loaderRows;
     // What the loader played and waits for the listener to hear, on which actor and since when.
     private (AnimationLibraryItem Item, ushort Actor, DateTime Since)? loaderWaiting;
+    // The check that the clicked row's animation fits the actor's skeleton, before it plays. No Problem yet: the check waits for the
+    // preview's stop to redraw the actor and for it to be drawn again.
+    private (AnimationLibraryItem Item, ushort Actor, Task<string?>? Problem)? loaderChecking;
+    // How long a click waits for the preview's stop to redraw the actor before it gives up.
+    private static readonly TimeSpan RedrawPatience = TimeSpan.FromSeconds(10);
     private string? loaderMessage;
+
+    /// <summary>Whether the loader is checking or waiting to hear what it played: the clip it opens then takes the actor.</summary>
+    public bool Waiting => loaderWaiting != null || loaderChecking != null;
+    // The line DrawStatus draws where the window has no status line of its own.
+    private readonly StatusLine statusLine = new();
 
     /// <summary> Stops waiting for what the loader played, and drops its message, when the window closes. </summary>
     public void Reset()
     {
         loaderWaiting = null;
+        loaderChecking = null;
         loaderMessage = null;
     }
+
+    /// <summary>The GPose actor the loader plays on now; null outside GPose or while it can't be read.</summary>
+    private ushort? ActorNow()
+    {
+        try { return session.Playback.ActorIndex(); }
+        catch (InvalidOperationException) { return null; }
+    }
+
     private void EnsureLibrary()
     {
         // A failed read is not started again every frame; its error stays shown.
@@ -59,109 +78,96 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
         }
     }
 
-    /// <summary>The toolbar's Load button and its popup.</summary>
-    public void DrawButton()
-    {
-        if (Widgets.IconButton("##timeline-load", FontAwesomeIcon.FolderOpen, "Load an animation onto your GPose character and open it here"))
-        {
-            EnsureLibrary();
-            ImGui.OpenPopup(LoaderPopup);
-        }
-        using var popup = ImRaii.Popup(LoaderPopup);
-        if (!popup.Success)
-            return;
-        // A popup sizes itself to its content, so the loader gets a box of its own to fill.
-        var played = false;
-        using (var body = ImRaii.Child("##loader-body", new Vector2(Theme.Scaled(560), Theme.Scaled(420)), false))
-        {
-            if (body.Success)
-                played = Draw(ImGui.GetContentRegionAvail().Y);
-        }
-        if (played)
-            ImGui.CloseCurrentPopup();
-    }
-
-    /// <summary>
-    /// The loader's search, group tabs and list, <paramref name="height"/> tall. True when an animation
-    /// was played, so a popup around it can close.
-    /// </summary>
-    public bool Draw(float height)
+    /// <summary> The loader's search, group and list, <paramref name="height"/> tall, then why nothing can play when it can't. </summary>
+    public void Draw(float height)
     {
         EnsureLibrary();
         PollLibrary();
         var start = ImGui.GetCursorPosY();
         var available = timelinePreview.PlaybackAvailable(out var reason);
         ImGui.SetNextItemWidth(-1);
-        ImGui.InputTextWithHint("##loader-search", "Search every animation", ref loaderSearch, 128);
-        var searching = loaderSearch.Trim().Length > 0;
+        ImGui.InputTextWithHint("##loader-search", "Search all animations", ref layout.LoaderSearch, 128);
+        var searching = layout.LoaderSearch.Trim().Length > 0;
+        ImGui.SetNextItemWidth(-1);
         using (ImRaii.Disabled(searching))
-        using (var tabs = ImRaii.TabBar("##loader-groups", ImGuiTabBarFlags.FittingPolicyScroll))
         {
-            if (tabs.Success)
-                foreach (var group in Enum.GetValues<AnimationLibraryGroup>())
-                {
-                    if (ImGui.BeginTabItem(AnimationLibrary.GroupName(group)))
+            using (var combo = ImRaii.Combo("##loader-group", AnimationLibrary.GroupName(layout.LoaderGroup), ImGuiComboFlags.HeightLarge))
+            {
+                if (combo.Success)
+                    foreach (var group in Groups)
                     {
-                        loaderGroup = group;
-                        ImGui.EndTabItem();
+                        if (ImGui.Selectable(AnimationLibrary.GroupName(group), group == layout.LoaderGroup))
+                            layout.LoaderGroup = group;
+                        if (ImGui.IsItemHovered())
+                            ImGui.SetTooltip(GroupTip(group));
                     }
-                    if (ImGui.IsItemHovered())
-                        ImGui.SetTooltip(GroupTip(group));
-                }
+                else if (LinkUi.ComboWheel.Scroll(Groups, layout.LoaderGroup, out var picked))
+                    layout.LoaderGroup = picked;
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(searching ? "Search includes all groups." : GroupTip(layout.LoaderGroup));
         }
 
-        var footer = ImGui.GetFrameHeightWithSpacing() * 2;
+        var footer = available ? 0 : ImGui.GetFrameHeightWithSpacing() * 2;
         var listHeight = Math.Max(ImGui.GetFrameHeight() * 3, height - (ImGui.GetCursorPosY() - start) - footer);
-        var played = false;
         using (var list = ImRaii.Child("##loader-list", new Vector2(0, listHeight), true))
         {
             if (list.Success)
-                played = DrawLoaderList(available);
+                DrawLoaderList(available);
         }
         if (!available)
+        {
+            using var wrap = ImRaii.TextWrapPos(0f);
             ImGui.TextColored(Theme.Warning, reason);
-        else
-            ImGui.TextColored(Theme.Hint, "Plays on your GPose character, then opens here.");
-        return played;
+        }
     }
+
+    /// <summary> The groups in the dropdown's order. </summary>
+    private static readonly AnimationLibraryGroup[] Groups = Enum.GetValues<AnimationLibraryGroup>();
 
     private static string GroupTip(AnimationLibraryGroup group) => group switch
     {
-        AnimationLibraryGroup.Idles => "The standing idle and every /changepose idle.",
-        AnimationLibraryGroup.GroundSits => "Sitting on the ground and every /changepose version.",
-        AnimationLibraryGroup.ChairSits => "Sitting in a chair and every /changepose version.",
-        AnimationLibraryGroup.Lying => "Lying in bed and every /changepose version.",
+        AnimationLibraryGroup.Dances => "All dance and cheer emotes, including start animations.",
+        AnimationLibraryGroup.Idles => "Standing idle and /changepose idles, including start animations.",
+        AnimationLibraryGroup.GroundSits => "Sitting on the ground and /changepose versions, including start animations.",
+        AnimationLibraryGroup.ChairSits => "Sitting in a chair and /changepose versions, including start animations.",
+        AnimationLibraryGroup.Lying => "Lying in bed and /changepose versions, including start animations.",
         AnimationLibraryGroup.Movement => "Walking, running, sprinting, jumping and turning.",
         AnimationLibraryGroup.Expressions => "Faces such as /smile.",
-        AnimationLibraryGroup.Other => "Every other animation the game has, by its name in the game files.",
-        _ => "Every emote, with its sitting and upper body versions.",
+        AnimationLibraryGroup.Other => "All other game animations, listed by their game file name.",
+        _ => "All emotes, including sitting and upper-body versions.",
     };
 
-    /// <summary>The rows of the chosen group, or every match while searching; true when one was played.</summary>
-    private bool DrawLoaderList(bool available)
+    private static readonly string LoopGlyph = FontAwesomeIcon.SyncAlt.ToIconString();
+
+    /// <summary>The rows of the chosen group, or every match while searching.</summary>
+    private void DrawLoaderList(bool available)
     {
         if (libraryTask != null)
         {
-            Widgets.Spinner();
+            Lu.Spinner();
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(Theme.Muted, "Reading the game's animations");
-            return false;
+            ImGui.TextColored(Theme.Muted, "Loading game animations");
+            return;
         }
         if (libraryError != null)
         {
-            Widgets.HintWrapped("The animation list could not be read: " + libraryError);
-            return false;
+            Lu.HintWrapped("Could not load the animation list: " + libraryError);
+            return;
         }
-        var search = loaderSearch.Trim();
+        var search = layout.LoaderSearch.Trim();
         var rows = LoaderRows(search);
         if (rows.Length == 0)
         {
-            ImGui.TextDisabled(search.Length > 0 ? "Nothing matches." : "None.");
-            return false;
+            ImGui.TextDisabled(search.Length > 0 ? "No matching animations." : "No animations.");
+            return;
         }
-        var played = false;
         using var align = ImRaii.PushStyle(ImGuiStyleVar.SelectableTextAlign, new Vector2(0, .5f));
+        // The loop mark's column at the right, kept on every row so the details line up.
+        float markWidth;
+        using (LinkUi.Fonts.Icons())
+            markWidth = ImGui.CalcTextSize(LoopGlyph).X;
         var clipper = ImGui.ImGuiListClipper();
         try
         {
@@ -172,20 +178,46 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
                     var item = rows[index];
                     using var id = ImRaii.PushId(index);
                     var waiting = loaderWaiting?.Item == item;
-                    Widgets.Icon(item.Face ? FontAwesomeIcon.Smile : FontAwesomeIcon.Running, Theme.AnimationKind);
+                    // A start hangs under the animation it plays before, as in Now playing.
+                    if (item.StartOf != 0 && index > 0 && rows[index - 1].Timeline == item.StartOf)
+                    {
+                        var left = ImGui.GetCursorPosX();
+                        Main.PlayingNowPage.DrawStartupGuide(ImGui.GetTextLineHeight());
+                        ImGui.SetCursorPosX(left + Main.ResourceRows.TreeStep);
+                    }
+                    Lu.Icon(item.Face ? FontAwesomeIcon.Smile : FontAwesomeIcon.Running, Theme.AnimationKind);
                     ImGui.SameLine(0, Theme.Gap);
-                    var detail = search.Length > 0 ? $"{AnimationLibrary.GroupName(item.Group)} · {item.Detail}" : item.Detail;
+                    // An emote's /command only clutters the row: the search still finds it.
+                    var shownDetail = item.Detail.StartsWith('/') ? null : item.Detail;
+                    var detail = search.Length > 0
+                        ? shownDetail is null ? AnimationLibrary.GroupName(item.Group) : $"{AnimationLibrary.GroupName(item.Group)} · {shownDetail}"
+                        : shownDetail ?? string.Empty;
                     var detailWidth = ImGui.CalcTextSize(detail).X;
+                    // In a narrow dock the detail goes to the tooltip rather than cut into the name.
+                    var rowX = ImGui.GetCursorPosX();
+                    var full = ImGui.GetContentRegionAvail().X;
+                    var room = Math.Max(1, full - markWidth - Theme.Gap);
+                    var both = detail.Length == 0 || ImGui.CalcTextSize(item.Name).X + Theme.Gap + detailWidth <= room;
                     using (ImRaii.Disabled(!available))
                     {
                         if (ImGui.Selectable(item.Name, waiting, ImGuiSelectableFlags.None,
-                                new Vector2(Math.Max(1, ImGui.GetContentRegionAvail().X - detailWidth - Theme.Gap), 0)))
-                            played = PlayFromLoader(item);
+                                new Vector2(Math.Max(1, both && detail.Length > 0 ? room - detailWidth - Theme.Gap : room), 0)))
+                            PlayFromLoader(item);
                     }
                     if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                        ImGui.SetTooltip($"{item.Key} · timeline {item.Timeline}");
-                    ImGui.SameLine(0, Theme.Gap);
-                    ImGui.TextColored(Theme.Muted, detail);
+                        ImGui.SetTooltip(both ? $"{(shownDetail is null ? item.Detail + " · " : "")}{item.Key} · timeline {item.Timeline}"
+                            : $"{item.Name}\n{detail}\n{item.Key} · timeline {item.Timeline}");
+                    if (both && detail.Length > 0)
+                    {
+                        ImGui.SameLine(0, Theme.Gap);
+                        ImGui.TextColored(Theme.Muted, detail);
+                    }
+                    if (!item.Loop)
+                        continue;
+                    ImGui.SameLine(rowX + full - markWidth);
+                    Lu.Icon(FontAwesomeIcon.SyncAlt, Theme.Muted);
+                    if (ImGui.IsItemHovered())
+                        ImGui.SetTooltip("Loops");
                 }
             clipper.End();
         }
@@ -193,27 +225,35 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
         {
             clipper.Destroy();
         }
-        return played;
     }
 
     private AnimationLibraryItem[] LoaderRows(string search)
     {
-        if (loaderRows is { } cached && cached.Library == library && cached.Group == loaderGroup && cached.Search == search)
+        if (loaderRows is { } cached && cached.Library == library && cached.Group == layout.LoaderGroup && cached.Search == search)
             return cached.Rows;
         AnimationLibraryItem[] rows = search.Length > 0
             ? [.. library.Where(item => AnimationLibrary.Matches(item, search))]
-            : [.. library.Where(item => item.Group == loaderGroup)];
-        loaderRows = (library, loaderGroup, search, rows);
+            : [.. library.Where(item => item.Group == layout.LoaderGroup)];
+        loaderRows = (library, layout.LoaderGroup, search, rows);
         return rows;
     }
 
     /// <summary>
-    /// Plays <paramref name="item"/> on the GPose actor and waits for the listener to hear it. The
-    /// preview and Live end first: they play the open clip on the same actor.
+    /// Plays <paramref name="item"/> on the GPose actor and waits for the listener to hear it, once its
+    /// animation is known to fit the actor's skeleton (<see cref="Poll"/>). The preview and Live end
+    /// first: they play the open clip on the same actor. The actor keeps playing what it plays until the
+    /// new one starts, rather than going back to its own animation in between.
     /// </summary>
     private bool PlayFromLoader(AnimationLibraryItem item)
     {
-        timelinePreview.Stop();
+        var wasLive = timelinePreview.LiveWanted;
+        // An expression plays on the face over the body's build, which plays on (user ruling 2026-11-29): the mod comes down with no redraw.
+        if (item.Face && UnderlayRules.HandsOver(timelinePreview.CanHandOver, timelinePreview.Underlay != null))
+            timelinePreview.HandOver();
+        else
+            timelinePreview.Stop(keepPlaying: true);
+        // An outside play: the Live it ended ends on every actor, so none joins it again (cell 23, user 2026-11-26).
+        afterStop(wasLive);
         ushort? actor;
         try { actor = session.Playback.ActorIndex(); }
         catch (InvalidOperationException e)
@@ -226,8 +266,20 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
             loaderMessage = "Enter GPose to load an animation.";
             return false;
         }
+        loaderMessage = null;
+        if (session.Animations is not { } service)
+            return Play(item, index);
+        // A preview's stop redraws the actor; read its skeleton and play once it is drawn again (Poll).
+        var redrawing = timelinePreview.Stopping is { IsCompleted: false };
+        loaderChecking = (item, index, redrawing ? null : service.PlayProblemAsync(index, item.Timeline, CancellationToken.None));
+        loaderWaiting = (item, index, DateTime.UtcNow);
+        return true;
+    }
+
+    private bool Play(AnimationLibraryItem item, ushort index)
+    {
         bool played;
-        try { played = session.Playback.Play(item.Timeline, null, null, item.Face, index); }
+        try { played = timelinePreview.PlayGameClip(item.Timeline, index, item.Face); }
         catch (InvalidOperationException e)
         {
             loaderMessage = e.Message;
@@ -248,12 +300,51 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
     /// <summary>Every frame: opens what the loader played once the listener has heard it.</summary>
     public void Poll()
     {
-        if (loaderWaiting is not { } waiting || session.Animations is not { } service)
+        if (loaderChecking is { Problem: null } redraw && session.Animations is { } checker)
+        {
+            // Another GPose target, or GPose left: the click no longer applies.
+            if (ActorNow() is not { } now || now != redraw.Actor)
+            {
+                loaderChecking = null;
+                loaderWaiting = null;
+                loaderMessage = ActorNow() == null ? "Enter GPose to load an animation." : null;
+                return;
+            }
+            // The clicked actor, once the stop's redraw is over.
+            var drawn = timelinePreview.ActorDrawn(redraw.Actor);
+            if (!drawn || timelinePreview.Stopping is { IsCompleted: false })
+            {
+                if (loaderWaiting is { } since && DateTime.UtcNow - since.Since > RedrawPatience)
+                {
+                    loaderChecking = null;
+                    loaderWaiting = null;
+                    loaderMessage = drawn ? "The preview took too long to stop." : AnimationEditService.NotDrawn;
+                }
+                return;
+            }
+            loaderChecking = redraw with { Problem = checker.PlayProblemAsync(redraw.Actor, redraw.Item.Timeline, CancellationToken.None) };
+        }
+        if (loaderChecking is { Problem.IsCompleted: true } checking)
+        {
+            loaderChecking = null;
+            // A check that failed plays it as the game would anyway.
+            var problem = checking.Problem.IsCompletedSuccessfully ? checking.Problem.Result : null;
+            if (checking.Problem.IsFaulted)
+                session.Log.Warning(checking.Problem.Exception!, "Could not check the animation against the skeleton.");
+            if (problem != null)
+            {
+                loaderWaiting = null;
+                loaderMessage = problem;
+            }
+            else if (!Play(checking.Item, checking.Actor))
+                loaderWaiting = null;
+        }
+        if (loaderChecking != null || loaderWaiting is not { } waiting || session.Animations is not { } service)
             return;
         // Another clip may have opened meanwhile, or the actor went back to its own animation.
         AnimationClip? Played(AnimationCapture capture) => capture.Clip.Timeline == waiting.Item.Timeline ? capture.Clip
             : capture.Startup?.Timeline == waiting.Item.Timeline ? capture.Startup : null;
-        var playing = service.Observer.History.Where(capture => capture.Playing && capture.ActorIndex == waiting.Actor && Played(capture) != null).ToArray();
+        var playing = service.Observer.HistoryAt(waiting.Actor).Where(capture => capture.Playing && capture.ActorIndex == waiting.Actor && Played(capture) != null).ToArray();
         if (playing.Length == 0)
             return;
         // One timeline can play several clips, such as Dance's cbem_dance and its 6-bone cbep_e_dance: the one moving
@@ -267,29 +358,27 @@ internal sealed class TimelineLoader(TimelineSession session, TimelinePreview ti
         open(chosen, chosen.Clip.Timeline != waiting.Item.Timeline);
     }
 
-    /// <summary>The loader's line while it waits, or why it couldn't play.</summary>
-    public void DrawStatus()
+    /// <summary>
+    /// The loader's own line, for the main area while no clip is open and a timeline that can't be edited, with <paramref name="more"/> notes
+    /// after the loader's; an open clip shows <see cref="Notes"/> in the window's status line instead.
+    /// </summary>
+    public void DrawStatus(IEnumerable<StatusNote>? more = null) => statusLine.Draw("##loader", more == null ? Notes() : Notes().Concat(more));
+
+    /// <summary>The status line's note while the loader waits, with Cancel, or why it couldn't play.</summary>
+    public IEnumerable<StatusNote> Notes()
     {
         if (loaderWaiting is { } waiting)
         {
-            Widgets.Spinner();
-            ImGui.SameLine(0, Theme.Gap);
-            ImGui.AlignTextToFramePadding();
-            var slow = DateTime.UtcNow - waiting.Since > LoaderPatience;
-            ImGui.TextColored(slow ? Theme.Warning : Theme.Muted, slow
-                ? $"{waiting.Item.Name} doesn't seem to play. It may need a weapon, a mount or another race."
-                : $"Waiting for {waiting.Item.Name} to play");
-            ImGui.SameLine(0, Theme.Gap);
-            if (ImGui.SmallButton("Cancel##loader"))
+            // While the check waits for the preview's redraw, the loader's own patience hasn't started: the play comes after it.
+            return [new StatusNote("loader", StatusKind.Working, loaderChecking is { Problem: null } ? "Waiting for the character"
+                : DateTime.UtcNow - waiting.Since > LoaderPatience
+                ? $"{waiting.Item.Name} hasn't started playing. It may need a weapon, a mount or another race."
+                : $"Waiting for {waiting.Item.Name} to play", "Cancel", () =>
+            {
                 loaderWaiting = null;
+                loaderChecking = null;
+            })];
         }
-        else if (loaderMessage is { } message)
-        {
-            if (Widgets.GhostIconButton("##loader-message-dismiss", FontAwesomeIcon.Times, "Dismiss"))
-                loaderMessage = null;
-            ImGui.SameLine(0, Theme.Gap);
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextColored(Theme.Warning, message);
-        }
+        return loaderMessage is { } message ? [new StatusNote("loader", StatusKind.Error, message)] : [];
     }
 }

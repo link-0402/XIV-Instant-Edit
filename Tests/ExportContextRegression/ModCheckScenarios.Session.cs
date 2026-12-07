@@ -81,7 +81,7 @@ internal static partial class ModCheckScenarios
             new ModFileFactsCache(), GearGame(), CancellationToken.None);
         var report = new ModCheckReport(mod.Path, MetaFingerprint.Of(mod.Path), DateTime.UtcNow,
         [
-            new CheckFinding("a", "C009", CheckCategory.Materials, Severity.Info, "Material is from before Dawntrail", "", GearMaterial, OptionRef.Default),
+            new CheckFinding("a", "C009", CheckCategory.Materials, Severity.Info, "Pre-Dawntrail material", "", GearMaterial, OptionRef.Default),
             new CheckFinding("b", "C004", CheckCategory.Materials, Severity.Error, "Material sampler has no texture", "", GearMaterial, OptionRef.Default),
             new CheckFinding("c", "R002", CheckCategory.Races, Severity.Info, "1 race keeps its own model", ""),
         ], [], [], [], null, null, []);

@@ -26,7 +26,7 @@ internal sealed class AudioClip
             throw new InvalidDataException("Audio must be mono or stereo.");
         CheckFormat(sampleRate, channels);
         if (samples.Length == 0 || samples.Length % channels != 0)
-            throw new InvalidDataException("The audio has no whole sample frames.");
+            throw new InvalidDataException("The audio data is empty or incomplete.");
         CheckLength(samples.Length / channels, sampleRate, channels);
         Samples = samples;
         SampleRate = sampleRate;
@@ -39,7 +39,7 @@ internal sealed class AudioClip
         if (channels < 1 || channels > MaxSourceChannels)
             throw new InvalidDataException($"Audio with {channels} channels is not supported.");
         if (sampleRate < MinRate || sampleRate > MaxRate)
-            throw new InvalidDataException($"Sample rates from {MinRate} to {MaxRate} Hz are supported, not {sampleRate} Hz.");
+            throw new InvalidDataException($"Unsupported sample rate ({sampleRate} Hz). Use {MinRate} to {MaxRate} Hz.");
     }
 
     /// <summary>The most samples a source may decode to: 10 minutes of stereo at the highest rate (440 MiB).</summary>

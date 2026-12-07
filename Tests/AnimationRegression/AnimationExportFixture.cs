@@ -178,7 +178,7 @@ internal static class AnimationExportFixture
         check(RecordingScale.Describe(["a", "b", "c", "d", "e", "f"]) == "a, b, c, d and 2 more" && RecordingScale.Describe(["j_kosi"]) == "j_kosi",
             "scaled bones are named briefly");
         check(RecordingScale.Warning("j_kosi", keyScale: false).EndsWith("and send it again with Key bone scale on.") &&
-              RecordingScale.Warning("j_kosi", keyScale: true).EndsWith("off for this recording."),
+              RecordingScale.Warning("j_kosi", keyScale: true).EndsWith("Customize+ for this recording."),
             "the warning asks for Key bone scale only while it is off");
     }
 
@@ -193,7 +193,7 @@ internal static class AnimationExportFixture
         var loop = new AnimationClip(loopPath, "cbem_dance01lp", 0, 0, 42, "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb");
         var start = loop with { GamePath = startPath, Name = "cbem_dance01st" };
         var capture = new AnimationCapture("dance", 1, 1, Guid.NewGuid(), "Test", "Dance", loop, start, [loopPath, startPath],
-            [modded, vanilla], new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true);
+            [modded, vanilla], DateTime.UtcNow, true);
 
         var row = InstantEdit.Ui.ResourceViews.FromAnimation(capture, false, 0);
         check(row.Name == "Dance" && row.GamePath == loopPath && row.ActualPath == modded.ResolvedPath &&
@@ -202,7 +202,7 @@ internal static class AnimationExportFixture
             "a detected animation becomes an Animations tab row with its mod and file");
         var startup = InstantEdit.Ui.ResourceViews.FromAnimation(capture with { Playing = false }, true, 1);
         check(startup.GamePath == startPath && startup.SourceState == ResourceSourceState.GameData && startup.ActualPath == startPath &&
-              startup.SourceLabel == "Game Data" && startup.SourceModName.Length == 0 && startup.Order == 1,
+              startup.SourceLabel == "Game data" && startup.SourceModName.Length == 0 && startup.Order == 1,
             "a startup row names its own file, and a vanilla file reads as game data");
         var unnamed = InstantEdit.Ui.ResourceViews.FromAnimation(capture with { Sources = [modded with { ModName = null }, vanilla] }, false, 0);
         check(unnamed.SourceModName == "DanceMod", "a mod without a known name is shown by its folder");
@@ -212,8 +212,7 @@ internal static class AnimationExportFixture
             new SkeletonDescription("skl_c0801b0001", "print", [], [], [], []), 0, "exact match");
         var matched = new SkeletonResolution(SkeletonResolutionState.Matched, [skeleton], skeleton);
         var idle = new AnimationCapture("idle", 1, 1, Guid.NewGuid(), "Test", "Idle",
-            loop with { GamePath = idlePath, Resolution = matched }, null, [idlePath], [modded with { GamePath = idlePath }],
-            new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, false);
+            loop with { GamePath = idlePath, Resolution = matched }, null, [idlePath], [modded with { GamePath = idlePath }], DateTime.UtcNow, false);
         var unmatched = idle with { Id = "unmatched", Clip = idle.Clip with { Resolution = new(SkeletonResolutionState.Searching, []) } };
         var rows = InstantEdit.Ui.AnimationRows.Build([capture, idle, unmatched]);
         check(rows.Length == 3 &&
@@ -242,14 +241,14 @@ internal static class AnimationExportFixture
         var resource = new AnimationResource("chara/human/c0801/animation/a0001/bt_common/emote/yes.pap", "x", "hash");
         var clip = new AnimationClip(resource.GamePath, "cbem_yes", 0, 0, 42, "chara/human/c0801/skeleton/base/b0001/skl_c0801b0001.sklb");
         AnimationCapture Capture(string display) => new("clip", 1, 1, Guid.NewGuid(), "Test", display, clip, null, [resource.GamePath],
-            [resource], new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true);
+            [resource], DateTime.UtcNow, true);
         check(AnimationPresentation.ExportName(Capture("Yes")) == "Yes (cbem_yes)",
             "a Blender action is named after the animation and its clip inside the PAP");
         check(AnimationPresentation.ExportName(Capture("CBEM_YES loop")) == "CBEM_YES loop",
             "the clip name is not repeated when the display name already has it");
 
         // An expression: a face on the face skeleton, timed by a TMB of its own.
-        var timeline = new AnimationResource("chara/action/facial/pose/comeon.tmb", "x", "before", "Panting Face");
+        var timeline = new AnimationResource("chara/action/facial/pose/comeon.tmb", "x", "before", "Face Mod");
         var expression = Capture("Taunt") with { ExpressionTimeline = timeline };
         check(AnimationPresentation.IsExpression(expression) && AnimationPresentation.AnimationState(expression, false) == "Expression" &&
               !AnimationPresentation.IsExpression(Capture("Yes")) && AnimationPresentation.AnimationState(Capture("Yes"), false) == "Emote",

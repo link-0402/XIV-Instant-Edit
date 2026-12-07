@@ -9,6 +9,7 @@ it with metadata produced by the normal exporter.
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from pathlib import PurePosixPath
 from typing import Iterable
 import re
 import uuid
@@ -22,6 +23,8 @@ SUPPORTED_VERSIONS = {1, 2, 3}
 COLLECTION_TAG = "instant_edit_context_id"
 OBJECT_TAG = "instant_edit_context_id"
 MASHUP_SOURCE_MATERIAL_PROPERTY = "instant_edit_mashup_source_material"
+# A new mod's mashup Context keeps its parts' material aliases here; its meshes stay in their own Contexts.
+MASHUP_ALIASES_FIELD = "mashup_aliases"
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,7 @@ CONTEXT_FIELD_NAMES = tuple(field.name for field in CONTEXT_FIELDS)
 
 # Everything clear_context_metadata removes: the context, and what the import added beside it.
 CONTEXT_METADATA_FIELDS = CONTEXT_FIELD_NAMES + (
-    "import_file_name", "collection_kind", "mashup_source_material",
+    "import_file_name", "collection_kind", "mashup_source_material", MASHUP_ALIASES_FIELD,
 )
 
 
@@ -121,6 +124,9 @@ class MeshNameInfo:
 
 # The name a sizes export gives its hidden working copies (mesh/export.py) until it writes them.
 SIZE_COPY_NAME = "xiv_ie_size_copy"
+# A Context collection's custom property holding the armature its import bound the meshes to, which
+# export gives meshes without one (mesh/export.py export_armature).
+CONTEXT_ARMATURE_PROPERTY = "xiv_ie_armature"
 
 _MESH_ID_PREFIX = re.compile(r"^(\d+)\.(\d+)(?:\s+(.*))?$")
 _MESH_ID_SUFFIX = re.compile(r"^(.+?)\s+(\d+)\.(\d+)$")
@@ -151,6 +157,11 @@ def active_mesh_id_plan() -> dict[int, tuple[int, int]] | None:
     return _planned_mesh_ids
 
 
+# Meshes a sizes export renames for a moment while a devkit part takes their name (sizes._standing_in),
+# by object pointer: the name each is read by meanwhile, so the panel keeps drawing the Context mid-export.
+stepped_aside_names: dict[int, str] = {}
+
+
 def mesh_name_info(obj) -> MeshNameInfo:
     """Parse a mesh name while retaining its ID orientation and display label."""
     info = _parse_mesh_name(obj)
@@ -162,7 +173,7 @@ def mesh_name_info(obj) -> MeshNameInfo:
 
 
 def _parse_mesh_name(obj) -> MeshNameInfo:
-    name = str(obj.name).strip()
+    name = str(stepped_aside_names.get(obj.as_pointer(), obj.name) if stepped_aside_names else obj.name).strip()
     lod = 0
     lod_match = _LOD_SUFFIX.search(name)
     if lod_match:
@@ -261,12 +272,25 @@ def tag_object(obj, metadata: dict) -> None:
         _set(obj, name, value)
 
 
+def context_collection_name(metadata: dict) -> str:
+    """Name a Context's collection after its source mod, adding the model's file
+    name when that mod already has a collection. The Context ID stays in the
+    collection's properties, which is what every lookup uses."""
+    model = PurePosixPath(str(metadata.get("source_game_path") or "")).stem
+    mod = str(metadata.get("source_mod_name") or "").strip()
+    if not mod:
+        return model or "XIV Instant Edit"
+    if mod not in bpy.data.collections or not model:
+        return mod
+    return f"{mod} ({model})"
+
+
 def create_collection(scene, metadata: dict):
     context_id = metadata["context_id"]
     if any(_value(collection, "context_id") == context_id for collection in bpy.data.collections):
         raise ContextValidationError(f"Context {context_id!r} already exists")
 
-    collection = bpy.data.collections.new(f"XIV Instant Edit [{context_id}]")
+    collection = bpy.data.collections.new(context_collection_name(metadata))
     scene.collection.children.link(collection)
     for name, value in metadata.items():
         _set(collection, name, value)
@@ -391,9 +415,9 @@ def apply_authoritative_context(collection, payload: dict) -> None:
     context_id = _value(collection, "context_id", "")
     import_id = _value(collection, "import_id", "")
     if payload.get("contextId") != context_id:
-        raise ContextValidationError("context reattach response changed the context id")
+        raise ContextValidationError("context reconnect response changed the context ID")
     if import_id and payload.get("importId") != import_id:
-        raise ContextValidationError("context reattach response changed the import id")
+        raise ContextValidationError("context reconnect response changed the import ID")
     for name, value in context_metadata_from_wire(payload, "context reattach response").items():
         _set(collection, name, value)
 
@@ -406,7 +430,7 @@ def context_metadata_from_wire(payload, what: str) -> dict:
     if not isinstance(payload, dict):
         raise ContextValidationError(f"{what} is not an object")
     if payload.get("schema") != SCHEMA or payload.get("version") not in SUPPORTED_VERSIONS:
-        raise ContextValidationError(f"{what} has an invalid schema or version")
+        raise ContextValidationError(f"{what} has an invalid format or version")
     fields = {}
     for field in CONTEXT_FIELDS:
         value = payload.get(field.wire)
@@ -461,7 +485,7 @@ def reattach_context(collection, payload: dict, scene) -> "ContextRef":
 
 def _require_int(value, name: str, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
-        raise ContextValidationError(f"{name} must be a non-negative integer")
+        raise ContextValidationError(f"{name} must be a non-negative whole number")
     return value
 
 
@@ -485,7 +509,7 @@ def context_id_for_object(obj) -> str:
         ):
             collection_ids.add(collection_id)
     if len(collection_ids) > 1:
-        raise ContextValidationError(f"{obj.name}: object belongs to multiple XIV Instant Edit contexts")
+        raise ContextValidationError(f"{obj.name}: belongs to multiple XIV Instant Edit contexts")
     if collection_ids:
         return next(iter(collection_ids))
 
@@ -511,7 +535,7 @@ def validate_context(context_id: str, scene=None) -> ContextRef:
     """Validate one complete context and return its authoritative collection."""
     scene = scene or bpy.context.scene
     if not isinstance(context_id, str) or not context_id:
-        raise ContextValidationError("context id is missing")
+        raise ContextValidationError("context ID is missing")
 
     collections = _context_collections(context_id, scene)
     if len(collections) != 1:
@@ -522,7 +546,7 @@ def validate_context(context_id: str, scene=None) -> ContextRef:
     _check_aliases(collection, CONTEXT_FIELD_NAMES)
 
     if _value(collection, "schema") != SCHEMA or _value(collection, "version") not in SUPPORTED_VERSIONS:
-        raise ContextValidationError("context collection has an invalid schema or version")
+        raise ContextValidationError("context collection has an invalid format or version")
 
     stored = {}
     for field in CONTEXT_FIELDS:
@@ -552,48 +576,48 @@ def validate_context(context_id: str, scene=None) -> ContextRef:
         plugin_instance_id, capability, source_game_path, source_kind,
         resolved_game_path, destination_state
     )):
-        raise ContextValidationError("context collection is missing immutable reference data")
+        raise ContextValidationError("context collection is missing required import data")
     if source_kind not in {"mod", "game"} or destination_state not in {"ready", "new_mod_required"}:
-        raise ContextValidationError("context collection has an invalid source or destination state")
+        raise ContextValidationError("context collection has an invalid source or destination")
     if source_mod_stable_id:
         try:
             if uuid.UUID(source_mod_stable_id).int == 0:
                 raise ValueError
         except (ValueError, AttributeError, TypeError):
-            raise ContextValidationError("context collection has an invalid Penumbra mod identity")
+            raise ContextValidationError("context collection has an invalid Penumbra mod ID")
     if source_kind == "game" and destination_state != "ready" and source_mod_stable_id:
-        raise ContextValidationError("game context contains unexpected Penumbra mod identity")
+        raise ContextValidationError("game context has an unexpected Penumbra mod ID")
     if source_kind == "game" and (
         not is_safe_game_model_path(source_game_path) or
         not is_safe_game_model_path(resolved_game_path)
     ):
-        raise ContextValidationError("game context contains an unsafe model path")
+        raise ContextValidationError("game context has an unsafe model path")
     if destination_state == "ready" and not all(isinstance(value, str) and value for value in (
         managed_destination, target_file_path, source_mod_directory, source_mod_name
     )):
-        raise ContextValidationError("ready context collection is missing destination data")
+        raise ContextValidationError("context collection is missing destination data")
     if _value(collection, "version") >= 3 and destination_state == "ready" and (
         not isinstance(backup_target_id, str) or len(backup_target_id) != 64 or
         any(char not in "0123456789abcdef" for char in backup_target_id) or
         not isinstance(backup_directory, str) or not backup_directory
     ):
-        raise ContextValidationError("ready context collection is missing managed backup data")
+        raise ContextValidationError("context collection is missing backup data")
     if destination_state == "new_mod_required" and (
         source_kind != "game" or any((managed_destination, target_file_path,
                                       source_mod_directory, source_mod_name,
                                       source_mod_root_path, target_relative_path))
     ):
-        raise ContextValidationError("pending game context contains unexpected destination data")
+        raise ContextValidationError("new game context has unexpected destination data")
     callback_port = _require_int(callback_port, "callback port", 1)
     resource_manifest_version = _require_int(resource_manifest_version, "resource manifest version")
     if resource_manifest_status not in {"capture_failed", "ready"}:
-        raise ContextValidationError("context collection has an invalid resource manifest status")
+        raise ContextValidationError("context collection has an invalid resource status")
     if callback_port > 65535:
         raise ContextValidationError("callback port is out of range")
 
     objects = tuple(collection.objects)
     try:
-        mesh_objects = _validated_meshes(objects)
+        mesh_objects = _validated_meshes(objects, allow_empty=bool(_value(collection, MASHUP_ALIASES_FIELD, "")))
     except ContextSceneError:
         raise
     except ContextValidationError as error:
@@ -628,7 +652,7 @@ def validate_context(context_id: str, scene=None) -> ContextRef:
     )
 
 
-def _validated_meshes(objects) -> list:
+def _validated_meshes(objects, *, allow_empty: bool = False) -> list:
     """The context collection's mesh objects, each checked (see validate_context)."""
     mesh_objects = []
     for obj in objects:
@@ -643,7 +667,7 @@ def _validated_meshes(objects) -> list:
             # moved here by the user; context_id_for_object() resolves that
             # case to this collection's ID.
             if _value(obj, "schema") != SCHEMA or _value(obj, "version") not in SUPPORTED_VERSIONS:
-                raise ContextValidationError(f"{obj.name}: invalid XIV Instant Edit metadata schema")
+                raise ContextValidationError(f"{obj.name}: invalid XIV Instant Edit metadata format")
         if obj.type != "MESH":
             continue
 
@@ -657,7 +681,7 @@ def _validated_meshes(objects) -> list:
             material = _value(obj, "xiv_material")
             original = _value(obj, "original_material")
             if not isinstance(material, str) or not material:
-                raise ContextValidationError(f"{obj.name}: invalid xiv_material metadata")
+                raise ContextValidationError(f"{obj.name}: invalid material metadata")
             if not isinstance(original, str) or not original:
                 raise ContextValidationError(f"{obj.name}: invalid original material metadata")
             _require_int(_value(obj, "material_index"), "material index")
@@ -672,7 +696,7 @@ def _validated_meshes(objects) -> list:
         mesh_ids_from_name(obj)
         mesh_objects.append(obj)
 
-    if not mesh_objects:
+    if not mesh_objects and not allow_empty:
         raise ContextSceneError("context contains no mesh objects")
     return mesh_objects
 
@@ -687,7 +711,7 @@ def active_context(context=None) -> ContextRef:
     resolved = [context_id_for_object(obj) for obj in relevant]
     ids = {context_id for context_id in resolved if context_id}
     if len(ids) > 1:
-        raise ContextValidationError("selection contains mixed XIV Instant Edit contexts")
+        raise ContextValidationError("selection contains objects from multiple XIV Instant Edit contexts")
 
     if not ids:
         # Added meshes may intentionally live outside the imported collection.
@@ -701,11 +725,3 @@ def active_context(context=None) -> ContextRef:
         context_id = next(iter(ids))
 
     return validate_context(context_id, context.scene)
-
-
-def metadata_for_export(obj) -> tuple[int, int, int]:
-    """Return YAA-compatible name-based ordering within an XIV Instant Edit context."""
-    context_id = context_id_for_object(obj)
-    if not context_id:
-        raise ContextValidationError(f"{obj.name}: object is outside an XIV Instant Edit context")
-    return mesh_ids_from_name(obj)

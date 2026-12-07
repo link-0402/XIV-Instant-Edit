@@ -36,61 +36,68 @@ internal sealed class BrowsePanel : IStagePanel
         var subject = _browser.Highlighted;
         if (subject == null)
         {
-            Gui.HintWrapped("Click a row to see what the game ships for it. Press + on it, or drag it onto the list on the left, to add it to the modpack.");
+            Lu.HintWrapped("Select a row to view its game files. Click + or drag it to the list on the left to add it.");
             return;
         }
 
         bool inPack = _session.IsInModpack(subject.Key);
-        Gui.SectionHeader(subject.DisplayName, inPack ? "Already in the modpack." : null);
+        Lu.SectionHeader(subject.DisplayName);
+        if (inPack)
+            Lu.Tooltip("Already in the modpack.");
 
         if (subject is AnimationSubject animation)
         {
             if (animation.Target.Command.Length > 0)
-                Gui.LabeledValue("Command", animation.Target.Command);
+                Lu.LabeledValue("Command", animation.Target.Command);
             ImGui.Spacing();
             ImGui.TextColored(Theme.Muted, "Animations");
             foreach (var timeline in animation.Target.Timelines)
             {
-                Gui.Icon(timeline.Editable ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, timeline.Editable ? Theme.Good : Theme.Faint);
+                Lu.Icon(timeline.Editable ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, timeline.Editable ? Theme.Good : Theme.Faint);
                 ImGui.SameLine();
                 ImGui.TextColored(timeline.Editable ? Theme.Muted : Theme.Faint, $"{timeline.Label}: {timeline.Key}");
                 if (timeline.Reason != null)
-                    Gui.Tooltip(timeline.Reason);
+                    Lu.Tooltip(timeline.Reason);
             }
             return;
         }
 
         if (subject is GearSubject gear)
         {
-            Gui.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
-            Gui.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set id and variant.");
+            Lu.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
+            Lu.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set ID and variant.");
         }
         else if (subject is FeatureSubject feature)
         {
-            Gui.LabeledValue("Race", feature.Race.DisplayName);
-            Gui.LabeledValue("Id", feature.IdDisplay);
+            Lu.LabeledValue("Race", feature.Race.DisplayName);
+            Lu.LabeledValue("ID", feature.IdDisplay);
         }
         else if (subject is WeaponSubject weapon)
         {
-            Gui.LabeledValue("Class", weapon.Model.Category.Length > 0 ? weapon.Model.Category : "Weapon");
-            Gui.LabeledValue("Model", weapon.Model.OffHand ? $"{weapon.IdDisplay}, off hand" : weapon.IdDisplay, "Weapon id and body.");
-            Gui.LabeledValue("Game path", weapon.ModelGamePath(default));
+            Lu.LabeledValue("Class", weapon.Model.Category.Length > 0 ? weapon.Model.Category : "Weapon");
+            Lu.LabeledValue("Model", weapon.Model.OffHand ? $"{weapon.IdDisplay}, off hand" : weapon.IdDisplay, "Weapon ID and body.");
+            Lu.LabeledValue("Game path", weapon.ModelGamePath(default));
         }
-        Gui.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace), "Every .mtrl the mod writes for this goes here.");
-        Gui.LabeledValue("Textures", subject.TextureFolder);
+        else if (subject is CreatureSubject creature)
+        {
+            Lu.LabeledValue("Model", creature.IdDisplay, "Model ID and body, or a demihuman's equipment ID and part.");
+            Lu.LabeledValue("Game path", creature.ModelGamePath(default));
+        }
+        Lu.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace), "Where the mod writes .mtrl files for this item.");
+        Lu.LabeledValue("Textures", subject.TextureFolder);
 
         ImGui.Spacing();
         if (subject.MultiRace)
         {
             var native = _host.GameData.GetNativeRaces(subject);
-            ImGui.TextColored(Theme.Muted, subject is GearSubject ? "Races with their own model" : "Races that have this id");
+            ImGui.TextColored(Theme.Muted, subject is GearSubject ? "Races with their own model" : "Races that have this ID");
             if (ImGui.BeginTable("##BrowseRaces", 2, ImGuiTableFlags.SizingStretchSame))
             {
                 foreach (var rg in RaceInfo.AllRaces)
                 {
                     ImGui.TableNextColumn();
                     bool has = native.Contains(rg);
-                    Gui.Icon(has ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, has ? Theme.Good : Theme.Faint);
+                    Lu.Icon(has ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, has ? Theme.Good : Theme.Faint);
                     ImGui.SameLine();
                     ImGui.TextColored(has ? Theme.Muted : Theme.Faint, rg.DisplayName);
                 }
@@ -102,10 +109,10 @@ internal sealed class BrowsePanel : IStagePanel
         ImGui.Spacing();
         if (inPack)
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.ArrowRight, "Open in Details", "Show this item's set-up."))
+            if (Lu.IconTextButton(FontAwesomeIcon.ArrowRight, "Open in Details", "Show this item's set-up."))
                 _session.Focus(new Target(TargetKind.Item, subject.Key));
         }
-        else if (Gui.IconTextButton(FontAwesomeIcon.Plus, "Add to modpack"))
+        else if (Lu.IconTextButton(FontAwesomeIcon.Plus, "Add to modpack"))
         {
             _session.AddItem(subject);
         }

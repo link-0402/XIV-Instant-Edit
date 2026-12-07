@@ -32,15 +32,10 @@ internal static class NeckSeamCapture
     {
         var models = Flatten(roots).Where(node => node.GamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)).ToList();
         var sources = new Dictionary<string, NeckSeamSource>(StringComparer.OrdinalIgnoreCase);
-        var faceNode = models.FirstOrDefault(node => NeckSeamAnalyzer.IsFaceModel(node.GamePath));
-        NeckSeamModelInput? face = null;
-        string? faceProblem = null;
         // A face that can't be read only leaves out the neck: the body seams and skin tones don't need it.
-        if (faceNode is not null && ReadNode(faceNode, read, sources) is { } faceBytes)
-            face = WithLive(new NeckSeamModelInput(faceNode.GamePath, faceBytes, Materials(faceNode, read, sources, _ => true, recordTextures: true)),
-                faceNode, live);
-        else if (faceNode is not null)
-            faceProblem = "The face model could not be read.";
+        var (faceNode, face, faceProblem) = Face(models, read, sources);
+        if (face is not null)
+            face = WithLive(face, faceNode!, live);
 
         var bodies = new List<NeckSeamModelInput>();
         var clothing = new List<NeckSeamModelInput>();
@@ -68,6 +63,28 @@ internal static class NeckSeamCapture
         }
         var race = live is { Race: > 0 } ? live.Race : face is null ? null : NeckSeamAnalyzer.RaceOf(face.GamePath);
         return new NeckSeamCaptured(new NeckSeamInput(face, bodies, racialDeformers) { CharacterRace = race, Clothing = clothing, FaceProblem = faceProblem }, sources);
+    }
+
+    /// <summary> The face part of <see cref="Capture"/>: the face model with its materials and their textures, and their sources. No bodies. </summary>
+    public static NeckSeamCaptured CaptureFace(IReadOnlyList<ResourceNode> roots, Func<string, byte[]?> read)
+    {
+        var models = Flatten(roots).Where(node => node.GamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)).ToList();
+        var sources = new Dictionary<string, NeckSeamSource>(StringComparer.OrdinalIgnoreCase);
+        var (_, face, faceProblem) = Face(models, read, sources);
+        var race = face is null ? null : NeckSeamAnalyzer.RaceOf(face.GamePath);
+        return new NeckSeamCaptured(new NeckSeamInput(face, [], null) { CharacterRace = race, FaceProblem = faceProblem }, sources);
+    }
+
+    /// <summary> The tree's face model node, read with every material and texture recorded; the problem when it can't be read. </summary>
+    private static (ResourceNode? Node, NeckSeamModelInput? Face, string? Problem) Face(IEnumerable<ResourceNode> models, Func<string, byte[]?> read,
+        Dictionary<string, NeckSeamSource> sources)
+    {
+        var node = models.FirstOrDefault(model => NeckSeamAnalyzer.IsFaceModel(model.GamePath));
+        if (node is null)
+            return (null, null, null);
+        return ReadNode(node, read, sources) is { } bytes
+            ? (node, new NeckSeamModelInput(node.GamePath, bytes, Materials(node, read, sources, _ => true, recordTextures: true)), null)
+            : (node, null, "The face model could not be read.");
     }
 
     private static bool IsGear(string gamePath)

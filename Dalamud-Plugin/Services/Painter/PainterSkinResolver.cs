@@ -28,7 +28,7 @@ internal sealed class PainterSkinResolver(PainterSkinPenumbra penumbra, Func<str
         var live = request.Live;
         var race = live is { Race: > 0 } ? live.Race : request.RacialScaling?.CharacterRace ?? NeckSeamAnalyzer.RaceOf(request.Model.GamePath) ?? 0;
         if (race <= 0)
-            throw new InvalidDataException("Your character's race couldn't be read.");
+            throw new InvalidDataException("Couldn't read your character's race.");
         var collection = await penumbra.Collection(request.ObjectIndex).ConfigureAwait(false)
             ?? throw new InvalidOperationException("Penumbra's collection for your character is unavailable. Is Penumbra running?");
 

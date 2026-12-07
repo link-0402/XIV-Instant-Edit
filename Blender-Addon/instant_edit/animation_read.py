@@ -8,6 +8,9 @@ armature lacks back from its own copy of the motion.
 
 An armature whose motion is its action alone (no constraints, drivers or NLA) is read from the
 action's keys. Anything else is read frame by frame from the scene, so constraints and IK count.
+
+The plugin's picker lists the actions the Pose panel lists for that armature (`list_actions`). A
+read that names another action than the one shown first shows it, over its own frames.
 """
 
 from __future__ import annotations
@@ -42,6 +45,8 @@ from .diagnostics import BridgeRequestError
 
 REQUEST_SCHEMA = "instant-edit.animation-read-request"
 SCHEMA = "instant-edit.animation-read"
+ACTIONS_REQUEST_SCHEMA = "instant-edit.animation-actions-request"
+ACTIONS_SCHEMA = "instant-edit.animation-actions"
 KIND = "blender"
 MAX_REQUEST_SIZE = 4 * 1024 * 1024
 MIN_RATE = 1.0
@@ -58,10 +63,20 @@ class ReadRequest:
     clip_game_path: str
     clip_name: str
     skeleton: GameSkeleton
+    # The action to read, which Blender shows first; empty reads the one shown.
+    action: str = ""
+
+
+@dataclass(frozen=True)
+class ActionsRequest:
+    plugin_version: str
+    target_object: str
+    target_character: str
+    clip_game_path: str
 
 
 def _reject(code: str, cause: str,
-            remedy: str = "Update both XIV Instant Edit components and read the animation again.") -> None:
+            remedy: str = "Update the plugin and Blender add-on, then read the animation again.") -> None:
     raise BridgeRequestError("request_validation", code, cause, remedy)
 
 
@@ -70,39 +85,67 @@ def _text(data: dict, name: str, max_length: int) -> str:
     if value is None:
         return ""
     if not isinstance(value, str) or len(value) > max_length:
-        _reject("invalid_read_request", f"The read request's {name} is invalid.")
+        _reject("invalid_read_request", f"The animation read request has an invalid {name}.")
     return value.strip()
+
+
+def _request(body, schema: str) -> dict:
+    try:
+        data = json.loads(bytes(body).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        _reject("invalid_read_request", "The animation read request could not be read.")
+    if not isinstance(data, dict):
+        _reject("invalid_read_request", "The animation read request is invalid.")
+    if data.get("schema") != schema or data.get("version") != FORMAT_VERSION:
+        _reject("unsupported_read_schema", "The animation read request uses an unsupported format.",
+                "Install matching versions of the Dalamud plugin and Blender add-on.")
+    return data
+
+
+def _character(data: dict) -> str:
+    character = data.get("targetCharacter") or ""
+    if not isinstance(character, str) or (character and not _SEND_ID.fullmatch(character)):
+        _reject("invalid_target_character", "The animation read request has an invalid character reference.")
+    return character
+
+
+def _clip(data: dict) -> dict:
+    clip = data.get("clip") or {}
+    if not isinstance(clip, dict):
+        _reject("invalid_read_request", "The animation read request has an invalid clip.")
+    return clip
+
+
+def parse_actions_request(body) -> ActionsRequest:
+    """Validate a request for the picker's actions. Raises BridgeRequestError for bad input."""
+    data = _request(body, ACTIONS_REQUEST_SCHEMA)
+    return ActionsRequest(
+        plugin_version=_text(data, "pluginVersion", 32),
+        target_object=_text(data, "targetObject", 128),
+        target_character=_character(data),
+        clip_game_path=_text(_clip(data), "gamePath", 1024),
+    )
 
 
 def parse_read_request(body) -> ReadRequest:
     """Validate a read request from the plugin. Raises BridgeRequestError for bad input."""
-    try:
-        data = json.loads(bytes(body).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        _reject("invalid_read_request", "The read request is not valid UTF-8 JSON.")
-    if not isinstance(data, dict):
-        _reject("invalid_read_request", "The read request is not a JSON object.")
-    if data.get("schema") != REQUEST_SCHEMA or data.get("version") != FORMAT_VERSION:
-        _reject("unsupported_read_schema", "The read request uses an unsupported schema.",
-                "Install matching versions of the Dalamud plugin and Blender add-on.")
+    data = _request(body, REQUEST_SCHEMA)
     rate = data.get("rate")
+    if isinstance(rate, int) and not isinstance(rate, bool) and abs(rate) > MAX_RATE:
+        rate = float("inf")      # math.isfinite raises OverflowError for an integer too large for a float
     if (isinstance(rate, bool) or not isinstance(rate, (int, float)) or not math.isfinite(rate)
             or not MIN_RATE <= rate <= MAX_RATE):
-        _reject("invalid_read_rate", "The read request's sample rate is invalid.")
-    character = data.get("targetCharacter") or ""
-    if not isinstance(character, str) or (character and not _SEND_ID.fullmatch(character)):
-        _reject("invalid_target_character", "The read request's character send is invalid.")
-    clip = data.get("clip") or {}
-    if not isinstance(clip, dict):
-        _reject("invalid_read_request", "The read request's clip is invalid.")
+        _reject("invalid_read_rate", "The animation read request has an invalid sample rate.")
+    clip = _clip(data)
     return ReadRequest(
         plugin_version=_text(data, "pluginVersion", 32),
         target_object=_text(data, "targetObject", 128),
-        target_character=character,
+        target_character=_character(data),
         rate=float(rate),
         clip_game_path=_text(clip, "gamePath", 1024),
         clip_name=_text(clip, "clip", 256),
         skeleton=parse_bones(data.get("bones")),
+        action=_text(data, "action", 256),
     )
 
 
@@ -274,9 +317,107 @@ def _check_hierarchy(skeleton: GameSkeleton, matched) -> None:
         if parent != ancestor:
             raise AnimationApplyError(
                 "animation_hierarchy_mismatch",
-                f'Bone "{skeleton.bones[index]}" sits under "{skeleton.bones[ancestor]}" in Blender, '
-                "but not in the game skeleton.",
-                "Parent it as in the game skeleton, then read the animation again.")
+                f'Bone "{skeleton.bones[index]}" is parented under "{skeleton.bones[ancestor]}" in '
+                'Blender, but not in the game skeleton.',
+                "Match its parent to the game skeleton, then read the animation again.")
+
+
+def _duration(scene, metadata: dict, start: int, end: int) -> float:
+    """How long a read of the frames ``start`` to ``end`` lasts: the sent length when they and the
+    frame rate are the ones the send keyed, which a 24 fps scene can't hold exactly."""
+    fps = scene.render.fps / scene.render.fps_base
+    duration = (end - start) / fps
+    sent = metadata.get("duration")
+    rate = metadata.get("frameRate")
+    if (metadata.get("frameStart") == start and metadata.get("frameEnd") == end
+            and isinstance(rate, (int, float)) and abs(rate - fps) <= 1e-6 * fps
+            and isinstance(sent, (int, float)) and math.isfinite(sent) and sent > 0):
+        duration = float(sent)
+    return duration
+
+
+def _frames(action) -> tuple[int, int]:
+    """An action's own frames: the range its send keyed, else its frame range."""
+    metadata = _metadata(action)
+    start, end = metadata.get("frameStart"), metadata.get("frameEnd")
+    if isinstance(start, int) and isinstance(end, int) and end >= start:
+        return start, end
+    start, end = action.frame_range
+    return int(round(start)), int(round(end))
+
+
+def _set_range(scene, start: int, end: int) -> None:
+    # Blender keeps Start at or before End: the side that moves away from the other goes first.
+    if start > scene.frame_end:
+        scene.frame_end, scene.frame_start = end, start
+    else:
+        scene.frame_start, scene.frame_end = start, end
+
+
+def _show(context, armature, name: str):
+    """Shows the action ``name`` on ``armature`` over its own frames, as the plugin's picker asked; the
+    action shown already is read as it is, over the scene's range. Returns how to put the armature and
+    the scene back, or None when nothing changed."""
+    import bpy
+    from ..pose import animates_bones, show_action
+
+    action = bpy.data.actions.get(name)
+    if action is None:
+        raise AnimationApplyError(
+            "animation_action_missing", f'Action "{name}" was not found in Blender.',
+            "Pick another animation, or send it to Blender again.")
+    data = armature.animation_data
+    if data is not None and data.action == action:
+        return None
+    if not animates_bones(action, armature.data.bones):
+        raise AnimationApplyError(
+            "animation_action_other_armature", f'"{name}" does not animate any bones on "{armature.name}".',
+            "Pick an animation for this armature.")
+    scene = context.scene
+    previous = data.action if data is not None else None
+    slot = data.action_slot if previous is not None else None
+    position = armature.data.pose_position
+    frames = scene.frame_start, scene.frame_end, scene.frame_current
+    show_action(context, armature, action)
+    _set_range(scene, *_frames(action))
+
+    def restore():
+        show_action(context, armature, previous)
+        if slot is not None:
+            armature.animation_data.action_slot = slot
+        armature.data.pose_position = position
+        _set_range(scene, frames[0], frames[1])
+        scene.frame_set(frames[2])
+    return restore
+
+
+def list_actions(request: ActionsRequest, context=None) -> dict:
+    """The animations the plugin's picker offers: the actions the Pose panel lists for the armature a
+    read reads (and the one it shows), each with how long a read of it lasts, whether Blender shows it
+    and whether it was sent from the plugin's clip. Runs on Blender's main thread."""
+    import bpy
+    from ..pose import pose_actions
+
+    context = context or bpy.context
+    scene = context.scene
+    armature = resolve_target(context, request.target_object, request.target_character)
+    data = armature.animation_data
+    shown = data.action if data is not None else None
+    actions = pose_actions(armature)
+    if shown is not None and shown not in actions:
+        actions.insert(0, shown)
+    rows = []
+    for action in actions:
+        metadata = _metadata(action)
+        start, end = (scene.frame_start, scene.frame_end) if action == shown else _frames(action)
+        game_path = _source(metadata.get("source")).get("gamePath", "")
+        rows.append({
+            "name": action.name,
+            "duration": float(max(_duration(scene, metadata, start, end), 0.0)),
+            "shown": action == shown,
+            "fromClip": bool(request.clip_game_path) and game_path == request.clip_game_path,
+        })
+    return {"schema": ACTIONS_SCHEMA, "version": FORMAT_VERSION, "armature": armature.name, "actions": rows}
 
 
 def read_motion(request: ReadRequest, context=None) -> tuple[dict, bytes]:
@@ -287,48 +428,52 @@ def read_motion(request: ReadRequest, context=None) -> tuple[dict, bytes]:
     context = context or bpy.context
     scene = context.scene
     armature = resolve_target(context, request.target_object, request.target_character)
+    restore = _show(context, armature, request.action) if request.action else None
     data = armature.animation_data
-    if not _animated(data):
-        raise AnimationApplyError(
-            "animation_none", "The armature has no animation.",
-            "Send the animation to Blender from the Timeline, or give the armature an action.")
-    if armature.data.pose_position == "REST":
-        raise AnimationApplyError(
-            "animation_rest_position", "The armature shows its rest position.",
-            "Switch the armature to Pose Position in its Armature properties.")
-    if armature.mode == "EDIT":
-        raise AnimationApplyError(
-            "animation_armature_edit_mode", "The armature is in Edit Mode.",
-            "Leave Edit Mode, then read the animation again.")
-    names = request.skeleton.bones
-    matched = sorted(match_bones(armature, names), key=lambda match: match[1])
-    if not matched:
-        raise AnimationApplyError(
-            "animation_no_matching_bones",
-            f'Armature "{armature.name}" has none of the animation\'s {len(names)} bones.',
-            "Read the animation from the FFXIV skeleton armature it was sent to.")
-    _check_hierarchy(request.skeleton, matched)
+    try:
+        if not _animated(data):
+            raise AnimationApplyError(
+                "animation_none", "The armature has no animation.",
+                "Send the animation to Blender from the Timeline, or assign an action to the armature.")
+        if armature.data.pose_position == "REST":
+            raise AnimationApplyError(
+                "animation_rest_position", "The armature is in Rest Position.",
+                "Switch the armature to Pose Position in its Armature properties.")
+        if armature.mode == "EDIT":
+            raise AnimationApplyError(
+                "animation_armature_edit_mode", "The armature is in Edit Mode.",
+                "Leave Edit Mode, then read the animation again.")
+        names = request.skeleton.bones
+        matched = sorted(match_bones(armature, names), key=lambda match: match[1])
+        if not matched:
+            raise AnimationApplyError(
+                "animation_no_matching_bones",
+                f'Armature "{armature.name}" has none of the animation\'s {len(names)} bones.',
+                "Read the animation from the FFXIV skeleton armature it was sent to.")
+        _check_hierarchy(request.skeleton, matched)
 
-    fps = scene.render.fps / scene.render.fps_base
-    start, end = scene.frame_start, scene.frame_end
-    metadata = _metadata(data.action)
-    duration = (end - start) / fps
-    sent = metadata.get("duration")
-    rate = metadata.get("frameRate")
-    # The range and frame rate the send keyed: the sent length, which a 24 fps scene can't hold exactly.
-    if (metadata.get("frameStart") == start and metadata.get("frameEnd") == end
-            and isinstance(rate, (int, float)) and abs(rate - fps) <= 1e-6 * fps
-            and isinstance(sent, (int, float)) and math.isfinite(sent) and sent > 0):
-        duration = float(sent)
-    count = int(round(duration * request.rate)) + 1 if duration > 0 else 1
-    if count < 2:
-        raise AnimationApplyError(
-            "animation_read_too_short", "The scene's End frame must come after its Start.",
-            "Set the scene's Start and End to the animation's frames.")
-    if count > MAX_OUTPUT_FRAMES or count * len(matched) * STRIDE * 4 > MAX_BODY_SIZE:
-        raise AnimationApplyError(
-            "animation_too_long", f"The animation would need {count} samples.",
-            "Shorten the scene's frame range.")
+        fps = scene.render.fps / scene.render.fps_base
+        start, end = scene.frame_start, scene.frame_end
+        metadata = _metadata(data.action)
+        duration = _duration(scene, metadata, start, end)
+        count =int(round(duration * request.rate)) + 1 if duration > 0 else 1
+        if count < 2 and restore is not None:
+            raise AnimationApplyError(
+                "animation_read_too_short", f'"{request.action}" is only one frame long.',
+                "Pick an animation with more than one frame.")
+        if count < 2:
+            raise AnimationApplyError(
+                "animation_read_too_short", "The scene's End frame must be after its Start frame.",
+                "Set the scene's Start and End frames to match the animation.")
+        if count > MAX_OUTPUT_FRAMES or count * len(matched) * STRIDE * 4 > MAX_BODY_SIZE:
+            raise AnimationApplyError(
+                "animation_too_long", f"The animation is too long ({count} samples).",
+                "Shorten the scene's frame range.")
+    except AnimationApplyError:
+        # A refused pick leaves Blender as it was.
+        if restore is not None:
+            restore()
+        raise
     times = duration * np.arange(count) / (count - 1)
     frames = start + times * fps
 

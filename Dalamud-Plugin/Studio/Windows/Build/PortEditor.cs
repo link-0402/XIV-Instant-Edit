@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Stash;
 using InstantEdit.Studio.Windows.UI;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Build;
 
@@ -17,9 +20,10 @@ namespace InstantEdit.Studio.Windows.Build;
 /// </summary>
 internal sealed class PortEditor
 {
-    private const string ConfirmRemoveItemId     = "Remove from the modpack?##StudioConfirmRemoveItem";
+    private const string ConfirmRemoveItemId     = "Remove from modpack?##StudioConfirmRemoveItem";
     private const string ConfirmRemoveMaterialId = "Remove material?##StudioConfirmRemoveMat";
     private const string ConfirmMatchId          = "Match vanilla materials?##StudioConfirmMatch";
+    private const string ConfirmFitId            = "Fit to model?##StudioConfirmFit";
     private const string ConfirmPresetId         = "Apply preset?##StudioConfirmPreset";
     private const string ConfirmPasteId          = "Paste material##StudioConfirmPaste";
 
@@ -27,10 +31,12 @@ internal sealed class PortEditor
     private readonly PortSession _session;
 
     private uint _askRemoveItem;
-    private (uint Item, int Material)? _askRemoveMaterial;
+    // Confirmations keep the material itself: an async Fit to model can replace the item's materials under an open modal.
+    private (uint Item, MaterialSetup Material)? _askRemoveMaterial;
     private uint _askMatch;
-    private (uint Item, int Material, int Preset)? _askPreset;
-    private (uint Item, int After)? _askPaste;
+    private uint _askFit;
+    private (uint Item, MaterialSetup Material, int Preset)? _askPreset;
+    private (uint Item, MaterialSetup? After)? _askPaste;
     private string? _openPopup;
 
     /// <summary>Suggested preset per subject, looked up once (tails and ears read their vanilla material).</summary>
@@ -46,10 +52,24 @@ internal sealed class PortEditor
     // Drop rules
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>The drop rule for a race model: one .mdl sets File mode, several (or a folder) make a variant group.</summary>
+    /// <summary>
+    /// The drop rule for a race model: one .mdl sets File mode, several (or a folder) make a variant
+    /// group. On a race already set to variants, whatever is dropped is added to its files — the file
+    /// stash drags one file at a time.
+    /// </summary>
     public FileDropRule ModelDropRule(PortItem item, RaceModelEntry model) => new(FileDrop.RejectForModel, paths =>
     {
         var files = FileDrop.ModelFiles(paths);
+        if (model.UseVariants && !model.UseDummy)
+        {
+            var added = files.Where(f => !model.VariantPaths.Contains(f, StringComparer.OrdinalIgnoreCase)).ToList();
+            model.VariantPaths.AddRange(added);
+            model.IsVanillaDummy = false;
+            _session.MarkDirty();
+            _session.Notify($"{item.Subject.DisplayName} / {model.RaceGender.DisplayName}: added {added.Count} variant file(s) ({model.VariantPaths.Count} total).", Severity.Info);
+            FitNewModel(item, files);
+            return;
+        }
         if (files.Count == 1 && paths.Folders.Count == 0)
         {
             model.SourcePath  = files[0];
@@ -61,33 +81,64 @@ internal sealed class PortEditor
             // A dropped set replaces the list outright, so the old per-variant material
             // choices no longer belong to any file.
             model.VariantPaths = files;
-            model.VariantMaterialLinks.Clear();
+            model.ClearVariantLinks();
             model.UseVariants  = true;
             model.UseDummy     = false;
         }
         model.IsVanillaDummy = false;
         _session.MarkDirty();
         _session.Notify($"{item.Subject.DisplayName} / {model.RaceGender.DisplayName} ← {paths.Describe()}", Severity.Info);
+        FitNewModel(item, files);
     });
 
     /// <summary>Picks the .mdl a race builds from.</summary>
-    public void BrowseModel(RaceModelEntry model)
+    public void BrowseModel(PortItem item, RaceModelEntry model)
     {
-        Gui.Dialogs.OpenFileDialog("Model file", "Model files{.mdl}", (ok, path) =>
+        LocalWidgets.Dialogs.OpenFileDialog("Model file", "Model files{.mdl}", (ok, path) =>
         {
             if (!ok) return;
-            model.SourcePath = path;
-            model.UseVariants = model.UseDummy = model.IsVanillaDummy = false;
-            _session.MarkDirty();
+            _session.SetModelFile(model, path);
+            FitNewModel(item, new[] { path });
         });
     }
 
-    /// <summary>Picks the image a texture slot is made from.</summary>
-    public void BrowseTexture(TextureSlot tex)
+    /// <summary>
+    /// A stash model set on an item without materials gets one for each material it names (of several files, the
+    /// first's). A model from anywhere else keeps its own material paths. For every way a model is set: dropped,
+    /// picked here or in the inspector.
+    /// </summary>
+    public void FitNewModel(PortItem item, IReadOnlyList<string> files)
     {
-        Gui.Dialogs.OpenFileDialog("Texture image", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, path) =>
+        if (MaterialFitJobs.FileToFit(item, files) is { } file)
+            _session.FitMaterialsToModel(item, file, OtherPreset(item.Subject), onlyFromStash: true);
+    }
+
+    /// <summary>The preset + Material suggests for <paramref name="subject"/>, or null when it suggests none.</summary>
+    private MaterialPreset? OtherPreset(PortSubject subject)
+        => SuggestedPreset(subject) is var index and >= 0 ? MaterialPresets.All[index] : null;
+
+    /// <summary>
+    /// Picks the image a texture slot is made from, or images to add to its variants. An image picked for the Index slot
+    /// that <paramref name="mat"/>'s dyeable diffuse makes ends Make dyeable.
+    /// </summary>
+    public void BrowseTexture(TextureSlot tex, MaterialSetup? mat = null)
+    {
+        if (tex.UseVariants && !tex.UseWhiteDummy)
+        {
+            LocalWidgets.Dialogs.OpenFileDialog("Variant images", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, picked) =>
+            {
+                if (!ok || picked.Count == 0) return;
+                TextureSources.AddVariantImages(tex, picked);
+                _session.MarkDirty();
+            }, 64, string.Empty, false);
+            return;
+        }
+
+        LocalWidgets.Dialogs.OpenFileDialog("Texture image", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, path) =>
         {
             if (!ok) return;
+            if (mat != null)
+                DyeableSetup.ReleaseIndex(mat, tex);
             tex.SourcePath = path;
             tex.UseVariants = tex.UseWhiteDummy = false;
             _session.MarkDirty();
@@ -114,7 +165,7 @@ internal sealed class PortEditor
         var addable = _session.AddableRaces(item);
         if (addable.Count == 0)
         {
-            Gui.Hint("No race left to add.");
+            Lu.Hint("No races left to add.");
             ImGui.EndPopup();
             return;
         }
@@ -144,7 +195,7 @@ internal sealed class PortEditor
         {
             if (ImGui.Selectable($"Paste \"{copied.Name}\""))
                 RequestPaste(item, -1);
-            Gui.Tooltip($"Copied from {_session.CopiedFrom?.DisplayName}.");
+            Lu.Tooltip($"Copied from {_session.CopiedFrom?.DisplayName}.");
             ImGui.Separator();
         }
 
@@ -155,18 +206,23 @@ internal sealed class PortEditor
             var preset = MaterialPresets.All[p];
             if (ImGui.Selectable($"{preset.Name}{(p == suggested ? "   (suggested)" : "")}##preset{p}"))
                 _session.AddMaterial(item, preset);
-            Gui.Tooltip($"{ShaderInfo.DisplayName(preset.Shader)}: {string.Join(", ", preset.Textures.Select(TextureTypeInfo.DisplayName))}");
+            Lu.Tooltip($"{ShaderInfo.DisplayName(preset.Shader)}: {string.Join(", ", preset.Textures.Select(TextureTypeInfo.DisplayName))}");
         }
 
         ImGui.Separator();
         var emptyShader = suggested >= 0 ? MaterialPresets.All[suggested].Shader : ShaderType.Character;
         if (ImGui.Selectable($"Empty ({ShaderInfo.DisplayName(emptyShader)}, no textures)"))
             _session.AddMaterial(item, null, emptyShader);
-        Gui.Tooltip("Just a shader — add the texture slots you need with + Texture slot.");
+        Lu.Tooltip("Just a shader. Add texture slots with + Texture slot.");
 
         if (ImGui.Selectable("Match vanilla materials"))
             AskMatchVanilla(item);
-        Gui.Tooltip("Replace this item's materials with the vanilla model's own: their names, shaders and texture slots.");
+        Lu.Tooltip("Replace this item's materials with those from the vanilla model.");
+
+        bool hasModel = MaterialFitJobs.ModelFile(item) != null;
+        if (ImGui.Selectable("Fit to model", false, hasModel ? ImGuiSelectableFlags.None : ImGuiSelectableFlags.Disabled))
+            AskFitToModel(item);
+        Lu.Tooltip("Create one material for each material named in the model.");
         ImGui.EndPopup();
     }
 
@@ -188,7 +244,7 @@ internal sealed class PortEditor
         var shader = ShaderInfo.DisplayName(mat.ShaderType);
 
         if (common.Count + unusual.Count == 0)
-            Gui.Hint("Every texture type is already here.");
+            Lu.Hint("All texture types are already added.");
 
         foreach (var type in common)
             if (ImGui.Selectable(TextureTypeInfo.DisplayName(type)))
@@ -202,7 +258,7 @@ internal sealed class PortEditor
             {
                 if (ImGui.Selectable($"{TextureTypeInfo.DisplayName(type)}##unusual"))
                     _session.AddTexture(item, materialIndex, type);
-                Gui.Tooltip("Added to the material with its own sampler, for special effects — the shader may ignore it unless it is set up to read it.");
+                Lu.Tooltip("Adds a custom sampler for special effects. The shader may ignore it.");
             }
         }
         ImGui.EndPopup();
@@ -232,25 +288,7 @@ internal sealed class PortEditor
         if (_suggestedPreset.TryGetValue(subject.Key, out var cached))
             return cached;
 
-        ShaderType? shader = subject.Kind switch
-        {
-            SubjectKind.Hair => ShaderType.Hair,
-            SubjectKind.Face => ShaderType.Skin,
-            SubjectKind.Gear or SubjectKind.Weapon => ShaderType.Character,
-            _ => subject.BaseRace is { } race
-                ? _host.GameData.ReadVanillaMaterialLayout(subject, race)?.FirstOrDefault()?.ShaderType
-                : null,
-        };
-
-        int index = -1;
-        for (int i = 0; shader != null && i < MaterialPresets.All.Count; i++)
-        {
-            if (MaterialPresets.All[i].Shader == shader)
-            {
-                index = i;
-                break;
-            }
-        }
+        int index = MaterialPresets.SuggestedIndex(subject, _host.GameData);
         _suggestedPreset[subject.Key] = index;
         return index;
     }
@@ -276,19 +314,23 @@ internal sealed class PortEditor
     {
         if (_session.CopiedMaterial is not { } copied) return;
         if (copied.Textures.Count == 0) _session.PasteMaterial(item, keepTexturePaths: false, afterIndex);
-        else Ask(ref _askPaste, (item.Key, afterIndex), ConfirmPasteId);
+        else Ask(ref _askPaste, (item.Key, afterIndex >= 0 && afterIndex < item.Materials.Count ? item.Materials[afterIndex] : null), ConfirmPasteId);
     }
 
     public void AskRemoveItem(PortItem item) => Ask(ref _askRemoveItem, item.Key, ConfirmRemoveItemId);
 
-    public void AskRemoveMaterial(PortItem item, int index) => Ask(ref _askRemoveMaterial, (item.Key, index), ConfirmRemoveMaterialId);
+    public void AskRemoveMaterial(PortItem item, int index)
+    {
+        if (index >= 0 && index < item.Materials.Count)
+            Ask(ref _askRemoveMaterial, (item.Key, item.Materials[index]), ConfirmRemoveMaterialId);
+    }
 
     /// <summary>Applies a preset, asking first when the material already has texture slots.</summary>
     public void AskPreset(PortItem item, int index, int preset)
     {
         if (index < 0 || index >= item.Materials.Count) return;
         if (item.Materials[index].Textures.Count == 0) _session.ApplyPreset(item.Materials[index], MaterialPresets.All[preset]);
-        else Ask(ref _askPreset, (item.Key, index, preset), ConfirmPresetId);
+        else Ask(ref _askPreset, (item.Key, item.Materials[index], preset), ConfirmPresetId);
     }
 
     /// <summary>Replaces an item's materials with the vanilla layout, asking first when it has any.</summary>
@@ -296,6 +338,19 @@ internal sealed class PortEditor
     {
         if (item.Materials.Count == 0) _session.MatchVanillaMaterials(item);
         else Ask(ref _askMatch, item.Key, ConfirmMatchId);
+    }
+
+    /// <summary>Sets an item's materials up again from its model file, asking first when it has any.</summary>
+    public void AskFitToModel(PortItem item)
+    {
+        if (item.Materials.Count == 0) FitToModel(item);
+        else Ask(ref _askFit, item.Key, ConfirmFitId);
+    }
+
+    private void FitToModel(PortItem item)
+    {
+        if (MaterialFitJobs.ModelFile(item) is { } model)
+            _session.FitMaterialsToModel(item, model, OtherPreset(item.Subject));
     }
 
     private void Ask<T>(ref T field, T value, string popupId)
@@ -317,29 +372,41 @@ internal sealed class PortEditor
         {
             var item = _session.FindItem(_askRemoveItem);
             ImGui.TextUnformatted($"Remove \"{item?.Subject.DisplayName}\" from the modpack?");
-            ImGui.TextColored(Theme.Muted, "Its set-up is kept — adding it again from the browser brings it back.");
+            ImGui.TextColored(Theme.Muted, "Its setup is kept if you add it again.");
         }, "Remove", () => _session.RemoveItem(_askRemoveItem));
 
         Confirm.Modal(ConfirmRemoveMaterialId, () =>
         {
-            var mat = _askRemoveMaterial is { } a ? MaterialAt(a.Item, a.Material) : null;
-            ImGui.TextUnformatted($"Remove \"{mat?.Name}\" and its texture set-up?");
+            var mat = _askRemoveMaterial is { } a ? a.Material : null;
+            ImGui.TextUnformatted($"Remove \"{mat?.Name}\" and its texture setup?");
             ImGui.TextColored(Theme.Muted, "Files on disk are not touched.");
         }, "Remove", () =>
         {
-            if (_askRemoveMaterial is { } a && _session.FindItem(a.Item) is { } item)
-                _session.RemoveMaterial(item, a.Material);
+            if (_askRemoveMaterial is { } a && MaterialOf(a.Item, a.Material) is { } found)
+                _session.RemoveMaterial(found.Item, found.Index);
         });
 
         Confirm.Modal(ConfirmMatchId, () =>
         {
             var item = _session.FindItem(_askMatch);
-            ImGui.TextUnformatted($"Replace all {item?.Materials.Count} material(s) of \"{item?.Subject.DisplayName}\" with the vanilla model's materials?");
-            ImGui.TextColored(Theme.Muted, "Texture source paths set on the current materials are cleared.");
+            ImGui.TextUnformatted($"Replace all {item?.Materials.Count} material(s) on \"{item?.Subject.DisplayName}\" with the vanilla materials?");
+            ImGui.TextColored(Theme.Muted, "Texture paths set on the current materials will be cleared.");
         }, "Replace", () =>
         {
             if (_session.FindItem(_askMatch) is { } item)
                 _session.MatchVanillaMaterials(item);
+        });
+
+        Confirm.Modal(ConfirmFitId, () =>
+        {
+            var item = _session.FindItem(_askFit);
+            var model = item != null ? MaterialFitJobs.ModelFile(item) : null;
+            ImGui.TextUnformatted($"Replace all {item?.Materials.Count} material(s) on \"{item?.Subject.DisplayName}\" with those named in {Path.GetFileName(model)}?");
+            ImGui.TextColored(Theme.Muted, "Texture paths set on the current materials will be cleared.");
+        }, "Replace", () =>
+        {
+            if (_session.FindItem(_askFit) is { } item)
+                FitToModel(item);
         });
 
         DrawPastePopup();
@@ -347,14 +414,13 @@ internal sealed class PortEditor
         Confirm.Modal(ConfirmPresetId, () =>
         {
             var p = _askPreset;
-            var mat = p is { } x ? MaterialAt(x.Item, x.Material) : null;
-            ImGui.TextUnformatted($"Replace the shader and all {mat?.Textures.Count} texture slot(s) of \"{mat?.Name}\"");
-            ImGui.TextUnformatted($"with the \"{(p is { } y ? MaterialPresets.Names[y.Preset] : "")}\" preset?");
-            ImGui.TextColored(Theme.Muted, "Texture source paths set on this material are cleared.");
+            var mat = p is { } x ? x.Material : null;
+            ImGui.TextUnformatted($"Apply the \"{(p is { } y ? MaterialPresets.Names[y.Preset] : "")}\" preset to \"{mat?.Name}\"?");
+            ImGui.TextColored(Theme.Muted, "Matching slots keep their files and settings. Other slots will be removed.");
         }, "Apply", () =>
         {
-            if (_askPreset is { } x && MaterialAt(x.Item, x.Material) is { } mat)
-                _session.ApplyPreset(mat, MaterialPresets.All[x.Preset]);
+            if (_askPreset is { } x && MaterialOf(x.Item, x.Material) is { } found)
+                _session.ApplyPreset(found.Item.Materials[found.Index], MaterialPresets.All[x.Preset]);
         });
     }
 
@@ -366,37 +432,38 @@ internal sealed class PortEditor
         var copied = _session.CopiedMaterial;
         var from = _session.CopiedFrom;
         var target = _askPaste is { } a ? _session.FindItem(a.Item) : null;
-        if (copied == null || from == null || target == null)
+        var below = _askPaste?.After;
+        int after = target == null || below == null ? -1 : IndexOfAsked(target.Materials, below);
+        if (copied == null || from == null || target == null || (below != null && after < 0))
         {
             ImGui.CloseCurrentPopup();
             ImGui.EndPopup();
             return;
         }
 
-        int after = _askPaste!.Value.After;
         ImGui.TextUnformatted($"Paste \"{copied.Name}\" from {from.DisplayName} onto {target.Subject.DisplayName}.");
-        ImGui.TextUnformatted($"What should its {copied.Textures.Count} texture(s) use?");
+        ImGui.TextUnformatted($"Which paths should its {copied.Textures.Count} texture(s) use?");
         ImGui.Spacing();
 
         float w = Theme.S(210);
-        if (Gui.IconTextButton(FontAwesomeIcon.Link, "Keep texture paths", null, w))
+        if (Lu.IconTextButton(FontAwesomeIcon.Link, "Keep texture paths", null, w))
         {
             _session.PasteMaterial(target, keepTexturePaths: true, after);
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + Theme.S(320));
-        Gui.HintWrapped($"Shared: this material points at the textures {from.DisplayName} writes. One set of files, no duplicates.");
+        Lu.HintWrapped($"Shared: reuses the textures from {from.DisplayName}, with no duplicates.");
         ImGui.PopTextWrapPos();
 
-        if (Gui.IconTextButton(FontAwesomeIcon.Unlink, "Retarget to this model", null, w))
+        if (Lu.IconTextButton(FontAwesomeIcon.Unlink, "Retarget to this model", null, w))
         {
             _session.PasteMaterial(target, keepTexturePaths: false, after);
             ImGui.CloseCurrentPopup();
         }
         ImGui.SameLine();
         ImGui.PushTextWrapPos(ImGui.GetCursorPosX() + Theme.S(320));
-        Gui.HintWrapped($"Separate: textures are written again under {target.Subject.DisplayName}'s folder — from the same source files, so they still match.");
+        Lu.HintWrapped($"Separate: writes new copies into {target.Subject.DisplayName}'s folder.");
         ImGui.PopTextWrapPos();
 
         ImGui.Spacing();
@@ -405,9 +472,19 @@ internal sealed class PortEditor
         ImGui.EndPopup();
     }
 
-    private MaterialSetup? MaterialAt(uint key, int index)
+    /// <summary>The item and index a confirmation's material has now, or null once it was removed or replaced.</summary>
+    private (PortItem Item, int Index)? MaterialOf(uint key, MaterialSetup asked)
+        => _session.FindItem(key) is { } item && IndexOfAsked(item.Materials, asked) is >= 0 and var index ? (item, index) : null;
+
+    /// <summary>
+    /// Where a confirmation's material is now, found by reference: -1 once it was removed or the item's materials were
+    /// replaced (an async Fit to model finishing under the open modal), so confirming does nothing.
+    /// </summary>
+    internal static int IndexOfAsked(IReadOnlyList<MaterialSetup> materials, MaterialSetup asked)
     {
-        var item = _session.FindItem(key);
-        return item != null && index >= 0 && index < item.Materials.Count ? item.Materials[index] : null;
+        for (var i = 0; i < materials.Count; i++)
+            if (ReferenceEquals(materials[i], asked))
+                return i;
+        return -1;
     }
 }

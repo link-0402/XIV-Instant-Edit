@@ -17,8 +17,8 @@ internal sealed record DuplicateSet(string Keeper, IReadOnlyList<string> Others,
 
 /// <summary>
 /// Files a mod carries more than once: the same size, the same SHA-256, the same bytes. Every
-/// mapping of a copy is pointed at the one kept (the shortest path, or a file Instant Edit wrote),
-/// and the copies are deleted. Files a ui/ game path uses are never touched. Mod Optimizer's
+/// mapping of a copy is pointed at the one kept (the shortest path), and the copies are deleted.
+/// Files Instant Edit wrote and files a ui/ game path uses are never touched, nor kept for others. Mod Optimizer's
 /// duplicate tools, rebuilt here. Dalamud-free.
 /// </summary>
 internal static class DuplicateFiles
@@ -32,13 +32,15 @@ internal static class DuplicateFiles
             .ToList();
 
         var files = new List<(string RelPath, string Path, long Size)>();
+        // "tex/a.tex" and "tex/./a.tex" are one file, not two copies.
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var relPath in usable)
         {
             try
             {
                 var path = ModPaths.Resolve(folder, relPath);
                 var info = new FileInfo(path);
-                if (info.Exists && info.Length > 0)
+                if (info.Exists && info.Length > 0 && seen.Add(path))
                     files.Add((relPath, path, info.Length));
             }
             catch (ArgumentException) { }
@@ -64,14 +66,15 @@ internal static class DuplicateFiles
                     pending.RemoveAll(equal.Contains);
                     if (equal.Count < 2)
                         continue;
+                    // Files this plugin wrote are never deleted, and never the copy kept: Instant Edit rewrites
+                    // them in place on its next update, which would change every mapping pointed at them.
+                    // The copies the user (or another tool) made are kept and removed among themselves.
                     var ordered = equal.Select(item => item.RelPath)
-                        .OrderBy(rel => ledgerRelKeys.Contains(PathNormalizer.RelKey(rel)) ? 0 : 1)
-                        .ThenBy(rel => rel.Length).ThenBy(rel => rel, StringComparer.OrdinalIgnoreCase)
+                        .Where(rel => !ledgerRelKeys.Contains(PathNormalizer.RelKey(rel)))
+                        .OrderBy(rel => rel.Length).ThenBy(rel => rel, StringComparer.OrdinalIgnoreCase)
                         .ToArray();
-                    // Files this plugin wrote are never deleted; when several are equal, each keeps its own.
-                    var others = ordered.Skip(1).Where(rel => !ledgerRelKeys.Contains(PathNormalizer.RelKey(rel))).ToArray();
-                    if (others.Length > 0)
-                        result.Add(new DuplicateSet(ordered[0], others, sizeGroup.Key * others.Length));
+                    if (ordered.Length > 1)
+                        result.Add(new DuplicateSet(ordered[0], ordered.Skip(1).ToArray(), sizeGroup.Key * (ordered.Length - 1)));
                 }
             }
         }
@@ -118,7 +121,7 @@ internal static class DuplicateFiles
         }
         catch (Exception ex) when (ex is IOException or ArgumentException)
         {
-            return new CleanUpResult(0, 0, new[] { $"Nothing was changed: {ex.Message} Look again." }, 0, 0);
+            return new CleanUpResult(0, 0, new[] { $"Nothing was changed: {ex.Message} Scan again." }, 0, 0);
         }
 
         var metaPath = Path.Combine(folder, PenumbraModMeta.FileName);
@@ -152,32 +155,55 @@ internal static class DuplicateFiles
                 keep = false;   // the mod is as it was
                 await OnOwner(() => project.RefreshFromDisk(force: true)).ConfigureAwait(false);
                 penumbra.Reload(name);
-                return new CleanUpResult(0, 0, new[] { "Penumbra didn't take the new mappings, so meta.json was put back." }, 0, 0);
+                return new CleanUpResult(0, 0, new[] { "Penumbra rejected the new mappings, so meta.json was restored." }, 0, 0);
             }
 
-            int pending = 0;
+            // Checked again after the rewiring: a copy some mapping still points at (one the rewiring
+            // missed) stays, as does everything when meta.json can't be read.
+            var used = UsedPaths(folder);
+            int pending = 0, kept = 0;
             long freed = 0;
             foreach (var other in replacement.Keys)
             {
                 var path = ModPaths.Resolve(folder, other);
+                if (used is null || used.Contains(path))
+                {
+                    operation.Forget(other);
+                    kept++;
+                    continue;
+                }
                 var size = File.Exists(path) ? new FileInfo(path).Length : 0;
                 if (await FileRetry.DeleteAsync(path, CancellationToken.None).ConfigureAwait(false))
                 {
                     freed += size;
                     continue;
                 }
-                PendingCleanup.Add(settings, folder, other, "A duplicate file was locked after its mappings moved.");
+                PendingCleanup.Add(settings, folder, other, "A duplicate file was locked after its mappings were updated.");
                 operation.Pending(other);
                 pending++;
             }
             FileRetry.DeleteEmptyDirectories(folder);
-            return new CleanUpResult(replacement.Count, 0, Array.Empty<string>(), pending, freed);
+            return new CleanUpResult(replacement.Count - kept, 0, Array.Empty<string>(), pending, freed);
         }
         finally
         {
             if (keep)
                 operation.Commit();
         }
+    }
+
+    /// <summary>The files on disk the mod's meta.json points at, or null when it can't be read.</summary>
+    private static HashSet<string>? UsedPaths(string folder)
+    {
+        if (PendingCleanup.ReferencedBy(folder) is not { } used)
+            return null;
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var relPath in used)
+        {
+            try { paths.Add(ModPaths.Resolve(folder, relPath)); }
+            catch (ArgumentException) { }
+        }
+        return paths;
     }
 
     private static bool SameBytes(string first, string second)

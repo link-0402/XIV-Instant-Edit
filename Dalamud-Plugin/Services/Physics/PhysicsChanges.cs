@@ -124,17 +124,18 @@ internal static class PhysicsChanges
             if (x.Type != y.Type)
                 changes.Add(("Point shape", x.Type == 1 ? "capsules" : "spheres", y.Type == 1 ? "capsules" : "spheres", chain));
             if (x.LastBoneOffset != y.LastBoneOffset)
-                changes.Add(("Tip place", Vector(x.LastBoneOffset * 100, 1, " cm"), Vector(y.LastBoneOffset * 100, 1, " cm"), chain));
+                changes.Add(("Tip position", Vector(x.LastBoneOffset * 100, 1, " cm"), Vector(y.LastBoneOffset * 100, 1, " cm"), chain));
             if (x.Nodes.Count != y.Nodes.Count)
             {
                 changes.Add(("Points", x.Nodes.Count.ToString(CultureInfo.InvariantCulture), y.Nodes.Count.ToString(CultureInfo.InvariantCulture), chain));
                 continue;
             }
+            var tip = PhysicsKnobs.TipIndex(y);
             for (var n = 0; n < x.Nodes.Count; n++)
             {
                 var p = x.Nodes[n];
                 var q = y.Nodes[n];
-                var where = n == y.Nodes.Count - 1 ? $"{chain} tip" : y.Nodes[n].Bone.IsEmpty ? $"{chain} point {n + 1}" : y.Nodes[n].Bone.Text;
+                var where = n == tip ? $"{chain} tip" : y.Nodes[n].Bone.IsEmpty ? $"{chain} point {n + 1}" : y.Nodes[n].Bone.Text;
                 Add(changes, PhysicsKnobs.Label(PhysicsKnob.Size), p.Radius * 100, q.Radius * 100, 1, " cm", where);
                 Add(changes, PhysicsKnobs.Label(PhysicsKnob.Follow), p.AttractByAnimation, q.AttractByAnimation, 3, "", where);
                 Add(changes, PhysicsKnobs.Label(PhysicsKnob.Wind), p.WindScale, q.WindScale, 4, "", where);
@@ -158,6 +159,23 @@ internal static class PhysicsChanges
                 if (!p.Bone.Equals(q.Bone))
                     changes.Add(("Toward", p.Bone.Text, q.Bone.Text, where));
             }
+        if (a.Springs.Count != b.Springs.Count)
+            lines.Add($"{label}: {Count(a.Springs.Count, "tie")} to {Count(b.Springs.Count, "tie")}");
+        else
+            for (var i = 0; i < a.Springs.Count; i++)
+            {
+                var p = a.Springs[i];
+                var q = b.Springs[i];
+                var where = $"{Chains(b, [q.Chain1])} point {q.Node1 + 1} and {Chains(b, [q.Chain2])} point {q.Node2 + 1}";
+                Add(changes, "Stretch", p.StretchStiffness, q.StretchStiffness, 4, "", where);
+                Add(changes, "Compress", p.CompressStiffness, q.CompressStiffness, 4, "", where);
+            }
+        if (a.Connectors.Count != b.Connectors.Count)
+            lines.Add($"{label}: {Count(a.Connectors.Count, "connector")} to {Count(b.Connectors.Count, "connector")}");
+        if (a.Pins.Count != b.Pins.Count)
+            lines.Add($"{label}: {Count(a.Pins.Count, "pin")} to {Count(b.Pins.Count, "pin")}");
+        if (a.PostAlignments.Count != b.PostAlignments.Count)
+            lines.Add($"{label}: {Count(a.PostAlignments.Count, "alignment")} to {Count(b.PostAlignments.Count, "alignment")}");
         foreach (var group in changes.GroupBy(change => (change.Setting, change.From, change.To)))
         {
             var places = group.Select(change => change.Where).Distinct(StringComparer.Ordinal).ToList();
@@ -197,8 +215,8 @@ internal static class PhysicsChanges
                 lines.Add(now switch
                 {
                     PhysicsBumps.None => $"{label}: no longer collides with {shape}",
-                    PhysicsBumps.Some => $"{label}: collides with {shape} with some points",
-                    _ => was == PhysicsBumps.Some ? $"{label}: collides with {shape} with every point" : $"{label}: collides with {shape}",
+                    PhysicsBumps.Some => $"{label}: collides with {shape} on some points",
+                    _ => was == PhysicsBumps.Some ? $"{label}: collides with {shape} on every point" : $"{label}: collides with {shape}",
                 });
             if (References(a).FirstOrDefault(reference => reference.Name.Text == name) is { } before &&
                 References(b).FirstOrDefault(reference => reference.Name.Text == name) is { } after && before.Type != after.Type)
@@ -254,7 +272,7 @@ internal static class PhysicsChanges
             {
                 Shape(lines, name, "Radius", x.Thickness * 100, y.Thickness * 100);
                 if (x.Offset != y.Offset)
-                    lines.Add($"Shape {name}: Place {Vector(x.Offset * 100, 1, " cm")} to {Vector(y.Offset * 100, 1, " cm")}");
+                    lines.Add($"Shape {name}: Position {Vector(x.Offset * 100, 1, " cm")} to {Vector(y.Offset * 100, 1, " cm")}");
                 if (!x.Bone.Equals(y.Bone))
                     lines.Add($"Shape {name}: on {x.Bone.Text}, now on {y.Bone.Text}");
             }

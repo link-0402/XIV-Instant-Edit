@@ -157,7 +157,7 @@ public static class TextureTypeInfo
         "Normal",
         "Specular",
         "Mask / Multiply",
-        "Color Set / Index",
+        "Colour Set / Index",
         "Reflection / Matcap",
     };
 

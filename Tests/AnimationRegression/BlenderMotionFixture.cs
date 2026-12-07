@@ -35,21 +35,31 @@ internal static class BlenderMotionFixture
               Near(MotionTransform.From(arm), playing.Get(10, 1), 1e-6f) && take.Source["timeline"] == "1",
             "the timeline's motion becomes a take for Blender");
 
-        MotionReplacement R(int kept, bool other) => new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, kept, other));
+        MotionReplacement R(int kept, bool other) => new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, kept, other), ReplacementKind.Blender);
         var plain = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(0, false));
         var full = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(3, true));
         var one = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(R(1, false));
         check(plain == "Motion from Blender: \"Walk\" on \"Body\", 142 bones, 120 frames." &&
               full == plain + " 3 bones kept the clip's motion. Made from another animation." &&
               one == plain + " 1 bone kept the clip's motion." && !(plain + full + one).Contains('…'),
-            "the status line names the action, its bones and length, and what it kept");
+            "the header box's tooltip names the action, its bones and length, and what it kept");
+        var walk = R(0, false);
+        check(InstantEdit.Ui.TimelineWindowViews.ReplacementBadge(walk) == ("From Blender", "Walk") &&
+              InstantEdit.Ui.TimelineWindowViews.ReplacementTip(walk) == plain + "\nClick to remove it." &&
+              InstantEdit.Ui.TimelineWindowViews.ReplacementQuestion(walk) == "Remove the motion from Blender?",
+            "the header box says the motion came from Blender, names its action, and a click asks to remove it");
+        var body = new TimelineDocument(120, 120, null, [], 1) { Replacement = walk };
+        check(InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body, false) &&
+              !InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body with { Replacement = null }, false) &&
+              !InstantEdit.Ui.TimelineWindowViews.ReplacementShown(body, true),
+            "the header box shows while a motion plays in place of a clip's, never for an expression's own timeline");
         var scaled = InstantEdit.Ui.TimelineWindowViews.BlenderMotionLine(
-            new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, 0, false, ScaleIgnored: true)));
-        check(scaled == plain + " Its scale was left out: Key bone scale was off when it was sent.",
-            "the status line says when Blender's scale was left out");
+            new([], "p", "h", 120, "Walk", "Body", new BlenderMotionReport(142, 10, 0, false, ScaleIgnored: true), ReplacementKind.Blender));
+        check(scaled == plain + " Scale was left out because Key bone scale was off when it was sent.",
+            "the header box's tooltip says when Blender's scale was left out");
         check(InstantEdit.Ui.TimelineWindowViews.BlenderUnchangedLine(false) == "Blender's motion matches the clip's. Nothing changed." &&
               InstantEdit.Ui.TimelineWindowViews.BlenderUnchangedLine(true) ==
-              "Blender's motion matches the clip's. Nothing changed. Its scale was left out: Key bone scale was off when it was sent.",
+              "Blender's motion matches the clip's. Nothing changed. Scale was left out because Key bone scale was off when it was sent.",
             "a read that changes nothing says so, and says when Blender's scale was left out");
     }
 
@@ -58,7 +68,7 @@ internal static class BlenderMotionFixture
     {
         var clip = new AnimationClip(GamePath, "cbem_regression", 0, 0, 42, "chara/test.sklb");
         var capture = new AnimationCapture("a", 7, 1, Guid.NewGuid(), "Test", "Dance", clip, null, [clip.GamePath],
-            [new AnimationResource(clip.GamePath, "dance.pap", "hash")], new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""),
+            [new AnimationResource(clip.GamePath, "dance.pap", "hash")],
             DateTime.UtcNow, true);
         return new AnimationTimelineSource(capture, false, clip, new AnimationResource(GamePath, "dance.pap", "file"), [1, 2, 3], 0, [],
             new TimelineDocument(30, 30, null, [], 1), null) { FileFingerprint = "file-print" };
@@ -86,7 +96,7 @@ internal static class BlenderMotionFixture
             "an additive clip with float tracks is the one whose motion can't come from Blender");
 
         var source = Source();
-        var replacement = new MotionReplacement([4, 5, 6], "blender-print", "blender-hash", 45, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false));
+        var replacement = new MotionReplacement([4, 5, 6], "blender-print", "blender-hash", 45, "Walk", "Body", new BlenderMotionReport(4, 1, 0, false), ReplacementKind.Blender);
         var replaced = source.WithReplacement(replacement);
         check(ReferenceEquals(replaced.MotionSource, replacement.Pap) && replaced.MotionClip.BindingFingerprint == "blender-print" &&
               replaced.BaseHash == "blender-hash" && ReferenceEquals(source.WithReplacement(null), source),
@@ -293,6 +303,20 @@ internal static class BlenderMotionFixture
               bones.Count == 4 && bones[2]!["name"]!.GetValue<string>() == Hand && bones[2]!["parent"]!.GetValue<int>() == 1 &&
               bones[3]!["reference"]!.AsArray().Count == AnimationTake.Stride && bones[3]!["reference"]![1]!.GetValue<float>() == -1,
             "a read request names the armature, rate, clip and skeleton");
+        var picked = JsonNode.Parse(AnimationReadFormat.WriteRequest(Request() with { Action = "Wave take" }, "Body", null, "2.2.0"))!.AsObject();
+        check(!written.ContainsKey("action") && picked["action"]!.GetValue<string>() == "Wave take",
+            "a read request names the action picked in the Timeline, and none without a pick");
+        var asked = JsonNode.Parse(AnimationReadFormat.WriteActionsRequest(GamePath, " Body ", null, "2.2.0"))!.AsObject();
+        check(asked["schema"]!.GetValue<string>() == "instant-edit.animation-actions-request" && asked["targetObject"]!.GetValue<string>() == "Body" &&
+              asked["clip"]!["gamePath"]!.GetValue<string>() == GamePath && !asked.ContainsKey("targetCharacter"),
+            "the picker's request names the armature and the clip");
+        var listed = AnimationReadFormat.ParseActions(Encoding.UTF8.GetBytes(
+            """{"ok":true,"schema":"instant-edit.animation-actions","version":1,"armature":"Body","actions":[{"name":"Walk","duration":4,"shown":true,"fromClip":true},{"name":"Wave take","duration":3.2,"shown":false,"fromClip":false}]}"""));
+        check(listed.Armature == "Body" && listed.Actions is [{ Name: "Walk", Frames: 120, Shown: true, FromClip: true }, { Name: "Wave take", Frames: 96, Shown: false, FromClip: false }],
+            "the picker's list gives each animation its length in frames, whether Blender shows it and whether it came from the clip");
+        reject(() => AnimationReadFormat.ParseActions("""{"schema":"instant-edit.animation-actions","version":1,"actions":[{"name":"","duration":1}]}"""u8),
+            "a list with a nameless animation is refused");
+        reject(() => AnimationReadFormat.ParseActions("not json"u8), "a list that is not JSON is refused");
 
         var samples = DefaultSamples();
         var read = AnimationReadFormat.Parse(Reply(Header(), samples), Request());
@@ -312,7 +336,7 @@ internal static class BlenderMotionFixture
         Refused(Reply(Header(), samples, version: 2), "a reply in another container version is refused");
         Refused(Reply(With(h => h["schema"] = "instant-edit.animation"), samples), "a reply with another schema is refused");
         Refused(Reply(With(h => h["bones"] = new JsonArray(Bone(0, -1), Bone(1, 0), Bone(2, 1), Bone(4, 0))), samples),
-            "a reply naming a bone the skeleton lacks is refused");
+            "a reply naming a bone the skeleton is missing is refused");
         Refused(Reply(With(h => h["bones"] = new JsonArray(Bone(1, -1), Bone(0, -1), Bone(2, 1), Bone(3, 0))), samples),
             "a reply whose bones are out of order is refused");
         Refused(Reply(With(h => h["bones"] = new JsonArray(Bone(0, -1), Bone(1, 0), Bone(2, 1), Bone(3, 1))), samples),

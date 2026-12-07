@@ -50,7 +50,7 @@ internal sealed partial class MaterialWindow
         else
         {
             log.Warning(done.Exception!, "Could not read the dye templates.");
-            Say(FeedbackSeverity.Warning, "The dye templates couldn't be read, so dyes can't be previewed.");
+            Say(FeedbackSeverity.Warning, "Could not read dye templates, so dye previews are unavailable.");
         }
         dyeLoad = null;
     }
@@ -70,7 +70,7 @@ internal sealed partial class MaterialWindow
         var dyeable = table.Dye != null;
         if (ImGui.Checkbox("Dyeable##rows-dyeable", ref dyeable))
             _ = current.Apply(d => d.WithTable(d.Table!.WithDyeTable(dyeable)), dyeable ? "Make dyeable" : "Remove dye rows");
-        Tip(dyeable ? "Rows can take dyes. Untick to remove the dye rows." : "Adds dye rows, so the material can be dyed.");
+        Tip(dyeable ? "Rows can take dyes. Untick to remove the dye rows." : "Adds dye rows so the material can be dyed.");
         if (!dyeable)
             return;
         for (var channel = 0; channel < previewStains.Length; channel++)
@@ -85,10 +85,10 @@ internal sealed partial class MaterialWindow
             {
                 var baked = stains.Dyed(table, previewStains, LegacyConversion.IsLegacyShader(doc.ShaderPackage));
                 _ = current.Apply(d => d.WithTable(baked), "Bake dye");
-                Say(FeedbackSeverity.Info, "The preview dyes are now the rows' own colours. The dye rows stay.");
+                Say(FeedbackSeverity.Info, "Baked the preview dyes into the row colours. The dye rows were kept.");
             }
         }
-        Tip("Writes the preview dyes into the rows, so the material looks dyed without a dye.");
+        Tip("Applies the preview dyes to the row colours.");
     }
 
     private void DrawStainPicker(MaterialSession current, MaterialDocument doc, int channel)
@@ -102,9 +102,9 @@ internal sealed partial class MaterialWindow
         using var combo = ImRaii.Combo($"##stain-{channel}", name, ImGuiComboFlags.HeightLarge);
         if (!combo.Success)
         {
-            if (ComboWheel.Steps() is var steps and not 0)
+            if (LinkUi.ComboWheel.Steps() is var steps and not 0)
             {
-                var next = ComboWheel.Pick((int[])[0, .. stainNames.Select(stain => stain.Id)], chosen, steps);
+                var next = LinkUi.ComboWheel.Pick((int[])[0, .. stainNames.Select(stain => stain.Id)], chosen, steps);
                 if (next != chosen)
                     SetPreviewStain(doc, channel, next);
             }
@@ -134,7 +134,7 @@ internal sealed partial class MaterialWindow
         var dye = table.Dye![row];
         var legacyShader = LegacyShaderShown;
         var templates = (legacyShader ? stains?.LegacyTemplates : stains?.Templates) ?? [];
-        if (RowLabel("Template", "Which dye template the row follows."))
+        if (RowLabel("Template", "Which dye template this row uses."))
         {
             var template = dye.Template;
             var preview = template == 0 ? "None" : $"Template {template}";
@@ -145,14 +145,14 @@ internal sealed partial class MaterialWindow
                     if (ImGui.Selectable(option == 0 ? "None##template-0" : $"Template {option}##template-{option}", option == template) && option != template)
                         _ = current.Apply(d => EditDye(d, row, r => r.WithTemplate(option)), $"{name} dye template");
             }
-            else if (ComboWheel.Steps() is var steps and not 0)
+            else if (LinkUi.ComboWheel.Steps() is var steps and not 0)
             {
-                var picked = ComboWheel.Pick((int[])[0, .. templates], template, steps);
+                var picked = LinkUi.ComboWheel.Pick((int[])[0, .. templates], template, steps);
                 if (picked != template)
                     _ = current.Apply(d => EditDye(d, row, r => r.WithTemplate(picked)), $"{name} dye template");
             }
         }
-        if (RowLabel("Dye channel", "Which of the item's dyes the row takes."))
+        if (RowLabel("Dye channel", "Which of the item's dyes this row uses."))
         {
             var channel = dye.Channel;
             using var combo = ImRaii.Combo("##dye-channel", $"Dye {channel + 1}");
@@ -162,7 +162,7 @@ internal sealed partial class MaterialWindow
                     if (ImGui.Selectable($"Dye {option + 1}", option == channel) && option != channel)
                         _ = current.Apply(d => EditDye(d, row, r => r.WithChannel(option)), $"{name} dye channel");
             }
-            else if (ComboWheel.Scroll(ref channel, 2))
+            else if (LinkUi.ComboWheel.Scroll(ref channel, 2))
                 _ = current.Apply(d => EditDye(d, row, r => r.WithChannel(channel)), $"{name} dye channel");
         }
         var stain = dye.Channel < previewStains.Length ? previewStains[dye.Channel] : 0;
@@ -173,7 +173,7 @@ internal sealed partial class MaterialWindow
         if (stains != null && stain > 0 && legacyShader && stains.TryGetLegacy(dye.Template, stain, out var foundLegacy))
             legacyPack = foundLegacy;
         var fields = legacyShader ? LegacyDyeFields : DyeFields;
-        ImGui.TextColored(Theme.Label, "The dye changes");
+        ImGui.TextColored(Theme.Label, "Dye affects");
         using var grid = ImRaii.Table("##dye-fields", legacyShader ? 2 : 3, ImGuiTableFlags.SizingStretchSame);
         if (!grid.Success)
             return;

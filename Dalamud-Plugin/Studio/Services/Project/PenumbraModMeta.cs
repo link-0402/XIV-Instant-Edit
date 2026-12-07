@@ -24,7 +24,8 @@ internal sealed record ModOptionView(OptionRef Ref, string Name, int Index);
 /// <summary>
 /// One option group of a mod. <see cref="Options"/> are what the user picks between;
 /// <see cref="FileSets"/> are what actually carries files — the options themselves, except for a
-/// Combining group, whose files sit in one container per combination of its options.
+/// Combining group, whose files sit in one container per combination of its options, and a group of
+/// a type this version does not know, whose options and containers both count.
 /// </summary>
 internal sealed record ModGroupView(string Id, string Name, ModGroupType Type, int Index,
     IReadOnlyList<ModOptionView> Options, IReadOnlyList<ModOptionView> FileSets);
@@ -340,6 +341,13 @@ internal sealed class PenumbraModMeta
             {
                 fileSets = new List<ModOptionView>();   // Imc options toggle attributes; they carry no files
             }
+            else if (type == ModGroupType.Unknown && g["Containers"] is JArray unknown)
+            {
+                // A type this version does not know: its options and its containers may both carry files, as CheckModel reads them.
+                fileSets = new List<ModOptionView>(options);
+                for (int ci = 0; ci < unknown.Count; ci++)
+                    fileSets.Add(new ModOptionView(new OptionRef(gid, $"c#{ci}"), $"Container {ci + 1}", ci));
+            }
 
             result.Add(new ModGroupView(gid, name, type, gi, options, fileSets));
         }
@@ -358,12 +366,13 @@ internal sealed class PenumbraModMeta
         return names.Count > 0 ? string.Join(" + ", names) : $"Combination {index}";
     }
 
-    private static ModGroupType ParseType(string? type) => type switch
+    // Without case, as CheckModel reads it.
+    private static ModGroupType ParseType(string? type) => type?.ToLowerInvariant() switch
     {
-        "Single"    => ModGroupType.Single,
-        "Multi"     => ModGroupType.Multi,
-        "Imc"       => ModGroupType.Imc,
-        "Combining" => ModGroupType.Combining,
+        "single"    => ModGroupType.Single,
+        "multi"     => ModGroupType.Multi,
+        "imc"       => ModGroupType.Imc,
+        "combining" => ModGroupType.Combining,
         _           => ModGroupType.Unknown,
     };
 
@@ -549,6 +558,53 @@ internal sealed class PenumbraModMeta
         return true;
     }
 
+    /// <summary>Redirects <paramref name="gamePath"/> to another game path in an option. Throws if the option no longer exists.</summary>
+    public void SetSwap(OptionRef option, string gamePath, string targetGamePath)
+    {
+        var carrier = Carrier(option, create: true) ?? throw new InvalidOperationException($"Option {option} does not exist in this mod.");
+        var swaps = carrier["FileSwaps"] as JObject;
+        if (swaps == null)
+        {
+            swaps = new JObject();
+            SetOrInsert(carrier, "FileSwaps", swaps, "Manipulations");
+        }
+
+        var existing = FindProperty(swaps, gamePath);
+        if (existing != null)
+        {
+            if (existing.Value.Type == JTokenType.String && (string?)existing.Value == targetGamePath)
+                return;
+            existing.Value = targetGamePath;
+        }
+        else
+        {
+            swaps.Add(gamePath, targetGamePath);
+        }
+        Touch();
+    }
+
+    public bool RemoveSwap(OptionRef option, string gamePath)
+    {
+        if (Carrier(option, create: false)?["FileSwaps"] is not JObject swaps)
+            return false;
+        var prop = FindProperty(swaps, gamePath);
+        if (prop == null)
+            return false;
+        prop.Remove();
+        Touch();
+        return true;
+    }
+
+    /// <summary>The file swaps one option (or the default files) has: game path → the game path it loads instead.</summary>
+    public IEnumerable<(string GamePath, string Target)> SwapsOf(OptionRef option)
+    {
+        if (Carrier(option, create: false)?["FileSwaps"] is not JObject swaps)
+            yield break;
+        foreach (var p in swaps.Properties())
+            if (p.Value.Type == JTokenType.String)
+                yield return (p.Name, (string)p.Value!);
+    }
+
     /// <summary>Every rel path any option points at, as comparison keys — what a file on disk must not be deleted under.</summary>
     public HashSet<string> ReferencedRelKeys()
         => AllFiles().Where(f => !f.IsAbsolute).Select(f => PathNormalizer.RelKey(f.RelPath)).ToHashSet(StringComparer.Ordinal);
@@ -566,8 +622,6 @@ internal sealed class PenumbraModMeta
     // Groups this plugin writes
     // ─────────────────────────────────────────────────────────────────────────
 
-    public bool HasGroup(string id) => FindGroupObject(id) != null;
-
     /// <summary>
     /// Adds a group, or replaces the one with the same id. Fields a user may have changed in
     /// Penumbra's own editor — description, priority, page, which option is the default — are kept
@@ -575,7 +629,7 @@ internal sealed class PenumbraModMeta
     /// </summary>
     public void UpsertGroup(JObject group)
     {
-        var id = (string?)group["Id"] ?? throw new ArgumentException("A group needs an Id.", nameof(group));
+        var id = (string?)group["Id"] ?? throw new ArgumentException("A group needs an ID.", nameof(group));
         if (Root[GroupsKey] is not JArray groups)
         {
             groups = new JArray();
@@ -628,15 +682,15 @@ internal sealed class PenumbraModMeta
         ModGroupType.Single or ModGroupType.Multi when TakesOptions(group) => null,
         ModGroupType.Multi     => $"A multi-select group can have at most {MaxOptions(ModGroupType.Multi)} options.",
         ModGroupType.Imc       => "An IMC group switches attributes on and off; it carries no files.",
-        ModGroupType.Combining => "A combining group's files belong to combinations of its options — add options to it in Penumbra.",
-        _                      => "This kind of group is not known here.",
+        ModGroupType.Combining => "A combining group's files belong to option combinations — add options in Penumbra.",
+        _                      => "This group type is not recognised.",
     };
 
     /// <summary>Adds an empty group at the end, laid out the way Penumbra writes one; returns its id.</summary>
     public string AddGroup(string name, ModGroupType type)
     {
         if (type is not (ModGroupType.Single or ModGroupType.Multi))
-            throw new ArgumentException("Only single- and multi-select groups are made here.", nameof(type));
+            throw new ArgumentException("Only single- and multi-select groups can be created here.", nameof(type));
         if (Root[GroupsKey] is not JArray groups)
         {
             groups = new JArray();
@@ -660,7 +714,14 @@ internal sealed class PenumbraModMeta
     /// is gone or has no room. It gets an id of its own when the group's options have ids (as Penumbra
     /// gives them since meta.json version 4); otherwise it is addressed by position like the others.
     /// </summary>
-    public OptionRef? AddOption(string groupId, string name)
+    public OptionRef? AddOption(string groupId, string name) => AddOptionObject(groupId, new JObject { ["Name"] = name });
+
+    /// <summary>
+    /// Adds <paramref name="option"/> (an option as meta.json has one, named) at the end of a Single or
+    /// Multi group, as <see cref="AddOption"/> does: with an id of its own when the group's options have
+    /// ids, else none. Null when the group is gone or has no room.
+    /// </summary>
+    public OptionRef? AddOptionObject(string groupId, JObject option)
     {
         if (FindGroupObject(groupId) is not { } group || FindGroupView(groupId) is not { } view || !TakesOptions(view))
             return null;
@@ -671,14 +732,19 @@ internal sealed class PenumbraModMeta
         }
 
         bool ids = options.Count > 0 ? options.OfType<JObject>().Any(o => o["Id"] != null) : group["Id"] != null;
-        var option = new JObject();
+        option.Remove("Id");
         if (ids)
-            option["Id"] = Guid.NewGuid().ToString();
-        option["Name"] = name;
+            option.AddFirst(new JProperty("Id", Guid.NewGuid().ToString()));
         options.Add(option);
         Touch();
         return new OptionRef(view.Id, OptionId(option, options.Count - 1));
     }
+
+    /// <summary>A copy of what an option (a Combining container, or the default files) holds, as meta.json has it; null when it is gone.</summary>
+    public JObject? CopyCarrier(OptionRef option) => Carrier(option, create: false)?.DeepClone() as JObject;
+
+    /// <summary>A copy of a group as meta.json has it; null when it is gone.</summary>
+    public JObject? CopyGroup(string groupId) => FindGroupObject(groupId)?.DeepClone() as JObject;
 
     public bool RenameGroup(string groupId, string name)
     {
@@ -734,16 +800,114 @@ internal sealed class PenumbraModMeta
         moved = Moves(() =>
         {
             options.RemoveAt(index);
-            if (group["DefaultSettings"] is JValue { Type: JTokenType.Integer } value)
-            {
-                long settings = (long)value;
-                group["DefaultSettings"] = view.Type == ModGroupType.Single
-                    ? settings == index ? 0 : settings > index ? settings - 1 : settings
-                    : (settings & ((1L << index) - 1)) | ((settings >> (index + 1)) << index);
-            }
+            DropDefault(group, view.Type, index);
         });
         Touch();
         return true;
+    }
+
+    /// <summary>Keeps a group's default picks on the same options once the option at <paramref name="index"/> is out of it.</summary>
+    private static void DropDefault(JObject group, ModGroupType type, int index)
+    {
+        if (group["DefaultSettings"] is not JValue { Type: JTokenType.Integer } value)
+            return;
+        long settings = (long)value;
+        group["DefaultSettings"] = type == ModGroupType.Single
+            ? settings == index ? 0 : settings > index ? settings - 1 : settings
+            : (settings & ((1L << index) - 1)) | ((settings >> (index + 1)) << index);
+    }
+
+    /// <summary>
+    /// Moves an option of a Single or Multi group one place up (<paramref name="delta"/> -1) or down (1),
+    /// the order players see, keeping which options are picked by default. <paramref name="moved"/> as
+    /// for <see cref="RemoveOption"/>: two options addressed by position trade addresses.
+    /// </summary>
+    public bool MoveOption(OptionRef option, int delta, out Dictionary<OptionRef, OptionRef> moved)
+    {
+        moved = new Dictionary<OptionRef, OptionRef>();
+        if (option.IsDefault || delta is not (1 or -1) || FindGroupObject(option.Group) is not { } group || FindGroupView(option.Group) is not { } view
+            || view.Type is not (ModGroupType.Single or ModGroupType.Multi) || group["Options"] is not JArray options)
+            return false;
+        int index = view.Options.FirstOrDefault(o => o.Ref == option)?.Index ?? -1;
+        int to = index + delta;
+        if (index < 0 || index >= options.Count || to < 0 || to >= options.Count)
+            return false;
+
+        moved = Moves(() =>
+        {
+            var carrier = options[index];
+            options.RemoveAt(index);
+            options.Insert(to, carrier);
+            if (group["DefaultSettings"] is not JValue { Type: JTokenType.Integer } value)
+                return;
+            long settings = (long)value;
+            if (view.Type == ModGroupType.Single)
+                group["DefaultSettings"] = settings == index ? to : settings == to ? index : settings;
+            else if (((settings >> index) & 1) != ((settings >> to) & 1))
+                group["DefaultSettings"] = settings ^ ((1L << index) | (1L << to));
+        });
+        Touch();
+        return true;
+    }
+
+    /// <summary>Moves a group one place up or down among the mod's groups; <paramref name="moved"/> as for <see cref="MoveOption"/>.</summary>
+    public bool MoveGroup(string groupId, int delta, out Dictionary<OptionRef, OptionRef> moved)
+    {
+        moved = new Dictionary<OptionRef, OptionRef>();
+        if (delta is not (1 or -1) || Root[GroupsKey] is not JArray groups || FindGroupObject(groupId) is not { } group)
+            return false;
+        int index = groups.IndexOf(group), to = index + delta;
+        if (index < 0 || to < 0 || to >= groups.Count)
+            return false;
+
+        moved = Moves(() =>
+        {
+            groups.RemoveAt(index);
+            groups.Insert(to, group);
+        });
+        Touch();
+        return true;
+    }
+
+    /// <summary>
+    /// Moves an option of a Single or Multi group to the end of another one, with everything it holds:
+    /// taken out as <see cref="RemoveOption"/> does, and added as <see cref="AddOptionObject"/> does (with
+    /// an id when that group's options have ids, its own when it has one). Returns it at its new address, or
+    /// null with nothing changed when either is gone or the group has no room. <paramref name="moved"/>
+    /// as for <see cref="RemoveOption"/>, the moved option included.
+    /// </summary>
+    public OptionRef? MoveOptionInto(OptionRef option, string groupId, out Dictionary<OptionRef, OptionRef> moved)
+    {
+        moved = new Dictionary<OptionRef, OptionRef>();
+        if (option.IsDefault || FindGroupObject(option.Group) is not { } from || FindGroupView(option.Group) is not { } fromView
+            || fromView.Type is not (ModGroupType.Single or ModGroupType.Multi) || from["Options"] is not JArray options
+            || FindGroupObject(groupId) is not { } into || FindGroupView(groupId) is not { } intoView
+            || intoView.Type is not (ModGroupType.Single or ModGroupType.Multi) || ReferenceEquals(from, into) || !TakesOptions(intoView))
+            return null;
+        int index = fromView.Options.FirstOrDefault(o => o.Ref == option)?.Index ?? -1;
+        if (index < 0 || index >= options.Count || options[index] is not JObject carrier)
+            return null;
+
+        moved = Moves(() =>
+        {
+            options.RemoveAt(index);
+            DropDefault(from, fromView.Type, index);
+            if (into["Options"] is not JArray target)
+            {
+                target = new JArray();
+                SetOrInsert(into, "Options", target);
+            }
+            bool ids = target.Count > 0 ? target.OfType<JObject>().Any(o => o["Id"] != null) : into["Id"] != null;
+            var own = (string?)carrier["Id"];
+            bool taken = own != null && target.OfType<JObject>().Any(o => string.Equals((string?)o["Id"], own, StringComparison.OrdinalIgnoreCase));
+            if (!ids || taken)
+                carrier.Remove("Id");
+            if (ids && carrier["Id"] == null)
+                carrier.AddFirst(new JProperty("Id", Guid.NewGuid().ToString()));
+            target.Add(carrier);
+        });
+        Touch();
+        return CarrierObjects().First(c => ReferenceEquals(c.Obj, carrier)).Ref;
     }
 
     /// <summary>Takes a group out; <paramref name="moved"/> as for <see cref="RemoveOption"/> (a group addressed by position moves up).</summary>

@@ -23,6 +23,7 @@ internal static class PhysicsScenarios
         CheckRejections();
         CheckAreas();
         CheckTemplates();
+        CheckLibraryAreas();
         CheckValidation();
         CheckDocument();
         CheckModFiles(testRoot);
@@ -34,6 +35,8 @@ internal static class PhysicsScenarios
         PhysicsTuneScenarios.Run();
         PhysicsHistoryScenarios.Run();
         PhysicsOverlayScenarios.Run();
+        PhysicsLinkScenarios.Run();
+        PhysicsFilesScenarios.Run(testRoot);
     }
 
     private static void CheckNames()
@@ -190,6 +193,43 @@ internal static class PhysicsScenarios
         var tooMany = new PhybFile();
         tooMany.Simulators.Add(new PhybSimulator { Chains = Enumerable.Range(0, 256).Select(_ => new PhybChain()).ToList() });
         Reject(() => tooMany.ToBytes(), "physics: more than 255 chains in a simulator can't be written");
+        Reject(() => PhybFile.Parse(SharedLists(40, 255, 255)),
+            "physics: simulators and chains that all point at the same lists are refused before they expand into millions of nodes");
+        Require(PhybFile.Parse(SharedLists(1, 2, 3)).Simulators.Single().Chains.Sum(c => c.Nodes.Count) == 6,
+            "physics: a small file with its lists read once still parses");
+    }
+
+    /// <summary>
+    /// A forged file of <paramref name="simulators"/> simulators whose <paramref name="chains"/> chains all
+    /// share one chain list, each chain pointing at the same list of <paramref name="nodes"/> nodes.
+    /// </summary>
+    internal static byte[] SharedLists(int simulators, int chains, int nodes)
+    {
+        const int at = 16;
+        var basis = at + 4;
+        var chainList = basis + simulators * 72;
+        var nodeList = chainList + chains * 48;
+        var data = new byte[nodeList + nodes * 84];
+        BinaryPrimitives.WriteUInt32LittleEndian(data, PhybFile.CurrentVersion);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(4), 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(8), at);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(12), at);
+        BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(at), (uint)simulators);
+        for (var s = 0; s < simulators; s++)
+        {
+            var header = basis + s * 72;
+            data[header + 2] = (byte)chains;
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(header + 40 + 2 * 4), (uint)(chainList - basis));
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(header + 40 + 7 * 4), 0xCCCCCCCC);
+        }
+        for (var c = 0; c < chains; c++)
+        {
+            BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(chainList + c * 48 + 2), (ushort)nodes);
+            BinaryPrimitives.WriteUInt32LittleEndian(data.AsSpan(chainList + c * 48 + 44), (uint)(nodeList - basis));
+        }
+        for (var n = 0; n < nodes; n++)
+            "j_kami_a"u8.CopyTo(data.AsSpan(nodeList + n * 84));
+        return data;
     }
 
     private static void CheckAreas()
@@ -273,6 +313,86 @@ internal static class PhysicsScenarios
         Require(PhysicsTemplates.RestSpring(bare, 3, skeleton, 0.04f) is { Chain: 3, Node: 1, Stiffness: 0.04f } spring &&
                 spring.Bone.Text == "j_kosi" && Vector3.Distance(spring.Offset, new Vector3(0.106f + 0.1f * PhysicsTemplates.SpringReach, 0.062f, 0.066f)) < 1e-5f,
             "physics: a chain without a spring can get one anchored past where its tip rests, as the game's breasts");
+        // A skeleton mod's bone whose parent a physics file can't name (not ASCII): left out, rather than throwing when the area is added.
+        var oddParent = new PhysicsSkeleton(
+        [
+            new PhysicsBone("j_mune_l", "j_sebo_ä", new Vector3(0.05f, 0, 0.03f), Quaternion.Identity),
+            new PhysicsBone("j_mune_r", "j_sebo_b", new Vector3(0.05f, 0, -0.03f), Quaternion.Identity),
+        ]);
+        Require(PhysicsTemplates.Bones(PhysicsAreas.Find("chest")!, oddParent).Select(bone => bone.Name).SequenceEqual(["j_mune_r"]) &&
+                PhysicsTemplates.Build(PhysicsAreas.Find("chest")!, oddParent) is { Chains.Count: 1 } &&
+                PhysicsTemplates.RestSpring(bare, 0, new PhysicsSkeleton([new PhysicsBone("iv_shiri_l", "j_kösi", Vector3.Zero, Quaternion.Identity)]), 0.04f) is null,
+            "physics: bones a physics file can't name are left out of new areas and springs");
+    }
+
+    /// <summary>
+    /// A body with IVCS groin bones, plus earring and hair bones from a face and a hair skeleton (their
+    /// X axes point down their chains, as the tools that make them build them).
+    /// </summary>
+    private static PhysicsSkeleton ChainSkeleton()
+    {
+        var down = Quaternion.Normalize(Quaternion.CreateFromAxisAngle(Vector3.UnitZ, -MathF.PI / 2));
+        return new PhysicsSkeleton(
+        [
+            new PhysicsBone("n_root", "", Vector3.Zero, Quaternion.Identity),
+            new PhysicsBone("j_kosi", "n_root", new Vector3(0, 1, 0), Quaternion.Identity),
+            new PhysicsBone("iv_ochinko_a", "j_kosi", new Vector3(0, -0.1f, 0.05f), Quaternion.Identity),
+            new PhysicsBone("iv_ochinko_b", "iv_ochinko_a", new Vector3(0.03f, 0, 0), Quaternion.Identity),
+            new PhysicsBone("iv_kougan_l", "j_kosi", new Vector3(0.01f, -0.12f, 0.04f), Quaternion.Identity),
+            new PhysicsBone("iv_kougan_r", "j_kosi", new Vector3(-0.01f, -0.12f, 0.04f), Quaternion.Identity),
+            new PhysicsBone("j_kao", "j_kosi", new Vector3(0, 0.5f, 0), Quaternion.Identity),
+        ], others:
+        [
+            new PhysicsBone("j_kao", "", Vector3.Zero, Quaternion.Identity),
+            new PhysicsBone("j_ex_earring_a_l", "j_kao", new Vector3(0.07f, -0.02f, 0), down),
+            new PhysicsBone("j_ex_earring_b_l", "j_ex_earring_a_l", new Vector3(0.007f, 0, 0), Quaternion.Identity),
+            new PhysicsBone("j_ex_hair_01_a", "j_kao", new Vector3(0, 0.05f, 0.07f), down),
+            new PhysicsBone("j_ex_hair_01_b", "j_ex_hair_01_a", new Vector3(0.06f, 0, 0), Quaternion.Identity),
+            new PhysicsBone("j_ex_hair_02_a", "j_kao", new Vector3(0.06f, 0, 0), down),
+            new PhysicsBone("j_ex_hair_03_a", "j_kao", new Vector3(0, 0, -0.08f), down),
+        ]);
+    }
+
+    private static void CheckLibraryAreas()
+    {
+        var skeleton = ChainSkeleton();
+        var empty = new PhybFile();
+        var addable = PhysicsTemplates.Addable(empty, skeleton).Select(kind => kind.Key).ToList();
+        Require(addable.SequenceEqual(["penis-ivcs", "testicles-ivcs", "earring-chains", "hair-custom"]),
+            $"physics: groin, earring and hair bones can be given new physics ({string.Join(", ", addable)})");
+
+        var penis = PhysicsTemplates.Build(PhysicsAreas.Find("penis-ivcs")!, skeleton)!;
+        Require(penis.Chains.Count == 2 && penis.Chains.All(c => c.Nodes.Count == 2 && c.Type == 1) && penis.Attracts.Count == 0 &&
+                penis.Chains[0].Nodes[0].Bone.Text == "iv_ochinko_a" && penis.Group == PhysicsAreas.ChestGroup,
+            "physics: a new penis area moves each of its bones on its own, without a spring, as most presets do");
+        var testicles = PhysicsTemplates.Build(PhysicsAreas.Find("testicles-ivcs")!, skeleton)!;
+        Require(testicles.Attracts.Count == 2 && testicles.Attracts[0].Stiffness == 0.00175f && testicles.Chains[0].Friction == 0.15f &&
+                testicles.Chains[0].RepulsionStrength == 0,
+            "physics: a new testicles area takes the presets' springs and bump values");
+
+        var earrings = PhysicsTemplates.Build(PhysicsAreas.Find("earring-chains")!, skeleton)!;
+        var chain = earrings.Chains.Single();
+        // a's X axis points down its parent's -Y, so its swing is measured from straight down.
+        Require(earrings.Group == 8 && chain.Nodes.Select(n => n.Bone.Text).SequenceEqual(["j_ex_earring_a_l", "j_ex_earring_b_l", ""]) &&
+                Vector3.Distance(chain.Nodes[0].ConeAxisOffset, -Vector3.UnitY) < 1e-5f && chain.LastBoneOffset == new Vector3(0.015f, 0, 0) &&
+                MathF.Abs(chain.Nodes[0].ConeMaxAngle - PhysicsTemplates.Radians(50)) < 1e-6f && chain.Nodes[2].ConeMaxAngle == MathF.PI,
+            "physics: a new earring area hangs one chain down each side's bones, measured on the face skeleton's rest pose");
+        Require(!PhysicsTemplates.Addable(empty, skeleton, new HashSet<string> { "j_ex_earring_b_l" }).Any(kind => kind.Key == "earring-chains"),
+            "physics: bones another physics file of the character moves aren't offered");
+
+        var hair = PhysicsTemplates.Build(PhysicsAreas.Find("hair-custom")!, skeleton)!;
+        Require(hair.Group == 4 && hair.Chains.Count == 3 &&
+                hair.Chains[0].Dampening == PhysicsTemplates.HairChains("bangs").Damping &&
+                hair.Chains[1].Dampening == PhysicsTemplates.HairChains("side").Damping &&
+                hair.Chains[2].Dampening == PhysicsTemplates.HairChains("back").Damping &&
+                hair.Chains[0].LastBoneOffset == new Vector3(0.06f, 0, 0),
+            "physics: a new hair area takes the hair skeleton presets of where each chain hangs: front, side or back");
+
+        var file = new PhybFile();
+        file.Simulators.Add(earrings);
+        Require(PhysicsTemplates.Moved(file).Contains("j_ex_earring_b_l") &&
+                !PhysicsTemplates.Addable(file, skeleton).Any(kind => kind.Key == "earring-chains"),
+            "physics: a chain's lower bones count as moved, not just its first");
     }
 
     private static void CheckValidation()
@@ -292,10 +412,20 @@ internal static class PhysicsScenarios
         var errors = found.Where(issue => issue.Level == PhysicsIssueLevel.Error).Select(issue => issue.Text).ToList();
         Require(errors.Count == 2 && errors.Any(text => text.Contains("isn't a number")) && errors.Any(text => text.Contains("needs its bone and a tip")),
             "physics: values that aren't numbers and chains without a tip are errors");
-        Require(found.Any(issue => issue.Level == PhysicsIssueLevel.Warning && issue.Text.Contains("point 2 has no bone")) &&
+        Require(found.Any(issue => issue.Level == PhysicsIssueLevel.Warning && issue.Text.Contains("point 3 has no bone")) &&
                 found.Single(issue => issue.Fix == PhysicsFix.RemoveBroken) is { Level: PhysicsIssueLevel.Warning } links &&
                 links.Text.StartsWith("2 links", StringComparison.Ordinal) && links.Text.Contains("forearm_l"),
-            "physics: links past a chain's end, missing shapes and a point without a bone before the tip are warnings, as presets ship them");
+            "physics: links past a chain's end, missing shapes and a second point without a bone after the tip are warnings, as presets ship them");
+
+        // VFXEditor's chests: the tip is the first point without a bone, so only a second one is warned about.
+        var extended = Sample();
+        extended.Simulators[0].Chains[0].Nodes.Add(new PhybNode { Bone = PhybName.From("iv_c_mune_l") });
+        var twice = Sample();
+        twice.Simulators[0].Chains[0].Nodes.AddRange([new PhybNode { Bone = PhybName.From("x") }, new PhybNode()]);
+        var twiceIssues = PhysicsValidation.Check(twice, null).Where(issue => issue.Text.Contains("has no bone")).ToList();
+        Require(!PhysicsValidation.Check(extended, null).Any(issue => issue.Text.Contains("has no bone")) &&
+                twiceIssues.Count == 1 && twiceIssues[0].Text.Contains("point 4 has no bone"),
+            "physics: a tip without a bone before the chain's last point is fine, and a second point without one is warned about");
 
         // Removing broken links keeps every remaining shape's collision bit on the nodes.
         var links2 = Sample();
@@ -316,13 +446,48 @@ internal static class PhysicsScenarios
                 issues.Any(issue => issue.Fix == PhysicsFix.ClampSwing) &&
                 issues.Any(issue => issue.Level == PhysicsIssueLevel.Warning && issue.Text.Contains("n_sippo_b")) &&
                 issues.Any(issue => issue.Simulator == -1 && issue.Text.Contains("j_asi_a_l")),
-            "physics: body areas outside the chest group, swing limits past 180° and bones the skeleton lacks are warnings");
+            "physics: body areas outside the chest group, swing limits past 180° and bones the skeleton is missing are warnings");
         PhysicsValidation.Apply(warned, PhysicsFix.ChestGroup, 0);
         PhysicsValidation.Apply(warned, PhysicsFix.ClampSwing, 0);
         Require(warned.Simulators[0].Group == PhysicsAreas.ChestGroup && warned.Simulators[0].Chains[0].Nodes[0].ConeMaxAngle == MathF.PI,
             "physics: the fixes move the area to the chest group and limit the swing to 180°");
         warned.Simulators[0].Excluded = true;
         Require(!PhysicsValidation.Check(warned, skeleton).Any(issue => issue.Simulator == 0), "physics: areas that are off aren't checked");
+
+        // The user's tail (2026-11-30): Follow pose at 60% of the game's on its points, so tail animations and swings barely showed.
+        PhybSimulator Tail(float follow, float tip) => new()
+        {
+            Group = 14,
+            Chains =
+            [
+                new PhybChain
+                {
+                    Dampening = 0.15f, MaxSpeed = 4, RepulsionStrength = 1, LastBoneOffset = new Vector3(0.15f, 0, 0),
+                    Nodes =
+                    [
+                        new PhybNode { Bone = PhybName.From("n_sippo_b"), ConeMaxAngle = 1 },
+                        new PhybNode { Bone = PhybName.From("n_sippo_c"), AttractByAnimation = 0.05f * follow, ConeMaxAngle = 1 },
+                        new PhybNode { Bone = PhybName.From("n_sippo_d"), AttractByAnimation = 0.025f * follow, ConeMaxAngle = 1 },
+                        new PhybNode { Bone = PhybName.From("n_sippo_e"), AttractByAnimation = 0.0125f * follow, ConeMaxAngle = 0.09f },
+                        new PhybNode { AttractByAnimation = tip, ConeMaxAngle = MathF.PI },
+                    ],
+                },
+            ],
+        };
+        var game = new PhybFile { Simulators = [Tail(1, 1)] };
+        bool Weak(PhybFile tail, PhybFile? from) => PhysicsValidation.Check(tail, null, from).Any(issue => issue.Text.Contains("Follow pose"));
+        var weak = PhysicsValidation.Check(new PhybFile { Simulators = [Tail(0.6f, 0.004f)] }, null, game).Where(issue => issue.Text.Contains("Follow pose")).ToList();
+        Require(weak is [{ Level: PhysicsIssueLevel.Warning, Simulator: 0, Fix: PhysicsFix.TailFollow }] && Weak(new PhybFile { Simulators = [Tail(1, 0.004f)] }, game) &&
+                Weak(new PhybFile { Simulators = [Tail(0.6f, 1)] }, game),
+            "physics: a tail whose points or tip follow the animation less than the game's tail is a warning");
+        Require(!Weak(new PhybFile { Simulators = [Tail(1, 1)] }, game) && !Weak(new PhybFile { Simulators = [Tail(2, 1)] }, game) &&
+                !Weak(new PhybFile { Simulators = [Tail(0.6f, 0.004f)] }, null) && !Weak(new PhybFile { Simulators = [Tail(0.6f, 0.004f)] }, new PhybFile()),
+            "physics: a tail that follows as much as the game's or more, or a race whose game file has no tail, isn't warned about");
+        var raised = new PhybFile { Simulators = [Tail(0.6f, 0.004f)] };
+        raised.Simulators[0].Chains[0].Nodes[2].AttractByAnimation = 0.08f;
+        PhysicsValidation.Apply(raised, PhysicsFix.TailFollow, 0, game);
+        Require(raised.Simulators[0].Chains[0].Nodes.Select(node => node.AttractByAnimation).SequenceEqual([0, 0.05f, 0.08f, 0.0125f, 1]) && !Weak(raised, game),
+            "physics: the tail fix raises its points and tip to the game's Follow pose and leaves the ones above it");
     }
 
     private static void CheckDocument()
@@ -459,12 +624,35 @@ internal static class PhysicsScenarios
     /// <summary> In GPose the builder reads your posed copy: the first GPose actor with your name, as Penumbra finds it to redraw. </summary>
     private static void CheckPosed()
     {
-        string?[] slots = ["Brio One", "Lucina Zero", "Lucina Zero", null, "After Gap"];
+        string?[] slots = ["Posed One", "Partner Two", "Partner Two", null, "After Gap"];
         int? Find(string name) => PhysicsLiveReader.PosedSlot(slot => slot < slots.Length ? slots[slot] : null, name);
-        Require(Find("Lucina Zero") == PhysicsLiveReader.FirstPosed + 1 && Find("Brio One") == PhysicsLiveReader.FirstPosed,
+        Require(Find("Partner Two") == PhysicsLiveReader.FirstPosed + 1 && Find("Posed One") == PhysicsLiveReader.FirstPosed,
             "physics: in GPose your posed copy is the first GPose actor with your name");
-        Require(Find("After Gap") is null && Find("Someone Else") is null && PhysicsLiveReader.PosedSlot(_ => null, "Lucina Zero") is null,
+        Require(Find("After Gap") is null && Find("Someone Else") is null && PhysicsLiveReader.PosedSlot(_ => null, "Partner Two") is null,
             "physics: the search ends at the first empty GPose slot, as Penumbra's does");
+    }
+
+    /// <summary> Areas without a template that a file lost come back from the game's own file, shapes included. </summary>
+    private static void CheckGameAreas(PhybFile game)
+    {
+        var labels = PhysicsAreas.Labels(game);
+        Require(PhysicsTemplates.AddableFromGame(game, game).Count == 0,
+            "physics: the game's own file offers none of its areas again");
+        var document = new PhysicsDocument(PhybFile.Parse(game.ToBytes()), new PhysicsSource(PhysicsSourceKind.Vanilla, "vanilla", "test"), 801);
+        var skirt = labels.ToList().IndexOf("Skirt");
+        document.RemoveArea(skirt);
+        document.File.Simulators[labels.ToList().IndexOf("Tail") - 1].Excluded = true;
+        // The skirt's shapes stay in the file, so the copy uses them rather than adding renamed twins.
+        var shapes = document.File.Collision.Names.Count();
+        var offered = PhysicsTemplates.AddableFromGame(document.File, game).Select(index => labels[index]).ToList();
+        Require(offered.SequenceEqual(["Skirt", "Tail"]),
+            $"physics: a file without its skirt and with the tail turned off is offered the game's skirt and tail, not the chest (got {string.Join(", ", offered)})");
+        var added = document.ImportArea(game, skirt);
+        Require(PhysicsAreas.Classify(document.File.Simulators[added]).Label == "Skirt" &&
+                document.File.Collision.Names.Count() == shapes &&
+                PhysicsValidation.Check(document.Output(), null).All(issue => issue.Level != PhysicsIssueLevel.Error) &&
+                PhysicsTemplates.AddableFromGame(document.File, game).Select(index => labels[index]).SequenceEqual(["Tail"]),
+            "physics: adding the game's skirt reuses the file's matching shapes, passes the checks and leaves only the tail offered");
     }
 
     /// <summary> The walk and run the builder plays in GPose are the game's own loops. </summary>
@@ -509,6 +697,7 @@ internal static class PhysicsScenarios
         Require(chest.Attracts.Any(a => a.Chain == left && a.Node == 1 && a.Bone.Text == "j_sebo_b" && Vector3.Distance(a.Offset, GameChestSpring) < 1e-4f) &&
                 MathF.Abs(chest.Chains[left].LastBoneOffset.Length() - 0.145f) < 1e-3f,
             "physics: the game's Miqo'te breasts pull a 14.5 cm tip toward the spring point new chests are checked against");
+        CheckGameAreas(c0801);
         _ = skeleton;
         PhysicsFitScenarios.CheckGameBody(game);
         PhysicsTuneScenarios.CheckGame(game);

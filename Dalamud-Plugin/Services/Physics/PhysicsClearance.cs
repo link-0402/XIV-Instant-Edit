@@ -21,6 +21,8 @@ internal static class PhysicsClearance
     private const float Reach = 0.03f;
     private const int Sides = 16;
     private const int Step = 5;
+    /// <summary> About 2 m on each side in centimetre cells, far past any torso; a body's skin spread wider can't be measured. </summary>
+    internal const long MaxCells = 8_000_000;
     private static readonly string[] TorsoBones = ["j_kosi", "j_sebo_a", "j_sebo_b", "j_sebo_c"];
 
     /// <summary>
@@ -34,6 +36,7 @@ internal static class PhysicsClearance
         private readonly int sizeX, sizeY, sizeZ;
         private readonly int[] nearest;
 
+        /// <exception cref="InvalidDataException">The points spread over more than <see cref="MaxCells"/> cells.</exception>
         internal Torso(PhysicsBody body, IReadOnlyList<int> points)
         {
             this.body = body;
@@ -52,6 +55,9 @@ internal static class PhysicsClearance
             }
             origin = min - new Vector3(Reach);
             var size = (max - min + new Vector3(2 * Reach)) / Cell;
+            // A stray point far off (a broken mod's vertex) would size the grid in gigabytes; a NaN, nothing sensible.
+            if (!((size.X + 1d) * (size.Y + 1d) * (size.Z + 1d) <= MaxCells))
+                throw new InvalidDataException("Your body's skin spans too large an area to measure.");
             (sizeX, sizeY, sizeZ) = ((int)size.X + 1, (int)size.Y + 1, (int)size.Z + 1);
             nearest = new int[sizeX * sizeY * sizeZ];
             Array.Fill(nearest, -1);
@@ -110,7 +116,8 @@ internal static class PhysicsClearance
             .Concat(skeleton.Body.Select(bone => bone.Name).Where(name => PhysicsAreas.KindOf(name) is { Body: true })).Distinct());
         var points = new List<int>();
         for (var i = 0; i < body.Points.Length; i++)
-            if (torso.Contains(body.Owner(i)) && body.WeightOn(i, areas) < PartWeight && body.Normals[i] != Vector3.Zero)
+            // A necklace on the spine isn't the torso.
+            if (torso.Contains(body.Owner(i)) && body.PointAccessory[i] == null && body.WeightOn(i, areas) < PartWeight && body.Normals[i] != Vector3.Zero)
                 points.Add(i);
         return new Torso(body, points);
     }

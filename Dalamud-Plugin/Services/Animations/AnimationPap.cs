@@ -45,7 +45,7 @@ internal sealed class AnimationPap
             var start = info + i * EntrySize;
             var name = data.AsSpan(start, 32);
             var end = name.IndexOf((byte)0);
-            if (end < 1) throw new InvalidDataException("PAP animation name is missing or unterminated.");
+            if (end < 1) throw new InvalidDataException("PAP animation name is missing or invalid.");
             var binding = BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(start + 34));
             if (binding < 0) throw new InvalidDataException("PAP binding index is negative.");
             entries.Add(new Entry(Encoding.UTF8.GetString(name[..end]),
@@ -93,7 +93,7 @@ internal sealed class AnimationPap
         {
             1 => matches[0].index,
             0 => throw new InvalidDataException($"The PAP has no animation '{name}' with binding {binding}."),
-            _ => throw new InvalidDataException($"The PAP has {matches.Length} animations '{name}' with binding {binding}."),
+            _ => throw new InvalidDataException($"The PAP has {matches.Length} animations named '{name}' with binding {binding}."),
         };
     }
 
@@ -116,7 +116,7 @@ internal sealed class AnimationPap
         var spans = TimelineSpans();
         if (index < 0 || index >= spans.Length) throw new InvalidDataException($"PAP entry {index} does not exist.");
         if (tmb.Length < 12 || !tmb.AsSpan(0, 4).SequenceEqual("TMLB"u8) || ReadInt(tmb, 4) != tmb.Length)
-            throw new InvalidDataException("The replacement timeline is not a whole TMLB.");
+            throw new InvalidDataException("The replacement timeline is not a valid TMLB.");
         var (lastStart, lastLength) = spans[^1];
         var footer = new MemoryStream();
         footer.Write(bytes, 0, spans[index].Start);
@@ -133,7 +133,7 @@ internal sealed class AnimationPap
         var walked = rebuilt.TimelineSpans();
         for (var i = 0; i < spans.Length; i++)
             if (!result.AsSpan(walked[i].Start, walked[i].Length).SequenceEqual(i == index ? tmb : bytes.AsSpan(spans[i].Start, spans[i].Length)))
-                throw new InvalidDataException("The rebuilt PAP does not hold the expected timelines.");
+                throw new InvalidDataException("The rebuilt PAP doesn't contain the expected timelines.");
         return result;
     }
 
@@ -146,9 +146,9 @@ internal sealed class AnimationPap
         {
             if (i > 0) offset += (TimelineOffset - offset) & 3;
             if (offset > bytes.Length - 12 || !bytes.AsSpan(offset, 4).SequenceEqual("TMLB"u8))
-                throw new InvalidDataException($"The PAP's timeline {i} is missing.");
+                throw new InvalidDataException($"Timeline {i} is missing from the PAP.");
             var length = ReadInt(bytes, offset + 4);
-            if (length < 12 || length > bytes.Length - offset) throw new InvalidDataException($"The PAP's timeline {i} has an invalid size.");
+            if (length < 12 || length > bytes.Length - offset) throw new InvalidDataException($"Timeline {i} in the PAP has an invalid size.");
             spans[i] = (offset, length);
             offset += length;
         }

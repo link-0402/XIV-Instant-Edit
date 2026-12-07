@@ -63,8 +63,8 @@ internal static class PainterSkin
         for (var i = 0; i < parts.Count; i++)
             if (skins[i].Count == 0)
             {
-                problem = $"The {parts[i].Part.ToLowerInvariant()} smallclothes model ({parts[i].Model.FileName}) draws no body skin, " +
-                          "so the body parts don't share a skin material to paint across.";
+                problem = $"The {parts[i].Part.ToLowerInvariant()} smallclothes model ({parts[i].Model.FileName}) " +
+                          "draws no body skin, so paint can't cross between body parts.";
                 return null;
             }
         var shared = skins.Skip(1).Aggregate(skins[0].Keys.ToHashSet(StringComparer.OrdinalIgnoreCase), (common, next) =>
@@ -75,8 +75,8 @@ internal static class PainterSkin
         if (shared.Count == 0)
         {
             var uses = parts.Select((part, i) => $"{part.Part.ToLowerInvariant()}: {string.Join(" and ", skins[i].Keys.Select(Path.GetFileName))}");
-            problem = "Your character's body parts don't share one skin material, so paint couldn't cross from one to the next (" +
-                      string.Join(", ", uses) + "). Pick body options that use the same skin material in Penumbra.";
+            problem = "Your body parts use different skin materials, so paint can't cross between them (" +
+                      string.Join(", ", uses) + "). Pick Penumbra options that use the same skin material.";
             return null;
         }
         var path = shared.MaxBy(p => skins.Sum(s => s.GetValueOrDefault(p)))!;

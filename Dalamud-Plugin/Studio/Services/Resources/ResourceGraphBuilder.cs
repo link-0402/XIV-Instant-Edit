@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
+using InstantEdit.Services.GameFiles;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Models.Resources;
@@ -32,8 +34,27 @@ internal sealed class GraphInput
     public IItemNames? ItemNames { get; init; }
     public int Revision { get; init; }
 
+    /// <summary>When this input was taken (UTC), on the render thread.</summary>
+    public DateTime StartedAt { get; init; } = DateTime.UtcNow;
+
     /// <summary>What this plugin last wrote into the mod (the sidecar's ledger), by mod-relative path key.</summary>
     public IReadOnlyDictionary<string, LedgerFile> Written { get; init; } = new Dictionary<string, LedgerFile>();
+
+    /// <summary>The input for an open mod, as the editor's window builds it (and the tests do).</summary>
+    public static GraphInput ForMod(string folder, PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IReadOnlyList<ResourceReplacement> replacements,
+        IItemNames? names, int revision, IReadOnlyDictionary<string, LedgerFile>? written = null) => new()
+    {
+        Folder        = folder,
+        Files         = meta.AllFiles().ToList(),
+        Swaps         = meta.AllSwaps().ToList(),
+        Manipulations = meta.ManipulationCounts().ToList(),
+        Replacements  = replacements,
+        Pinned        = added.SelectMany(item => item.Models.Select(path => (OptionRef.Parse(item.Option), path))).ToList(),
+        Carriers      = meta.FileCarriers().Select(o => (o, meta.OptionLabel(o))).ToList(),
+        ItemNames     = names,
+        Revision      = revision,
+        Written       = written ?? new Dictionary<string, LedgerFile>(),
+    };
 }
 
 /// <summary>
@@ -58,7 +79,7 @@ internal static class ResourceGraphBuilder
         var clock = Stopwatch.StartNew();
         var context = new Context(input, facts, vanilla, ct);
         context.Run();
-        return new ResourceGraph(context.Roots, context.OptionRoots, context.Nodes, input.Revision, clock.Elapsed);
+        return new ResourceGraph(context.Roots, context.OptionRoots, context.Nodes, input.Revision, clock.Elapsed) { BuiltAt = input.StartedAt };
     }
 
     private sealed class Context
@@ -151,6 +172,8 @@ internal static class ResourceGraphBuilder
         {
             foreach (var replacement in _input.Replacements)
             {
+                if (replacement.Removes)
+                    continue;   // takes an entry out: adds nothing where the option has none
                 var option = OptionRef.Parse(replacement.Option);
                 var path = PathNormalizer.GamePath(replacement.GamePath);
                 var id = NodeId(option, path);
@@ -190,7 +213,7 @@ internal static class ResourceGraphBuilder
                 var node = GameFile(path, missingAllowed: true, none)!;
                 node.Pinned = true;
                 if (node.Origin == OriginKind.Missing)
-                    node.Note = "the game has no model here for this race — drop a .mdl on it to add one";
+                    node.Note = "the game has no model for this race — drop a .mdl here to add one";
             }
         }
 
@@ -269,6 +292,8 @@ internal static class ResourceGraphBuilder
             FileFacts? facts = node.Origin switch
             {
                 _ when replacedBy != null && FileFactsWanted(node.Kind) => _facts.ForFile(replacedBy, node.Kind),
+                // An absolute or network path in meta.json is outside the mod: never looked at (no stat, no read).
+                OriginKind.ModFile when !PathNormalizer.IsSafeRel(node.RelPath) => new FileFacts { Error = "its path points outside the mod folder" },
                 OriginKind.ModFile when node.Replacement is { OnlyReassigns: true } => ReassignedBase(node),
                 OriginKind.ModFile => _facts.ForFile(node.DiskPath, node.Kind),
                 OriginKind.Added when ResourceKinds.Accepts(node.GamePath, node.DiskPath) && SameKind(node) => _facts.ForFile(node.DiskPath, node.Kind),
@@ -284,9 +309,10 @@ internal static class ResourceGraphBuilder
                 // A mod file still says what it is while a replacement waits (the replacement only
                 // decides what it links to); a file being added is its source.
                 var own = node.Origin == OriginKind.ModFile && replacedBy != null ? _facts.ForFile(node.DiskPath, node.Kind) : facts;
-                node.Size    = own.Size;
-                node.Texture = own.Texture;
-                node.Error   = own.Error;
+                node.Size          = own.Size;
+                node.Texture       = own.Texture;
+                node.Error         = own.Error;
+                node.ShaderPackage = own.ShaderPackage;
             }
 
             // A model links to what its slots load once reassigned here.
@@ -294,8 +320,15 @@ internal static class ResourceGraphBuilder
             if (node.Kind == ResourceKind.Model)
             {
                 node.MaterialSlots = facts.MaterialSlots;
-                if (node.Replacement is { ReassignsMaterials: true })
-                    references = Enumerable.Range(0, facts.MaterialSlots.Count)
+                node.MeshSlots = facts.MeshSlots;
+                node.Dummy = facts.Dummy;
+                if (node.Replacement?.Generated is { Kind: GeneratedKind.Model or GeneratedKind.DummyModel } generated)
+                    references = generated.WrittenNames   // a model made here names the item's materials, whatever its source names
+                        .Where(n => !string.IsNullOrWhiteSpace(n))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToList();
+                else if (node.Replacement is { ReassignsMaterials: true })
+                    references = Enumerable.Range(0, node.MeshSlots.Count)
                         .Select(node.EffectiveMaterial)
                         .Where(n => !string.IsNullOrWhiteSpace(n))
                         .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -570,6 +603,8 @@ internal static class ResourceGraphBuilder
                     Kind    = ordered.Count > 0 ? ordered[0].Kind : group.Kind,
                 };
                 root.Nodes.AddRange(ordered);
+                if (key.StartsWith("set:", StringComparison.Ordinal) && ordered.Count > 0 && ordered.TrueForAll(n => n.Kind == ResourceKind.Texture))
+                    root.GameMaterials = GameMaterialsFor(ordered);
                 (root.Title, root.Subtitle) = TitleFor(key, root, ordered);
                 Roots.Add(root);
             }
@@ -583,6 +618,50 @@ internal static class ResourceGraphBuilder
                 if (bySection != 0) return bySection;
                 return string.Compare(a.Title, b.Title, StringComparison.OrdinalIgnoreCase);
             });
+        }
+
+        private static readonly Regex GearTexture = new(@"c(?<race>\d{4})(?<kind>[ea])(?<id>\d{4})_(?<slot>[a-z]{3})",
+            RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+
+        /// <summary>
+        /// The game's materials that load any of these textures, among those of the game's model each
+        /// texture is named for (v01_c0101e6000_top_n: the set's top) in every material variant its IMC
+        /// gives it, as the game file browser finds them. Only the game's files are read.
+        /// </summary>
+        private IReadOnlyList<GameMaterial> GameMaterialsFor(List<ResourceNode> textures)
+        {
+            var paths = textures.Select(n => n.GamePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var found = new List<GameMaterial>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var models = textures
+                .Select(n => GearTexture.Match(n.FileName))
+                .Where(m => m.Success)
+                .Select(m =>
+                {
+                    var kind = m.Groups["kind"].Value.ToLowerInvariant();
+                    var id = m.Groups["id"].Value;
+                    return $"chara/{(kind == "e" ? "equipment" : "accessory")}/{kind}{id}/model/c{m.Groups["race"].Value}{kind}{id}_{m.Groups["slot"].Value.ToLowerInvariant()}.mdl";
+                })
+                .Distinct(StringComparer.Ordinal);
+            foreach (var model in models)
+            {
+                _ct.ThrowIfCancellationRequested();
+                if (GameModelPaths.Parse(model) is not { } id || _facts.ForVanilla(model, ResourceKind.Model, _vanilla) is not { Error: null } facts)
+                    continue;
+                foreach (var variant in GameFileDependencies.MaterialVariants(id, _vanilla.TryReadBytes))
+                    foreach (var name in facts.References)
+                    {
+                        if (VanillaMaterialPaths.Resolve(model, name, variant) is not { } path || !seen.Add(path)
+                            || _facts.ForVanilla(path, ResourceKind.Material, _vanilla) is not { Error: null } material)
+                            continue;
+                        var named = material.References
+                            .Select((reference, i) => (GamePath: PathNormalizer.GamePath(reference), Role: i < material.Roles.Count ? material.Roles[i] : null))
+                            .ToList();
+                        if (named.Exists(t => paths.Contains(t.GamePath)))
+                            found.Add(new GameMaterial(path, material.ShaderPackage, named));
+                    }
+            }
+            return found;
         }
 
         /// <summary>

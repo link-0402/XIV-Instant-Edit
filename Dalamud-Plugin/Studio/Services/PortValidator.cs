@@ -32,7 +32,7 @@ internal static class PortValidator
             return issues;
 
         if (!penumbraAvailable)
-            issues.Add(new(Severity.Error, new Target(TargetKind.Build), "Penumbra is not available — the mod folder cannot be resolved."));
+            issues.Add(new(Severity.Error, new Target(TargetKind.Build), "Penumbra isn't available, so the mod folder can't be found."));
 
         // Place and game path → the item that writes it first, to catch two items overwriting each
         // other's files. Like the build, a file in one option and the same path in another are apart.
@@ -42,6 +42,7 @@ internal static class PortValidator
             ValidateItem(session, item, gameData, templates, models, images, writtenBy, writtenPaths, issues);
         ValidateSharedTextures(session, writtenPaths, issues);
         ValidatePlaces(session, issues);
+        ValidateNames(session.Groups, issues);
 
         issues.Sort((a, b) => b.Severity.CompareTo(a.Severity));
         return issues;
@@ -53,11 +54,11 @@ internal static class PortValidator
     /// </summary>
     private static void ValidatePlaces(PortSession session, List<PortIssue> issues)
     {
-        const string Gone = "goes into an option that is no longer in the mod — it goes with what it belongs to instead. Pick another place in the inspector.";
+        const string Gone = "uses a missing option, so it goes with its item instead. Pick another place in the inspector.";
         foreach (var group in session.Groups)
             if (group.Options.All(o => session.ContentsOf(PackPlace.Of(group.Id, o.Id)).Count == 0))
                 issues.Add(new(Severity.Info, Target.ForPackGroup(group.Id),
-                    $"Group {group.Name}: nothing goes into any of its options, so the build leaves it out."));
+                    $"Group {group.Name}: nothing is assigned to any of its options, so it will be left out of the build."));
         foreach (var item in session.Items)
         {
             var who = item.Subject.DisplayName;
@@ -69,9 +70,10 @@ internal static class PortValidator
                 var target = new Target(TargetKind.Model, item.Key, i);
                 if (model.Option != null && !session.Exists(model.Option))
                     issues.Add(new(Severity.Warning, target, $"{who} / {model.RaceGender.DisplayName}: the model {Gone}"));
-                if (model.UseVariants && !model.UseDummy && session.VariantGroupOf(model) is { } group)
-                    foreach (var file in session.VariantFiles(model).Where(f => PortSession.OptionFor(group, f) == null && !group.IsLeftOut(PortSession.VariantKey(f))))
-                        issues.Add(new(Severity.Warning, target, $"{who} / {model.RaceGender.DisplayName}: {Path.GetFileName(file)} has no option in {group.Name} and is left out."));
+                if (model.UseVariants && !model.UseDummy && session.VariantGroupOf(model) is { } group
+                    && session.VariantFiles(model) is var files && PortSession.VariantKeys(files) is var keys)
+                    foreach (var file in files.Where(f => PortSession.OptionFor(group, keys[f]) == null && !group.IsLeftOut(keys[f])))
+                        issues.Add(new(Severity.Warning, target, $"{who} / {model.RaceGender.DisplayName}: {Path.GetFileName(file)} has no option in {group.Name} and will be left out."));
             }
             for (int m = 0; m < item.Materials.Count; m++)
             {
@@ -85,12 +87,33 @@ internal static class PortValidator
                     var what = $"{who} / {material.Name} / {TextureTypeInfo.DisplayName(tex.Type)}";
                     if (tex.Option != null && !session.Exists(tex.Option))
                         issues.Add(new(Severity.Warning, target, $"{what}: the texture {Gone}"));
-                    if (tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared && session.VariantGroupOf(tex) is { } group)
-                        foreach (var file in session.VariantFiles(tex).Where(f => PortSession.OptionFor(group, f) == null && !group.IsLeftOut(PortSession.VariantKey(f))))
-                            issues.Add(new(Severity.Warning, target, $"{what}: {Path.GetFileName(file)} has no option in {group.Name} and is left out."));
+                    if (tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared && session.VariantGroupOf(tex) is { } group
+                        && session.VariantFiles(tex) is var files && PortSession.VariantKeys(files) is var keys)
+                        foreach (var file in files.Where(f => PortSession.OptionFor(group, keys[f]) == null && !group.IsLeftOut(keys[f])))
+                            issues.Add(new(Severity.Warning, target, $"{what}: {Path.GetFileName(file)} has no option in {group.Name} and will be left out."));
                 }
             }
         }
+    }
+
+    /// <summary>Whether <paramref name="name"/>, trimmed, is one of <paramref name="others"/> in any case.</summary>
+    internal static bool NameTaken(IEnumerable<string> others, string name)
+        => others.Any(other => string.Equals(other.Trim(), name.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// Two groups, or two options of one group, with one name in any case: Penumbra keeps a mod's picks by name, so it
+    /// can't tell them apart. Each repeat after the first is an error.
+    /// </summary>
+    internal static void ValidateNames(IReadOnlyList<PackGroup> groups, List<PortIssue> issues)
+    {
+        foreach (var same in groups.GroupBy(g => g.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(s => s.Count() > 1))
+            foreach (var group in same.Skip(1))
+                issues.Add(new(Severity.Error, Target.ForPackGroup(group.Id), $"Group {group.Name}: another group has this name. Rename one of them."));
+        foreach (var group in groups)
+            foreach (var same in group.Options.GroupBy(o => o.Name.Trim(), StringComparer.OrdinalIgnoreCase).Where(s => s.Count() > 1))
+                foreach (var option in same.Skip(1))
+                    issues.Add(new(Severity.Error, Target.ForPackOption(PackPlace.Of(group.Id, option.Id)),
+                        $"{group.Name} / {option.Name}: another option in this group has this name. Rename one of them."));
     }
 
     private static void ValidateItem(PortSession session, PortItem item, GameDataService gameData, MaterialTemplates templates,
@@ -122,11 +145,16 @@ internal static class PortValidator
             issues.Add(new(Severity.Info, itemTarget,
                 $"{subject.DisplayName}: this off hand shares its main hand's variants, so the main hand also loads its materials from v0001."));
 
-        if (item.Models.Count == 0)
+        if (subject is CreatureSubject { UsesImc: false } && item.Materials.Count > 0)
             issues.Add(new(Severity.Info, itemTarget,
+                $"{subject.DisplayName}: Penumbra does not support variant entries for this model, so other colours will keep their own materials."));
+
+        if (item.Models.Count == 0)
+            issues.Add(new(Severity.Warning, itemTarget,
                 $"{subject.DisplayName}: no race models — the mod will only replace this {subject.KindLabel.ToLowerInvariant()}'s materials and textures."));
 
-        ValidateModels(item, gameData, models, issues);
+        ValidateModels(session, item, gameData, models, issues);
+        ValidateVanillaModelsKept(item, gameData, issues);
         ValidateMeta(item, gameData, issues);
         ValidateMaterials(item, gameData, templates, images, issues);
         ValidateWrittenMaterials(item, session, gameData, issues);
@@ -139,15 +167,15 @@ internal static class PortValidator
     {
         if (!animation.HasWork)
         {
-            issues.Add(new(Severity.Warning, itemTarget, $"{item.Subject.DisplayName}: drop a .pap on at least one animation."));
+            issues.Add(new(Severity.Warning, itemTarget, $"{item.Subject.DisplayName}: add a .pap file to at least one animation."));
             return;
         }
         foreach (var missing in Animation.AnimationPathPlanner.MissingFromGame(plans, gameData.Exists))
             issues.Add(new(Severity.Warning, itemTarget,
-                $"{item.Subject.DisplayName}: the game has no file at {missing.GamePath}, so it may never load this one."));
+                $"{item.Subject.DisplayName}: the game has no file at {missing.GamePath}, so it may not load this file."));
         foreach (var shared in plans.Where(p => p.AlsoServes.Count > 0))
             issues.Add(new(Severity.Info, itemTarget,
-                $"{item.Subject.DisplayName}: {string.Join(", ", shared.AlsoServes.Select(r => $"c{r}"))} play the same file as the ticked races, so they change too."));
+                $"{item.Subject.DisplayName}: {string.Join(", ", shared.AlsoServes.Select(r => $"c{r}"))} share this file with the ticked races, so they will change too."));
         foreach (var timeline in animation.Timelines)
         {
             if (!string.IsNullOrWhiteSpace(timeline.PapSource) && Animation.AnimationFileCheck.Problem(timeline.PapSource, tmb: false) is { } pap)
@@ -157,7 +185,7 @@ internal static class PortValidator
         }
     }
 
-    private static void ValidateModels(PortItem item, GameDataService gameData, ModelFileCache models, List<PortIssue> issues)
+    private static void ValidateModels(PortSession session, PortItem item, GameDataService gameData, ModelFileCache models, List<PortIssue> issues)
     {
         var subject = item.Subject;
         // Hair ported to a race that has no vanilla hair of this id: the game may never ask for it.
@@ -171,21 +199,21 @@ internal static class PortValidator
 
             if (native != null && !native.Contains(model.RaceGender))
                 issues.Add(new(Severity.Warning, target,
-                    $"{who}: has no vanilla {subject.KindLabel.ToLowerInvariant()} {((FeatureSubject)subject).Id}, so the game may not load this model for that race — check in game."));
+                    $"{who}: no vanilla {subject.KindLabel.ToLowerInvariant()} {((FeatureSubject)subject).Id}, so the game may not load this model — check in game."));
 
             if (model.UseDummy)
             {
                 if (item.Materials.Count == 0)
                     issues.Add(new(Severity.Error, target,
-                        $"{who}: set to generate its model, but the item has no materials — each one becomes a mesh part."));
+                        $"{who}: set to generate a model, but the item has no materials (each material becomes a mesh part)."));
                 else
                     issues.Add(new(Severity.Info, target,
-                        $"{who}: the build generates this model ({item.Materials.Count} empty mesh part(s)) — model it in Blender before release."));
+                        $"{who}: the build will generate this model ({item.Materials.Count} empty mesh part(s)) — model it in Blender before release."));
             }
             else if (model.UseVariants)
-                ValidateModelVariants(item, model, gameData, models, target, who, issues);
+                ValidateModelVariants(session, item, model, gameData, models, target, who, issues);
             else if (string.IsNullOrWhiteSpace(model.SourcePath) && !subject.MultiRace)
-                issues.Add(new(Severity.Info, target, $"{who}: no model file set — only materials and textures will be replaced."));
+                issues.Add(new(Severity.Warning, target, $"{who}: no model file set — only materials and textures will be replaced."));
             else if (string.IsNullOrWhiteSpace(model.SourcePath))
                 issues.Add(new(Severity.Warning, target, $"{who}: no model file set — this race will be skipped."));
             else if (!File.Exists(model.SourcePath))
@@ -195,8 +223,8 @@ internal static class PortValidator
             else
             {
                 if (model.IsVanillaDummy)
-                    issues.Add(new(Severity.Info, target, $"{who}: still the empty dummy — model it in Blender before release."));
-                ValidateModelMaterials(item, model, model.SourcePath, model.MaterialLinks, gameData, models, target, who, issues);
+                    issues.Add(new(Severity.Info, target, $"{who}: still using the empty dummy model — model it in Blender before release."));
+                ValidateModelMaterials(session, item, model, model.SourcePath, -1, gameData, models, target, who, issues);
             }
         }
     }
@@ -206,8 +234,8 @@ internal static class PortValidator
     /// references the material names it was exported with, so a part left on one of those loads
     /// whatever the game already has at that name — never a .mtrl this mod writes.
     /// </summary>
-    private static void ValidateModelMaterials(PortItem item, RaceModelEntry model, string path,
-        IReadOnlyList<int>? links, GameDataService gameData, ModelFileCache models, Target target, string who, List<PortIssue> issues)
+    private static void ValidateModelMaterials(PortSession session, PortItem item, RaceModelEntry model, string path,
+        int variant, GameDataService gameData, ModelFileCache models, Target target, string who, List<PortIssue> issues)
     {
         var facts = models.Read(path);
         var file = Path.GetFileName(path);
@@ -215,31 +243,46 @@ internal static class PortValidator
         if (!facts.Ok)
         {
             issues.Add(new(Severity.Warning, target,
-                $"{who}: \"{file}\" does not read as a model ({facts.Error}) — it is copied into the mod as it is, so its materials cannot be assigned."));
+                $"{who}: \"{file}\" is not a readable model ({facts.Error}). It will be copied unchanged, so its materials cannot be assigned."));
             return;
         }
 
+        var links = model.LinksOf(variant);
         var written = ModelMaterialLinks.WrittenNames(item.Subject, item.Materials,
             gameData.MaterialRaceFor(item.Subject, model.RaceGender));
-        if (written.Count == 0 || facts.Materials.Count == 0)
+        if (facts.Materials.Count == 0)
             return;
 
         var kept = new List<string>();
+        var gone = new List<string>();
         for (int slot = 0; slot < facts.Materials.Count; slot++)
         {
             var referenced = facts.Materials[slot];
+            if (ModelMaterialLinks.Stored(links, slot) == ModelMaterialLinks.Shared)
+            {
+                // Set to another item's material: the build writes a copy of it, if that material is still in the pack.
+                if (model.SharedLink(variant, slot) is not { } shared || session.FindShared(item, shared.Item, shared.Material) == null)
+                    gone.Add($"{slot} ({referenced.TrimStart('/')})");
+                continue;
+            }
+            if (written.Count == 0)
+                continue;
             if (ModelMaterialLinks.IsSharedFeature(referenced))
                 continue;   // a shared body material (bibo / bibopube / piercings, etc.) — not this item's to assign
 
             if (ModelMaterialLinks.Resolve(ModelMaterialLinks.Stored(links, slot), slot, facts.Materials, written) < 0
                 && ModelMaterialLinks.IndexOfName(written, referenced) < 0)
-                kept.Add($"{slot + 1} ({referenced.TrimStart('/')})");
+                kept.Add($"{slot} ({referenced.TrimStart('/')})");
         }
 
         if (kept.Count > 0)
             issues.Add(new(Severity.Warning, target,
-                $"{who}: mesh part(s) {string.Join(", ", kept)} of \"{file}\" keep a material this mod does not write — " +
-                "the game loads whatever it already has at that name. Assign one of this item's materials to them."));
+                $"{who}: mesh(es) {string.Join(", ", kept)} of \"{file}\" use a material this mod doesn't write, " +
+                "so the game loads its own. Assign one of this item's materials."));
+        if (gone.Count > 0)
+            issues.Add(new(Severity.Warning, target,
+                $"{who}: mesh(es) {string.Join(", ", gone)} of \"{file}\" use a material from another item that " +
+                "is no longer in the pack. Pick a new material for them."));
     }
 
     /// <summary>The metadata overrides: EST skeletons per race. EQP and EST entries are meant to differ
@@ -257,22 +300,21 @@ internal static class PortValidator
             var vanilla = gameData.VanillaHairSkeleton(race, hair.Id);
             var skeleton = PortSession.EffectiveHairSkeleton(item, race, gameData);
 
-            if (skeleton is { } id && !gameData.HasHairSkeleton(race, id))
+            if (skeleton is { } id && !gameData.HasHairSkeleton(race, id) && !item.Meta.ShipsHairSkeleton(race, id))
                 issues.Add(new(Severity.Warning, modelTarget,
-                    $"{race.DisplayName}: skeleton h{id:D4} does not exist for this race, so the game cannot load it - " +
-                    "pick one the race has, or leave the entry unset."));
+                    $"{race.DisplayName}: skeleton h{id:D4} does not exist for this race. Pick an available skeleton, or leave it unset."));
             else if (skeleton == null)
                 issues.Add(new(Severity.Info, modelTarget,
-                    $"{race.DisplayName}: no skeleton entry is written for {hair.KindLabel.ToLowerInvariant()} {hair.Id}, so the game uses its " +
-                    "default - set one under Metadata if this model has its own bones (hair physics)."));
+                    $"{race.DisplayName}: no skeleton entry for {hair.KindLabel.ToLowerInvariant()} {hair.Id}, so the game uses its default. Set " +
+                    "one under Metadata if this model has its own bones."));
             else if (vanilla != skeleton)
                 issues.Add(new(Severity.Info, modelTarget,
                     $"{race.DisplayName}: the mod sets skeleton h{skeleton:D4} for this {hair.KindLabel.ToLowerInvariant()}" +
-                    (vanilla == null ? " - the game has no entry of its own." : $", where the game has h{vanilla:D4}.")));
+                    (vanilla == null ? " — the game has no entry of its own." : $", where the game uses h{vanilla:D4}.")));
         }
     }
 
-    private static void ValidateModelVariants(PortItem item, RaceModelEntry model, GameDataService gameData,
+    private static void ValidateModelVariants(PortSession session, PortItem item, RaceModelEntry model, GameDataService gameData,
         ModelFileCache models, Target target, string who, List<PortIssue> issues)
     {
         if (model.VariantPaths.Count == 0)
@@ -289,7 +331,7 @@ internal static class PortValidator
             else if (!path.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
                 issues.Add(new(Severity.Warning, target, $"{who}: variant \"{Path.GetFileName(path)}\" is not a .mdl file."));
             else
-                ValidateModelMaterials(item, model, path, model.VariantLinks(i), gameData, models, target, who, issues);
+                ValidateModelMaterials(session, item, model, path, i, gameData, models, target, who, issues);
         }
     }
 
@@ -304,7 +346,7 @@ internal static class PortValidator
             var who = string.IsNullOrWhiteSpace(mat.Name) ? $"Material {m + 1}" : mat.Name;
 
             if (string.IsNullOrWhiteSpace(mat.Name))
-                issues.Add(new(Severity.Error, target, $"{who}: has no name, so it has no file name."));
+                issues.Add(new(Severity.Error, target, $"{who}: enter a material name so it has a file name."));
             else if (!mat.Name.StartsWith("mt_", StringComparison.Ordinal))
                 issues.Add(new(Severity.Warning, target, $"{who}: game material names start with \"mt_\" — the model's material slots must match this name exactly."));
 
@@ -317,7 +359,7 @@ internal static class PortValidator
                 var what = subject.KindLabel.ToLowerInvariant();
                 issues.Add(gameData.HasVanillaMaterial(subject)
                     ? new(Severity.Info, target,
-                        $"{who}: no bundled {ShaderInfo.DisplayName(mat.ShaderType)} preset — the {what}'s own vanilla material will be cloned instead.")
+                        $"{who}: no bundled {ShaderInfo.DisplayName(mat.ShaderType)} preset, so the {what}'s vanilla material will be cloned instead.")
                     : new(Severity.Error, target,
                         $"{who}: no bundled {ShaderInfo.DisplayName(mat.ShaderType)} preset, and this {what} has no vanilla material to clone."));
             }
@@ -330,7 +372,7 @@ internal static class PortValidator
                 {
                     int t = mat.Textures.FindIndex(x => x.Type == entry.Type);
                     issues.Add(new(Severity.Warning, t >= 0 ? new Target(TargetKind.Texture, item.Key, m, t) : target,
-                        $"{who} / {TextureTypeInfo.DisplayName(entry.Type)}: can't be wired into the material ({entry.Reason}) — it would be written, but nothing reads it."));
+                        $"{who} / {TextureTypeInfo.DisplayName(entry.Type)}: cannot be linked to the material ({entry.Reason}) — it will be written, but the material will not use it."));
                 }
             }
 
@@ -342,14 +384,14 @@ internal static class PortValidator
                 issues.Add(new(Severity.Info, t >= 0 ? new Target(TargetKind.Texture, item.Key, m, t) : target,
                     $"{who} / {TextureTypeInfo.DisplayName(type)}: not a texture {ShaderInfo.DisplayName(mat.ShaderType)} normally uses" +
                     (type == TextureType.Specular && mat.ShaderType != ShaderType.CharacterLegacy ? " (since 7.0 the mask usually carries specular)" : "") +
-                    " — it is added to the material, but the shader may ignore it."));
+                    " — it will be added to the material, but the shader may ignore it."));
             }
 
             foreach (var dup in mat.Textures.GroupBy(t => t.Type).Where(g => g.Count() > 1))
-                issues.Add(new(Severity.Warning, target, $"{who}: more than one {TextureTypeInfo.DisplayName(dup.Key)} texture — only the last is used by the material."));
+                issues.Add(new(Severity.Warning, target, $"{who}: more than one {TextureTypeInfo.DisplayName(dup.Key)} texture — only the last one will be used."));
 
             foreach (var dup in mat.Textures.GroupBy(t => t.Postfix, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1))
-                issues.Add(new(Severity.Error, target, $"{who}: several textures use the postfix \"{dup.Key}\", so they overwrite each other."));
+                issues.Add(new(Severity.Error, target, $"{who}: multiple textures use the postfix \"{dup.Key}\", so they will overwrite each other."));
 
             for (int t = 0; t < mat.Textures.Count; t++)
             {
@@ -357,6 +399,8 @@ internal static class PortValidator
                 var texWho = $"{who} / {TextureTypeInfo.DisplayName(mat.Textures[t].Type)}";
                 if (UsesMatcapLibrary(mat, mat.Textures[t]))
                     issues.Add(new(Severity.Info, texTarget, $"{texWho}: {MatcapLibraryNote}"));
+                else if (ReferenceEquals(mat.Textures[t], DyeableSetup.DiffuseOf(mat)) && !File.Exists(mat.Textures[t].SourcePath))
+                    issues.Add(new(Severity.Error, texTarget, $"{texWho}: dyeable diffuse not found."));
                 else
                     ValidateTexture(mat.Textures[t], images, texTarget, texWho, issues);
             }
@@ -372,8 +416,7 @@ internal static class PortValidator
            && !tex.UseWhiteDummy && !tex.IsShared && !tex.UseVariants && string.IsNullOrWhiteSpace(tex.SourcePath);
 
     internal const string MatcapLibraryNote =
-        "no matcap image, so the material reads chara/common/texture/matcaplib_a.tex — players need the MatCap Library mod " +
-        "(slot A) installed. Pick an image to ship your own instead.";
+        "no matcap image, so players need the MatCap Library mod (slot A). Pick an image to ship your own.";
 
     private static void ValidateTexture(TextureSlot tex, ImageFileCache images, Target target, string who, List<PortIssue> issues)
     {
@@ -382,24 +425,34 @@ internal static class PortValidator
 
         if (tex.UseVariants)
         {
-            if (string.IsNullOrWhiteSpace(tex.SourcePath) || !Directory.Exists(tex.SourcePath))
+            if (tex.VariantPaths.Count > 0)
             {
-                issues.Add(new(Severity.Error, target, $"{who}: variant folder not found."));
+                var missing = tex.VariantPaths.Where(p => !File.Exists(p)).Select(Path.GetFileName).ToList();
+                if (missing.Count > 0)
+                    issues.Add(new(Severity.Error, target, $"{who}: variant file(s) not found: {string.Join(", ", missing)}."));
+                else
+                    ValidateVariantSizes(tex, images, target, who, issues);
                 return;
             }
 
-            bool anyImage;
-            try
-            {
-                anyImage = Directory.EnumerateFiles(tex.SourcePath).Any(f => ImageExtensions.Contains(Path.GetExtension(f)));
-            }
-            catch (Exception)
-            {
-                anyImage = false;
-            }
-
-            if (!anyImage)
+            if (string.IsNullOrWhiteSpace(tex.SourcePath))
+                issues.Add(new(Severity.Error, target, $"{who}: no variant files set — add or drop at least two images."));
+            else if (!Directory.Exists(tex.SourcePath))
+                issues.Add(new(Severity.Error, target, $"{who}: variant folder not found."));
+            else if (TextureSources.VariantImages(tex).Count == 0)
                 issues.Add(new(Severity.Error, target, $"{who}: variant folder has no images."));
+            else
+                ValidateVariantSizes(tex, images, target, who, issues);
+            return;
+        }
+
+        if (tex.UseMadeMask && tex.Type == TextureType.Mask)
+        {
+            var maps = GameMask.Maps(tex);
+            if (maps.Count == 0)
+                issues.Add(new(Severity.Error, target, $"{who}: no maps set to make the mask from — pick one, or switch the source back to File."));
+            foreach (var (role, path) in maps.Where(m => !File.Exists(m.Path)))
+                issues.Add(new(Severity.Error, target, $"{who}: {role} map not found ({Path.GetFileName(path)})."));
             return;
         }
 
@@ -411,10 +464,28 @@ internal static class PortValidator
             issues.Add(new(Severity.Error, target, $"{who}: unsupported file type (use png, jpeg, tga, dds or .tex)."));
         else
             ValidateTextureSize(tex, images.Read(tex.SourcePath), target, who, issues);
+
+        if (!tex.UseAlphaOverlay)
+            return;
+        if (string.IsNullOrWhiteSpace(tex.AlphaSourcePath))
+            issues.Add(new(Severity.Error, target, $"{who}: no alpha map set — pick one, or switch the source back to File."));
+        else if (!File.Exists(tex.AlphaSourcePath))
+            issues.Add(new(Severity.Error, target, $"{who}: alpha map not found."));
+        else if (!ImageExtensions.Contains(Path.GetExtension(tex.AlphaSourcePath)))
+            issues.Add(new(Severity.Error, target, $"{who}: alpha map has an unsupported file type (use png, jpeg, tga, dds or .tex)."));
+    }
+
+    /// <summary>Each variant image whose size the game can't take, by name.</summary>
+    private static void ValidateVariantSizes(TextureSlot tex, ImageFileCache images, Target target, string who, List<PortIssue> issues)
+    {
+        foreach (var image in TextureSources.VariantImages(tex))
+            if (TextureSources.SizeProblem(images.Read(image)) is { Length: > 0 } size)
+                issues.Add(new(Severity.Error, target, $"{who} / {Path.GetFileName(image)}: {size}"));
     }
 
     /// <summary>
-    /// What a source image costs, which is the one thing about a texture that is easy to get wrong
+    /// The size rule every texture follows (<see cref="TextureSources.SizeProblem"/>), then what a
+    /// source image costs, which is the one thing about a texture that is easy to get wrong
     /// without noticing: an uncompressed 4096×4096 texture is 64 MiB the game carries around, and
     /// compressing that one with BC7 takes the better part of a minute the first time it is built.
     /// </summary>
@@ -423,14 +494,37 @@ internal static class PortValidator
         if (!facts.Ok)
             return;
 
-        if (tex.Compression == TextureCompression.None && facts.Pixels >= 1024 * 1024)
+        if (TextureSources.SizeProblem(facts) is { Length: > 0 } size)
+            issues.Add(new(Severity.Error, target, $"{who}: {size}"));
+        else if (tex.Compression == TextureCompression.None && facts.Pixels >= 1024 * 1024)
             issues.Add(new(Severity.Warning, target,
-                $"{who}: {facts.Size} written uncompressed is {ImageFacts.Mib(facts.UncompressedBytes)}, which the game then carries " +
-                "in memory - either block format keeps it to a quarter of that."));
+                $"{who}: {facts.Size} uncompressed uses {ImageFacts.Mib(facts.UncompressedBytes)} of memory in game. Compression cuts that to a quarter."));
         else if (tex.Compression == TextureCompression.Bc7 && facts.Pixels >= 4096 * 2048)
             issues.Add(new(Severity.Info, target,
-                $"{who}: {facts.Size} takes the better part of a minute to compress with BC7 the first time — later builds reuse it " +
-                "unless the image changes. BC3 is far quicker, and the game's own textures of this kind are usually smaller."));
+                $"{who}: {facts.Size} takes about a minute to compress with BC7 the first time. BC3 is much faster."));
+    }
+
+    /// <summary>
+    /// Gear races that keep their own vanilla model although they would otherwise fall back to a
+    /// model this port writes (Miqo'te female next to a Midlander female model): they never see it.
+    /// </summary>
+    private static void ValidateVanillaModelsKept(PortItem item, GameDataService gameData, List<PortIssue> issues)
+    {
+        if (item.Subject is not GearSubject || item.Models.Count == 0)
+            return;
+
+        var native = gameData.GetNativeRaces(item.Subject);
+        var kept = native
+            .Where(rg => VanillaModels.CanTurnOff(item, rg) && !VanillaModels.IsOff(item, rg))
+            .Where(rg => item.Models.Exists(m => m.RaceGender == VanillaModels.FallbackRace(item, rg, native)))
+            .OrderBy(rg => rg.RaceCode, StringComparer.Ordinal)
+            .ToList();
+        if (kept.Count == 0)
+            return;
+
+        issues.Add(new(Severity.Info, new Target(TargetKind.Item, item.Key),
+            $"{item.Subject.DisplayName}: {string.Join(", ", kept.Select(rg => rg.DisplayName))} keep{(kept.Count == 1 ? "s" : "")} " +
+            "a vanilla model of their own, so your model does not show on them. Untick them under the item's races to switch it off."));
     }
 
     /// <summary>The .mtrl files an item writes: one per material, and per race copy for hair.</summary>
@@ -453,8 +547,8 @@ internal static class PortValidator
                 ? $"{shared.Count} of its races"
                 : string.Join(", ", shared.Select(x => x.Model.DisplayName));
             issues.Add(new(Severity.Info, new Target(TargetKind.Item, item.Key),
-                $"{subject.DisplayName}: its materials are written under {under} — that is where the game looks them up " +
-                $"for {forWhom}, so every race sharing them sees this mod."));
+                $"{subject.DisplayName}: materials are written under {under} (where the game looks them up for " +
+                $"{forWhom}), so every race sharing them will see this mod."));
         }
         var byPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (int m = 0; m < item.Materials.Count; m++)
@@ -472,7 +566,7 @@ internal static class PortValidator
                 if (byPath.TryGetValue(path, out var first) && first != m)
                 {
                     issues.Add(new(Severity.Error, target,
-                        $"{name} writes the same .mtrl as material {first + 1} ({item.Materials[first].Name}) — only one of them would survive."));
+                        $"{name} writes the same .mtrl as material {first + 1} ({item.Materials[first].Name}) — one will overwrite the other."));
                     break;
                 }
                 byPath[path] = m;
@@ -516,7 +610,7 @@ internal static class PortValidator
             for (int t = 0; t < mat.Textures.Count; t++)
             {
                 var tex = mat.Textures[t];
-                if (tex.IsShared) continue;   // points at another material's file, writes nothing
+                if (!WritesTexture(mat, tex)) continue;
                 var place = tex.UseVariants && !tex.UseWhiteDummy ? VariantPlace(session.VariantGroupOf(tex), item) : session.PlaceOf(item, mat, tex);
                 files.Add((place, subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)),
                     new Target(TargetKind.Texture, item.Key, m, t)));
@@ -524,6 +618,12 @@ internal static class PortValidator
         }
         return files;
     }
+
+    /// <summary>
+    /// Whether the build writes a file for this slot: not one that points at another material's file, nor the diffuse a
+    /// material is made dyeable from.
+    /// </summary>
+    internal static bool WritesTexture(MaterialSetup mat, TextureSlot tex) => !tex.IsShared && !ReferenceEquals(tex, DyeableSetup.DiffuseOf(mat));
 
     /// <summary>Variant files go into the options of their group: two slots filling one group share those options.</summary>
     private static string VariantPlace(PackGroup? group, PortItem item)
@@ -546,7 +646,7 @@ internal static class PortValidator
             {
                 if (owner != item && reported.Add(target))
                     issues.Add(new(Severity.Error, target,
-                        $"{subject.DisplayName} and {owner.Subject.DisplayName} both write {path} — one overwrites the other."));
+                        $"{subject.DisplayName} and {owner.Subject.DisplayName} both write {path} — one will overwrite the other."));
                 continue;
             }
             writtenBy[key] = item;
@@ -559,22 +659,25 @@ internal static class PortValidator
 
     /// <summary>
     /// A shared texture only points at a game path; something in the pack must still write it,
-    /// or the material falls back to whatever the game has there (usually nothing).
+    /// or the material falls back to whatever the game has there (usually nothing). A copy of a dyeable material drops
+    /// its diffuse, which the original never writes (see <see cref="DyeableSetup.TakePasted"/>).
     /// </summary>
     private static void ValidateSharedTextures(PortSession session, HashSet<string> writtenPaths, List<PortIssue> issues)
     {
+        var dyeableDiffuses = DyeableSetup.DiffusePaths(session.Items);
         foreach (var item in session.Items)
         {
             for (int m = 0; m < item.Materials.Count; m++)
             {
                 var mat = item.Materials[m];
+                bool dropsDiffuse = DyeableSetup.PastedFrom(mat, dyeableDiffuses) != null;
                 for (int t = 0; t < mat.Textures.Count; t++)
                 {
                     var tex = mat.Textures[t];
-                    if (!tex.IsShared || writtenPaths.Contains(tex.SharedGamePath)) continue;
+                    if (!tex.IsShared || writtenPaths.Contains(tex.SharedGamePath) || dropsDiffuse && tex.Type == TextureType.Diffuse) continue;
                     issues.Add(new(Severity.Warning, new Target(TargetKind.Texture, item.Key, m, t),
-                        $"{mat.Name} / {TextureTypeInfo.DisplayName(tex.Type)}: shares {tex.SharedGamePath}, but nothing in this modpack writes it " +
-                        "(was the original renamed or removed?) — make it separate, or copy the material again."));
+                        $"{mat.Name} / {TextureTypeInfo.DisplayName(tex.Type)}: shares {tex.SharedGamePath}, but nothing in this modpack writes it. " +
+                        "Make it separate, or copy the material again."));
                 }
             }
         }

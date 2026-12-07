@@ -54,9 +54,9 @@ internal sealed class PenumbraTextureConverter
                 () => _ipc.ConvertTextureFile(sourcePath, outputPath, type) ?? System.Threading.Tasks.Task.CompletedTask);
 
             if (!work.Wait((int)Timeout.TotalMilliseconds, ct))
-                return "Penumbra took too long over it";
+                return "Penumbra timed out";
 
-            return File.Exists(outputPath) ? null : "Penumbra wrote no file";
+            return File.Exists(outputPath) ? null : "Penumbra did not produce a file";
         }
         catch (OperationCanceledException)
         {

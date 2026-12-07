@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
@@ -9,6 +10,7 @@ using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
 using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using FFXIVClientStructs.Havok.Common.Base.Types;
+using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
 
@@ -42,11 +44,23 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     // without any control holding it are enough. A drag builds copy after copy; keeping each for
     // ReleaseUpdates could hold gigabytes on a long clip.
     private const int ReplacedUpdates = 30;
-    // Edits that keep changing (a drag) build a new copy at most this often, in milliseconds after the
-    // last build ended; the latest edits always build in the end.
-    private const long BuildInterval = 100;
+    // Edits that keep changing (a drag) build a new copy at least this often, in milliseconds after the
+    // last build ended, and sooner while the copies a drag replaced fit ReplacedBudget; the latest edits
+    // always build in the end.
+    internal static long BuildInterval(long copyBytes) => Math.Clamp(copyBytes / 100_000, 16, 100);
+    // How many bytes of replaced copies, still allocated, a new build may add to without waiting for BuildInterval. Each
+    // actor's display has its own: a 30 s clip's 6.6 MB copies then build back to back, a long clip's wait for its interval.
+    internal const long ReplacedBudget = 128L << 20;
+
+    /// <summary>
+    /// Whether a new copy of <paramref name="nextBytes"/> may build now, with <paramref name="heldBytes"/> of replaced copies
+    /// still allocated and <paramref name="sinceBuilt"/> milliseconds since the last build ended: at once while it fits
+    /// <see cref="ReplacedBudget"/>, else once <see cref="BuildInterval"/> has passed.
+    /// </summary>
+    internal static bool MayBuild(long heldBytes, long nextBytes, long sinceBuilt) =>
+        heldBytes == 0 || heldBytes + nextBytes <= ReplacedBudget || sinceBuilt >= BuildInterval(nextBytes);
     // The message when a copy has a track for a bone the actor's skeleton lacks.
-    private const string SkeletonMismatch = "Your character's skeleton doesn't have every bone these layers move.";
+    private const string SkeletonMismatch = "Your character's skeleton is missing bones that these layers move.";
 
     private readonly IFramework framework;
     private readonly IObjectTable objects;
@@ -59,25 +73,34 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     private Session? session;
     private Task<Built?>? evaluation;
     private CancellationTokenSource? evaluationCancel;
-    private Edits evaluating;
-    // When the last build ended (Environment.TickCount64).
-    private long builtAt;
+    // The session's requested and shown edits, the running build's and the session it is for (a Stop and Start can come between its
+    // last cancel check and the poll), and the error.
+    private readonly LiveRequests<Edits> requests = new();
+    // The clip the last build applied the layers to, lent to the next build (MotionClip.CloneInto) so a drag doesn't allocate one per
+    // build; the running build holds it in lent alone, and it comes back when that build is polled, whatever its outcome.
+    private MotionClip? spare;
+    private StrongBox<MotionClip?>? lent;
+    // When the last build ended (Environment.TickCount64), and the size of its samples.
+    private long builtAt, builtBytes;
     private long updates;
     private bool disposed;
 
     /// <summary>
     /// What the display shows over the clip: its bone layers, the bones left out, its cuts and the length
-    /// it plays at in timeline frames (0 for the clip's own). Two are the same when they hold the same
-    /// arrays and cuts, as an unchanged document's do.
+    /// it plays at in timeline frames (0 for the clip's own), and the partner tracks its link layers follow. Two are the same when they
+    /// hold the same arrays, cuts and tracks, as an unchanged document's do.
     /// </summary>
-    private readonly record struct Edits(ImmutableArray<MotionLayer> Layers, ImmutableArray<string> Excluded, MotionCuts? Cuts = null, int Length = 0);
+    private readonly record struct Edits(ImmutableArray<MotionLayer> Layers, ImmutableArray<string> Excluded, MotionCuts? Cuts = null, int Length = 0,
+        MotionLinkSet? Links = null);
 
     /// <summary>
-    /// Whether the display swaps in a copy: when the edits change the motion, or when the motion they apply to
-    /// isn't the file the game plays (<paramref name="baseDiffers"/>, a motion from Blender), which shows only in a copy.
+    /// Whether the display swaps in a copy: when the edits change the motion (link layers only with their partner's track in
+    /// <paramref name="links"/>), or when the motion they apply to isn't the file the game plays (<paramref name="baseDiffers"/>, a
+    /// motion from Blender), which shows only in a copy.
     /// </summary>
-    internal static bool Copies(ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded, MotionCuts? cuts, int length, bool baseDiffers) =>
-        baseDiffers || MotionEvaluator.Changes(layers) || !excluded.IsDefaultOrEmpty || cuts is { Whole: false } || length != 0;
+    internal static bool Copies(ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded, MotionCuts? cuts, int length, bool baseDiffers,
+        MotionLinkSet? links = null) =>
+        baseDiffers || MotionEvaluator.Changes(layers, links) || !excluded.IsDefaultOrEmpty || cuts is { Whole: false } || length != 0;
 
     /// <summary>
     /// Whether a playing binding's tracks and the decoded motion's agree as far as both go: a save keeps a clip's
@@ -96,6 +119,22 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             if (decoded.Contains(playing[i]))
                 return false;
         return true;
+    }
+
+    /// <summary>
+    /// Whether a playing binding is the clip: its tracks fit the decoded motion's, or <paramref name="own"/>, the clip's own
+    /// file's, under a motion put in its place (imported, from Blender, a still pose), whose bake may lack a track the clip has.
+    /// </summary>
+    internal static bool TracksMatch(ReadOnlySpan<short> playing, ReadOnlySpan<short> decoded, ReadOnlySpan<short> own) =>
+        TracksFit(playing, decoded) || !own.IsEmpty && TracksFit(playing, own);
+
+    /// <summary>For each of a copy's tracks, its place among the playing binding's tracks, or -1 when that binding has none for its bone.</summary>
+    internal static int[] WeightSources(ReadOnlySpan<short> copy, ReadOnlySpan<short> playing)
+    {
+        var sources = new int[copy.Length];
+        for (var i = 0; i < copy.Length; i++)
+            sources[i] = playing.IndexOf(copy[i]);
+        return sources;
     }
 
     /// <summary>What a swapped control held before: the clip's own binding and track weights.</summary>
@@ -123,9 +162,14 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         public float? SavedDuration { get; init; }
         /// <summary>The decoded motion isn't the file the game plays (a motion from Blender): a copy shows even without edits.</summary>
         public bool BaseDiffers { get; init; }
-        /// <summary>The edits to show; a new set is built as soon as the last build ends.</summary>
-        public Edits Requested { get; set; } = new([], []);
-        public Edits Shown { get; set; } = new([], []);
+        /// <summary>The clip's own skeleton when the decoded motion is a rebuild for another race's, or a repair; null otherwise.</summary>
+        public SkeletonDescription? PlayedOn { get; init; }
+        /// <summary>With <see cref="PlayedOn"/>, the playing binding's tracks: bones of that skeleton.</summary>
+        public ImmutableArray<short> PlayedTracks { get; init; } = [];
+        /// <summary>With <see cref="PlayedOn"/>, a repair onto the clip's own race's standard, which the game doesn't convert.</summary>
+        public bool SameRace { get; init; }
+        /// <summary>Under a motion put in the clip's place, the tracks of the clip's own file, which the game plays; empty otherwise.</summary>
+        public ImmutableArray<short> OwnTracks { get; init; } = [];
         /// <summary>The copy to show, or null to show the clip's own motion.</summary>
         public Built? Current { get; set; }
         /// <summary>Swapped controls by address, with what they held.</summary>
@@ -138,8 +182,8 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         /// <summary>Owns the samples, the shells and the weights handed to controls.</summary>
         public required AnimationNative.Arena Arena { get; init; }
         public required short[] Tracks { get; init; }
-        /// <summary>For each of <see cref="Tracks"/>, its place among the clip's own tracks, or -1 for one the layers added.</summary>
-        public required int[] Sources { get; init; }
+        /// <summary>How many of a rebuild's tracks the clip's own skeleton has no bone for, which the copy leaves out.</summary>
+        public int Missing { get; init; }
         /// <summary>How many bones a skeleton needs for every one of <see cref="Tracks"/>: one past the highest.</summary>
         public required int Bones { get; init; }
         public required int Frames { get; init; }
@@ -148,6 +192,8 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         public required int FloatTracks { get; init; }
         public required nint Transforms { get; init; }
         public required nint Floats { get; init; }
+        /// <summary>The samples' size: the transforms and the float block.</summary>
+        public long Bytes => (long)Frames * Tracks.Length * sizeof(hkQsTransformf) + (long)Frames * Math.Max(1, FloatTracks) * sizeof(float);
         /// <summary>Our binding for each source binding it was swapped in for.</summary>
         public readonly Dictionary<nint, nint> Shells = [];
         /// <summary>The update when no control held it any more; -1 while one may.</summary>
@@ -169,16 +215,24 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     /// <summary>Whether a clip is being shown with its layers, or waits to be.</summary>
     public bool Active => session != null;
 
-    /// <summary>Whether layers are being applied for the display.</summary>
-    public bool Building => evaluation != null;
+    /// <summary>
+    /// Whether layers are being applied for the display, or may be: a build runs, a newer set waits for one, or a build's fault waits
+    /// for the next <see cref="Show"/> to say whether it is still the newest (see <see cref="LiveRequests{TEdits}"/>).
+    /// </summary>
+    public bool Building => requests.Building;
 
     /// <summary>How many of the actor's controls show the edited motion.</summary>
     public int Showing => session?.Swapped.Count ?? 0;
 
-    /// <summary>Whether the controls show <paramref name="layers"/> now, with nothing left to apply.</summary>
-    public bool Shows(ImmutableArray<MotionLayer> layers) => session is { } current && evaluation == null && current.Shown.Layers == layers;
+    /// <summary>Whether the controls show <paramref name="layers"/> with the partner tracks <paramref name="links"/> now, with nothing left to apply.</summary>
+    public bool Shows(ImmutableArray<MotionLayer> layers, MotionLinkSet? links = null) =>
+        session != null && evaluation == null && requests.Shown.Layers == layers && ReferenceEquals(requests.Shown.Links, links);
 
-    public string Error { get; private set; } = string.Empty;
+    /// <summary>Why the display stopped or can't show the edits; a build's fault only when it is the newest request's of the session.</summary>
+    public string Error => requests.Error;
+
+    /// <summary>How many bones of a rebuild the shown copy leaves out, the clip's own skeleton lacking them; 0 without a copy.</summary>
+    public int Unshown => session?.Current?.Missing ?? 0;
 
     /// <summary>
     /// Starts showing <paramref name="layers"/> over <paramref name="decoded"/> on the GPose actor at
@@ -188,56 +242,87 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     /// cut by <paramref name="cuts"/> and played <paramref name="length"/> timeline frames long (0 for
     /// the clip's own), before the layers, as a save cuts it. <paramref name="savedDuration"/> is the
     /// length of the file the game plays when a saved edit gave it another than the decoded motion's.
-    /// <paramref name="baseDiffers"/> says the decoded motion isn't that file's at all (a motion from Blender).
+    /// <paramref name="baseDiffers"/> says the decoded motion isn't that file's at all (a motion from Blender, a rebuild).
+    /// <paramref name="playedOn"/> is the clip's own skeleton when <paramref name="decoded"/> is rebuilt onto another race's, or repaired
+    /// onto a standard of its own (<paramref name="sameRace"/>), and <paramref name="playedTracks"/> the playing binding's tracks on it:
+    /// copies are handed back to it (see <see cref="LiveConversion"/>). <paramref name="links"/> are the partner tracks the link layers follow.
+    /// <paramref name="ownTracks"/> are the tracks of the clip's own file when <paramref name="decoded"/> is a motion put in its place.
     /// </summary>
     public bool Start(ushort actorIndex, string fingerprint, IEnumerable<string> alsoAccepted, MotionClip decoded, ImmutableArray<MotionLayer> layers,
-        ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0, float? savedDuration = null, bool baseDiffers = false)
+        ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0, float? savedDuration = null, bool baseDiffers = false,
+        SkeletonDescription? playedOn = null, ImmutableArray<short> playedTracks = default, bool sameRace = false, MotionLinkSet? links = null,
+        ImmutableArray<short> ownTracks = default)
     {
         RequireFrameworkThread();
         Stop();
         if (actorIndex < FirstGPoseIndex || !clientState.IsGPosing)
-            return Fail("Enter GPose to show the edits live.");
+            return Fail("Enter GPose to show your edits live.");
         if (string.IsNullOrEmpty(fingerprint) || decoded.SourceTracks.IsEmpty)
-            return Fail("The clip is unknown.");
+            return Fail("Could not identify the clip.");
         if (objects[actorIndex] is not ICharacter { Address: not 0 } actor)
-            return Fail("No character to show the edits on.");
+            return Fail("No character found for live edits.");
         session = new Session
         {
             ObjectIndex = actor.ObjectIndex, Address = actor.Address, GameObjectId = actor.GameObjectId,
             Fingerprint = fingerprint, Base = decoded, SavedDuration = savedDuration, BaseDiffers = baseDiffers,
+            PlayedOn = playedOn, PlayedTracks = playedTracks.IsDefault ? [] : playedTracks, SameRace = sameRace,
+            OwnTracks = ownTracks.IsDefault ? [] : ownTracks,
             Accepted = alsoAccepted.Append(fingerprint).Where(print => print.Length > 0).ToHashSet(StringComparer.Ordinal),
         };
         // Shown is what the controls hold: the clip's own motion, which a motion from Blender never is.
-        if (baseDiffers)
-            session.Shown = new Edits(default, default, null, -1);
-        Error = string.Empty;
-        Show(layers, excluded, cuts, length);
+        requests.Begin(session, new([], []), baseDiffers ? new Edits(default, default, null, -1) : new([], []));
+        Show(layers, excluded, cuts, length, links);
         return true;
     }
 
     /// <summary>
-    /// The layers to show, the bones left out, the cuts and the length in timeline frames (0 for the
-    /// clip's own). A changed set is applied off the framework thread, then swapped in.
+    /// The layers to show, the bones left out, the cuts, the length in timeline frames (0 for the
+    /// clip's own) and the partner tracks the link layers follow (null: none). A changed set is applied off the framework
+    /// thread, then swapped in.
     /// </summary>
-    public void Show(ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0)
+    public void Show(ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded = default, MotionCuts? cuts = null, int length = 0,
+        MotionLinkSet? links = null)
     {
         RequireFrameworkThread();
         if (session == null || layers.IsDefault)
             return;
         if (length == Frames(session.Base))
             length = 0;
-        session.Requested = new Edits(layers, excluded.IsDefault ? [] : excluded, cuts, length);
+        requests.Request(new Edits(layers, excluded.IsDefault ? [] : excluded, cuts, length, links));
         Evaluate();
     }
 
+    /// <summary>
+    /// Swaps the shown copy into the controls a play just made. The game makes a play's control inside the play, and the update's own
+    /// pass ran before it, so the clip's file showed for a frame: on a face at every one of its plays (measured 2026-12-02).
+    /// </summary>
+    public void TakePlayed()
+    {
+        RequireFrameworkThread();
+        if (session is not { } current || !clientState.IsGPosing)
+            return;
+        try
+        {
+            var chara = Actor(current);
+            if (chara != null)
+                Attach(current, chara);
+        }
+        catch (Exception e)
+        {
+            // The next update's pass meets the same and ends the display with why.
+            log.Warning(e, "The live motion display could not take a new play.");
+        }
+    }
+
     /// <summary>The clip's own length in timeline frames.</summary>
-    private static int Frames(MotionClip clip) => (int)Math.Round(clip.Duration * TimelineDocument.Fps);
+    private static int Frames(MotionClip clip) => (int)TimelineDocument.Frames(clip.Duration);
 
     /// <summary>Puts every swapped control back; the clip plays its own motion again.</summary>
     public void Stop()
     {
         RequireFrameworkThread();
         evaluationCancel?.Cancel();
+        spare = null;
         if (session is not { } ending)
             return;
         var chara = Actor(ending);
@@ -246,6 +331,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         else
             ending.Swapped.Clear();
         session = null;
+        requests.End();
         foreach (var copy in built)
             if (copy.ReleasedAt < 0)
                 copy.ReleasedAt = updates;
@@ -253,25 +339,32 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
 
     private void Evaluate()
     {
-        if (session is not { } current || evaluation != null || current.Requested == current.Shown)
+        if (session is not { } current || !requests.Wanted(out var edits))
             return;
-        var edits = current.Requested;
-        if (!Copies(edits.Layers, edits.Excluded, edits.Cuts, edits.Length, current.BaseDiffers))
+        if (!Copies(edits.Layers, edits.Excluded, edits.Cuts, edits.Length, current.BaseDiffers, edits.Links))
         {
-            // Nothing to change: the clip shows its own motion.
-            current.Shown = edits;
+            // Nothing to change: the clip shows its own motion, and an older build's fault is gone.
+            requests.NeedsNoBuild(edits);
             Swap(current, null);
             return;
         }
-        // Each update tries again until the interval has passed.
-        if (Environment.TickCount64 - builtAt < BuildInterval)
+        // Each update tries again until the replaced copies fit the budget or the interval has passed.
+        long held = 0;
+        foreach (var copy in built)
+            if (copy != current.Current)
+                held += copy.Bytes;
+        if (!MayBuild(held, builtBytes, Environment.TickCount64 - builtAt))
             return;
         evaluationCancel?.Dispose();
         evaluationCancel = new CancellationTokenSource();
         var token = evaluationCancel.Token;
         var decoded = current.Base;
-        evaluating = edits;
-        evaluation = Task.Run(() => (Built?)Build(decoded, edits.Layers, edits.Excluded, edits.Cuts, edits.Length, token), token);
+        var (playedOn, playedTracks, sameRace) = (current.PlayedOn, current.PlayedTracks, current.SameRace);
+        requests.Started(edits);
+        var buffer = lent = new StrongBox<MotionClip?>(spare);
+        spare = null;
+        evaluation = Task.Run(() => (Built?)Build(decoded, edits.Layers, edits.Excluded, edits.Cuts, edits.Length, playedOn, playedTracks, sameRace,
+            edits.Links, buffer, token), token);
     }
 
     private void OnUpdate(IFramework _)
@@ -288,12 +381,12 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
                 {
                     // The actor is gone with its controls, or GPose ended under it.
                     current.Swapped.Clear();
-                    End(clientState.IsGPosing ? "The character left. The live edits stopped." : "GPose ended. The live edits stopped.");
+                    End(clientState.IsGPosing ? "Live edits stopped because the character left." : "Live edits stopped because GPose ended.");
                 }
                 else if (!clientState.IsGPosing)
                 {
                     Restore(current, chara);
-                    End("GPose ended. The live edits stopped.");
+                    End("Live edits stopped because GPose ended.");
                 }
                 else
                     Attach(current, chara);
@@ -305,7 +398,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             log.Warning(e, "The live motion display failed.");
             try { Stop(); }
             catch (Exception stop) { log.Warning(stop, "Could not put the clip's own motion back."); }
-            Error = "The live edits stopped after an error.";
+            requests.Error = "Live edits stopped after an error.";
         }
     }
 
@@ -314,33 +407,36 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         if (evaluation is not { IsCompleted: true } done)
             return;
         evaluation = null;
+        // A session that ended keeps no buffer for the next one.
+        spare = session != null ? lent?.Value : null;
+        lent = null;
         builtAt = Environment.TickCount64;
-        var edits = evaluating;
         if (done.IsCanceled)
         {
+            requests.Canceled();
             Evaluate();
             return;
         }
         if (done.IsFaulted)
         {
+            // Shown only while it is the newest request's of this session (LiveRequests.Faulted).
             var error = done.Exception?.InnerException ?? done.Exception;
-            Error = error?.Message ?? "The edits could not be applied.";
-            if (session is { } failed)
-                failed.Shown = edits;
+            requests.Faulted(error?.Message ?? "The edits could not be applied.");
             Evaluate();
             return;
         }
         var copy = done.Result!;
-        if (session is not { } current)
+        builtBytes = (long)copy.Frames * copy.Tracks.Length * sizeof(hkQsTransformf);
+        if (!requests.Built() || session is not { } current)
         {
+            // Built from a session that ended: never shown, and a new session builds its own.
             copy.ReleasedAt = updates;
             built.Add(copy);
+            Evaluate();
             return;
         }
         copy.Owner = current;
         built.Add(copy);
-        current.Shown = edits;
-        Error = string.Empty;
         Swap(current, copy);
         Evaluate();
     }
@@ -392,7 +488,8 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             string print;
             try { print = bindings.BindingFingerprint(binding, skeleton, resource); }
             catch (InvalidDataException) { return; }
-            if (!current.Accepted.Contains(print) || !Fits(binding, current.Base, current.SavedDuration))
+            if (!current.Accepted.Contains(print) ||
+                !Fits(binding, current.Base, current.PlayedOn != null ? current.PlayedTracks : current.Base.SourceTracks, current.OwnTracks, current.SavedDuration))
                 return;
             if (copy.Bones > skeleton->Bones.Length)
             {
@@ -466,14 +563,17 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         return binding;
     }
 
-    /// <summary>Track weights for the copy: the control's own for the clip's tracks it kept, full for the tracks the layers added.</summary>
+    /// <summary>Track weights for the copy: the control's own for the bones it tracked, full for the tracks the layers added.</summary>
     private static hkArray<byte> Weights(Built copy, Original original)
     {
         if (original.Weights.Length == 0 || original.Weights.Data == null)
             return original.Weights;
+        var binding = (hkaAnimationBinding*)original.Binding;
+        var sources = WeightSources(copy.Tracks,
+            new ReadOnlySpan<short>(binding->TransformTrackToBoneIndices.Data, binding->TransformTrackToBoneIndices.Length));
         var weights = copy.Arena.Array<byte>(copy.Tracks.Length);
         for (var i = 0; i < copy.Tracks.Length; i++)
-            weights.Data[i] = copy.Sources[i] is var from and >= 0 && from < original.Weights.Length ? original.Weights.Data[from] : (byte)255;
+            weights.Data[i] = sources[i] is var from and >= 0 && from < original.Weights.Length ? original.Weights.Data[from] : (byte)255;
         return weights;
     }
 
@@ -487,17 +587,18 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
 
     /// <summary>
     /// Whether a playing binding is the clip the decode read, or a save of it: the same blend hint,
-    /// float tracks and length (or <paramref name="saved"/>, a saved edit's), and tracks that agree with the
-    /// decoded ones as far as both go (see <see cref="TracksFit"/>).
+    /// float tracks and length (or <paramref name="saved"/>, a saved edit's), and tracks that agree with
+    /// <paramref name="tracks"/> as far as both go (see <see cref="TracksFit"/>): the decoded ones, or a rebuild's playing ones;
+    /// or <paramref name="own"/>, the clip's own file's under a motion put in its place (see <see cref="TracksMatch"/>).
     /// </summary>
-    private static bool Fits(hkaAnimationBinding* binding, MotionClip decoded, float? saved)
+    private static bool Fits(hkaAnimationBinding* binding, MotionClip decoded, ImmutableArray<short> tracks, ImmutableArray<short> own, float? saved)
     {
         var animation = binding->Animation.ptr;
         if (animation == null || binding->BlendHint.Storage != decoded.BlendHint ||
             animation->NumberOfFloatTracks != decoded.FloatTracks || !LengthFits(animation->Duration, decoded.Duration, saved))
             return false;
-        return TracksFit(new ReadOnlySpan<short>(binding->TransformTrackToBoneIndices.Data, binding->TransformTrackToBoneIndices.Length),
-            decoded.SourceTracks.AsSpan());
+        return TracksMatch(new ReadOnlySpan<short>(binding->TransformTrackToBoneIndices.Data, binding->TransformTrackToBoneIndices.Length),
+            tracks.AsSpan(), own.AsSpan());
     }
 
     /// <summary>The built copy whose binding <paramref name="binding"/> is, if any.</summary>
@@ -553,8 +654,10 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     private void End(string status)
     {
         session = null;
+        requests.End();
         evaluationCancel?.Cancel();
-        Error = status;
+        spare = null;
+        requests.Error = status;
         foreach (var copy in built)
             if (copy.ReleasedAt < 0)
                 copy.ReleasedAt = updates;
@@ -562,7 +665,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
 
     private bool Fail(string error)
     {
-        Error = error;
+        requests.Error = error;
         return false;
     }
 
@@ -618,17 +721,22 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
     /// <paramref name="layers"/> to it and lays the result out as an interleaved animation's samples: the
     /// clip's own tracks, then a track for every bone the layers moved that had none, encoded with the
     /// clip's blend hint. The <paramref name="excluded"/> bones get no track, as in a saved file that
-    /// leaves them out. Runs off the framework thread.
+    /// leaves them out. With <paramref name="playedOn"/>, the result is handed back to that skeleton, the clip's own,
+    /// with tracks in <paramref name="playedTracks"/>' terms, its translations kept when <paramref name="sameRace"/>
+    /// (see <see cref="LiveConversion"/>). The link layers follow <paramref name="links"/>. Runs off the framework thread.
     /// </summary>
     private static Built Build(MotionClip decoded, ImmutableArray<MotionLayer> layers, ImmutableArray<string> excluded, MotionCuts? cuts,
-        int length, CancellationToken token)
+        int length, SkeletonDescription? playedOn, ImmutableArray<short> playedTracks, bool sameRace, MotionLinkSet? links,
+        StrongBox<MotionClip?> buffer, CancellationToken token)
     {
         // The motion the layers apply to, and which tells the bones they moved: the clip's own, or as cut.
         var basis = cuts is { Whole: false } || length != 0
             ? MotionCutter.Apply(decoded, cuts ?? MotionCuts.WholeOf(Frames(decoded)), length == 0 ? Frames(decoded) : length, token)
             : decoded;
-        var edited = basis.Clone();
-        MotionEvaluator.Apply(edited, layers, token);
+        // Kept as the buffer before the race conversion below gives another clip.
+        var edited = buffer.Value = basis.CloneInto(buffer.Value);
+        MotionEvaluator.Apply(edited, layers, token, links);
+        MotionEvaluator.FoldRoot(basis, edited);
         var left = new HashSet<int>();
         if (!excluded.IsDefaultOrEmpty)
         {
@@ -641,28 +749,33 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         // so they follow the rig that plays them rather than this skeleton's rest.
         var still = AnimationReferenceChannels.Still(edited, decoded.ReferenceFollowers);
         var tracks = new List<short>();
-        var sources = new List<int>();
         for (var t = 0; t < decoded.SourceTracks.Length; t++)
             if (!left.Contains(decoded.SourceTracks[t]) && !still.Contains(decoded.SourceTracks[t]))
-            {
                 tracks.Add(decoded.SourceTracks[t]);
-                sources.Add(t);
-            }
         var tracked = decoded.SourceTracks.ToHashSet();
         for (var b = 0; b < edited.Bones; b++)
         {
             if (tracked.Contains((short)b) || left.Contains(b))
                 continue;
             for (var i = 0; i < edited.Samples; i++)
-                if (!Near(edited.Get(i, b), basis.Get(i, b)))
+                if (AnimationBakeRules.Changed(basis.Get(i, b), edited.Get(i, b)))
                 {
                     tracks.Add(checked((short)b));
-                    sources.Add(-1);
                     break;
                 }
         }
+        var missing = 0;
+        var skeleton = decoded.Skeleton;
+        if (playedOn != null)
+        {
+            // The game plays the clip's own binding and converts it for the actor's race: the copy is undone to match.
+            (var onSource, _, missing) = LiveConversion.Tracks(decoded.Skeleton, playedOn, tracks, playedTracks);
+            tracks = [.. onSource];
+            edited = LiveConversion.ToSource(edited, playedOn, playedTracks, sameRace);
+            skeleton = playedOn;
+        }
         token.ThrowIfCancellationRequested();
-        var references = decoded.Skeleton.Bones.Select(bone => MotionTransform.From(bone.Reference)).ToArray();
+        var references = skeleton.Bones.Select(bone => MotionTransform.From(bone.Reference)).ToArray();
         var arena = new AnimationNative.Arena();
         try
         {
@@ -681,7 +794,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
                 values.AsSpan(0, Math.Min(values.Length, floatCount)).CopyTo(new Span<float>(floats, floatCount));
             return new Built
             {
-                Arena = arena, Tracks = [.. tracks], Sources = [.. sources], Bones = tracks.Count == 0 ? 0 : tracks.Max() + 1,
+                Arena = arena, Tracks = [.. tracks], Missing = missing, Bones = tracks.Count == 0 ? 0 : tracks.Max() + 1,
                 Frames = edited.Samples, Duration = edited.Duration, FloatTracks = decoded.FloatTracks,
                 Transforms = (nint)transforms, Floats = (nint)floats,
             };
@@ -692,10 +805,6 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             throw;
         }
     }
-
-    private static bool Near(MotionTransform a, MotionTransform b) =>
-        Vector3.DistanceSquared(a.Position, b.Position) <= 1e-12f && Vector3.DistanceSquared(a.Scale, b.Scale) <= 1e-12f &&
-        1 - Math.Abs(Quaternion.Dot(Quaternion.Normalize(a.Rotation), Quaternion.Normalize(b.Rotation))) <= 1e-6f;
 
     private static hkQsTransformf Havok(MotionTransform t)
     {
@@ -744,6 +853,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             if (chara != null)
                 Restore(current, chara);
             session = null;
+            requests.End();
         }
         foreach (var copy in built.ToArray())
         {

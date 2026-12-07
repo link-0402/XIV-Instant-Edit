@@ -124,7 +124,7 @@ internal static class VerifiedEncode
             await convert(output, check, TextureType.RgbaTex, mipMaps).ConfigureAwait(false);
             var decoded = TextureCost.TopLevelBgra(await File.ReadAllBytesAsync(check, token).ConfigureAwait(false));
             if (decoded.Width != outWidth || decoded.Height != outHeight)
-                throw new InvalidDataException("Penumbra decoded the compressed texture at another size.");
+                throw new InvalidDataException("Penumbra decoded the compressed texture at a different size.");
 
             var compared = await ReferenceAsync().ConfigureAwait(false);
             // A shrunk texture is compared as the game samples it, stretched over the reference's pixels.

@@ -65,11 +65,11 @@ internal sealed record PathResolution(ResolutionSource Source, string RequestedP
     public string Describe() => Source switch
     {
         ResolutionSource.ModFile        => $"This mod: {RelPath}{Suffix()}",
-        ResolutionSource.AlwaysProvided => $"Every option of a group provides it (for example {RelPath}){Suffix()}",
+        ResolutionSource.AlwaysProvided => $"Provided by every option in a group (for example {RelPath}){Suffix()}",
         ResolutionSource.Vanilla        => $"Game file{Suffix()}",
         ResolutionSource.External       => $"Another mod in your collection: {Detail}",
-        ResolutionSource.Conditional    => $"Only while on: {string.Join(", ", Providers ?? Array.Empty<string>())}",
-        ResolutionSource.Exclusive      => $"Only in options that can't be on together: {string.Join(", ", Providers ?? Array.Empty<string>())}",
+        ResolutionSource.Conditional    => $"Only when enabled: {string.Join(", ", Providers ?? Array.Empty<string>())}",
+        ResolutionSource.Exclusive      => $"Only in options that can't be enabled together: {string.Join(", ", Providers ?? Array.Empty<string>())}",
         _                               => $"Missing: {Detail ?? "not in this mod or the game"}",
     };
 
@@ -112,7 +112,7 @@ internal sealed record AddFileEdit(OptionRef Option, string GamePath, string Rel
 
 internal sealed record RemoveFileEdit(OptionRef Option, string GamePath, string ExpectedRelPath) : RepairEdit(Option)
 {
-    public override string Describe() => $"Remove the redirection of {GamePath}";
+    public override string Describe() => $"Remove redirection for {GamePath}";
 }
 
 internal sealed record RekeyFileEdit(OptionRef Option, string OldGamePath, string NewGamePath) : RepairEdit(Option)

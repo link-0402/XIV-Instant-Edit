@@ -42,13 +42,22 @@ BACKUP_FILE_RE = re.compile(
 # it stays listed for caches an older add-on wrote it into.
 OWNED_ROOT_DIRECTORIES = frozenset(name.casefold() for name in (
     "imports", "exports", "backups", "texture-edits", "AnimationEdits", "skeleton-library", "Contexts", "painter", "game-exports",
-    "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports",
+    "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports", "face-libraries", "history-kept", "item-effect-preview",
 ))
 OWNED_ROOT_FILES = frozenset(name.casefold() for name in (
     "TextureSessions.json", "TextureSessions.json.tmp", "pending-context-revocations.json",
     "library-scans.json", "library-scans.json.tmp",
+    "ModBackups.json", "ModBackups.json.tmp", "CompressedTextures.json", "CompressedTextures.json.tmp",
+    "History.json", "History.json.tmp",
 ))
-OWNED_ROOT_TEMPORARY_RE = re.compile(r"^\.pending-context-revocations\.json\.[0-9a-f]{32}\.tmp$", re.IGNORECASE)
+# The second form is a copy the plugin's cache move hasn't checked yet. The third is the
+# plugin's save history write cut off. The fourth is a list the plugin couldn't read, set
+# aside under a stamped name.
+OWNED_ROOT_TEMPORARY_RE = re.compile(
+    r"^((\.pending-context-revocations\.json|\.cache-move|History\.json)\.[0-9a-f]{32}\.tmp"
+    r"|(ModBackups|CompressedTextures|History)\.json\.unreadable-\d{8}T\d{6})$",
+    re.IGNORECASE,
+)
 
 _lock = threading.RLock()
 _base_directory = Path(tempfile.gettempdir())
@@ -82,7 +91,7 @@ def configure_cache(base_directory: str | Path, automatic_cleanup: bool,
         raise ValueError("backup retention must be a whole number of days in range")
     base = Path(base_directory or tempfile.gettempdir()).expanduser().resolve()
     if base.exists() and not base.is_dir():
-        raise ValueError("cache base path must be a directory")
+        raise ValueError("cache base path must be a folder")
     with _lock:
         previous_base = _base_directory
         previous_cleanup = _automatic_cleanup
@@ -206,14 +215,14 @@ def ensure_cache_root() -> Path:
         try:
             payload = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as error:
-            raise ValueError("cache ownership marker is unreadable") from error
+            raise ValueError("cache folder's marker file is unreadable") from error
         if payload != {"schema": CACHE_SCHEMA, "version": CACHE_VERSION}:
-            raise ValueError("cache ownership marker is invalid")
+            raise ValueError("cache folder's marker file is invalid")
     else:
         # Temp cleaners delete the marker once it is old, while newer cache files
         # survive. A folder holding only entries this cache creates is still ours.
         if not all(_is_owned_root_entry(entry) for entry in root.iterdir()):
-            raise ValueError("cache directory is not empty and has no XIV Instant Edit ownership marker")
+            raise ValueError("cache folder is not empty and has no XIV Instant Edit marker file")
         marker.write_text(
             json.dumps({"schema": CACHE_SCHEMA, "version": CACHE_VERSION}),
             encoding="utf-8",
@@ -227,7 +236,7 @@ def _uuid_name(value: str) -> str:
     try:
         parsed = uuid.UUID(value)
     except (ValueError, AttributeError) as error:
-        raise ValueError("cache job id must be a UUID") from error
+        raise ValueError("cache job ID is invalid") from error
     return parsed.hex
 
 
@@ -243,12 +252,12 @@ def create_job(kind: str, job_id: str | None = None) -> Path:
     return job
 
 
-def _owned_job(path: str | Path) -> Path | None:
+def _owned_job(path: str | Path, root: Path | None = None) -> Path | None:
     raw_candidate = Path(path)
     if raw_candidate.is_symlink():
         return None
     candidate = raw_candidate.resolve()
-    root = cache_root()
+    root = cache_root() if root is None else root
     try:
         relative = candidate.relative_to(root)
     except ValueError:
@@ -264,8 +273,8 @@ def _owned_job(path: str | Path) -> Path | None:
     return candidate
 
 
-def remove_job(path: str | Path) -> bool:
-    job = _owned_job(path)
+def remove_job(path: str | Path, root: Path | None = None) -> bool:
+    job = _owned_job(path, root)
     if job is None or not job.is_dir():
         return False
     with _lock:
@@ -276,13 +285,21 @@ def remove_job(path: str | Path) -> bool:
 
 def finish_job(path: str | Path) -> bool:
     """Mark a job inactive and remove it immediately when auto-cleanup is enabled."""
-    job = _owned_job(path)
+    raw_candidate = Path(path)
+    if raw_candidate.is_symlink():
+        return False
+    candidate = raw_candidate.resolve()
+    # The plugin can move the cache folder while a job runs (it posts the folder with every request).
+    # The job then lives in the previous folder: it is still finished there, by the same ownership
+    # checks against that folder's own marker, instead of staying "active" until Blender restarts.
+    root = cache_root()
+    job = _owned_job(candidate, root) or _owned_job(candidate, candidate.parent.parent)
     if job is None:
         return False
     with _lock:
         _active_jobs.discard(job)
         automatic = _automatic_cleanup
-    return remove_job(job) if automatic else True
+    return remove_job(job, job.parent.parent) if automatic else True
 
 
 def _directory_size(path: Path) -> int:
@@ -414,25 +431,25 @@ def stage_import(data: dict) -> dict:
         raise CacheStagingError(
             "file_staging", "model_file_unavailable",
             "Blender could not access the temporary model file.",
-            "Verify Blender and FFXIV run as the same Windows user, then retry the import.") from error
+            "Check that Blender and FFXIV run as the same Windows user, then try importing again.") from error
     if not source_is_valid:
         raise CacheStagingError(
             "file_staging", "model_file_unavailable",
             "Blender could not access the temporary model file.",
-            "Verify Blender and FFXIV run as the same Windows user, then retry the import.")
+            "Check that Blender and FFXIV run as the same Windows user, then try importing again.")
     if model_size <= 0 or model_size > MAX_MODEL_BYTES:
         raise CacheStagingError(
             "file_staging", "model_size_unsupported",
             "The temporary model file is empty or exceeds the 512 MiB import limit.",
-            "Verify the source model is valid and reduce its size before retrying.")
+            "Check that the source model is valid and reduce its size, then try again.")
 
     try:
         job = create_job("imports")
     except (OSError, ValueError) as error:
         raise CacheStagingError(
             "file_staging", "cache_unavailable",
-            "Blender could not create an import job in the configured cache.",
-            "Set a writable cache directory in XIV Instant Edit's in-game settings, then retry.") from error
+            "Blender could not prepare the import in the cache folder.",
+            "Set a writable cache folder in XIV Instant Edit's settings, then try again.") from error
     try:
         target_model = job / source_model.name
         try:
@@ -440,8 +457,8 @@ def stage_import(data: dict) -> dict:
         except OSError as error:
             raise CacheStagingError(
                 "file_staging", "model_copy_failed",
-                "Blender could not copy the temporary model into its configured cache.",
-                "Verify the central cache directory is accessible to Blender, then retry.") from error
+                "Blender could not copy the temporary model into the cache folder.",
+                "Check that Blender can access the cache folder, then try again.") from error
         result = dict(data)
         result["filePath"] = str(target_model)
         result["cacheJobDirectory"] = str(job)
@@ -455,8 +472,8 @@ def stage_import(data: dict) -> dict:
             except OSError as error:
                 raise CacheStagingError(
                     "preview_staging", "preview_manifest_unavailable",
-                    "Blender could not access the material preview manifest.",
-                    "Disable material previews or verify the preview handoff is accessible to Blender.") from error
+                    "Blender could not access the material preview data.",
+                    "Turn off material previews or check that Blender can access the preview files.") from error
             if (
                 manifest.name != "materials.json"
                 or preview_root.name != "preview"
@@ -466,8 +483,8 @@ def stage_import(data: dict) -> dict:
             ):
                 raise CacheStagingError(
                     "preview_staging", "preview_manifest_invalid",
-                    "The material preview manifest is missing or outside the expected handoff bundle.",
-                    "Disable material previews and retry, or recreate the import with matching plugin and add-on versions.")
+                    "The material preview data is missing or outside the preview bundle.",
+                    "Turn off material previews and try again, or import again with matching plugin and add-on versions.")
 
             target_preview = job / "preview"
             target_preview.mkdir()
@@ -481,15 +498,15 @@ def stage_import(data: dict) -> dict:
                     raise CacheStagingError(
                         "preview_staging", "preview_bundle_unsafe",
                         "The material preview bundle contains too many files or a symbolic link.",
-                        "Disable material previews or remove symbolic links from the preview source.")
+                        "Turn off material previews or remove symbolic links from the preview folder.")
                 resolved = source.resolve()
                 try:
                     relative = resolved.relative_to(preview_root)
                 except ValueError as error:
                     raise CacheStagingError(
                         "preview_staging", "preview_bundle_unsafe",
-                        "The material preview bundle contains a file outside its source directory.",
-                        "Disable material previews and retry the import.") from error
+                        "The material preview bundle contains a file outside its source folder.",
+                        "Turn off material previews and try importing again.") from error
                 if resolved.suffix.casefold() not in {".json", ".rgba"}:
                     raise CacheStagingError(
                         "preview_staging", "preview_file_unsupported",
@@ -501,13 +518,13 @@ def stage_import(data: dict) -> dict:
                     raise CacheStagingError(
                         "preview_staging", "preview_file_unavailable",
                         "Blender could not read a file in the material preview bundle.",
-                        "Disable material previews or verify the preview files are accessible to Blender.") from error
+                        "Turn off material previews or check that Blender can access the preview files.") from error
                 total_bytes += size
                 if total_bytes > MAX_PREVIEW_BYTES:
                     raise CacheStagingError(
                         "preview_staging", "preview_bundle_too_large",
                         "The material preview bundle exceeds the 1 GiB limit.",
-                        "Disable material previews or reduce the number and size of preview textures.")
+                        "Turn off material previews or reduce the number and size of preview textures.")
                 destination = target_preview / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -515,14 +532,14 @@ def stage_import(data: dict) -> dict:
                 except OSError as error:
                     raise CacheStagingError(
                         "preview_staging", "preview_copy_failed",
-                        "Blender could not copy the material preview bundle into its cache.",
-                        "Set a writable cache directory in the in-game plugin or disable material previews, then retry.") from error
+                        "Blender could not copy the material preview bundle into the cache folder.",
+                        "Set a writable cache folder in XIV Instant Edit's settings or turn off material previews, then try again.") from error
             target_manifest = target_preview / "materials.json"
             if not target_manifest.is_file():
                 raise CacheStagingError(
                     "preview_staging", "preview_manifest_missing",
                     "The material preview bundle does not contain materials.json.",
-                    "Recreate the preview bundle or disable material previews before retrying.")
+                    "Recreate the preview bundle or turn off material previews, then try again.")
             result["previewManifestPath"] = str(target_manifest)
         return result
     except Exception:

@@ -15,7 +15,7 @@ from bpy.props import (
 _EXPORT_DESTINATION_ITEMS = []
 NO_EXPORT_CONTEXT = "NONE"
 IN_PLACE_TARGET = "IN_PLACE"
-DEFAULT_STATUS = "Pick a model in-game via the XIV Instant Edit plugin to get started."
+DEFAULT_STATUS = "Select a model in game with XIV Instant Edit to get started."
 _LAST_EXPORT_DESTINATION = NO_EXPORT_CONTEXT
 
 
@@ -35,7 +35,7 @@ def _export_destination_items(_self, context):
     sentinel = (
         NO_EXPORT_CONTEXT,
         "Select Context",
-        "Choose the imported model destination for Quick Export",
+        "Choose the imported model for Quick Export",
         0,
     )
     if scene is None:
@@ -110,7 +110,7 @@ class XIVIEInstantEditProps(PropertyGroup):
 
     export_destination: EnumProperty(
         name="Context",
-        description="Choose which imported model destination Quick Export uses",
+        description="Choose which imported model Quick Export exports to",
         items=_export_destination_items,
         update=_export_destination_changed,
     )  # type: ignore
@@ -120,16 +120,16 @@ class XIVIEInstantEditProps(PropertyGroup):
         description="Choose which visible mesh objects Quick Export and Simple Export include",
         default="VISIBLE",
         items=[
-            ("VISIBLE", "All Visible", "Export every visible mesh object"),
+            ("VISIBLE", "All Visible", "Export all visible meshes"),
             (
                 "VISIBLE_NO_MANNEQUIN",
                 "All Except One",
-                "Export every visible mesh object except the chosen mesh",
+                "Export all visible meshes except the chosen one",
             ),
             (
                 "CURRENT_COLLECTION",
                 "Context Collection",
-                "Export only visible mesh objects in the selected Context's XIV Instant Edit collection",
+                "Export only visible meshes in the selected Context's collection",
             ),
         ],
     )  # type: ignore
@@ -137,17 +137,30 @@ class XIVIEInstantEditProps(PropertyGroup):
     create_attribute_groups: BoolProperty(
         name="Attribute Toggle Group",
         description=(
-            "Create or update Penumbra IMC/ATR groups from the model's enabled "
-            "part attributes during Quick Export"
+            "Create or update Penumbra IMC/ATR groups from the model's "
+            "enabled attributes on Quick Export"
         ),
         default=False,
+    )  # type: ignore
+
+    build_hair_skeleton: BoolProperty(
+        name="Builds a custom hair skeleton",
+        description="Rebuild the hair's custom skeleton on Quick Export. When off, keeps the mod's skeleton and physics",
+        default=True,
+    )  # type: ignore
+
+    build_hair_physics: BoolProperty(
+        name="Builds custom physics",
+        description="Rebuild the hair's physics on Quick Export. When off, keeps the mod's existing physics file",
+        default=True,
     )  # type: ignore
 
     export_sizes: BoolProperty(
         name="Magic Fit Sizes",
         description=(
-            "Export the model at each size picked in Magic Fit's Resize panel. "
-            "Quick Export makes each size an option of the target group"
+            "Export the model at each size selected in Magic Fit's Resize "
+            "panel. Quick Export adds each size as an option in the target "
+            "group"
         ),
         default=False,
     )  # type: ignore
@@ -183,7 +196,7 @@ class XIVIEInstantEditProps(PropertyGroup):
     # export reads the collection and tagged objects, not these scene values.
     context_id: StringProperty(
         name="",
-        description="Active XIV Instant Edit context identifier",
+        description="Active XIV Instant Edit context ID",
         default="",
         maxlen=256,
     )  # type: ignore
@@ -228,8 +241,8 @@ class XIVIEInstantEditProps(PropertyGroup):
     )  # type: ignore
 
     variant_target: StringProperty(
-        name="Penumbra Group Target",
-        description="The Penumbra group or option to receive the Quick Export",
+        name="Penumbra Target",
+        description="Penumbra group or option for Quick Export",
         default="NEW_GROUP",
         maxlen=256,
     )  # type: ignore
@@ -245,7 +258,7 @@ def _ensure_scene_property() -> None:
     registered = getattr(bpy.types, XIVIEInstantEditProps.__name__, None)
     if registered is None:
         raise RuntimeError(
-            "XIV Instant Edit is not fully registered; disable and re-enable the add-on "
+            "XIV Instant Edit is not fully loaded. Disable and re-enable the add-on, "
             "or restart Blender."
         )
     bpy.types.Scene.xiv_ie_instant_edit_props = PointerProperty(type=registered)
@@ -254,7 +267,7 @@ def _ensure_scene_property() -> None:
 def get_instant_edit_props() -> XIVIEInstantEditProps:
     scene = getattr(bpy.context, "scene", None)
     if scene is None:
-        raise RuntimeError("XIV Instant Edit requires an active Blender Scene.")
+        raise RuntimeError("XIV Instant Edit needs an active Blender scene.")
     _ensure_scene_property()
     return scene.xiv_ie_instant_edit_props
 

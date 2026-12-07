@@ -20,7 +20,7 @@ internal sealed class AttributeGroupService
 
     private sealed record AttributeGroupWrite(string Path, JsonObject Document);
 
-    private const string AttributeGroupDescriptionPrefix = "Managed by XIV Instant Edit attribute group v1: ";
+    internal const string AttributeGroupDescriptionPrefix ="Managed by XIV Instant Edit attribute group v1: ";
 
     private static readonly string[] AttributeGroupFamilies =
         ["mv", "tv", "gv", "dv", "sv", "ev", "nv", "wv", "rv"];
@@ -77,15 +77,15 @@ internal sealed class AttributeGroupService
 
         var identity = ParseAttributeModelIdentity(resolvedGamePath);
         if (identity is null)
-            return "attribute_group_invalid: The resolved model path is not a supported gear, accessory, hair, or face model path.";
+            return "attribute_group_invalid: This isn't a supported gear, accessory, hair or face model path.";
         var meta = LoadV4ModMetadata(modFolder);
-        var marker = AttributeGroupMarker("atr", NormalizeGamePath(resolvedGamePath));
+        var marker = new ManagedMarker("atr", identity);
         var groups = meta["Groups"] as JsonArray ?? new JsonArray();
         var previousManagedAtrTags = ManagedAtrTags(groups, marker);
         var compatibleDefaultTags = new HashSet<string>(previousManagedAtrTags, StringComparer.Ordinal);
         compatibleDefaultTags.UnionWith(customTags);
         return HasUnmanagedAtrConflict(meta, marker, identity, compatibleDefaultTags)
-            ? "attribute_group_conflict: An existing Penumbra option already contains an unmanaged atrx_ toggle overlapping this model ID and slot. Remove the existing atrx_ toggles first, then retry the export."
+            ? "attribute_group_conflict: A Penumbra option already has an atrx_ toggle for this model ID and slot. Remove it, then export again."
             : null;
     }
 
@@ -127,19 +127,23 @@ internal sealed class AttributeGroupService
         if (identity is not null && suffixMasks.Count > 0)
         {
             imcEntry = resolveImcEntry(identity);
-            // Part toggles the checks refuse get no IMC group, and one an earlier export made goes too, or it
-            // would keep undoing the mod's variants; the atrx_ toggles are still written. The refusal is the warning.
+            // Part toggles the checks refuse get no IMC group, and the item's group goes too, other races' shares
+            // included, or it would keep undoing the mod's variants; the atrx_ toggles are still written. The refusal is the warning.
             if (imcEntry.Error is not null)
                 (refusal, imcEntry) = (imcEntry.Error, null);
             else if (imcEntry.Entry is null)
-                return "attribute_group_imc_unavailable: Could not resolve the current IMC entry for this model. Re-import it with game data available, then retry the export.";
+                return "attribute_group_imc_unavailable: Couldn't read this model's current IMC entry. Re-import it with game data available, then export again.";
         }
 
-        var error = PrepareAttributeGroups(
-            modFolder, resolvedGamePath, tags, masks, imcEntry, out var prepared, withoutImc: refusal is not null);
-        if (error is not null)
-            return error;
-        return (prepared is null ? null : CommitAttributeGroups(prepared)) ?? refusal;
+        // meta.json is read and written as one step under the gate Studio's writers take too.
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            var error = PrepareAttributeGroups(
+                modFolder, resolvedGamePath, tags, masks, imcEntry, out var prepared, withoutImc: refusal is not null);
+            if (error is not null)
+                return error;
+            return (prepared is null ? null : CommitAttributeGroups(prepared)) ?? refusal;
+        }
     }
 
     /// <summary>
@@ -173,17 +177,29 @@ internal sealed class AttributeGroupService
             .ToList();
         if (effective.All(entry => SameImcEntry(entry, effective[0])))
             return Usable(new ImcGroupEntry(effective[0], false));
+        // Variants that differ only in their effect still get a group, with the most common one: gear often
+        // keeps a leftover VfxId from the item it was made from, and losing it is no reason to refuse the toggles.
+        if (effective.All(entry => SameImcEntry(entry, effective[0], ignoreVfx: true)))
+        {
+            var entry = effective[0].DeepClone().AsObject();
+            entry["VfxId"] = effective
+                .GroupBy(item => JsonIntFlexible(item["VfxId"]))
+                .OrderByDescending(group => group.Count())
+                .ThenBy(group => group.Key)
+                .First().Key;
+            return Usable(new ImcGroupEntry(entry, false));
+        }
         return new ImcGroupEntry(null, false,
-            "attribute_group_imc_mixed: This mod changes the materials or effects of some of this model's variants, and a part toggle group would undo that. " +
-            "Set up the part toggles in Penumbra instead.");
+            "attribute_group_imc_mixed: This mod changes the materials, decals or sounds of some variants, " +
+            "and a part toggle group would undo that. Set up the part toggles in Penumbra instead.");
 
         static ImcGroupEntry Usable(ImcGroupEntry plan)
             => plan.Entry is not null && JsonIntFlexible(plan.Entry["MaterialId"]) is >= 1 and <= byte.MaxValue ? plan : plan with { Entry = null };
     }
 
-    private static bool SameImcEntry(JsonObject first, JsonObject second)
+    private static bool SameImcEntry(JsonObject first, JsonObject second, bool ignoreVfx = false)
         => new[] { "MaterialId", "DecalId", "VfxId", "MaterialAnimationId", "SoundId" }
-            .All(key => JsonIntFlexible(first[key]) == JsonIntFlexible(second[key]));
+            .All(key => (ignoreVfx && key == "VfxId") || JsonIntFlexible(first[key]) == JsonIntFlexible(second[key]));
 
     /// <summary> The game's IMC entries of the model's part, by variant from 0 to the file's count; null when there's no file. </summary>
     private IReadOnlyList<JsonObject>? GameImcEntries(string resolvedGamePath, AttributeModelIdentity identity)
@@ -301,51 +317,90 @@ internal sealed class AttributeGroupService
             resolvedGamePath, tags, masks, out var identity, out var suffixMasks, out var customTags);
         if (inputError is not null)
             return inputError;
+        // An export without tags only takes its model's share out of the item's groups; a model they can't hold has none.
+        var withoutTags = tags is not { Count: > 0 };
+        if (withoutTags)
+            identity = IsSafeGamePath(resolvedGamePath) ? ParseAttributeModelIdentity(resolvedGamePath) : null;
         if (identity is null)
-            return "attribute_group_invalid: The resolved model path is not a supported gear, accessory, hair, or face model path.";
+            return withoutTags ? null : "attribute_group_invalid: This isn't a supported gear, accessory, hair or face model path.";
 
         var metaPath = Path.Combine(modFolder, "meta.json");
         var meta = LoadV4ModMetadata(modFolder);
         var groups = meta["Groups"] as JsonArray ?? new JsonArray();
         meta["Groups"] = groups;
         var markerPath = NormalizeGamePath(resolvedGamePath);
-        var atrMarker = AttributeGroupMarker("atr", markerPath);
+        var atrMarker = new ManagedMarker("atr", identity);
+        var imcMarker = new ManagedMarker("imc", identity);
         var previousManagedAtrTags = ManagedAtrTags(groups, atrMarker);
         var compatibleDefaultTags = new HashSet<string>(previousManagedAtrTags, StringComparer.Ordinal);
         compatibleDefaultTags.UnionWith(customTags);
         if (customTags.Count > 0 && HasUnmanagedAtrConflict(
                 meta, atrMarker, identity, compatibleDefaultTags))
-            return "attribute_group_conflict: An existing Penumbra option already contains an unmanaged atrx_ toggle overlapping this model ID and slot. Remove the existing atrx_ toggles first, then retry the export.";
+            return "attribute_group_conflict: A Penumbra option already has an atrx_ toggle for this model ID and slot. Remove it, then export again.";
 
-        UpdateManagedAtrDefaults(meta, identity, previousManagedAtrTags, customTags);
+        // The groups belong to the item (set ID and slot), shared by every race's model of it. Each model
+        // keeps its own tags in them: an export replaces only its model's share, and a group goes once
+        // no model has anything left in it.
+        var model = Path.GetFileName(markerPath).ToLowerInvariant();
+        var atrShares = Contributions(groups, atrMarker, false);
+        var imcShares = Contributions(groups, imcMarker, true);
+        if (withoutTags && !atrShares.ContainsKey(model) && !imcShares.ContainsKey(model))
+            return null;
+        if (customTags.Count > 0)
+            atrShares[model] = new HashSet<string>(customTags, StringComparer.Ordinal);
+        else
+            atrShares.Remove(model);
+        KeepUnknownShare(atrShares);
+        var mergedAtrTags = atrShares.Values.SelectMany(set => set).Distinct(StringComparer.Ordinal)
+            .OrderBy(tag => tag, StringComparer.Ordinal).ToList();
+        UpdateManagedAtrDefaults(meta, identity, previousManagedAtrTags, mergedAtrTags);
 
-        if (suffixMasks.Count > 0 && !withoutImc)
+        var ownsImc = suffixMasks.Count > 0 && !withoutImc;
+        if (ownsImc && imcEntry?.Entry is null)
+            return "attribute_group_imc_unavailable: No current IMC entry was supplied for the generated group.";
+        if (withoutImc)
+            // The refusal is about the item's IMC file, the same for every race's model of it.
+            imcShares.Clear();
+        else if (ownsImc)
+            imcShares[model] = new HashSet<string>(suffixMasks.Keys, StringComparer.Ordinal);
+        else
+            imcShares.Remove(model);
+        KeepUnknownShare(imcShares);
+        var mergedSuffixes = imcShares.Values.SelectMany(set => set).Distinct(StringComparer.Ordinal)
+            .Where(suffix => suffix.Length == 1 && suffix[0] is >= 'a' and <= 'j').ToList();
+        if (mergedSuffixes.Count > 0)
         {
-            if (imcEntry?.Entry is not { } defaultImcEntry)
-                return "attribute_group_imc_unavailable: No current IMC entry was supplied for the generated group.";
+            var mergedMasks = mergedSuffixes.ToDictionary(suffix => suffix, suffix => 1 << (suffix[0] - 'a'), StringComparer.Ordinal);
             UpsertAttributeGroup(
                 groups,
-                AttributeGroupMarker("imc", markerPath),
+                imcMarker,
+                Describe(imcMarker, imcShares),
                 GeneratedAttributeGroupName(identity, markerPath, "IMC"),
-                existing => BuildImcAttributeGroup(existing, identity, suffixMasks, defaultImcEntry, imcEntry.OnlyAttributes));
+                existing =>
+                {
+                    // Another model's toggles stay when this one has none: keep the group's own entry.
+                    var entry = ownsImc ? imcEntry!.Entry! : existing?["DefaultEntry"]?.DeepClone() as JsonObject;
+                    var only = ownsImc ? imcEntry!.OnlyAttributes : existing?["OnlyAttributes"]?.GetValue<bool>() ?? true;
+                    return BuildImcAttributeGroup(existing, identity, mergedMasks, entry!, only);
+                });
         }
         else
         {
-            RemoveManagedAttributeGroup(groups, AttributeGroupMarker("imc", markerPath));
+            RemoveManagedAttributeGroup(groups, imcMarker);
         }
-        if (customTags.Count > 0)
+        if (mergedAtrTags.Count > 0)
         {
             UpsertAttributeGroup(
                 groups,
                 atrMarker,
+                Describe(atrMarker, atrShares),
                 GeneratedAttributeGroupName(identity, markerPath, "ATR"),
-                existing => BuildAtrAttributeGroup(existing, identity, customTags));
+                existing => BuildAtrAttributeGroup(existing, identity, mergedAtrTags));
         }
         else
         {
             RemoveManagedAttributeGroup(groups, atrMarker);
         }
-
         TouchV4ModMetadata(meta);
         prepared = new AttributeGroupWrite(metaPath, meta);
         return null;
@@ -389,13 +444,13 @@ internal sealed class AttributeGroupService
         if (tags is null || tags.Count == 0)
             return null;
         if (!IsSafeGamePath(resolvedGamePath))
-            return "attribute_group_invalid: The resolved model path is invalid.";
+            return "attribute_group_invalid: The model path is invalid.";
 
         identity = ParseAttributeModelIdentity(resolvedGamePath);
         if (identity is null)
-            return "attribute_group_invalid: The resolved model path is not a supported gear, accessory, hair, or face model path.";
+            return "attribute_group_invalid: This isn't a supported gear, accessory, hair or face model path.";
         if (tags.Count > 512)
-            return "attribute_group_invalid: Too many model attributes were supplied.";
+            return "attribute_group_invalid: Too many model attributes.";
 
         var (family, slotName) = VariantFamily(identity.AtrSlot);
         var otherFamily = new List<string>();
@@ -403,7 +458,7 @@ internal sealed class AttributeGroupService
         {
             if (string.IsNullOrWhiteSpace(tag) || tag.Length > 128 ||
                 !Regex.IsMatch(tag, "^[a-z0-9_]+$", RegexOptions.CultureInvariant))
-                return "attribute_group_invalid: Model attribute names must contain only lowercase letters, numbers, and underscores.";
+                return "attribute_group_invalid: Attribute names can only use lowercase letters, numbers and underscores.";
 
             if (TryGetStandardAttributeSuffix(tag, out var suffix))
             {
@@ -428,7 +483,7 @@ internal sealed class AttributeGroupService
             if (tag.StartsWith("atrx_", StringComparison.Ordinal))
             {
                 if (tag.Length is < 5 or > 30)
-                    return $"attribute_group_invalid: Custom attribute {tag} must be between 5 and 30 characters.";
+                    return $"attribute_group_invalid: Custom attribute {tag} must be 5 to 30 characters long.";
                 customTags.Add(tag);
                 continue;
             }
@@ -441,7 +496,7 @@ internal sealed class AttributeGroupService
                 Regex.IsMatch(tag, "^atr_(?:hv_[a-h]|fv_[a-g])$", RegexOptions.CultureInvariant))
                 continue;
 
-            return $"attribute_group_invalid: Custom attribute {tag} must use the atrx_ prefix; it was not emitted as a Penumbra toggle.";
+            return $"attribute_group_invalid: Custom attribute {tag} must start with atrx_, so it wasn't added as a Penumbra toggle.";
         }
 
         if (otherFamily.Count > 0)
@@ -565,8 +620,104 @@ internal sealed class AttributeGroupService
         return new AttributeModelIdentity(id, raceCode, atrSlot, objectType, equipSlot, bodySlot);
     }
 
-    private static string AttributeGroupMarker(string kind, string path)
-        => $"{AttributeGroupDescriptionPrefix}{kind}|{path}";
+    /// <summary>
+    /// What marks a generated group as ours: the group kind (atr or imc) with the object kind, set ID and
+    /// slot, so every race's model of an item shares one group. Builds before this wrote the model path
+    /// (atr|chara/.../c0201e0123_top.mdl) instead; those groups still match for the same set ID and slot.
+    /// </summary>
+    private sealed record ManagedMarker(string Kind, AttributeModelIdentity Identity)
+    {
+        public string Canonical =>
+            $"{AttributeGroupDescriptionPrefix}{Kind}|{Identity.ObjectType}|{Identity.Id:D4}|{Identity.AtrSlot}";
+
+        public bool Matches(string? description)
+        {
+            if (description is null)
+                return false;
+            if (string.Equals(description, Canonical, StringComparison.Ordinal))
+                return true;
+            description = FirstLine(description);
+            if (string.Equals(description, Canonical, StringComparison.Ordinal))
+                return true;
+            var head = $"{AttributeGroupDescriptionPrefix}{Kind}|";
+            if (!description.StartsWith(head, StringComparison.Ordinal))
+                return false;
+            var legacy = ParseAttributeModelIdentity(description[head.Length..]);
+            return legacy is not null && legacy.ObjectType == Identity.ObjectType &&
+                   legacy.Id == Identity.Id && legacy.AtrSlot == Identity.AtrSlot;
+        }
+    }
+
+    private static string FirstLine(string text)
+    {
+        var end = text.IndexOf('\n');
+        return (end < 0 ? text : text[..end]).TrimEnd('\r');
+    }
+
+    // The marker line, then one "from|model|tag,tag" line per model that put toggles in the group ("from||" for no known model).
+    private static string Describe(ManagedMarker marker, Dictionary<string, HashSet<string>> shares)
+        => marker.Canonical + string.Concat(shares.Where(pair => pair.Value.Count > 0)
+            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
+            .Select(pair => $"\nfrom|{pair.Key}|{string.Join(',', pair.Value.OrderBy(tag => tag, StringComparer.Ordinal))}"));
+
+    /// <summary>
+    /// A group whose from lines were lost (its description edited in Penumbra) credits its tags to no known model (""). They stay
+    /// until a model exports them: then they are that model's, and it can drop them.
+    /// </summary>
+    private static void KeepUnknownShare(Dictionary<string, HashSet<string>> shares)
+    {
+        if (!shares.TryGetValue("", out var unknown))
+            return;
+        foreach (var (model, tags) in shares)
+            if (model.Length > 0)
+                unknown.ExceptWith(tags);
+        if (unknown.Count == 0)
+            shares.Remove("");
+    }
+
+    /// <summary>
+    /// The tags (IMC: suffixes) each model contributed to the item's group, by model file name. A group of
+    /// an earlier build has no from lines: its tags count as those of the model path in its marker.
+    /// </summary>
+    private static Dictionary<string, HashSet<string>> Contributions(JsonArray groups, ManagedMarker marker, bool imc)
+    {
+        var result = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        void Add(string model, IEnumerable<string> tags)
+        {
+            if (!result.TryGetValue(model, out var set))
+                result[model] = set = new HashSet<string>(StringComparer.Ordinal);
+            set.UnionWith(tags);
+        }
+        foreach (var group in FindManagedGroups(groups, marker))
+        {
+            var lines = (JsonString(group["Description"]) ?? "").Split('\n').Select(line => line.TrimEnd('\r')).ToArray();
+            var from = lines.Skip(1).Where(line => line.StartsWith("from|", StringComparison.Ordinal))
+                .Select(line => line.Split('|', 3)).Where(parts => parts.Length == 3).ToList();
+            if (from.Count > 0)
+            {
+                foreach (var parts in from)
+                    Add(parts[1], parts[2].Split(',', StringSplitOptions.RemoveEmptyEntries));
+                continue;
+            }
+            var head = $"{AttributeGroupDescriptionPrefix}{marker.Kind}|";
+            var model = lines[0].StartsWith(head, StringComparison.Ordinal) && lines[0] != marker.Canonical
+                ? Path.GetFileName(lines[0][head.Length..]).ToLowerInvariant()
+                : "";
+            IEnumerable<string> tags = imc
+                ? (group["Options"] as JsonArray ?? []).OfType<JsonObject>()
+                    .Select(option => JsonString(option["Name"])?.ToLowerInvariant() ?? "")
+                : DescendantObjects(group)
+                    .Where(item => string.Equals(JsonString(item["Type"]), "Atr", StringComparison.OrdinalIgnoreCase) &&
+                                   item["Manipulation"] is JsonObject)
+                    .Select(item => JsonString(((JsonObject)item["Manipulation"]!)["Attribute"]) ?? "")
+                    .Where(tag => tag.StartsWith("atrx_", StringComparison.Ordinal));
+            Add(model, tags);
+        }
+        return result;
+    }
+
+    private static List<JsonObject> FindManagedGroups(JsonArray groups, ManagedMarker marker)
+        => groups.OfType<JsonObject>().Where(group => marker.Matches(JsonString(group["Description"]))).ToList();
 
     private static string GeneratedAttributeGroupName(
         AttributeModelIdentity identity, string path, string kind)
@@ -578,7 +729,8 @@ internal sealed class AttributeGroupService
 
     private static void UpsertAttributeGroup(
         JsonArray groups,
-        string marker,
+        ManagedMarker marker,
+        string description,
         string requestedName,
         Func<JsonObject?, JsonObject> builder)
     {
@@ -586,12 +738,19 @@ internal sealed class AttributeGroupService
         JsonObject? existing = null;
         for (var index = 0; index < groups.Count; ++index)
         {
-            if (groups[index] is not JsonObject group ||
-                !string.Equals(JsonString(group["Description"]), marker, StringComparison.Ordinal))
+            if (groups[index] is not JsonObject group || !marker.Matches(JsonString(group["Description"])))
                 continue;
-            existing = group;
-            existingIndex = index;
-            break;
+            if (existing is null)
+            {
+                existing = group;
+                existingIndex = index;
+            }
+            else
+            {
+                // A second group for the same item (one per race, from earlier builds) was merged into the
+                // first by the caller; Penumbra would only use one of them.
+                groups.RemoveAt(index--);
+            }
         }
 
         var name = existing is null
@@ -603,7 +762,7 @@ internal sealed class AttributeGroupService
         var result = builder(existing);
         result["Id"] = ReadGuid(existing?["Id"])?.ToString("D") ?? Guid.NewGuid().ToString("D");
         result["Name"] = name;
-        result["Description"] = marker;
+        result["Description"] = description;
         result["Priority"] = priority;
         if (existingIndex >= 0)
             groups[existingIndex] = result;
@@ -611,12 +770,11 @@ internal sealed class AttributeGroupService
             groups.Add(result);
     }
 
-    private static void RemoveManagedAttributeGroup(JsonArray groups, string marker)
+    private static void RemoveManagedAttributeGroup(JsonArray groups, ManagedMarker marker)
     {
         for (var index = groups.Count - 1; index >= 0; --index)
         {
-            if (groups[index] is JsonObject group &&
-                string.Equals(JsonString(group["Description"]), marker, StringComparison.Ordinal))
+            if (groups[index] is JsonObject group && marker.Matches(JsonString(group["Description"])))
                 groups.RemoveAt(index);
         }
     }
@@ -646,7 +804,7 @@ internal sealed class AttributeGroupService
             if (!names.Contains(candidate))
                 return candidate;
         }
-        throw new InvalidDataException("Could not allocate a unique Penumbra attribute group name.");
+        throw new InvalidDataException("Couldn't find a free Penumbra attribute group name.");
     }
 
     private static JsonObject BuildImcAttributeGroup(
@@ -674,18 +832,41 @@ internal sealed class AttributeGroupService
         var groupEntry = defaultImcEntry.DeepClone().AsObject();
         groupEntry["AttributeMask"] = 0;
         result["DefaultEntry"] = groupEntry;
-        var options = suffixMasks
-            .OrderBy(pair => pair.Key, StringComparer.Ordinal)
-            .Select(pair => (JsonNode)new JsonObject
-            {
-                ["Id"] = Guid.NewGuid().ToString("D"),
-                ["Name"] = pair.Key.ToUpperInvariant(),
-                ["Description"] = $"Enable model parts tagged with suffix _{pair.Key}.",
-                ["AttributeMask"] = pair.Value,
-            }).ToArray();
-        result["Options"] = new JsonArray(options);
-        result["DefaultSettings"] = (1 << options.Length) - 1;
+        // Penumbra keeps an Imc group's settings as a bitmask by option too, so the options keep their places
+        // (found by their mask, one bit per suffix) and new suffixes go last, switched on.
+        var earlier = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>()
+            .Select(option => option["AttributeMask"] is JsonValue mask && mask.TryGetValue<int>(out var bits) ? bits : 0).ToList();
+        var order = earlier.Where(bits => suffixMasks.Values.Contains(bits)).Distinct()
+            .Concat(suffixMasks.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => pair.Value).Where(bits => !earlier.Contains(bits)))
+            .ToList();
+        var suffixOf = suffixMasks.ToDictionary(pair => pair.Value, pair => pair.Key);
+        result["Options"] = new JsonArray(order.Select(bits => (JsonNode)new JsonObject
+        {
+            ["Id"] = Guid.NewGuid().ToString("D"),
+            ["Name"] = suffixOf[bits].ToUpperInvariant(),
+            ["Description"] = $"Enable model parts tagged with suffix _{suffixOf[bits]}.",
+            ["AttributeMask"] = bits,
+        }).ToArray());
+        result["DefaultSettings"] = existing?["DefaultSettings"] is JsonValue value && value.TryGetValue<ulong>(out var old)
+            ? (int)MovedDefaults(order, earlier.IndexOf, old, true)
+            : (1 << order.Count) - 1;
         return result;
+    }
+
+    /// <summary>
+    /// A group's default settings with each option's bit moved to its new place in <paramref name="order"/>;
+    /// an option new to the group is on when <paramref name="fresh"/>.
+    /// </summary>
+    private static ulong MovedDefaults<T>(IReadOnlyList<T> order, Func<T, int> earlierIndex, ulong old, bool fresh)
+    {
+        ulong moved = 0;
+        for (var index = 0; index < order.Count && index < 64; index++)
+        {
+            var from = earlierIndex(order[index]);
+            if (from < 0 ? fresh : from < 64 && (old & (1UL << from)) != 0)
+                moved |= 1UL << index;
+        }
+        return moved;
     }
 
     internal static JsonObject ImcEntry(
@@ -712,7 +893,13 @@ internal sealed class AttributeGroupService
     {
         var result = existing?.DeepClone() as JsonObject ?? new JsonObject();
         result["Type"] = "Multi";
-        result["Options"] = new JsonArray(customTags.Select(tag => (JsonNode)new JsonObject
+        // Penumbra keeps a Multi group's settings as a bitmask by option, so the options keep their places
+        // (found by the tag they toggle, as the user may rename them) and new tags go last.
+        var earlier = (existing?["Options"] as JsonArray ?? []).OfType<JsonObject>().Select(OptionTag).ToList();
+        var order = earlier.OfType<string>().Where(tag => customTags.Contains(tag)).Distinct(StringComparer.Ordinal)
+            .Concat(customTags.Where(tag => !earlier.Contains(tag)).OrderBy(tag => tag, StringComparer.Ordinal)).ToList();
+        ulong? defaults = existing?["DefaultSettings"] is JsonValue value && value.TryGetValue<ulong>(out var mask) ? mask : null;
+        result["Options"] = new JsonArray(order.Select(tag => (JsonNode)new JsonObject
         {
             ["Id"] = Guid.NewGuid().ToString("D"),
             ["Name"] = tag,
@@ -721,7 +908,15 @@ internal sealed class AttributeGroupService
         }).ToArray());
         foreach (var property in new[] { "AllVariants", "OnlyAttributes", "Identifier", "DefaultEntry", "DefaultSettings" })
             result.Remove(property);
+        if (defaults is { } old)
+            // The default settings follow their options to their new places.
+            result["DefaultSettings"] = MovedDefaults(order, earlier.IndexOf, old, false);
         return result;
+
+        static string? OptionTag(JsonObject option)
+            => DescendantObjects(option["Manipulations"])
+                   .Select(item => TryGetAtrManipulation(item, out _, out var attribute) ? attribute : null)
+                   .FirstOrDefault(attribute => attribute is not null) ?? JsonString(option["Name"]);
     }
 
     private static JsonObject BuildAtrManipulation(
@@ -742,14 +937,10 @@ internal sealed class AttributeGroupService
             },
         };
 
-    private static HashSet<string> ManagedAtrTags(JsonArray groups, string managedMarker)
+    private static HashSet<string> ManagedAtrTags(JsonArray groups, ManagedMarker managedMarker)
     {
         var result = new HashSet<string>(StringComparer.Ordinal);
-        var managedGroup = groups.OfType<JsonObject>().FirstOrDefault(group =>
-            string.Equals(JsonString(group["Description"]), managedMarker, StringComparison.Ordinal));
-        if (managedGroup is null)
-            return result;
-        foreach (var item in DescendantObjects(managedGroup))
+        foreach (var item in FindManagedGroups(groups, managedMarker).SelectMany(DescendantObjects))
             if (string.Equals(JsonString(item["Type"]), "Atr", StringComparison.OrdinalIgnoreCase) &&
                 item["Manipulation"] is JsonObject manipulation &&
                 JsonString(manipulation["Attribute"]) is { } attribute &&
@@ -866,13 +1057,13 @@ internal sealed class AttributeGroupService
 
     private static bool HasUnmanagedAtrConflict(
         JsonObject meta,
-        string managedMarker,
+        ManagedMarker managedMarker,
         AttributeModelIdentity identity,
         IReadOnlySet<string>? managedDefaultTags = null)
     {
         foreach (var group in (meta["Groups"] as JsonArray ?? new JsonArray()).OfType<JsonObject>())
         {
-            if (string.Equals(JsonString(group["Description"]), managedMarker, StringComparison.Ordinal))
+            if (managedMarker.Matches(JsonString(group["Description"])))
                 continue;
             foreach (var item in DescendantObjects(group))
             {

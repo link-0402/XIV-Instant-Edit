@@ -12,55 +12,70 @@ namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
 /// The bones and the gizmo on the GPose character, as the bone editor and the Bones window use them.
-/// The Timeline window draws them (TimelineWindow.Overlay.cs) and implements this.
+/// The Timeline workspace draws them (TimelineWorkspace.Overlay.cs) and implements this.
 /// </summary>
 internal interface IBonesOverlay
 {
     /// <summary>Whether the bones show on the character now.</summary>
     bool Shown { get; }
 
-    /// <summary>The Bones window's switch: show the bones on the character in GPose.</summary>
-    bool OnCharacter { get; set; }
+    /// <summary>The Bones window's switch: which bones show on the character in GPose, if any.</summary>
+    BoneOverlayMode OnCharacter { get; set; }
 
-    /// <summary>Whether the gizmo moves the bones rather than turns them, for a layer that does both.</summary>
-    bool GizmoMoves { get; set; }
+    /// <summary>The gizmo row's IK box: the ball keeps joints in range, the gizmo drags the limb; not saved.</summary>
+    bool Ik { get; set; }
+
+    /// <summary>How far a Drag on a hand or a foot turns the elbow or knee about the line to the aim, in degrees; not saved.</summary>
+    float DragBend { get; set; }
+
+    /// <summary>What a Drag on the hips or the head holds where it is: the Hold boxes; not saved.</summary>
+    DragHolds Holds { get; }
 
     /// <summary>What to do so the gizmo can pose the character with <paramref name="layer"/> at <paramref name="frame"/>; null when nothing the user does helps.</summary>
-    string? GizmoWaits(MotionLayer layer, int frame);
+    string? GizmoWaits(MotionLayer layer, int frame, SkeletonDescription skeleton);
+
+    /// <summary>The turn from a face's <paramref name="frames"/> to the character's, as the body holds the head; none for a body clip.</summary>
+    Quaternion RootTurn(SkeletonDescription skeleton, BonePosing.BoneFrames frames);
 }
 
 /// <summary>
-/// The selected bones' values in a bone layer at the playhead, shared by the properties panel and the
-/// Bones window: the turn, move and scale fields, Key, Delete key, Reset, Mirror and Clear, the rotation
-/// ball and the gizmo's choice, the bone picker and an amplitude's bones. A field's changes until it is
-/// left are one undo step.
+/// The selected bones' values in a bone layer at the playhead, in the Bones window: the turn and scale fields, Key,
+/// Delete key, Reset and Clear, pose copy and paste and Mirror, the rotation ball and the gizmo's choice, and an amplitude's
+/// and a symmetry's bones. A field's changes until it is left are one undo step.
 /// </summary>
 internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, BonePosing posing, IBonesOverlay overlay)
 {
-    private string boneFilter = string.Empty;
     // The angles a turn field shows while it is being dragged: read back from the rotation they make,
     // they could flip to an equivalent set mid-drag.
     private (string Id, Vector3 Degrees)? turnEdit;
     private bool characterAxes;
     // A drag on the rotation ball is running as one undo step.
     private bool ballEditing;
+    // Where a ball turn began, which each of its frames solves from; a wheel notch starts over.
+    private readonly TurnStart ballStart = new();
+    // Static so a copied pose carries to another clip and between the panel and the Bones window.
+    private static PoseCopy? poseClipboard;
+    // The breakdown row's mode and each mode's own slider value, as fractions.
+    private BreakdownMode breakdownMode;
+    private readonly float[] breakdownAmounts = [.. Enum.GetValues<BreakdownMode>().Select(mode => MotionBreakdown.Range(mode).Default)];
+
+    /// <summary>Puts <paramref name="copy"/> on the clipboard Paste pose reads.</summary>
+    public static void CopyPose(PoseCopy copy) => poseClipboard = copy;
 
     /// <summary>Whether the ball and the gizmo use the character's axes rather than the primary bone's own.</summary>
     public bool CharacterAxes => characterAxes;
 
     /// <summary>
-    /// The selected bones' values at the playhead, for an offset or a pose layer: the primary bone's turn,
-    /// move and scale, each change keyed there and made to every other selected bone too; then Key,
-    /// Delete key, Reset, Mirror and Clear for all of them. With <paramref name="ball"/> (the Bones
-    /// window) the rotation ball comes first.
+    /// The selected bones' values at the playhead, for an offset or a pose layer: the rotation ball, then the primary bone's
+    /// turn and scale, each change keyed there and made to every other selected bone too; then Key, Delete key, Reset
+    /// and Clear, and pose copy and paste and Mirror, for all of them.
     /// </summary>
-    public void Draw(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded,
-        bool readOnly, bool ball)
+    public void Draw(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded, bool readOnly)
     {
         var (index, _) = posing.BoneTree(skeleton);
         if (posing.Selection.Primary is not { } bone || !index.ContainsKey(bone))
         {
-            Widgets.HintWrapped(ball ? "Click a bone on the map to set its value at the playhead." : "Choose a bone to set its value at the playhead.");
+            Lu.HintWrapped("Click a bone on the map to edit it at the playhead.");
             return;
         }
         var frame = current.Playhead;
@@ -75,7 +90,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         // Several bones change the way the primary one does, as the character sees it, which needs
         // their frames from the motion; so does the ball. One bone alone changes in its own space.
         var turned = targets.Count > 1 ? PoseEdits.Turned(targets, bone, skeleton) : targets;
-        var frames = ball || turned.Count > 1 ? posing.FramesAt(loaded, current.Document, layer, frame) : null;
+        var frames = posing.FramesAt(loaded, current.Document, layer, frame);
         if (turned.Count > 1 && frames == null)
         {
             decode.DrawWait();
@@ -83,16 +98,13 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         }
         Func<string, Quaternion> space = frames != null ? frames.Space : _ => Quaternion.Identity;
         List<PoseTarget> others = [.. turned.Where(target => target.Bone != bone)];
-        // A pose bone whose key only turned it starts a move from the clip's own position here.
-        var motion = pose ? posing.MotionPose(loaded, frame) : null;
-        Func<string, Vector3?> own = name => motion is { } known && index.TryGetValue(name, out var at) ? known.Local[at].Position : null;
 
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, $"At {TimelineWindowViews.FrameText(frame)}");
         if (PoseEdits.Keyed(layer, bone, frame))
         {
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.Badge("key", Theme.Accent);
+            Lu.Badge("key", Theme.Accent);
         }
         if (targets.Count > 1)
         {
@@ -100,16 +112,14 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(Theme.Muted, $"· {targets.Count} bones");
             if (ImGui.IsItemHovered())
-                ImGui.SetTooltip($"The values are {AnimationPresentation.BoneName(bone)}'s. The other selected bones turn and move the same way, " +
-                                 "as the character sees it; a bone below another selected one follows it.");
+                ImGui.SetTooltip($"Showing values for {AnimationPresentation.BoneName(bone)}. Other selected bones move and rotate the same way.");
         }
         if (!inside)
-            Widgets.HintWrapped("The playhead is outside this layer. Move it into the layer to set values.");
+            Lu.HintWrapped("The playhead is outside this layer. Move it inside to edit.");
 
         using (ImRaii.Disabled(readOnly || !inside))
         {
-            if (ball)
-                DrawBall(current, layer, frames, turned, primary, frame);
+            DrawBall(current, layer, skeleton, loaded, frames, turned, primary, frame);
             using var table = ImRaii.Table("##bone-value", 2, ImGuiTableFlags.SizingFixedFit);
             if (table.Success)
             {
@@ -117,8 +127,6 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                 ImGui.TableSetupColumn("##value", ImGuiTableColumnFlags.WidthStretch);
                 if (layer.Components.HasFlag(PoseComponents.Rotation))
                     DrawTurn(current, layer, primary, others, space, frame, pose);
-                if (layer.Components.HasFlag(PoseComponents.Position))
-                    DrawMove(current, layer, primary, targets, others, space, own, frame, pose);
                 if (layer.Components.HasFlag(PoseComponents.Scale))
                     DrawScale(current, layer, primary, others, space, frame, pose);
             }
@@ -126,7 +134,25 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         DrawBoneButtons(current, layer, skeleton, loaded, targets, frame, readOnly, inside);
     }
 
-    /// <summary> Key, Delete key, Reset, Mirror and Clear, each for every selected bone at once. </summary>
+    /// <summary> Keys a copied pose at the playhead as one undo step, saying how many bones the skeleton lacks; the Motion keys layer keys it as posing does. </summary>
+    internal static void Paste(TimelineEditor current, string layer, SkeletonDescription skeleton, PoseCopy copy, int frame, bool mirrored,
+        MotionTransform[]? local)
+    {
+        if (PoseEdits.Paste(current.Document, layer, frame, copy, mirrored, skeleton, local, out var skipped) is not { } pasted)
+            return;
+        // Refused (the Motion keys layer has no room for another change): its LastError says why, alone.
+        var keyed = current.WithMotionKeys(pasted);
+        if (current.LastError != null)
+            return;
+        current.Commit(keyed);
+        if (skipped > 0)
+            current.Note(skipped == 1 ? "Skipped 1 bone not in this skeleton." : $"Skipped {skipped} bones not in this skeleton.");
+    }
+
+    /// <summary>
+    /// Two groups of buttons, each for every selected bone at once: Key, Delete key, Reset, Reset to rest and Clear; then on a line of its
+    /// own Copy pose, Paste pose, Paste mirrored and Mirror.
+    /// </summary>
     private void DrawBoneButtons(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded,
         List<PoseTarget> targets, int frame, bool readOnly, bool inside)
     {
@@ -137,10 +163,145 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         using (ImRaii.Disabled(readOnly || !inside))
         {
             if (ImGui.Button("Key"))
-                current.Commit(PoseEdits.Key(current.Document, layer.Key, frame, targets, pose));
+                current.Commit(current.WithMotionKeys(PoseEdits.Key(current.Document, layer.Key, frame, targets, pose)));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(several ? "Key the selected bones as they are now, at the playhead." : "Key the bone as it is now, at the playhead.");
+            ImGui.SetTooltip(several ? "Key the selected bones' current values at the playhead." : "Key this bone's current value at the playhead.");
+
+        FlowLine("Delete key");
+        using (ImRaii.Disabled(readOnly || !bones.Any(bone => PoseEdits.Keyed(layer, bone, frame))))
+        {
+            if (ImGui.Button("Delete key"))
+                current.Commit(current.WithMotionKeys(PoseEdits.Unkey(current.Document, layer.Key, frame, bones)));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(several ? "Remove the selected bones from the key at the playhead." : "Remove this bone from the key at the playhead.");
+
+        FlowLine("Reset");
+        using (ImRaii.Disabled(readOnly || !inside))
+        {
+            if (ImGui.Button("Reset"))
+            {
+                var before = pose ? posing.FramesAt(loaded, current.Document, layer, frame)?.Before : null;
+                current.Commit(current.WithMotionKeys(PoseEdits.Reset(current.Document, layer.Key, frame, bones, pose,
+                    bone => before != null && index.TryGetValue(bone, out var at) ? before[at] : null)));
+            }
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(pose ? "Key the pose from the layers above at the playhead." : "Key no change at the playhead so the layers above show through.");
+
+        // An offset keys the change from the motion under it to rest, which may still be read.
+        var restFrames = pose ? null : posing.FramesAt(loaded, current.Document, layer, frame);
+        var restWaits = !pose && restFrames == null;
+        FlowLine("Reset to rest");
+        using (ImRaii.Disabled(readOnly || !inside || restWaits))
+        {
+            if (ImGui.Button("Reset to rest"))
+                current.Commit(current.WithMotionKeys(PoseEdits.ResetToRest(current.Document, layer, frame, skeleton, bones,
+                    restFrames?.Before ?? [], restFrames?.Through ?? [])));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(restWaits ? decode.Status : several ? "Key the selected bones in their rest pose, following their parents." : "Key this bone in its rest pose, following its parent.");
+
+        FlowLine("Clear");
+        using (ImRaii.Disabled(readOnly || !bones.Any(bone => layer.Keys.Any(key => key.Bones.ContainsKey(bone)))))
+        {
+            if (ImGui.Button("Clear"))
+                current.Commit(current.WithMotionKeys(PoseEdits.Clear(current.Document, layer.Key, bones)));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(several ? "Remove the selected bones from all keys in this layer." : "Remove this bone from all keys in this layer.");
+
+        // The pose group starts its own line: the panel is too narrow for both groups on one.
+        if (ImGui.Button("Copy pose"))
+        {
+            poseClipboard = new PoseCopy(layer.Kind, [.. targets]);
+            current.Note(targets.Count == 1 ? "Copied 1 bone." : $"Copied {targets.Count} bones.");
+        }
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(several ? "Copy the selected bones' values at the playhead to paste into any clip." : "Copy this bone's value at the playhead to paste into any clip.");
+
+        var copied = poseClipboard is { } copy && copy.Kind == layer.Kind ? copy : null;
+        var noPaste = poseClipboard == null ? "Copy a pose first."
+            : copied == null ? $"Copied from {(poseClipboard.Kind == MotionLayerKind.Pose ? "a pose" : "an offset")} layer. Paste into the same layer type."
+            : !inside ? "Move the playhead into the layer."
+            : null;
+        FlowLine("Paste pose");
+        using (ImRaii.Disabled(readOnly || noPaste != null))
+        {
+            if (ImGui.Button("Paste pose") && copied != null)
+                Paste(current, layer.Key, skeleton, copied, frame, false, null);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(noPaste ?? "Key the copied bones at the playhead.");
+
+        // An offset mirrors against the pose the layers before this one leave here, which may still be read; a pose
+        // mirrors against the skeleton at rest.
+        var local = noPaste == null && !pose ? posing.FramesAt(loaded, current.Document, layer, frame)?.Before : null;
+        var waiting = !pose && local == null;
+        FlowLine("Paste mirrored");
+        using (ImRaii.Disabled(readOnly || noPaste != null || waiting))
+        {
+            if (ImGui.Button("Paste mirrored") && copied != null && !waiting)
+                Paste(current, layer.Key, skeleton, copied, frame, true, local);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(noPaste ?? (waiting ? decode.Status : "Key the copied bones mirrored onto the opposite side at the playhead."));
+
+        var pairs = PoseEdits.MirrorPairs(posing.Selection.Bones, posing.Selection.Primary, index.ContainsKey)
+            .Where(pair => layer.Keys.Any(key => key.Bones.ContainsKey(pair.From))).ToList();
+        var mirrorReady = pairs.Count == 0 || decode.DecodedPose(loaded) != null;
+        FlowLine("Mirror");
+        using (ImRaii.Disabled(readOnly || pairs.Count == 0 || !mirrorReady))
+        {
+            // The motion as the layers before this one leave it, as Paste mirrored reads it for an offset.
+            if (ImGui.Button("Mirror") && PoseEdits.Mirror(current.Document, layer.Key, pairs, skeleton,
+                    at => posing.FramesAt(loaded, current.Document, layer, at)?.Before) is { } mirrored)
+                current.Commit(current.WithMotionKeys(mirrored));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(pairs.Count == 0 ? "Select a keyed bone in this layer that has a matching bone on the opposite side."
+                : !mirrorReady ? decode.Status
+                : "Mirror these edits onto the opposite side, replacing its keys in this layer.");
+    }
+
+    /// <summary>
+    /// A pin layer's buttons for the selected keyed pins: Pin here keys them where they are at the playhead,
+    /// as the layers before this one leave them; Delete key and Clear as for other layers; then, on a pin that
+    /// holds its turn too, the rotation ball, which turns its key (<see cref="BonePosing.BallPins"/>); and with
+    /// the bones on the character, what the gizmo waits for. Unpinned and planted bones have no keys.
+    /// </summary>
+    public void DrawPinButtons(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded, bool readOnly)
+    {
+        var frame = current.Playhead;
+        var inside = frame >= layer.Start && frame <= layer.End;
+        var index = posing.BoneTree(skeleton).Index;
+        string[] bones = [.. posing.Selection.Bones.Where(bone =>
+            index.ContainsKey(bone) && MotionEdits.PinIndex(layer, bone) is var at and >= 0 && !layer.Pins[at].Planted)];
+        var several = bones.Length > 1;
+        // Selected bones this layer doesn't pin yet.
+        string[] unpinned = [.. posing.Selection.Bones.Where(bone => index.ContainsKey(bone) && MotionEdits.PinIndex(layer, bone) < 0)];
+        using (ImRaii.Disabled(readOnly || unpinned.Length == 0))
+        {
+            if (ImGui.Button("Pin selected"))
+                current.PinSelected(unpinned);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Pin the selected bones in this layer.");
+        if (bones.Length == 0)
+            Lu.HintWrapped("Select a bone with a keyed pin to key it here.");
+        else if (!inside)
+            Lu.HintWrapped("The playhead is outside this layer. Move it inside to edit.");
+        var spots = bones.Length > 0 && inside ? posing.Targets(layer, frame, skeleton, loaded, current.Document, spots: true) : [];
+        if (spots == null)
+            decode.DrawWait();
+        using (ImRaii.Disabled(readOnly || spots is not { Count: > 0 }))
+        {
+            if (ImGui.Button("Pin here") && spots is { Count: > 0 })
+                current.Commit(PoseEdits.Key(current.Document, layer.Key, frame, spots, false));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Key the selected pinned bones at their current positions at the playhead.");
 
         FlowLine("Delete key");
         using (ImRaii.Disabled(readOnly || !bones.Any(bone => PoseEdits.Keyed(layer, bone, frame))))
@@ -149,35 +310,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                 current.Commit(PoseEdits.Unkey(current.Document, layer.Key, frame, bones));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(several ? "Take the selected bones out of the key at the playhead." : "Take the bone out of the key at the playhead.");
-
-        FlowLine("Reset");
-        using (ImRaii.Disabled(readOnly || !inside))
-        {
-            if (ImGui.Button("Reset"))
-            {
-                var motion = pose ? posing.MotionPose(loaded, frame) : null;
-                current.Commit(PoseEdits.Reset(current.Document, layer.Key, frame, bones, pose,
-                    bone => motion is { } known && index.TryGetValue(bone, out var at) ? known.Local[at] : null));
-            }
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(pose ? "Key the clip's own pose at the playhead." : "Key no change at the playhead, so the clip's own motion shows there.");
-
-        var pairs = PoseEdits.MirrorPairs(posing.Selection.Bones, posing.Selection.Primary, index.ContainsKey)
-            .Where(pair => layer.Keys.Any(key => key.Bones.ContainsKey(pair.From))).ToList();
-        var mirrorReady = pairs.Count == 0 || decode.DecodedPose(loaded) != null;
-        FlowLine("Mirror");
-        using (ImRaii.Disabled(readOnly || pairs.Count == 0 || !mirrorReady))
-        {
-            if (ImGui.Button("Mirror") && decode.Decoded is { } clip &&
-                PoseEdits.Mirror(current.Document, layer.Key, pairs, skeleton, at => clip.Pose(at)) is { } mirrored)
-                current.Commit(mirrored);
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(pairs.Count == 0 ? "Select a bone with keys in this layer and a twin on the other side."
-                : !mirrorReady ? decode.Status
-                : "Give the other side the same edits, mirrored. Replaces what the other side has in this layer.");
+            ImGui.SetTooltip(several ? "Remove the selected bones from the key at the playhead." : "Remove this bone from the key at the playhead.");
 
         FlowLine("Clear");
         using (ImRaii.Disabled(readOnly || !bones.Any(bone => layer.Keys.Any(key => key.Bones.ContainsKey(bone)))))
@@ -186,8 +319,96 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
                 current.Commit(PoseEdits.Clear(current.Document, layer.Key, bones));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(several ? "Take the selected bones out of every key of this layer." : "Take the bone out of every key of this layer.");
+            ImGui.SetTooltip(several ? "Remove the selected bones from all keys in this layer." : "Remove this bone from all keys in this layer.");
+
+        // A pin holding its turn too has its key's turn on the ball; the ball draws the axes and the gizmo choice itself.
+        if (bones.Length > 0 && posing.Targets(layer, frame, skeleton, loaded, current.Document) is { } keyed &&
+            BonePosing.BallPins(layer, posing.Selection.Primary, keyed) is { Count: > 0 } held)
+        {
+            var turned = held.Count > 1 ? PoseEdits.Turned(held, held[0].Bone, skeleton) : held;
+            using (ImRaii.Disabled(readOnly || !inside))
+                DrawBall(current, layer, skeleton, loaded, posing.FramesAt(loaded, current.Document, layer, frame), turned, held[0], frame);
+        }
+        else if (overlay.Shown)
+        {
+            DrawAxes(several);
+            DrawGizmoChoice(layer, frame, skeleton);
+        }
     }
+
+    /// <summary>
+    /// The breakdown row: Tween, Push / pull or Relax, its slider and Apply, which keys the selected bones at the playhead
+    /// against the layer's keys either side as one undo step (<see cref="PoseEdits.Breakdown"/>). Only the layers
+    /// <see cref="ShowsBreakdown"/> names have the keys it needs, and only they draw it. It reads only the layer's keys, so
+    /// it never waits for the motion.
+    /// </summary>
+    public void DrawBreakdown(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly)
+    {
+        var frame = current.Playhead;
+        var index = posing.BoneTree(skeleton).Index;
+        string[] bones = [.. posing.Selection.Bones.Where(index.ContainsKey)];
+        var waits = bones.Length == 0 ? "Select bones first."
+            : frame < layer.Start || frame > layer.End ? "Move the playhead into the layer."
+            : null;
+        using (ImRaii.Disabled(readOnly))
+        {
+            ImGui.SetNextItemWidth(Theme.Scaled(96));
+            using (var combo = ImRaii.Combo("##breakdown-mode", BreakdownName(breakdownMode)))
+            {
+                if (combo.Success)
+                    foreach (var mode in Enum.GetValues<BreakdownMode>())
+                        if (ImGui.Selectable(BreakdownName(mode), mode == breakdownMode))
+                            breakdownMode = mode;
+            }
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(BreakdownHint(breakdownMode));
+            ImGui.SameLine();
+            var (min, max, _) = MotionBreakdown.Range(breakdownMode);
+            var percent = breakdownAmounts[(int)breakdownMode] * 100;
+            var apply = ImGui.CalcTextSize("Apply").X + ImGui.GetStyle().FramePadding.X * 2 + ImGui.GetStyle().ItemSpacing.X;
+            ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(70), ImGui.GetContentRegionAvail().X - apply));
+            if (ImGui.SliderFloat("##breakdown-amount", ref percent, min * 100, max * 100, "%.0f%%"))
+                breakdownAmounts[(int)breakdownMode] = Math.Clamp(percent / 100, min, max);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(breakdownMode switch
+                {
+                    BreakdownMode.Push => "100% makes no change; lower softens, higher exaggerates. Ctrl+click to type.",
+                    BreakdownMode.Relax => "How far to blend towards the neighbouring keys. Ctrl+click to type.",
+                    _ => "0% matches the previous key; 100% matches the next key. Ctrl+click to type.",
+                });
+            ImGui.SameLine();
+            using (ImRaii.Disabled(waits != null))
+            {
+                if (ImGui.Button("Apply##breakdown"))
+                {
+                    var next = PoseEdits.Breakdown(current.Document, layer.Key, frame, bones, breakdownMode, breakdownAmounts[(int)breakdownMode], out var status);
+                    if (status != null)
+                        current.Note(status);
+                    else
+                        current.Commit(current.WithMotionKeys(next));
+                }
+            }
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(waits ?? BreakdownHint(breakdownMode));
+        }
+    }
+
+    /// <summary> Whether a layer of <paramref name="kind"/> gets the breakdown row: offset and pose layers, whose keys it reads. </summary>
+    public static bool ShowsBreakdown(MotionLayerKind kind) => kind is MotionLayerKind.Offset or MotionLayerKind.Pose;
+
+    private static string BreakdownName(BreakdownMode mode) => mode switch
+    {
+        BreakdownMode.Push => "Push / pull",
+        BreakdownMode.Relax => "Relax",
+        _ => "Tween",
+    };
+
+    private static string BreakdownHint(BreakdownMode mode) => mode switch
+    {
+        BreakdownMode.Push => "Exaggerate or soften the key at the playhead relative to the neighbouring keys.",
+        BreakdownMode.Relax => "Blend the key at the playhead towards the neighbouring keys.",
+        _ => "Key the selected bones between the previous and next keys.",
+    };
 
     /// <summary> The next button on this line, or on a new one when it would not fit. </summary>
     private static void FlowLine(string label)
@@ -205,7 +426,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
     private void DrawTurn(TimelineEditor current, MotionLayer layer, PoseTarget primary, IReadOnlyList<PoseTarget> others,
         Func<string, Quaternion> space, int frame, bool pose)
     {
-        TimelineUi.Fact("Turn");
+        TimelineUi.Fact("Rotation");
         var id = $"{layer.Key}|{primary.Bone}|{frame}";
         var degrees = turnEdit is { } editing && editing.Id == id ? editing.Degrees : MotionAngles.Wrap(MotionAngles.ToEuler(primary.Value.Rotation));
         ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(150), ImGui.GetContentRegionAvail().X));
@@ -218,8 +439,8 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         if (changed)
         {
             turnEdit = (id, degrees);
-            current.Change(PoseEdits.Set(current.Document, layer.Key, frame, primary,
-                primary.Value with { Rotation = MotionAngles.FromEuler(degrees) }, others, space, !pose));
+            current.Change(current.WithMotionKeys(PoseEdits.Set(current.Document, layer.Key, frame, primary,
+                primary.Value with { Rotation = MotionAngles.FromEuler(degrees) }, others, space, !pose)));
         }
         if (ImGui.IsItemDeactivated())
         {
@@ -228,49 +449,8 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(pose
-                ? "The bone's rotation from its parent, in degrees about X, Y and Z. Drag, or Ctrl+click to type."
-                : "Extra rotation about the bone's own X, Y and Z axes, in degrees. Drag, or Ctrl+click to type.");
-    }
-
-    /// <summary>
-    /// Move: an offset's move in character space, or a pose's local position, in centimetres.
-    /// <paramref name="others"/> move the same way, a pose's from the clip's own position (<paramref name="own"/>)
-    /// where their keys only turned them; Set position marks every selected bone.
-    /// </summary>
-    private static void DrawMove(TimelineEditor current, MotionLayer layer, PoseTarget primary, IReadOnlyList<PoseTarget> targets,
-        IReadOnlyList<PoseTarget> others, Func<string, Quaternion> space, Func<string, Vector3?> own, int frame, bool pose)
-    {
-        TimelineUi.Fact("Move");
-        if (pose)
-        {
-            // A pose key leaves a bone's position to the motion unless it sets it.
-            var set = primary.Moved;
-            if (ImGui.Checkbox("##set-position", ref set))
-                current.Commit(PoseEdits.SetMoved(current.Document, layer.Key, frame, targets, set));
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip("Set the bone's position too. Unticked, the pose only turns it.");
-            ImGui.SameLine(0, Theme.Gap);
-            if (!primary.Moved)
-            {
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextColored(Theme.Hint, "Turn only");
-                return;
-            }
-        }
-        var centimetres = primary.Value.Position * 100;
-        ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(150), ImGui.GetContentRegionAvail().X));
-        var changed = ImGui.DragFloat3("##move", ref centimetres, .1f, -500, 500, "%.1f cm");
-        if (ImGui.IsItemActivated())
-            current.BeginFieldEdit();
-        if (changed)
-            current.Change(PoseEdits.Set(current.Document, layer.Key, frame, primary, primary.Value with { Position = centimetres / 100 }, others,
-                space, !pose, pose ? true : null, own));
-        if (ImGui.IsItemDeactivated())
-            current.EndFieldEdit();
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(pose
-                ? "The bone's position from its parent, in centimetres."
-                : "How far the bone moves in character space, in centimetres: X to the side, Y up, Z forward.");
+                ? "Bone rotation relative to its parent (X, Y, Z in degrees). Drag, or Ctrl+click to type."
+                : "Extra rotation around the bone's own X, Y and Z axes, in degrees. Drag, or Ctrl+click to type.");
     }
 
     /// <summary> Scale: an offset's scale factor, or a pose's local scale, in percent. <paramref name="others"/> scale as much. </summary>
@@ -284,105 +464,81 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         if (ImGui.IsItemActivated())
             current.BeginFieldEdit();
         if (changed)
-            current.Change(PoseEdits.Set(current.Document, layer.Key, frame, primary,
+            current.Change(current.WithMotionKeys(PoseEdits.Set(current.Document, layer.Key, frame, primary,
                 primary.Value with { Scale = Vector3.Clamp(percent / 100, new Vector3(MotionEvaluator.MinScale), new Vector3(MotionEvaluator.MaxScale)) },
-                others, space, !pose));
+                others, space, !pose)));
         if (ImGui.IsItemDeactivated())
             current.EndFieldEdit();
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(pose ? "The bone's scale, in percent." : "How much the bone scales, in percent: 100% changes nothing.");
-    }
-
-    /// <summary> The bone the value fields edit: the layer's own bones first, then the whole skeleton, searchable. Picking one selects only it. </summary>
-    public void DrawPicker(SkeletonDescription skeleton, MotionLayer layer)
-    {
-        var primary = posing.Selection.Primary;
-        var preview = primary == null ? "Choose a bone"
-            : posing.Selection.Count > 1 ? $"{AnimationPresentation.BoneName(primary)} and {posing.Selection.Count - 1} more"
-            : AnimationPresentation.BoneName(primary);
-        ImGui.SetNextItemWidth(-1);
-        using var combo = ImRaii.Combo("##layer-bone", preview, ImGuiComboFlags.HeightLarge);
-        if (!combo.Success)
-        {
-            if (ComboWheel.Steps() is var steps and not 0 && PickerBones(skeleton, layer, out _) is { Count: > 0 } bones)
-                posing.Selection.Only(ComboWheel.Pick(bones, primary!, steps));
-            return;
-        }
-        ImGui.SetNextItemWidth(-1);
-        if (ImGui.IsWindowAppearing())
-            ImGui.SetKeyboardFocusHere();
-        ImGui.InputTextWithHint("##bone-search", "Search bones", ref boneFilter, 64);
-        foreach (var bone in PickerBones(skeleton, layer, out var own))
-        {
-            var label = AnimationPresentation.BoneName(bone);
-            if (boneFilter.Length > 0 && !label.Contains(boneFilter, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (ImGui.Selectable($"{label}##{bone}", posing.Selection.Contains(bone)))
-            {
-                posing.Selection.Only(bone);
-                boneFilter = string.Empty;
-            }
-            if (own.Contains(bone) && ImGui.IsItemHovered())
-                ImGui.SetTooltip("This layer already changes it.");
-        }
-    }
-
-    /// <summary> The picker's bones in order: the layer's own (<paramref name="own"/>), then the rest of the skeleton. </summary>
-    private static List<string> PickerBones(SkeletonDescription skeleton, MotionLayer layer, out HashSet<string> own)
-    {
-        var mine = layer.Keys.SelectMany(key => key.Bones.Keys).Concat(layer.Bones).Distinct(StringComparer.Ordinal).ToHashSet(StringComparer.Ordinal);
-        own = mine;
-        return [.. mine, .. skeleton.Bones.Select(b => b.Name).Where(name => !mine.Contains(name))];
+            ImGui.SetTooltip(pose ? "Bone scale as a percentage." : "Bone scale as a percentage (100% makes no change).");
     }
 
     /// <summary>
-    /// An amplitude's bones: every bone, or the ones it is limited to. The selected bones join the
-    /// limit; with <paramref name="picker"/> (the properties panel) a bone picker chooses them.
+    /// An amplitude's bones: every bone, or the ones it is limited to. The selected bones join the limit.
     /// </summary>
-    public void DrawLimit(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly, bool picker)
+    public void DrawLimit(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly)
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Bones");
         ImGui.SameLine(0, Theme.Gap);
         ImGui.AlignTextToFramePadding();
-        ImGui.TextUnformatted(layer.Bones.IsEmpty ? "Every bone" : layer.Bones.Length == 1 ? "1 bone" : $"{layer.Bones.Length} bones");
+        // A swing or a noise with none listed moves nothing; the other limited kinds then change every bone.
+        var swing = layer.Kind is MotionLayerKind.Swing or MotionLayerKind.Noise;
+        // A swing marks the bones the game's physics also moves.
+        var marks = layer.Kind == MotionLayerKind.Swing;
+        if (marks)
+            session.KeepPhysicsBones();
+        var physics = marks ? session.PhysicsBones : null;
+        ImGui.TextUnformatted(layer.Bones.IsEmpty ? swing ? "None" : "All bones" : layer.Bones.Length == 1 ? "1 bone" : $"{layer.Bones.Length} bones");
         foreach (var bone in layer.Bones)
         {
             using var id = ImRaii.PushId(bone);
             using (ImRaii.Disabled(readOnly))
             {
-                if (Widgets.GhostIconButton("##remove", Dalamud.Interface.FontAwesomeIcon.Times, "Stop limiting the layer to this bone"))
+                if (Lu.GhostIconButton("##remove", Dalamud.Interface.FontAwesomeIcon.Times, "Remove this bone from the layer"))
                     current.Commit(MotionEdits.SetBones(current.Document, layer.Key, layer.Bones.Remove(bone)));
             }
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted(AnimationPresentation.BoneName(bone));
+            if (physics?.Contains(bone) == true)
+            {
+                ImGui.TextColored(Theme.Warning, AnimationPresentation.BoneName(bone));
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Game physics also affect this bone.");
+            }
+            else
+                ImGui.TextUnformatted(AnimationPresentation.BoneName(bone));
         }
-        if (picker)
-            DrawPicker(skeleton, layer);
         var index = posing.BoneTree(skeleton).Index;
-        string[] chosen = [.. posing.Selection.Bones.Where(index.ContainsKey)];
-        using (ImRaii.Disabled(readOnly || chosen.Length == 0 || chosen.All(layer.Bones.Contains)))
+        string[] picked = [.. posing.Selection.Bones.Where(index.ContainsKey)];
+        using (ImRaii.Disabled(readOnly || picked.Length == 0 || picked.All(layer.Bones.Contains)))
         {
-            if (ImGui.Button(chosen.Length > 1 ? "Limit to selected" : "Limit to this bone"))
-                current.Commit(MotionEdits.SetBones(current.Document, layer.Key, layer.Bones.Concat(chosen)));
+            if (ImGui.Button(picked.Length > 1 ? "Add selected" : "Add this bone"))
+                current.Commit(MotionEdits.SetBones(current.Document, layer.Key, layer.Bones.Concat(picked)));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip("Add the selected bones to the ones this layer scales. With none listed, it scales every bone.");
+            ImGui.SetTooltip(layer.Kind switch
+            {
+                MotionLayerKind.Fix => "Add the selected bones to this layer. If none are listed, it fixes all bones.",
+                MotionLayerKind.Swing => "Add the selected bones for this layer to swing.",
+                MotionLayerKind.Noise => "Add the selected bones for this layer to wobble.",
+                MotionLayerKind.Smooth => "Add the selected bones to this layer. If none are listed, it smooths all bones.",
+                MotionLayerKind.Repeat => "Add the selected bones to this layer. If none are listed, it repeats all bones.",
+                _ => "Add the selected bones to this layer. If none are listed, it scales all bones.",
+            });
         ImGui.SameLine();
         using (ImRaii.Disabled(readOnly || layer.Bones.IsEmpty))
         {
-            if (ImGui.Button("Every bone"))
+            if (ImGui.Button(swing ? "Clear" : "All bones"))
                 current.Commit(MotionEdits.SetBones(current.Document, layer.Key, []));
         }
     }
 
     /// <summary>
     /// A symmetry layer's bones: the picked ones, each bringing everything below it, how many bones that
-    /// copies, and the ones on the changed side without a twin. The selected bones can be added; with
-    /// <paramref name="picker"/> (the properties panel) a bone picker chooses them.
+    /// copies, and the ones on the changed side without a twin. The selected bones can be added.
     /// </summary>
-    public void DrawSymmetryBones(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly, bool picker)
+    public void DrawSymmetryBones(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, bool readOnly)
     {
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Bones");
@@ -394,18 +550,15 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             using var id = ImRaii.PushId(bone);
             using (ImRaii.Disabled(readOnly))
             {
-                if (Widgets.GhostIconButton("##remove", Dalamud.Interface.FontAwesomeIcon.Times, "Stop copying this bone's branch"))
+                if (Lu.GhostIconButton("##remove", Dalamud.Interface.FontAwesomeIcon.Times, "Remove this bone and its branch"))
                     current.Commit(MotionEdits.SetBones(current.Document, layer.Key, layer.Bones.Remove(bone)));
             }
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
             ImGui.TextUnformatted(AnimationPresentation.BoneName(bone));
         }
-        if (picker)
-        {
-            DrawPicker(skeleton, layer);
-            Widgets.HintWrapped("Each bone brings everything below it.");
-        }
+        // A bone added here brings its whole branch, however it was picked.
+        Lu.HintWrapped("Each bone includes everything below it.");
         var index = posing.BoneTree(skeleton).Index;
         string[] chosen = [.. posing.Selection.Bones.Where(index.ContainsKey)];
         using (ImRaii.Disabled(readOnly || chosen.Length == 0 || chosen.All(layer.Bones.Contains)))
@@ -419,15 +572,15 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         var (plan, problem, _) = posing.Symmetry(layer, skeleton);
         if (problem != null)
         {
-            Widgets.HintWrapped(problem);
+            Lu.HintWrapped(problem);
             return;
         }
         var from = layer.From == MotionSide.Left ? "left" : "right";
-        Widgets.MutedWrapped(plan.Pairs.Length == 1 ? $"Copies 1 bone from the {from} side." : $"Copies {plan.Pairs.Length} bones from the {from} side.");
+        Lu.HintWrapped(plan.Pairs.Length == 1 ? $"Copies 1 bone from the {from} side." : $"Copies {plan.Pairs.Length} bones from the {from} side.");
         if (!plan.Unpaired.IsEmpty)
         {
             var names = string.Join(", ", plan.Unpaired.Take(5).Select(AnimationPresentation.BoneName));
-            Widgets.HintWrapped($"No twin, left as is: {names}" + (plan.Unpaired.Length > 5 ? $" and {plan.Unpaired.Length - 5} more." : "."));
+            Lu.HintWrapped($"No matching bone, left unchanged: {names}" + (plan.Unpaired.Length > 5 ? $" and {plan.Unpaired.Length - 5} more." : "."));
         }
     }
 
@@ -437,17 +590,23 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
     /// <see cref="PoseEdits.Turned"/>). With several of them the rings are the character's: each bone's
     /// own axes point elsewhere, so only those turn them all the same way.
     /// </summary>
-    private void DrawBall(TimelineEditor current, MotionLayer layer, BonePosing.BoneFrames? frames, IReadOnlyList<PoseTarget> turned,
-        PoseTarget primary, int frame)
+    private void DrawBall(TimelineEditor current, MotionLayer layer, SkeletonDescription skeleton, AnimationTimelineSource loaded, BonePosing.BoneFrames? frames,
+        IReadOnlyList<PoseTarget> turned, PoseTarget primary, int frame)
     {
         if (CameraRotation() is not { } view)
             return;
         var actor = ActorRotation() ?? Quaternion.Identity;
         var several = turned.Count > 1;
+        // With IK the ball keeps joints in range; a drag's character axes are the gizmo's only.
+        var choice = TimelineWindowViews.Gizmo(layer, posing.Selection.Primary, skeleton, overlay.Ik, posing.BoneTree(skeleton).Index);
+        var drag = overlay.Shown && choice.Drags;
+        var ik = overlay.Shown && choice.Ik;
         var character = characterAxes || several;
         // The primary bone as the layers turn it, in character space.
         Quaternion? bone = frames is { } known ? Quaternion.Normalize(known.Space(primary.Bone) * Quaternion.Normalize(primary.Value.Rotation)) : null;
-        var ring = character || bone is not { } own ? actor : actor * own;
+        // A face's frames stand on its own head; the rings show the bone as the body holds the head.
+        var head = frames != null ? overlay.RootTurn(skeleton, frames) : Quaternion.Identity;
+        var ring = character || bone is not { } own ? actor : actor * head * own;
         var size = Math.Min(ImGui.GetContentRegionAvail().X, Theme.Scaled(220));
         ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, (ImGui.GetContentRegionAvail().X - size) / 2));
         var result = RotationBall.Draw("##bone-ball", size, ring, view);
@@ -456,60 +615,152 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         {
             current.BeginFieldEdit();
             ballEditing = true;
+            ballStart.Begin();
         }
         if (result.Turn is { } turn && frames != null && bone is { } axes)
-            current.Change(PoseEdits.Turn(current.Document, layer.Key, frame, turned, character ? turn : PoseEdits.Around(axes, turn), frames.Space));
-        if (result.Ended && ballEditing)
         {
-            current.EndFieldEdit();
+            turn = character ? PoseGizmo.Into(head, turn, default).Turn : PoseEdits.Around(axes, turn);
+            var weight = MotionEvaluator.Weight(layer, frame, BonePosing.MotionEnd(loaded, current.Document));
+            var loop = BonePosing.LoopFrames(loaded, current.Document);
+            var start = ballStart.Step(layer.Key, frame, frames.Through, turn);
+            if (ik)
+                // Each frame solves the whole turn so far from where it began; TurnIk keys it over the layer's weight itself.
+                current.Change(current.WithMotionKeys(PoseEdits.TurnIk(current.Document, layer, frame, skeleton, frames.Before, frames.Through, start,
+                    [.. turned.Select(t => t.Bone)], ballStart.Turn, weight, loop, ballStart.Ik)));
+            else
+            {
+                // A turned hand's wrist helper rolls with it by half.
+                var changed = PoseEdits.Turn(current.Document, layer.Key, frame, turned, turn, frames.Space);
+                changed = PoseEdits.WristFollow(changed, layer.Key, frame, skeleton, frames.Before, frames.Through, start, turned.Select(t => t.Bone), weight, loop);
+                current.Change(current.WithMotionKeys(changed));
+            }
+        }
+        if (result.Ended)
+        {
+            if (ballEditing)
+                current.EndFieldEdit();
             ballEditing = false;
+            ballStart.End();
         }
         if (frames == null)
             decode.DrawWait();
+        DrawAxes(several, drag);
+        if (overlay.Shown)
+            DrawGizmoChoice(layer, frame, skeleton);
+    }
+
+    /// <summary>
+    /// Whether the ball and the gizmo use the bone's own axes or the character's; several bones always use the
+    /// character's, and so does a drag's gizmo (<paramref name="drag"/>).
+    /// </summary>
+    private void DrawAxes(bool several, bool drag = false)
+    {
         using (ImRaii.Disabled(several))
         {
-            if (ImGui.RadioButton("Bone axes", !character))
+            if (ImGui.RadioButton("Bone axes", !(characterAxes || several)))
                 characterAxes = false;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(several
-                ? "Several bones turn about the character's axes: their own axes point different ways."
+                ? "Multiple bones rotate around the character's axes because their own axes point in different directions."
+                : drag ? "The ball uses the bone's own axes."
                 : "The ball and the gizmo use the bone's own axes.");
         ImGui.SameLine();
-        if (ImGui.RadioButton("Character axes", character))
+        if (ImGui.RadioButton("Character axes", characterAxes || several))
             characterAxes = true;
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("The ball and the gizmo use the character's axes: up, forward and to the side.");
-        if (overlay.Shown)
-            DrawGizmoChoice(layer, frame);
     }
 
-    /// <summary> Whether the gizmo on the character turns or moves, and what it waits for. </summary>
-    private void DrawGizmoChoice(MotionLayer layer, int frame)
+    /// <summary> What the gizmo on the character waits for, for a layer with no gizmo choice (a look moves its target only). </summary>
+    public void DrawGizmoWaits(MotionLayer layer, int frame, SkeletonDescription skeleton)
     {
-        var turns = layer.Components.HasFlag(PoseComponents.Rotation);
-        var moves = layer.Components.HasFlag(PoseComponents.Position);
-        var move = moves && (overlay.GizmoMoves || !turns);
+        if (overlay.GizmoWaits(layer, frame, skeleton) is { } reason)
+            Lu.HintWrapped(reason);
+    }
+
+    /// <summary> Whether the gizmo on the character drags with IK, and what it waits for. </summary>
+    private void DrawGizmoChoice(MotionLayer layer, int frame, SkeletonDescription skeleton)
+    {
+        var choice = TimelineWindowViews.Gizmo(layer, posing.Selection.Primary, skeleton, overlay.Ik, posing.BoneTree(skeleton).Index);
+        var drag = choice.Drags;
         ImGui.AlignTextToFramePadding();
         ImGui.TextColored(Theme.Muted, "Gizmo");
         ImGui.SameLine(0, Theme.Gap);
-        using (ImRaii.Disabled(!turns))
+        using (ImRaii.Disabled(!choice.IkEnabled))
         {
-            if (ImGui.RadioButton("Turn##gizmo-turn", !move))
-                overlay.GizmoMoves = false;
+            var ik = choice.Ik;
+            if (ImGui.Checkbox("IK##gizmo-ik", ref ik))
+                overlay.Ik = ik;
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(turns ? "The gizmo on the character turns the bones." : "This layer doesn't turn bones.");
-        ImGui.SameLine();
-        using (ImRaii.Disabled(!moves))
+            ImGui.SetTooltip(choice.IkTip);
+        if (overlay.GizmoWaits(layer, frame, skeleton) is { } reason)
+            Lu.HintWrapped(reason);
+        if (drag && posing.Selection.Primary == PinChains.Hips)
+            DrawHolds(skeleton, false);
+        else if (drag && TimelineWindowViews.HeadDrag(layer, posing.Selection.Primary, skeleton))
+            DrawHolds(skeleton, true, posing.Selection.Primary!);
+        // A hand's or a foot's drag can turn the elbow or knee about the line to the aim; the drag keys the turned pose.
+        if (drag && posing.Selection.Primary is { } end && posing.BoneTree(skeleton).Index is var bones && bones.ContainsKey(end) &&
+            PinChains.Chain(skeleton, bones, new MotionPin(end)).Shape == PinChainShape.Limb)
         {
-            if (ImGui.RadioButton("Move##gizmo-move", move))
-                overlay.GizmoMoves = true;
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Muted, "Bend");
+            ImGui.SameLine(0, Theme.Gap);
+            var bend = overlay.DragBend;
+            ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(120), ImGui.GetContentRegionAvail().X));
+            if (ImGui.SliderFloat("##drag-bend", ref bend, -180, 180, "%.0f°", ImGuiSliderFlags.AlwaysClamp))
+                overlay.DragBend = Math.Clamp(bend, -180, 180);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Rotates the knee or elbow around the line to the target as you drag. Ctrl+click to type.");
         }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(moves ? "The gizmo on the character moves the bones." : "This layer doesn't move bones.");
-        if (overlay.GizmoWaits(layer, frame) is { } reason)
-            Widgets.HintWrapped(reason);
+    }
+
+    /// <summary>
+    /// The Hold boxes under the gizmo radios while Drag is chosen on the hips or on the <paramref name="head"/> or a bone of its back
+    /// (<paramref name="end"/>): a box for each bone that can hold where it is (<see cref="DragHolds"/>), wrapping under the first.
+    /// </summary>
+    private void DrawHolds(SkeletonDescription skeleton, bool head, string end = PinChains.Head)
+    {
+        var holds = overlay.Holds;
+        var bones = holds.Bones(skeleton, head, posing.Selection.Bones, end);
+        var any = false;
+        if (bones.Length > 0)
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Muted, "Hold");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip(!head
+                    ? "Ticked bones stay put while you drag the hips. Select a bone, then Ctrl+click the hips to add it."
+                    : end == PinChains.Head
+                        ? "Ticked bones stay put while you drag the head. Select a bone, then Ctrl+click the head to add it."
+                        : "Ticked bones stay put while you drag the back. Select a bone, then Ctrl+click the back bone to add it.");
+            ImGui.SameLine(0, Theme.Gap);
+            var start = ImGui.GetCursorPosX();
+            for (var i = 0; i < bones.Length; i++)
+            {
+                var bone = bones[i];
+                var label = DragHolds.Label(bone);
+                if (i > 0)
+                {
+                    ImGui.SameLine();
+                    if (ImGui.GetContentRegionAvail().X < ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X + ImGui.CalcTextSize(label).X)
+                    {
+                        ImGui.NewLine();
+                        ImGui.SetCursorPosX(start);
+                    }
+                }
+                var held = holds.Holds(head, bone);
+                if (ImGui.Checkbox($"{label}##hold-{bone}", ref held))
+                    holds.Hold(head, bone, held);
+                any |= held;
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip(AnimationPresentation.BoneName(bone));
+            }
+        }
+        if (!any)
+            Lu.HintWrapped(!head ? "Nothing is held; the hips move alone." : end == PinChains.Head ? "Nothing is held; the whole body follows the head." : "Nothing is held; the whole body follows the back.");
     }
 
     /// <summary>The rotation of the game camera's view, for the ball; null without a camera.</summary>

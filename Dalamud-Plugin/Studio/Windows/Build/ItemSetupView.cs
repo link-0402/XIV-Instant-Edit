@@ -7,6 +7,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Live;
 using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 
@@ -28,6 +29,7 @@ internal sealed class ItemSetupView
     private readonly TextureSlotEditor _textures;
     private readonly PortEditor _editor;
     private readonly ItemMetaPanel _meta;
+    private readonly Func<PortItem, string, string, Studio.HandoffAction?>? _handoff;
 
     /// <summary>Materials folded away, by item key and material index.</summary>
     private readonly HashSet<(uint Item, int Material)> _collapsed = new();
@@ -37,7 +39,9 @@ internal sealed class ItemSetupView
     private Target? _menuTarget;
     private int _popupMaterial = -1;
 
-    public ItemSetupView(StudioHost host, PortSession session, TextureThumbnailCache thumbs, TextureSlotEditor textures, PortEditor editor)
+    /// <param name="handoff">An open mod's hand-off for the file behind a tile: the item, the file's disk or game path, the tile's place. Null for the modpack.</param>
+    public ItemSetupView(StudioHost host, PortSession session, TextureThumbnailCache thumbs, TextureSlotEditor textures, PortEditor editor,
+        Func<PortItem, string, string, Studio.HandoffAction?>? handoff = null)
     {
         _host   = host;
         _session  = session;
@@ -45,6 +49,39 @@ internal sealed class ItemSetupView
         _textures = textures;
         _editor   = editor;
         _meta     = new ItemMetaPanel(host, session);
+        _handoff  = handoff;
+    }
+
+    // ── Hand-offs (an open mod only) ─────────────────────────────────────────
+
+    private Studio.HandoffAction? HandoffFor(PortItem item, string path, string place)
+        => _handoff != null && path.Length > 0 ? _handoff(item, path, place) : null;
+
+    private Studio.HandoffAction? HandoffFor(PortItem item, RaceModelEntry model)
+        => HandoffFor(item, model.UseDummy || model.UseVariants ? string.Empty : model.SourcePath, ItemFileNodes.Place(item, model: model));
+
+    private Studio.HandoffAction? HandoffFor(PortItem item, MaterialSetup mat)
+        => HandoffFor(item, mat.FromMod, ItemFileNodes.Place(item, material: mat));
+
+    private Studio.HandoffAction? HandoffFor(PortItem item, MaterialSetup mat, TextureSlot tex)
+        => HandoffFor(item, tex.IsShared || tex.UseWhiteDummy || tex.UseVariants ? string.Empty : tex.SourcePath, ItemFileNodes.Place(item, material: mat, texture: tex));
+
+    /// <summary>The hand-off as the tile's first action, greyed out with the reason when it can't run.</summary>
+    private static void AddHandoff(List<TileAction> actions, Studio.HandoffAction? handoff)
+    {
+        if (handoff != null)
+            actions.Insert(0, new TileAction(handoff.Icon, handoff.Block ?? handoff.Label, handoff.Run, Enabled: handoff.Block == null));
+    }
+
+    private static void HandoffMenuItem(Studio.HandoffAction? handoff)
+    {
+        if (handoff == null)
+            return;
+        ImGui.Separator();
+        if (ImGui.MenuItem(handoff.Label, string.Empty, false, handoff.Block == null))
+            handoff.Run();
+        if (handoff.Block != null)
+            Lu.Tooltip(handoff.Block);
     }
 
     private bool ShowThumbs => _host.Configuration.ShowThumbnails;
@@ -53,18 +90,18 @@ internal sealed class ItemSetupView
     {
         if (!_session.Loaded)
         {
-            Gui.Hint("Reading the game's item list");
+            Lu.Hint("Loading game items");
             return;
         }
 
         var item = _session.CurrentItem;
         if (item == null)
         {
-            Gui.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
+            Lu.Icon(FontAwesomeIcon.ArrowLeft, Theme.Muted);
             ImGui.SameLine();
-            Gui.HintWrapped(_session.Items.Count == 0
+            Lu.HintWrapped(_session.Items.Count == 0
                 ? "Nothing in the modpack yet. Add gear or a character feature from the game."
-                : "Pick one of the modpack's items on the left to set it up.");
+                : "Select an item on the left to set it up.");
             return;
         }
 
@@ -80,19 +117,22 @@ internal sealed class ItemSetupView
         if (ImGui.BeginChild("##tree", new Vector2(-1, total - metaH - splitter), false))
             DrawTree(item);
         ImGui.EndChild();
-        // The tree takes gear dragged out of the item browser.
-        if (SubjectDrop.Target() is { } subject)
+        // The tree takes gear dragged out of the item browser (a mod's window adds items from its own list).
+        if (!_session.ForMod && SubjectDrop.Target() is { } subject)
             _session.AddItem(subject);
 
-        bool released = Gui.HorizontalSplitter("##SplitMeta", ref metaH, minPane, total - minPane - splitter,
-            ImGui.GetContentRegionAvail().X, invert: true);
+        bool released = Lu.Splitter("##SplitMeta", ref metaH, minPane, total - minPane - splitter,
+            ImGui.GetContentRegionAvail().X, vertical: false, invert: true);
         if (ImGui.IsItemActive() || released)
             cfg.MetaPaneHeight = metaH / Theme.S(1);
         if (released)
             cfg.Save();
 
         if (ImGui.BeginChild("##meta", new Vector2(-1, -1), false))
-            _meta.Draw(item);
+        {
+            using (Lu.Disabled(ReadOnlyUi.Active))
+                _meta.Draw(item);
+        }
         ImGui.EndChild();
 
         DrawPopups(item);
@@ -109,8 +149,9 @@ internal sealed class ItemSetupView
 
         var badges = new List<Badge>();
         if (!item.HasWork)
-            badges.Add(new Badge("not set up", Theme.Faint, "Nothing is set for it yet: a build leaves it out."));
+            badges.Add(new Badge("not set up", Theme.Faint, "Not set up yet, so building will skip it."));
         badges.With(PackPlaceUi.PlaceBadge(_session, _session.PlaceOf(item), PackPlace.Default));
+        badges.With(Panels.ItemBrowserPanel.SharedModelBadge(_host.GameData, subject));
 
         var worst = PortValidator.WorstUnder(_session.Issues, target);
         uint icon = GameIcons.Of(subject);
@@ -124,7 +165,7 @@ internal sealed class ItemSetupView
             IconColor = Theme.Accent,
             DrawThumb = icon != 0 ? side => GameIcons.Draw(icon, side) : null,
             Badges    = badges,
-            Actions   = new[] { new TileAction(FontAwesomeIcon.Trash, "Remove from the modpack (its set-up is kept)", () => _editor.AskRemoveItem(item), Theme.Bad) },
+            Actions   = _session.ForMod ? null : new[] { new TileAction(FontAwesomeIcon.Trash, "Remove from the modpack (keeps its set-up)", () => _editor.AskRemoveItem(item), Theme.Bad) },
             Large     = true,
             Selected  = _session.Selection == target,
             Issue     = worst,
@@ -134,7 +175,7 @@ internal sealed class ItemSetupView
 
         if (result.Clicked)
             _session.Selection = target;
-        if (SubjectDrop.Target() is { } dropped)
+        if (!_session.ForMod && SubjectDrop.Target() is { } dropped)
             _session.AddItem(dropped);
     }
 
@@ -153,14 +194,19 @@ internal sealed class ItemSetupView
         for (int i = 0; i < item.Models.Count; i++)
             DrawModel(item, i, new Vector2(width, tileH));
 
+        // A read-only set-up has no "+" rows: nothing can be added to it.
+        bool canAdd = !ReadOnlyUi.Active;
         if (item.Subject.MultiRace)
         {
-            var addable = _session.AddableRaces(item);
-            var hint = addable.Count > 0 ? "Race model — or drop .mdl files on a race's tile" : "Every race that can have this already has a model";
-            if (DropZone.Draw("+model", hint, FontAwesomeIcon.Plus, zone, null).Clicked && addable.Count > 0)
-                _openPopup = PortEditor.AddRacePopup;
+            if (canAdd)
+            {
+                var addable = _session.AddableRaces(item);
+                var hint = addable.Count > 0 ? "Race model, or drop .mdl files on a race tile" : "All supported races already have a model";
+                if (DropZone.Draw("+model", hint, FontAwesomeIcon.Plus, zone, null).Clicked && addable.Count > 0)
+                    _openPopup = PortEditor.AddRacePopup;
+            }
             if (item.Models.Count == 0)
-                Gui.HintWrapped("No model files yet — without one, only materials and textures are replaced.");
+                Lu.HintWrapped("No model files yet. Only materials and textures will be replaced.");
         }
 
         ImGui.Spacing();
@@ -173,14 +219,14 @@ internal sealed class ItemSetupView
             for (int t = 0; t < item.Materials[m].Textures.Count; t++)
                 DrawTexture(item, m, t, new Vector2(width, tileH), indent);
 
-            if (DropZone.Draw($"+tex{m}", "Texture slot", FontAwesomeIcon.Plus, zone, null, indent).Clicked)
+            if (canAdd && DropZone.Draw($"+tex{m}", "Texture slot", FontAwesomeIcon.Plus, zone, null, indent).Clicked)
             {
                 _popupMaterial = m;
                 _openPopup = PortEditor.AddTexturePopup;
             }
         }
 
-        if (DropZone.Draw("+material", "Material — one more mesh slot", FontAwesomeIcon.Plus, zone, null).Clicked)
+        if (canAdd && DropZone.Draw("+material", "Material — another mesh slot", FontAwesomeIcon.Plus, zone, null).Clicked)
             _openPopup = PortEditor.AddMaterialPopup;
         ImGui.PopID();
     }
@@ -202,20 +248,21 @@ internal sealed class ItemSetupView
         var badges = new List<Badge>();
         if (!_host.GameData.GetNativeRaces(subject).Contains(model.RaceGender))
             badges.Add(subject is GearSubject
-                ? new Badge("override", Theme.Accent, "This race has no model by default — an Eqdp override is added so the game uses this one.")
+                ? new Badge("override", Theme.Accent, "This race has no model by default. An EQDP entry tells the game to use this one.")
                 : new Badge("no vanilla", Theme.Warn, subject.NoVanillaModelHint));
         if (model.UseVariants && !model.UseDummy)
-            badges.With(_session.VariantGroupOf(model) is { } group ? new Badge(group.Name, Theme.Accent, $"Each file becomes an option of {group.Name}.") : null);
+            badges.With(_session.VariantGroupOf(model) is { } group ? new Badge(group.Name, Theme.Accent, $"Each file becomes an option in {group.Name}.") : null);
         else
             badges.With(PackPlaceUi.PlaceBadge(_session, _session.PlaceOf(item, model), _session.PlaceOf(item)));
 
         var actions = new List<TileAction>
         {
-            new(FontAwesomeIcon.FolderOpen, subject.HasRaces ? "Pick the .mdl this race is made from" : "Pick the .mdl", () => _editor.BrowseModel(model)),
+            new(FontAwesomeIcon.FolderOpen, subject.HasRaces ? "Choose the .mdl file for this race" : "Choose the .mdl file", () => _editor.BrowseModel(item, model)),
         };
         if (subject.MultiRace && !PortSession.IsBaseRace(item, model.RaceGender))
-            actions.Add(new TileAction(FontAwesomeIcon.Trash, "Remove this race (the file on disk is not touched)",
+            actions.Add(new TileAction(FontAwesomeIcon.Trash, "Remove this race. Your file is not deleted.",
                 () => _session.RemoveModel(item, index), Theme.Bad));
+        AddHandoff(actions, HandoffFor(item, model));
 
         RevealHere(target);
         var worst = PortValidator.WorstUnder(_session.Issues, target);
@@ -259,7 +306,7 @@ internal sealed class ItemSetupView
         if (model.UseVariants)
             return model.VariantPaths.Count == 0
                 ? ("Variants · no files set", Theme.Faint)
-                : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", model.VariantPaths.Select(Path.GetFileName))}", null);
+                : ($"Variants · {model.VariantPaths.Count} file(s): {string.Join(", ", PortSession.VariantNames(model.VariantPaths))}", null);
         if (string.IsNullOrWhiteSpace(model.SourcePath))
             return ("No model file set — drop a .mdl here", Theme.Faint);
         return ($"Model · {Path.GetFileName(model.SourcePath)}", null);
@@ -276,6 +323,9 @@ internal sealed class ItemSetupView
             _collapsed.Remove(key);
         bool open = !_collapsed.Contains(key);
 
+        var actions = new List<TileAction> { new(FontAwesomeIcon.Trash, "Remove this material", () => _editor.AskRemoveMaterial(item, index), Theme.Bad) };
+        AddHandoff(actions, HandoffFor(item, mat));
+
         RevealHere(target);
         var worst = PortValidator.WorstUnder(_session.Issues, target);
         var result = Tile.Draw(new TileSpec
@@ -287,9 +337,9 @@ internal sealed class ItemSetupView
             Detail    = item.Subject.MaterialGamePath(mat.Name, _session.NamingRace(item)),
             Icon      = FontAwesomeIcon.Palette,
             IconColor = Theme.Accent,
-            Badges    = new List<Badge> { new($"slot {index + 1}", Theme.Muted, $"Mesh slot {index + 1}: the model's material slot {index + 1} references this material by its name.") }
+            Badges    = new List<Badge> { new($"slot {index + 1}", Theme.Muted, $"Mesh slot {index + 1}: the model refers to this material by name.") }
                 .With(PackPlaceUi.PlaceBadge(_session, _session.PlaceOf(item, mat), _session.PlaceOf(item))),
-            Actions   = new[] { new TileAction(FontAwesomeIcon.Trash, "Remove this material", () => _editor.AskRemoveMaterial(item, index), Theme.Bad) },
+            Actions   = actions,
             Selected  = _session.Selection == target,
             Issue     = worst,
             IssueText = worst != null ? IssuesText(target) : null,
@@ -316,26 +366,27 @@ internal sealed class ItemSetupView
         var tex    = mat.Textures[index];
         var target = new Target(TargetKind.Texture, item.Key, materialIndex, index);
         var gamePath = item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix));
-        var (text, color) = Describe(tex);
+        var (text, color) = Describe(mat, tex);
 
         var badges = new List<Badge>();
         if (tex.IsShared)
-            badges.Add(new Badge("shared", Theme.Accent, $"Uses {tex.SharedGamePath}, which the material it was copied from writes. No texture of its own is written."));
+            badges.Add(new Badge("shared", Theme.Accent, $"Shares {tex.SharedGamePath} with the source material without writing a separate file."));
         if (!ShaderInfo.SupportedTextures(mat.ShaderType).Contains(tex.Type))
-            badges.Add(new Badge("unusual", Theme.Warn, $"Not normally used by {ShaderInfo.DisplayName(mat.ShaderType)} — the shader may ignore it."));
+            badges.Add(new Badge("unusual", Theme.Warn, $"Not normally used by {ShaderInfo.DisplayName(mat.ShaderType)}. The shader may ignore it."));
         if (tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared)
-            badges.With(_session.VariantGroupOf(tex) is { } group ? new Badge(group.Name, Theme.Accent, $"Each image becomes an option of {group.Name}.") : null);
+            badges.With(_session.VariantGroupOf(tex) is { } group ? new Badge(group.Name, Theme.Accent, $"Each image becomes an option in {group.Name}.") : null);
         else if (!tex.IsShared)
             badges.With(PackPlaceUi.PlaceBadge(_session, _session.PlaceOf(item, mat, tex), _session.PlaceOf(item, mat)));
 
         var actions = new List<TileAction>();
         if (!tex.IsShared)
-            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, "Pick the image this texture is made from", () => _editor.BrowseTexture(tex)));
+            actions.Add(new TileAction(FontAwesomeIcon.FolderOpen, "Choose source image", () => _editor.BrowseTexture(tex, mat)));
         actions.Add(new TileAction(FontAwesomeIcon.Trash, "Remove this texture slot", () => _session.RemoveTexture(item, materialIndex, index), Theme.Bad));
+        AddHandoff(actions, HandoffFor(item, mat, tex));
 
         RevealHere(target);
         var worst = PortValidator.WorstUnder(_session.Issues, target);
-        var drop = tex.IsShared ? null : _textures.DropRule(tex);
+        var drop = tex.IsShared ? null : _textures.DropRule(tex, mat);
         var result = Tile.Draw(new TileSpec
         {
             Id            = $"tex{materialIndex}.{index}",
@@ -343,10 +394,12 @@ internal sealed class ItemSetupView
             Title         = TextureTypeInfo.DisplayName(tex.Type),
             Subtitle      = text,
             SubtitleColor = color,
-            Detail        = !tex.IsShared && !tex.UseWhiteDummy && !string.IsNullOrWhiteSpace(tex.SourcePath) ? tex.SourcePath : tex.IsShared ? tex.SharedGamePath : gamePath,
+            Detail        = tex.IsShared ? tex.SharedGamePath
+                          : tex.UseVariants && !tex.UseWhiteDummy && tex.VariantPaths.Count > 0 ? string.Join(", ", PortSession.VariantNames(tex.VariantPaths))
+                          : !tex.UseWhiteDummy && !string.IsNullOrWhiteSpace(tex.SourcePath) ? tex.SourcePath : gamePath,
             Icon          = FontAwesomeIcon.Image,
             IconColor     = Theme.Accent,
-            DrawThumb     = ShowThumbs ? side => _thumbs.Draw(tex, side) : null,
+            DrawThumb     = ShowThumbs ? side => _thumbs.Draw(tex, side, mat.ShaderType == ShaderType.Hair) : null,
             Badges        = badges,
             Actions       = actions,
             Selected      = _session.Selection == target,
@@ -367,15 +420,27 @@ internal sealed class ItemSetupView
         }
     }
 
-    /// <summary>What a texture tile says under its role: where its image comes from.</summary>
+    /// <summary>What a texture tile says under its role: where its image comes from, and what a dyeable diffuse makes of it.</summary>
+    private static (string Text, Vector4? Color) Describe(MaterialSetup mat, TextureSlot tex)
+    {
+        if (DyeableSetup.MakesIndex(mat, tex))
+            return ("From diffuse", Theme.Accent);
+        if (ReferenceEquals(DyeableSetup.DiffuseOf(mat), tex))
+            return ($"Dyeable · {Path.GetFileName(tex.SourcePath)}", null);
+        var (text, color) = Describe(tex);
+        return DyeableSetup.ShadesMask(mat, tex) ? ($"{text} · shaded by diffuse", color) : (text, color);
+    }
+
     private static (string Text, Vector4? Color) Describe(TextureSlot tex)
     {
         if (tex.IsShared)
             return ($"Shared · {Path.GetFileName(tex.SharedGamePath)}", Theme.Accent);
         if (tex.UseWhiteDummy)
             return ($"Placeholder · {DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset).Label}", Theme.Accent);
+        if (tex.UseVariants && tex.VariantPaths.Count > 0)
+            return ($"Variants · {tex.VariantPaths.Count} file(s)", null);
         if (string.IsNullOrWhiteSpace(tex.SourcePath))
-            return ("No image set — drop one here", Theme.Faint);
+            return (tex.UseVariants ? "No variant files — drop images here" : "No image set — drop one here", Theme.Faint);
         if (tex.UseVariants)
             return ($"Variants · {Path.GetFileName(tex.SourcePath.TrimEnd('\\', '/'))}", null);
         return ($"Texture · {Path.GetFileName(tex.SourcePath)}", null);
@@ -416,17 +481,30 @@ internal sealed class ItemSetupView
             return;
         }
 
+        // A read-only set-up's menus only copy.
+        bool readOnly = ReadOnlyUi.Active;
         switch (t.Kind)
         {
-            case TargetKind.Material:
+            case TargetKind.Material when readOnly && t.Index >= 0 && t.Index < item.Materials.Count:
+                if (ImGui.MenuItem("Copy game path"))
+                    ImGui.SetClipboardText(MaterialPath(item, item.Materials[t.Index]));
+                break;
+
+            case TargetKind.Material when !readOnly:
                 _editor.DrawMaterialMenu(item, t.Index);
+                if (t.Index >= 0 && t.Index < item.Materials.Count)
+                    HandoffMenuItem(HandoffFor(item, item.Materials[t.Index]));
                 break;
 
             case TargetKind.Texture when t.Index >= 0 && t.Index < item.Materials.Count
                                       && t.SubIndex >= 0 && t.SubIndex < item.Materials[t.Index].Textures.Count:
+                var slot = item.Materials[t.Index].Textures[t.SubIndex];
                 if (ImGui.MenuItem("Copy game path"))
-                    ImGui.SetClipboardText(item.Subject.TextureGamePath(
-                        MaterialNaming.ComposeTextureName(item.Materials[t.Index].Name, item.Materials[t.Index].Textures[t.SubIndex].Postfix)));
+                    ImGui.SetClipboardText(!string.IsNullOrWhiteSpace(slot.GamePath) ? slot.GamePath
+                        : item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(item.Materials[t.Index].Name, slot.Postfix)));
+                if (readOnly)
+                    break;
+                HandoffMenuItem(HandoffFor(item, item.Materials[t.Index], slot));
                 ImGui.Separator();
                 if (ImGui.MenuItem("Remove this texture slot"))
                     _session.RemoveTexture(item, t.Index, t.SubIndex);
@@ -436,7 +514,9 @@ internal sealed class ItemSetupView
                 var model = item.Models[t.Index];
                 if (ImGui.MenuItem("Copy game path"))
                     ImGui.SetClipboardText(item.Subject.ModelGamePath(model.RaceGender));
-                if (item.Subject.MultiRace && !PortSession.IsBaseRace(item, model.RaceGender))
+                if (!readOnly)
+                    HandoffMenuItem(HandoffFor(item, model));
+                if (!readOnly && item.Subject.MultiRace && !PortSession.IsBaseRace(item, model.RaceGender))
                 {
                     ImGui.Separator();
                     if (ImGui.MenuItem("Remove this race"))
@@ -449,5 +529,12 @@ internal sealed class ItemSetupView
                 break;
         }
         ImGui.EndPopup();
+    }
+
+    /// <summary>A material's game path: where the mod has it, else where a build writes it.</summary>
+    private string MaterialPath(PortItem item, MaterialSetup mat)
+    {
+        var race = _session.NamingRace(item);
+        return mat.ModPaths.TryGetValue(race?.RaceCode ?? string.Empty, out var own) ? own : item.Subject.MaterialGamePath(mat.Name, race);
     }
 }

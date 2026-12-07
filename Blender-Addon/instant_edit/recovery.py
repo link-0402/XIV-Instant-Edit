@@ -123,7 +123,7 @@ def _request_reattach(
                 endpoint="/context/reattach",
                 operation="context_reattach",
                 code="response_too_large",
-                cause="The Dalamud plugin returned a response larger than the bridge limit.",
+                cause="The Dalamud plugin's response exceeded the size limit.",
             )
             continue
         except (URLError, TimeoutError, OSError, ValueError, UnicodeError):
@@ -208,8 +208,8 @@ def _poll_recovery_results():
             props = getattr(bpy.context.scene, "xiv_ie_instant_edit_props", None)
             if props is not None and failed:
                 props.last_status = (
-                    f"Recovered {recovered} XIV Instant Edit context(s); "
-                    f"{failed} context(s) could not reconnect. Re-import if needed."
+                    f"Reconnected {recovered} XIV Instant Edit context(s); {failed} "
+                    "could not reconnect. Re-import if needed."
                 )
             elif props is not None and recovered > 1:
                 props.last_status = f"Reconnected {recovered} XIV Instant Edit contexts."
@@ -250,7 +250,7 @@ def _run_scheduled_recovery():
             operation="context_recovery",
             stage="recovery_startup",
             code="context_recovery_failed",
-            cause="Blender could not start recovery of saved XIV Instant Edit contexts.",
+            cause="Blender could not start reconnecting saved XIV Instant Edit contexts.",
             remedy="Restart Blender and re-import any context that remains disconnected.",
             endpoint="/context/reattach",
             exception=error,
@@ -273,7 +273,7 @@ def schedule_recovery() -> None:
             operation="context_recovery",
             stage="recovery_scheduling",
             code="recovery_timer_unavailable",
-            cause="Blender could not schedule saved-context recovery.",
+            cause="Blender could not schedule reconnecting saved contexts.",
             remedy="Restart Blender and re-import any context that remains disconnected.",
             endpoint="/context/reattach",
             exception=error,

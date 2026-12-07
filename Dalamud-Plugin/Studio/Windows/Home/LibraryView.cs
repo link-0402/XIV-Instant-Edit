@@ -9,7 +9,7 @@ using InstantEdit.Studio.Services.Library;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Studio;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Home;
 
@@ -30,12 +30,12 @@ internal sealed class LibraryView
     // In SearchIn's order.
     private static readonly string[] SearchInLabels =
     {
-        "Name", "Author", "Tag", "Folder", "Anything it changes", "Item", "Emote", "Face", "Hair", "Standing idle", "Groundsit", "Chair sit",
+        "Name", "Author", "Tag", "Folder", "Anything it changes", "Item", "Emote", "Face", "Hair", "Standing idle", "Ground sit", "Chair sit",
     };
     private static readonly string[] SearchHints =
     {
         "Search mod names", "Search authors", "Search tags", "Folder in Penumbra (Gear/Shoes)",
-        "Item, emote, face, hair or pose", "Item name or model id (e6016)", "Emote name",
+        "Item, emote, face, hair or pose", "Item name or model ID (e6016)", "Emote name",
         "Race, gender and face number", "Race, gender and hair number", "Race or pose number", "Race or pose number", "Race or pose number",
     };
     private static readonly string[] ShowLabels = { "All mods", "Active", "Disabled", "Not enabled anywhere", "Duplicates" };
@@ -77,7 +77,7 @@ internal sealed class LibraryView
             _library.RefreshInstalled();
 
         ImGui.Spacing();
-        ImGui.TextColored(Theme.Muted, "Build a new mod from your own files, or open any mod from your Penumbra library to see what it is made of and change any of it.");
+        ImGui.TextColored(Theme.Muted, "Build a new mod from your own files, or open a Penumbra mod to inspect and edit it.");
         ImGui.Spacing();
 
         DrawActions(penumbra);
@@ -90,9 +90,9 @@ internal sealed class LibraryView
         }
         if (_library.IsInstalling)
         {
-            Gui.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
+            Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
             ImGui.SameLine();
-            ImGui.TextColored(Theme.Accent, "Penumbra is importing the package. It opens in a window when it is done.");
+            ImGui.TextColored(Theme.Accent, "Penumbra is importing the package. It will open when done.");
             ImGui.Spacing();
         }
         DrawRecent();
@@ -100,9 +100,9 @@ internal sealed class LibraryView
         if (!penumbra)
         {
             ImGui.Spacing();
-            Gui.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
+            Lu.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
             ImGui.SameLine();
-            ImGui.TextColored(Theme.Warn, "Penumbra is not available, so its mod library cannot be listed. You can still open a mod folder.");
+            ImGui.TextColored(Theme.Warn, "Penumbra is not available. You can still open a mod folder.");
         }
         else
         {
@@ -130,25 +130,25 @@ internal sealed class LibraryView
             Subtitle  = packed > 0
                 ? $"{(string.IsNullOrWhiteSpace(cfg.ModName) ? "Your modpack" : cfg.ModName)} · {packed} item(s)"
                 : "Gear, features, weapons or animations from your own files",
-            Detail    = "Set it up from your own files, then build it into Penumbra",
+            Detail    = "Set up your files, then build into Penumbra",
             Icon      = FontAwesomeIcon.Hammer,
             IconColor = Theme.Accent,
         }, size);
         if (build.Clicked)
             _host.OpenBuild();
 
-        using (Gui.Disabled(!penumbra))
+        using (Lu.Disabled(!penumbra))
         {
             ImGui.SameLine(0, spacing);
             var import = Tile.Draw(new TileSpec
             {
                 Id = "import", Title = "Import a mod package", Subtitle = ".pmp, .ttmp or .ttmp2",
-                Detail = "Penumbra installs it, then it opens in a window",
+                Detail = "Installs into Penumbra, then opens in a window",
                 Icon = FontAwesomeIcon.FileImport, IconColor = Theme.Accent,
                 Drop = new FileDropRule(p => p.Files.Count == 1 && IsPackage(p.Files[0]) ? null : "Drop one .pmp, .ttmp or .ttmp2 file.", _ => { }),
             }, size);
             if (import.Clicked)
-                Gui.Dialogs.OpenFileDialog("Import a mod package", "Mod packages{.pmp,.ttmp,.ttmp2}", (ok, path) => { if (ok) Install(path); });
+                LocalWidgets.Dialogs.OpenFileDialog("Import a mod package", "Mod packages{.pmp,.ttmp,.ttmp2}", (ok, path) => { if (ok) Install(path); });
             if (import.Dropped is { } dropped)
                 Install(dropped.Files[0]);
         }
@@ -162,7 +162,7 @@ internal sealed class LibraryView
             Drop = new FileDropRule(p => p.Folders.Count == 1 ? null : "Drop one mod folder.", _ => { }),
         }, size);
         if (open.Clicked)
-            Gui.Dialogs.OpenFolderDialog("Open a mod folder", (ok, path) => { if (ok) Open(path); });
+            LocalWidgets.Dialogs.OpenFolderDialog("Open a mod folder", (ok, path) => { if (ok) Open(path); });
         if (open.Dropped is { } folder)
             Open(folder.Folders[0]);
     }
@@ -184,13 +184,22 @@ internal sealed class LibraryView
     // Recent and library
     // ─────────────────────────────────────────────────────────────────────────
 
+    // Which recent folders still exist, looked up every two seconds rather than every frame.
+    private List<string> _recent = new();
+    private DateTime _recentChecked;
+
     private void DrawRecent()
     {
-        var recent = _host.Configuration.RecentProjects.Where(Directory.Exists).Take(4).ToList();
+        if (DateTime.UtcNow - _recentChecked > TimeSpan.FromSeconds(2))
+        {
+            _recent = _host.Configuration.RecentProjects.Where(Directory.Exists).Take(4).ToList();
+            _recentChecked = DateTime.UtcNow;
+        }
+        var recent = _recent;
         if (recent.Count == 0)
             return;
 
-        Gui.SectionHeader("Recent");
+        Lu.SectionHeader("Recent");
         float spacing = ImGui.GetStyle().ItemSpacing.X;
         float width = (ImGui.GetContentRegionAvail().X - spacing * 3) / 4;
         for (int i = 0; i < recent.Count; i++)
@@ -218,29 +227,29 @@ internal sealed class LibraryView
     {
         var installed = _library.Installed;
         ImGui.Spacing();
-        Gui.SectionHeader(installed == null ? "Your mods" : $"Your mods ({installed.Count})");
+        Lu.SectionHeader(installed == null ? "Your mods" : $"Your mods ({installed.Count})");
 
         float spacing0 = ImGui.GetStyle().ItemSpacing.X;
         ImGui.SetNextItemWidth(Theme.S(170));
-        ComboWheel.Combo("##searchin", ref _searchIn, SearchInLabels);
+        Lu.Combo("##searchin", ref _searchIn, SearchInLabels);
         ImGui.SameLine();
         ImGui.SetNextItemWidth(Math.Max(Theme.S(160), ImGui.GetContentRegionAvail().X - Theme.S(170 + 150 + 40) - spacing0 * 3));
         ImGui.InputTextWithHint("##search", SearchHints[_searchIn], ref _search, 256);
         ImGui.SameLine();
         var collection = _library.PlayerCollection();
         ImGui.SetNextItemWidth(Theme.S(170));
-        ComboWheel.Combo("##show", ref _show, ShowLabels);
+        Lu.Combo("##show", ref _show, ShowLabels);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(collection is { } shownIn
-                ? $"Active and Disabled go by {shownIn.Name}, the collection your character uses."
-                : "Active and Disabled go by the collection your character uses.");
+                ? $"Active and Disabled follow {shownIn.Name}, your character's collection."
+                : "Active and Disabled follow your character's collection.");
         ImGui.SameLine();
         ImGui.SetNextItemWidth(Theme.S(150));
-        ComboWheel.Combo("##sort", ref _sort, SortLabels);
+        Lu.Combo("##sort", ref _sort, SortLabels);
         ImGui.SameLine();
-        using (Gui.Disabled(_library.IsListing))
+        using (Lu.Disabled(_library.IsListing))
         {
-            if (Gui.IconButton(FontAwesomeIcon.SyncAlt, "refresh", "List Penumbra's mods again.\nCtrl+click to also read every mod's files again."))
+            if (Lu.IconButton("refresh", FontAwesomeIcon.SyncAlt, "Refresh the mod list.\nCtrl+click to also re-read every mod's files."))
             {
                 if (ImGui.GetIO().KeyCtrl)
                     _library.Scans.ForgetAll();
@@ -251,9 +260,9 @@ internal sealed class LibraryView
 
         if (installed == null)
         {
-            Gui.Icon(FontAwesomeIcon.Hourglass, Theme.Muted);
+            Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Muted);
             ImGui.SameLine();
-            Gui.Hint("Listing Penumbra's mods");
+            Lu.Hint("Listing Penumbra's mods");
             return;
         }
 
@@ -276,11 +285,11 @@ internal sealed class LibraryView
                     || (needActive && active == null) || (needSizes && sizes == null);
         if (scans.Progress is { } progress)
         {
-            Gui.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
+            Lu.Icon(FontAwesomeIcon.Hourglass, Theme.Accent);
             ImGui.SameLine();
             ImGui.TextColored(Theme.Accent, $"Checking {installed.Count} mods");
             ImGui.SameLine();
-            Gui.Hint(progress.Total > 1 ? $"{progress.Phase} ({progress.Current} of {progress.Total})" : progress.Phase);
+            Lu.Hint(progress.Total > 1 ? $"{progress.Phase} ({progress.Current} of {progress.Total})" : progress.Phase);
             ImGui.SameLine();
             if (ImGui.SmallButton("Cancel##scan"))
             {
@@ -297,10 +306,10 @@ internal sealed class LibraryView
         {
             if (scans.Progress == null)
             {
-                Gui.Hint(scans.Error
-                    ?? (_show == ShowUnused && usage == null ? "Penumbra did not say which mods are enabled."
-                      : needActive && active == null && collection == null ? "Penumbra did not say which collection your character uses."
-                      : needActive && active == null && scans.ActiveUnknown ? $"Penumbra did not say which mods are enabled in {collection?.Name}."
+                Lu.Hint(scans.Error
+                    ?? (_show == ShowUnused && usage == null ? "Could not get the enabled mods from Penumbra."
+                      : needActive && active == null && collection == null ? "Could not get your character's collection from Penumbra."
+                      : needActive && active == null && scans.ActiveUnknown ? $"Could not get the enabled mods for {collection?.Name} from Penumbra."
                       : "Waiting for the scan."));
             }
             return;
@@ -352,12 +361,12 @@ internal sealed class LibraryView
         if (_shown.Count == 0)
         {
             bool unsearched = search.Length == 0 && !needChanges;
-            Gui.Hint(installed.Count == 0 ? "Penumbra has no mods yet."
-                : _show == ShowDuplicates && unsearched ? "No mod is installed twice."
+            Lu.Hint(installed.Count == 0 ? "Penumbra has no mods yet."
+                : _show == ShowDuplicates && unsearched ? "No duplicate mods found."
                 : _show == ShowUnused && unsearched ? "Every mod is enabled somewhere."
-                : _show == ShowActive && unsearched ? $"No mod is active in {collection?.Name ?? "your collection"}."
+                : _show == ShowActive && unsearched ? $"No mods are active in {collection?.Name ?? "your collection"}."
                 : _show == ShowDisabled && unsearched ? $"Every mod is active in {collection?.Name ?? "your collection"}."
-                : "No mod matches the search.");
+                : "No mods match your search.");
             return;
         }
 
@@ -407,7 +416,7 @@ internal sealed class LibraryView
             return;
         if (ImGui.MenuItem("Open"))
             Open(mod.FullPath);
-        if (ImGui.MenuItem("Open the mod's folder"))
+        if (ImGui.MenuItem("Open mod folder"))
         {
             try
             {
@@ -416,7 +425,7 @@ internal sealed class LibraryView
             }
             catch (Exception ex)
             {
-                _error = $"The folder could not be opened: {ex.Message}";
+                _error = $"Could not open folder: {ex.Message}";
             }
         }
         if (ImGui.MenuItem("Select in Penumbra"))
@@ -515,8 +524,6 @@ internal sealed class LibraryView
             badges.Add(new Badge("Active", Theme.Good, $"Enabled in {key.Collection ?? "your collection"}."));
         if (key.Open)
             badges.Add(new Badge("Open", Theme.Good, "Open in a window."));
-        if (mod.HasProject)
-            badges.Add(new Badge("Your files", Theme.Accent, "Has files of your own that are kept in step with their sources."));
         if (key.Unused)
             badges.Add(new Badge("Unused", Theme.Warn, "Not enabled in any collection."));
         if (key.Copies is { } copies)
@@ -529,7 +536,7 @@ internal sealed class LibraryView
            + (bytes is { } total ? $"\nSize: {ResourceTreeView.FormatSize(total)}" : string.Empty)
            + (mod.Added != default ? $"\nAdded: {mod.Added.ToLocalTime():yyyy-MM-dd HH:mm}" : string.Empty)
            + (!string.IsNullOrEmpty(changed) ? $"\n\nChanges:\n{changed}" : string.Empty)
-           + "\n\nClick to open it in a window.";
+           + "\n\nClick to open in a window.";
 
     /// <summary>A mod's changes one per line, the ones the search matched first and marked "> ", the first ten.</summary>
     private static string ChangesText(IReadOnlyList<ChangeTag> tags, SearchIn kind, string search)

@@ -95,7 +95,7 @@ internal static class DuplicateModScan
         for (int i = 0; i < candidates.Length; i++)
         {
             token.ThrowIfCancellationRequested();
-            progress?.Report(new CheckProgress("Comparing mods with equal names", i + 1, candidates.Length));
+            progress?.Report(new CheckProgress("Comparing mods with the same name", i + 1, candidates.Length));
             if (fingerprint(candidates[i].FullPath) is { } print)
                 prints.Add((candidates[i], $"{NameKey(candidates[i].Name)}\n{print.Key}"));
         }

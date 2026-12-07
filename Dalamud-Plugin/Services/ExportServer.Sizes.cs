@@ -27,6 +27,10 @@ public sealed partial class ExportServer
 
         [JsonPropertyName("sha256")]
         public string? Sha256 { get; set; }
+
+        /// <summary>The size's body (Rue, YAB...): a separator option goes between sizes of different bodies.</summary>
+        [JsonPropertyName("section")]
+        public string? Section { get; set; }
     }
 
     /// <summary>
@@ -70,6 +74,7 @@ public sealed partial class ExportServer
         [JsonPropertyName("sizes")]
         public List<SizeFileRequest>? Sizes { get; set; }
 
+        /// <summary>Read and ignored: a size that replaces a file always backs it up.</summary>
         [JsonPropertyName("backupExisting")]
         public bool BackupExisting { get; set; }
 
@@ -84,6 +89,10 @@ public sealed partial class ExportServer
 
         [JsonPropertyName("estEntries")]
         public List<EstEntryRequest>? EstEntries { get; set; }
+
+        /// <summary>The race the sizes are reshaped for, when racially scaled; see <see cref="ScaledModelRace"/>.</summary>
+        [JsonPropertyName("racialScalingRace")]
+        public int? RacialScalingRace { get; set; }
     }
 
     private async Task<(int Status, string Body)> HandleSizesExportAsync(HttpRequest request)
@@ -141,7 +150,7 @@ public sealed partial class ExportServer
             else if (string.IsNullOrWhiteSpace(target.TargetFilePath) ||
                      string.IsNullOrWhiteSpace(target.SourceModDirectory))
                 receipt = new ExportReceipt(false, ResultCode.MissingSourceTarget,
-                    "the import has no original Penumbra mod destination");
+                    "This import has no original Penumbra mod to export to.");
             else
             {
                 var result = await _sizesExports.ApplySizesExportAsync(
@@ -150,13 +159,12 @@ public sealed partial class ExportServer
                     target.SourceModRootPath,
                     target.TargetRelativePath,
                     target.GamePath,
-                    sizes.Select((size, index) => new SizeExportFile(size.Name!, staged[index].FilePath))
+                    sizes.Select((size, index) => new SizeExportFile(size.Name!, staged[index].FilePath, size.Section))
                         .ToArray(),
                     export.DefaultSize ?? sizes[0].Name!,
                     export.VariantTarget!,
                     export.VariantGroupName,
                     export.VariantTargetId,
-                    export.BackupExisting,
                     target.SourceOption,
                     target.SourceOptionStatus,
                     target.SourceModStableId,
@@ -165,7 +173,8 @@ public sealed partial class ExportServer
                     export.AttributeMasks,
                     target.ResolvedGamePath,
                     AttributeGroupService.KnownManipulations(target),
-                    export.EstEntries).ConfigureAwait(false);
+                    export.EstEntries,
+                    ScaledModelRace(target, export.RacialScalingRace)).ConfigureAwait(false);
                 receipt = new ExportReceipt(
                     result.Success, result.Code, result.Message, result.WarningList, result.TargetFilePath,
                     result.DestinationName);
@@ -174,7 +183,7 @@ public sealed partial class ExportServer
         catch (Exception e)
         {
             _log.Error(e, "Sizes export processing failed.");
-            receipt = new ExportReceipt(false, ResultCode.InternalError, "export processing failed");
+            receipt = new ExportReceipt(false, ResultCode.InternalError, "Export failed.");
         }
         finally
         {
@@ -207,7 +216,8 @@ public sealed partial class ExportServer
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var size in request.Sizes)
         {
-            if (size is null || !SizesExportService.IsSafeSizeName(size.Name) || !names.Add(size.Name!))
+            if (size is null || !SizesExportService.IsSafeSizeName(size.Name) || !names.Add(size.Name!) ||
+                (size.Section is not null && !SizesExportService.IsSafeSizeName(size.Section)))
                 return ResultCode.InvalidSizeName;
             if (string.IsNullOrWhiteSpace(size.FilePath) || string.IsNullOrWhiteSpace(size.Sha256))
                 return ResultCode.MissingField;
@@ -232,12 +242,13 @@ public sealed partial class ExportServer
             request.VariantGroupName,
             request.VariantTargetId,
             request.DefaultSize,
-            Sizes = request.Sizes?.Select(size => new { size.Name, size.FilePath, size.Size, size.Sha256 }).ToArray(),
+            Sizes = request.Sizes?.Select(size => new { size.Name, size.FilePath, size.Size, size.Sha256, size.Section }).ToArray(),
             request.BackupExisting,
             request.CreateAttributeGroups,
             request.AttributeTags,
             request.AttributeMasks,
             request.EstEntries,
+            request.RacialScalingRace,
         })));
 
     /// <summary>One hash over every size's file, for the export reservation, which records one file.</summary>

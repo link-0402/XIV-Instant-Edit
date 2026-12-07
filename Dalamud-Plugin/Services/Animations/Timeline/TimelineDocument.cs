@@ -1,4 +1,5 @@
 ﻿using System.Collections.Immutable;
+using System.Text.Json.Serialization;
 using InstantEdit.Services.Animations.Motion;
 
 namespace InstantEdit.Services.Animations.Timeline;
@@ -33,8 +34,22 @@ internal enum TimelineAccess : byte
 /// <param name="Group">Shared by the entries one Add created together, such as a prop's parts; null when alone.</param>
 /// <param name="CloneOf">For a copy of a loaded entry, that entry's "t" key: saving copies every byte of it, not only the fields shown.</param>
 /// <param name="Loop">A kept moving face that loops (see <see cref="TimelineDocument.Loops"/>): saved as copies of itself back to back.</param>
-/// <param name="Look">An effect's changed look (tint, size, colours): saving writes it into a copy of the effect (<see cref="TimelineEffectLooks.Bake"/>); null when unchanged.</param>
+/// <param name="Look">An effect's changed look (tint, place, colours, where it stops): saving writes it into a copy of the effect (<see cref="TimelineEffectLooks.Bake"/>); null when unchanged.</param>
 /// <param name="Pin">A sound event that always plays one alternative of its random set: that alternative's id (<see cref="TimelineSoundAlternative.Id"/>); null plays any. Saving gives it a copy of the file holding only that one.</param>
+/// <param name="Place">A prop summon's changed place (<see cref="TimelinePropPlaces"/>): saving writes it as an attach override into the mod; null when unchanged.</param>
+/// <param name="Source">A prop from another mod: the snapshot its private weapon body is built from (<see cref="PropCopies"/>); null for any other event.</param>
+/// <param name="Pack">The face set a face or lip event plays from when it isn't the timeline's own <see cref="TimelineDocument.FacePack"/> (<see cref="MixedFaces"/>); null for a resident face or one from the timeline's set.</param>
+/// <param name="Speed">How fast a timed moving face plays, 1 being its own speed (0.5 half speed); null for its own speed. Saving writes
+/// it as the face's frame range over the event's length; reading takes it from that range.</param>
+/// <param name="Follows">A sound or effect copy that follows its original: the original's key. It keeps its own start and plays everything
+/// else as the original does (<c>TimelineCopies</c>); null for an event on its own.</param>
+/// <param name="LipsOf">Lips made from a sound (<c>LipSyncLinks</c>): that sound event's key. They start with it, last as long as it, and
+/// their clip is made from its audio when the timeline is saved or previewed; null for any other event.</param>
+/// <param name="MouthOpen">How wide lips made from a sound open the mouth, 0 to 2 (1 as the sound gives it); null for 1.</param>
+/// <param name="Weights">Lips made from a sound: their Mouth open over time (<c>LipWeights</c>), by frame from the lips' start, values 0 to 1;
+/// null for none, never empty.</param>
+/// <param name="HitsOf">A sound a penetration layer plays at the deepest point of a stroke (<c>StrokeHits</c>): that layer's key. The layer
+/// places it and gives it its sound; null for any other event.</param>
 internal sealed record TimelineEvent(
     string Key,
     string Magic,
@@ -51,7 +66,16 @@ internal sealed record TimelineEvent(
     string? CloneOf = null,
     bool Loop = false,
     TimelineEffectEdit? Look = null,
-    string? Pin = null);
+    string? Pin = null,
+    TimelinePropPlace? Place = null,
+    TimelinePropSource? Source = null,
+    string? Pack = null,
+    float? Speed = null,
+    string? Follows = null,
+    string? LipsOf = null,
+    float? MouthOpen = null,
+    ImmutableArray<MotionWeight>? Weights = null,
+    string? HitsOf = null);
 
 /// <summary>
 /// One timeline being edited. Immutable: every edit makes a new document, so undo keeps
@@ -101,8 +125,11 @@ internal sealed record TimelineDocument(
     /// <summary>Whether the motion is cut: a part removed or trimmed, or a loop seam blend set.</summary>
     public bool Cut => Cuts is { Whole: false };
 
-    /// <summary>Whether the kept motion plays faster or slower than it was made: <see cref="Length"/> isn't <see cref="KeptFrames"/>.</summary>
-    public bool Stretched => Length != KeptFrames;
+    /// <summary>
+    /// Whether the kept motion plays faster or slower than it was made: <see cref="Length"/> isn't <see cref="KeptFrames"/>.
+    /// Never for a face session, whose canvas is as long as it shows the face: the face's own length is <see cref="Face"/>'s.
+    /// </summary>
+    public bool Stretched => Face == null && Length != KeptFrames;
 
     /// <summary>
     /// For sounds that play across a cut (see <see cref="TimelineSoundCuts"/>), by event key: true cuts the
@@ -119,17 +146,42 @@ internal sealed record TimelineDocument(
 
     /// <summary>
     /// The bone layers that change the clip's motion, applied in this order (see
-    /// <see cref="MotionEvaluator"/>). Saving bakes them into the motion; empty when the motion is not edited.
+    /// <see cref="MotionEvaluator"/>). Saving bakes them into the motion; empty when the motion is not edited. An autosave from
+    /// before a kind was removed opens without its layers of that kind.
     /// </summary>
-    public ImmutableArray<MotionLayer> Motion { get => motion; init => motion = value.IsDefault ? [] : value; }
+    public ImmutableArray<MotionLayer> Motion { get => motion; init => motion = MotionLayerKinds.WithoutRemoved(value); }
 
     private readonly ImmutableArray<MotionLayer> motion = [];
 
-    /// <summary>The number the next added layer's "m" key uses.</summary>
+    /// <summary>The number the next added layer's "m" key uses, a prop's layers included.</summary>
     public int NextMotionKey { get; init; } = 1;
 
-    /// <summary>Whether saving changes the motion through its bone layers.</summary>
-    public bool MotionChanged => MotionEvaluator.Changes(Motion);
+    /// <summary>
+    /// The motion of the clip's bending props (gear models on a game prop slot), by the slot's set: what each starts from and its own
+    /// bone layers (see <see cref="PropMotions"/>). A prop without an entry copies the character's
+    /// bones with no layers, as documents kept before props had motion do.
+    /// </summary>
+    public ImmutableDictionary<ushort, PropMotion> PropMotion
+    {
+        get => propMotion;
+        init => propMotion = value ?? ImmutableDictionary<ushort, PropMotion>.Empty;
+    }
+
+    private readonly ImmutableDictionary<ushort, PropMotion> propMotion = ImmutableDictionary<ushort, PropMotion>.Empty;
+
+    /// <summary>
+    /// Whether a bending prop has bone layers of its own. What the character's layers drive over a save (the carry, the motion kept for
+    /// Edit again, the bake-in line) a prop's layers drive too; an entry without layers, such as a reopened prop on As saved, doesn't.
+    /// </summary>
+    [JsonIgnore]
+    public bool PropsLayered => PropMotion.Values.Any(entry => !entry.Layers.IsEmpty);
+
+    /// <summary>
+    /// Whether saving changes the motion through its bone layers. A link layer, a look at a partner, a pin on one or a penetration layer, that
+    /// may change it counts without its partner's track, which the document doesn't hold: such a save bakes, and changes nothing while the layer is off.
+    /// </summary>
+    public bool MotionChanged => MotionEvaluator.Changes(Motion) || Motion.Any(MotionLinks.MayChange) || Motion.Any(MotionLooks.MayChange) ||
+                                 Motion.Any(MotionPins.MayChange) || Motion.Any(MotionPenetrations.MayChange);
 
     /// <summary>
     /// Bones the clip animates that saving leaves without a track, by name, in order: nothing in the
@@ -143,6 +195,7 @@ internal sealed record TimelineDocument(
     /// Changes to the sounds the events play, by file and sound index (paths in any case). Saving,
     /// previewing and listening write them into the files (<see cref="TimelineSoundEdits"/>).
     /// </summary>
+    [JsonIgnore] // A kept edit (TimelineAutosave) stores them as a list.
     public ImmutableDictionary<TimelineSoundKey, TimelineSoundEdit> SoundEdits
     {
         get => soundEdits;
@@ -158,22 +211,39 @@ internal sealed record TimelineDocument(
     public bool Expression { get; init; }
 
     /// <summary>
+    /// The face this document's bone layers edit (a face session: an expression's face, or a face opened on its own);
+    /// null for every other document. See <see cref="TimelineFace"/>.
+    /// </summary>
+    public TimelineFace? Face { get; init; }
+
+    /// <summary>Whether the timeline has a clip row of its own, with cuts, a loop seam and loops: not an expression's timeline or a face.</summary>
+    public bool HasClip => !Expression && Face == null && Prop == null;
+
+    /// <summary>
+    /// The slot set of the bending prop this document is the view of (<see cref="PropMotions.Project"/>): only the prop's layers, on its
+    /// owner's length, with no events. Null on every real document. A view is never saved, played or kept on its own
+    /// (<see cref="PropMotions.RequireWhole"/>); its edits go into its owner's document (<see cref="PropMotions.Merge"/>).
+    /// </summary>
+    [JsonIgnore]
+    public ushort? Prop { get; init; }
+
+    /// <summary>Whether bone layers apply: a clip's motion or a face, not an expression's timeline without its face.</summary>
+    public bool Layered => !Expression || Face != null;
+
+    /// <summary>
     /// The length the file's header (TMB TMDH) gave when loaded. Vanilla's matches the motion's, but
     /// mods often keep one copied from another timeline: a 15 s dance whose header says 30 frames
-    /// plays fine in game. See <see cref="SavedHeaderLength"/>.
+    /// plays fine in game. A save fixes it (see <see cref="SavedHeaderLength"/>).
     /// </summary>
     public int HeaderLength { get; init; } = SourceLength;
 
     /// <summary>
-    /// The header length a save writes. It stays as loaded unless the length changes. Then a header
-    /// that matched the motion (every vanilla one), or said nothing (0), becomes the new length, and
-    /// a mod's own scales with the motion: one laid out longer than its motion, with events up to
-    /// its end, stays that much longer, in case the game times the events by it.
+    /// The header length a save writes: the timeline's length, so a mod's header that disagrees with its motion (or
+    /// said nothing, 0) is fixed by any save. An endless header (-1) stays endless, and one a frame off the length
+    /// it was loaded at stays as it was: the same length counted differently, as in a few vanilla timelines.
     /// </summary>
     public int SavedHeaderLength =>
-        !LengthChanged ? HeaderLength
-        : HeaderLength == SourceLength || HeaderLength <= 0 || SourceLength <= 0 ? Length
-        : (int)Math.Clamp(Math.Round(HeaderLength * (double)Length / SourceLength, MidpointRounding.AwayFromZero), 1, MaxFrames);
+        HeaderLength < 0 || !LengthChanged && SameLength(HeaderLength, Length) ? HeaderLength : Length;
 
     /// <summary>
     /// Whether a motion entry lasting <paramref name="frames"/> lasts the whole clip. Files often count
@@ -274,13 +344,60 @@ internal sealed record TimelineDocument(
         motionFrames != null && motionFrames.TryGetValue(ev.Path, out var frames) && frames > PoseFrames ? frames : null;
 
     /// <summary>
+    /// Whether <paramref name="ev"/> is a face over the whole of a looping clip: a C010 face from frame 0 that lasts to the clip's end, timed
+    /// to it or past it, or at its own speed (it then stays until the end). The game shows it on the first loop only, with time control
+    /// on or off (seen in game 2026-11-28 on an emote loop). A kept face is not one.
+    /// </summary>
+    public bool FirstLoopOnly(TimelineEvent ev, bool loops) =>
+        loops && ev.Magic == "C010" && IsFace(ev) && ev.Start <= 0 && !Kept(ev) && (OwnPace(ev) || ev.Start + ev.Duration >= Length);
+
+    /// <summary>Whether <paramref name="ev"/> is a C010 face with a length of its own: time control on, not kept. Only these fade into each other.</summary>
+    private static bool Timed(TimelineEvent ev) =>
+        ev.Magic == "C010" && IsFace(ev) && ev.Duration > 0 && ev.Values is { } values &&
+        values.TryGetValue(TmbEntrySchema.TimeControlField, out var timed) && timed != 0;
+
+    /// <summary>
+    /// Where <paramref name="ev"/>, a timed face, fades out: from the start of the first timed face that starts while it plays to its own
+    /// end. The game fades from the old face to the new one over the frames the old one has left. The old face never comes back, even
+    /// when the new one ends first (measured in game 2026-11-28). Null when no face starts while it plays.
+    /// </summary>
+    public (int From, int To, TimelineEvent By)? FadeOut(TimelineEvent ev)
+    {
+        if (!Timed(ev) || Events.IsDefault)
+            return null;
+        var end = ev.Start + ev.Duration;
+        var by = Events.Where(other => other.Key != ev.Key && Timed(other) && other.Start > ev.Start && other.Start < end).MinBy(other => other.Start);
+        return by == null ? null : (by.Start, end, by);
+    }
+
+    /// <summary>
+    /// Where <paramref name="ev"/>, a timed face, fades in over another: from its start to the end of the timed face that started last before
+    /// it and still plays. It reaches full strength only there, so one that ends sooner never does. Null when no face plays as it starts.
+    /// </summary>
+    public (int From, int To, TimelineEvent Over)? FadeIn(TimelineEvent ev)
+    {
+        if (!Timed(ev) || Events.IsDefault)
+            return null;
+        var over = Events.Where(other => other.Key != ev.Key && Timed(other) && other.Start < ev.Start && other.Start + other.Duration > ev.Start)
+            .MaxBy(other => other.Start);
+        return over == null ? null : (ev.Start, over.Start + over.Duration, over);
+    }
+
+    /// <summary>How far a face fade has gone at <paramref name="t"/> (0 at its start, 1 at its end): a smooth step, as measured in game (0.10 at 0.2, 0.90 at 0.8).</summary>
+    public static float FadeWeight(float t)
+    {
+        t = Math.Clamp(t, 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+
+    /// <summary>
     /// Whether <paramref name="ev"/> is a face that can be kept on: an editable C010 face.
     /// </summary>
     public static bool CanKeep(TimelineEvent ev) => ev.Magic == "C010" && ev.Access == TimelineAccess.Editable && IsFace(ev);
 
     /// <summary>
     /// Whether <paramref name="ev"/> is a kept face: time control on and an endless length (-1),
-    /// what "Permanent Facial Expressions" writes. The game keeps showing it after its timeline
+    /// what mods that keep a face on write. The game keeps showing it after its timeline
     /// ends, until another face replaces it. It is drawn until the next face or the end.
     /// </summary>
     public static bool Kept(TimelineEvent ev) =>
@@ -289,24 +406,53 @@ internal sealed record TimelineDocument(
 
     /// <summary>A motion's length in seconds as whole frames; null when unknown or out of the timeline's range.</summary>
     public static int? MotionFrames(float seconds) =>
-        float.IsFinite(seconds) && Math.Round(seconds * (double)Fps, MidpointRounding.AwayFromZero) is var frames and >= 1 and <= MaxFrames
+        float.IsFinite(seconds) && Frames(seconds) is var frames and >= 1 and <= MaxFrames
             ? (int)frames
             : null;
+
+    /// <summary>Seconds as whole frames: the one rounding every clip length uses, so Live, the seam and the document agree.</summary>
+    public static double Frames(float seconds) => Math.Round(seconds * (double)Fps, MidpointRounding.AwayFromZero);
 }
 
 /// <summary>What an Add creates. Each kind makes one or more events (a prop makes several).</summary>
 internal enum TimelineAddKind : byte { Expression, LipSync, Sound, Effect, Prop }
 
-/// <summary>A weapon or prop model for a prop event, and optionally the WeaponTimeline row that animates it.</summary>
-internal sealed record TimelinePropModel(ushort Model, ushort Body, ushort Variant, ushort? WeaponTimeline);
+/// <summary>
+/// A weapon or prop model for a prop event, and optionally the WeaponTimeline row that animates it.
+/// <paramref name="Source"/> is set for a model from another mod: the snapshot the C198 carries (<see cref="TimelineEvent.Source"/>).
+/// </summary>
+internal sealed record TimelinePropModel(ushort Model, ushort Body, ushort Variant, ushort? WeaponTimeline, TimelinePropSource? Source = null);
+
+/// <summary>
+/// A model from another mod, given a private weapon body (<paramref name="Set"/>, <paramref name="Body"/>) in the
+/// animation's mod. <paramref name="Files"/> maps each private game path to its source: "file:" and an absolute
+/// file, or "game:" and a game path. <paramref name="Textures"/> maps each texture the materials list (normalised
+/// stored path) to its private path; one without an entry in <paramref name="Files"/> was found nowhere.
+/// A model that bends rides a game prop slot (<paramref name="Slot"/>, whose set and body are <paramref name="Set"/> and
+/// <paramref name="Body"/>) instead of a private body; <paramref name="ItemBones"/> are the bones its tables name but
+/// <c>n_root</c>, empty for any other prop (never default, so a kept autosave writes and reads it).
+/// </summary>
+internal sealed record TimelinePropSource(string ModDirectory, string ModName, string SourceModel, ushort Set, ushort Body,
+    ImmutableDictionary<string, string> Files, ImmutableDictionary<string, string> Textures, GearPropSlot? Slot = null,
+    ImmutableArray<string> ItemBones = default)
+{
+    private readonly ImmutableArray<string> itemBones = ItemBones.IsDefault ? [] : ItemBones;
+
+    public ImmutableArray<string> ItemBones
+    {
+        get => itemBones;
+        init => itemBones = value.IsDefault ? [] : value;
+    }
+}
 
 /// <summary>
 /// Everything an Add needs. <paramref name="Path"/> is the motion name for expressions and lip
 /// sync ("cfxf_smile", "cfxl_lip_nor1") and the game path for sounds and effects.
 /// <paramref name="Pack"/> is the expression library a non-resident expression needs, else null.
+/// <paramref name="Summon"/> is a prop's summon slot (C198 SummonId), 0 or 1.
 /// </summary>
 internal sealed record TimelineAddRequest(TimelineAddKind Kind, int Start, string Path, int Duration = 0,
-    string? Pack = null, TimelinePropModel? Prop = null);
+    string? Pack = null, TimelinePropModel? Prop = null, int ClipLength = 0, int Summon = 0);
 
 internal enum TimelineFieldKind : byte { Int, Float, Bool, Choice, Flags }
 

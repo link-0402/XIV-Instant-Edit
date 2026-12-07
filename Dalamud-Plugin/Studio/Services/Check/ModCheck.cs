@@ -41,7 +41,7 @@ internal sealed partial class ModCheck
     public static ModCheckReport Run(CheckInput input, IProgress<CheckProgress>? progress, CancellationToken token)
     {
         var fingerprint = input.Fingerprint ?? MetaFingerprint.Of(input.Folder);
-        progress?.Report(new CheckProgress("Reading the mod's files", 0, 5));
+        progress?.Report(new CheckProgress("Reading mod files", 0, 5));
         var check = new ModCheck(input, token);
         check.Analyze(progress);
         progress?.Report(new CheckProgress("Planning repairs", 5, 5));

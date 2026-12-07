@@ -9,14 +9,19 @@ internal sealed record ScdShares(ImmutableArray<int> Shares, int Nothing);
 /// <summary>
 /// Edits on one sound of an <see cref="ScdModel"/>, in place. A random set's limits are read as
 /// running totals with order = index: 33/66/100 is three equal chances (76 of 126 vanilla sets
-/// count up this way; the reading is not yet confirmed in game). A track several entries share is
+/// count up this way; confirmed in game 2026-11-22). The game plays only a set's first
+/// <see cref="MaxPlayedSounds"/> entries: a roll that lands past them plays nothing. A track several entries share is
 /// split before one entry's volume or wait changes, so no other alternative moves. Pitch,
 /// modulation, routing, attributes other than Loop, and markers are never touched. Dalamud-free.
 /// </summary>
 internal static partial class ScdEdits
 {
     public const float MaxFileVolume = 2f;
-    public const float MaxTrackVolume = 1f;
+    /// <summary>How many of a random set's entries the game plays (measured 2026-11-22); entries past these never play.</summary>
+    public const int MaxPlayedSounds = 16;
+
+    /// <summary>The percent of a set's rolls that land on entries past <see cref="MaxPlayedSounds"/>: 0 for a set of 16 or fewer, null when <see cref="Shares"/> can't read its chances.</summary>
+    public static int? PastPlayedShare(ScdModelSound sound) => Shares(sound)?.Shares.Skip(MaxPlayedSounds).Sum();
 
     /// <summary>A GroupRandom set's chances, or null when its limits don't count up from order 0 to at most 100.</summary>
     public static ScdShares? Shares(ScdModelSound sound)
@@ -43,7 +48,7 @@ internal static partial class ScdEdits
         if (shares.Count != sound.Entries.Count)
             throw new ArgumentException("Every sound needs a chance.", nameof(shares));
         if (shares.Any(s => s < 0) || shares.Sum() > 100)
-            throw new ArgumentOutOfRangeException(nameof(shares), "The chances must be 0% or more and add up to at most 100%.");
+            throw new ArgumentOutOfRangeException(nameof(shares), "Chances must be 0% or more and total at most 100%.");
         var total = 0;
         for (var i = 0; i < shares.Count; i++)
         {
@@ -67,11 +72,20 @@ internal static partial class ScdEdits
         => track >= 0 && track < m.Tracks.Count && m.Tracks[track].Commands.Find(c => c.Type == ScdTrack.Volume) is { } volume
             ? BinaryPrimitives.ReadSingleLittleEndian(volume.Payload) : 1f;
 
-    /// <summary>Sets one entry's track volume (0 to 1), adding a Volume command just before KeyOn when the track has none.</summary>
+    /// <summary>The loudest track volume among the sound's entries; 1 when none has a track or all are silent.</summary>
+    public static float TopTrackVolume(ScdModel m, int sound)
+    {
+        var top = sound >= 0 && sound < m.Sounds.Count
+            ? m.Sounds[sound].Entries.Where(e => e.Track >= 0 && e.Track < m.Tracks.Count).Select(e => TrackVolume(m, e.Track)).DefaultIfEmpty(1f).Max()
+            : 1f;
+        return top > 0 && float.IsFinite(top) ? top : 1f;
+    }
+
+    /// <summary>Sets one entry's track volume (0 or more; above 1 plays louder than the audio), adding a Volume command just before KeyOn when the track has none.</summary>
     public static void SetTrackVolume(ScdModel m, int sound, int entry, float volume)
     {
-        if (!(volume >= 0 && volume <= MaxTrackVolume))
-            throw new ArgumentOutOfRangeException(nameof(volume), "A sound's volume must be between 0% and 100%.");
+        if (!(volume >= 0 && float.IsFinite(volume)))
+            throw new ArgumentOutOfRangeException(nameof(volume), "A sound's volume can't be below 0%.");
         var commands = m.Tracks[OwnTrack(m, sound, entry)].Commands;
         var payload = new byte[8];
         BinaryPrimitives.WriteSingleLittleEndian(payload, volume);
@@ -111,11 +125,11 @@ internal static partial class ScdEdits
             throw new ArgumentOutOfRangeException(nameof(milliseconds), "A wait can't be negative.");
         var keyOn = track.FindIndex(c => c.Type == ScdTrack.KeyOn);
         if (keyOn < 0)
-            throw new InvalidDataException("This sound's track never starts its audio, so its wait can't be set.");
+            throw new InvalidDataException("This sound's track never starts its audio, so you can't set a wait.");
         if (track.Any(c => c.Type is ScdTrack.LoopStart or ScdTrack.LoopEnd || Jumps(c)))
-            throw new InvalidDataException("This sound's track loops, so its wait can't be set.");
+            throw new InvalidDataException("This sound's track loops, so you can't set a wait.");
         if (milliseconds < Intervals(track, keyOn).SkipLast(1).Sum(i => BinaryPrimitives.ReadInt32LittleEndian(track[i].Payload)))
-            throw new ArgumentOutOfRangeException(nameof(milliseconds), "This track already waits longer than that before its last pause.");
+            throw new ArgumentOutOfRangeException(nameof(milliseconds), "This track already waits longer than that.");
     }
 
     /// <summary>Sets the last Interval between KeyOn and KeyOff so those waits add up to <paramref name="milliseconds"/>, adding one just before KeyOff when there is none.</summary>
@@ -236,16 +250,16 @@ internal static partial class ScdEdits
     private static int ExistingTrack(ScdModel m, int sound, int entry)
     {
         var track = RequireEntry(m, sound, entry).Track;
-        return track >= 0 && track < m.Tracks.Count ? track : throw new InvalidDataException("This sound plays no track.");
+        return track >= 0 && track < m.Tracks.Count ? track : throw new InvalidDataException("This sound has no track.");
     }
 
     private static ScdModelSound RequireSound(ScdModel m, int sound)
-        => sound >= 0 && sound < m.Sounds.Count ? m.Sounds[sound] : throw new InvalidDataException("The sound file has no such sound.");
+        => sound >= 0 && sound < m.Sounds.Count ? m.Sounds[sound] : throw new InvalidDataException("The sound file doesn't have that sound.");
 
     private static ScdModelEntry RequireEntry(ScdModel m, int sound, int entry)
     {
         var entries = RequireSound(m, sound).Entries;
-        return entry >= 0 && entry < entries.Count ? entries[entry] : throw new InvalidDataException("This sound has no such alternative.");
+        return entry >= 0 && entry < entries.Count ? entries[entry] : throw new InvalidDataException("This sound doesn't have that alternative.");
     }
 
     /// <summary>The entry's track, copied first when any other entry of any sound plays it too.</summary>

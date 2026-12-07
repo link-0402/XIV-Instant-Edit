@@ -217,7 +217,7 @@ def record_remote_failure(
             "operation": default_operation,
             "stage": "response_handling",
             "code": "legacy_http_error",
-            "cause": "The Dalamud plugin rejected the request without providing diagnostic details.",
+            "cause": "The Dalamud plugin rejected the request without details.",
             "remedy": "Update and restart both XIV Instant Edit components, then retry.",
         }
     return record_failure(
@@ -246,7 +246,7 @@ def record_protocol_failure(
     endpoint: str,
     operation: str,
     code: str = "invalid_success_response",
-    cause: str = "The Dalamud plugin returned an invalid success response.",
+    cause: str = "The Dalamud plugin returned an invalid response.",
 ) -> dict:
     """Persist a local diagnostic when a nominally successful response is unusable."""
     return record_failure(
@@ -255,7 +255,7 @@ def record_protocol_failure(
         stage="response_parsing",
         code=code,
         cause=cause,
-        remedy="Update and restart the XIV Instant Edit Dalamud plugin, then retry.",
+        remedy="Update and restart the XIV Instant Edit Dalamud plugin, then try again.",
         endpoint=endpoint,
         http_status=status,
         metadata={"response": body.decode("utf-8", errors="replace")},

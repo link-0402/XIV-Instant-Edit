@@ -1,0 +1,519 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Project;
+using InstantEdit.Studio.Services.Project;
+using Newtonsoft.Json.Linq;
+
+namespace InstantEdit.Studio.Services.Live;
+
+/// <summary>
+/// A manipulation an item asks for, in the option it goes into; <see cref="Identity"/> is
+/// <see cref="PenumbraModMeta.IdentityOf"/> of <see cref="Json"/>. <see cref="Removes"/> takes the
+/// mod's entry out instead; <see cref="Label"/> names the item in a conflict.
+/// </summary>
+internal sealed record LiveManipulation(OptionRef Option, string Identity, JObject Json, bool Removes = false, string Label = "");
+
+/// <summary>What one item makes, as the recipes the mod editor writes.</summary>
+internal sealed class LiveCompile
+{
+    /// <summary>The item's name, for the conflict label of what it writes into meta.json.</summary>
+    public string Label { get; init; } = string.Empty;
+
+    /// <summary>One recipe per file, by <see cref="WriteConflict.KeyFor"/> of its option and game path.</summary>
+    public Dictionary<string, ResourceReplacement> Files { get; } = new(StringComparer.Ordinal);
+
+    public List<LiveManipulation> Manipulations { get; } = new();
+
+    /// <summary>Groups the item owns (its part toggles).</summary>
+    public List<ModGroupOut> Groups { get; } = new();
+
+    /// <summary>The game paths of parts whose place has no option in the mod yet: they make no recipe.</summary>
+    public List<string> Unplaced { get; } = new();
+
+    /// <summary>Why parts are held back: the first message of each held part, in order.</summary>
+    public List<string> Held { get; } = new();
+
+    /// <summary>The game paths of held parts: the mod keeps whatever it has there.</summary>
+    public HashSet<string> HeldPaths { get; } = new(StringComparer.Ordinal);
+
+    /// <summary>The whole item is held back: nothing of it is saved.</summary>
+    public bool HeldWhole { get; set; }
+}
+
+/// <summary>What the compile looks up outside the item's request.</summary>
+internal sealed class LiveCompileInputs
+{
+    /// <summary>The mod's option for a place of the request (see <see cref="PackPlace"/>); null when the mod has none.</summary>
+    public required Func<string?, OptionRef?> OptionOf { get; init; }
+
+    /// <summary>The bundled preset a material is made from, null for none.</summary>
+    public required Func<MaterialSetup, string?> PresetPath { get; init; }
+
+    /// <summary>What a material's opacity in the normal's blue is multiplied by (see PresetChecks.OpacityScale).</summary>
+    public Func<MaterialSetup, float> OpacityScale { get; init; } = _ => 1f;
+
+    /// <summary>The mod's groups, for the option a new item's variant file goes into.</summary>
+    public IReadOnlyList<PackGroup> Groups { get; init; } = Array.Empty<PackGroup>();
+
+    /// <summary>The option the reader found each variant file in, by its disk path (<see cref="ModItems.VariantOptions"/>).</summary>
+    public IReadOnlyDictionary<string, OptionRef> VariantOptions { get; init; } = new Dictionary<string, OptionRef>();
+
+    /// <summary>
+    /// The parts with a problem that keeps them from being saved, with the problem's message (see
+    /// <see cref="LiveCompiler.HeldParts"/> for what else that holds back): they make no recipe.
+    /// </summary>
+    public IReadOnlyDictionary<Target, string> Held { get; init; } = new Dictionary<Target, string>();
+
+    /// <summary>The priority a part toggle group the mod doesn't have yet is made with: above the mod's groups, so its mask wins.</summary>
+    public int GroupPriority { get; init; } = 1;
+
+    /// <summary>The mod's own part toggle group of each item, by item key (<see cref="ModItems.PartToggles"/>).</summary>
+    public IReadOnlyDictionary<uint, string> PartToggles { get; init; } = new Dictionary<uint, string>();
+}
+
+/// <summary>
+/// Plans what <see cref="ModBuilder"/> plans for one item, at the same paths and in the same places,
+/// as recipes for the mod editor: a model with its materials renamed, a dummy model, each texture slot,
+/// and each material per mesh slot and race, pointed at those textures; for an animation, its files.
+/// A part the reader took from the mod keeps the path the mod has it at.
+/// </summary>
+internal static class LiveCompiler
+{
+    public static LiveCompile Compile(ItemBuildRequest item, LiveCompileInputs inputs)
+    {
+        var subject = item.Subject;
+        var compile = new LiveCompile { Label = subject.DisplayName };
+        var held = HeldParts(item, inputs.Held);
+        if (held.TryGetValue(new Target(TargetKind.Item, subject.Key), out var whole))
+        {
+            compile.HeldWhole = true;
+            compile.Held.Add(whole);
+            return compile;
+        }
+
+        // An animation's files are copied as they are to each path planned for them, as AnimationFileWriter does.
+        if (subject is AnimationSubject)
+        {
+            foreach (var plan in item.AnimationFiles ?? [])
+                Put(inputs.OptionOf(item.Option), plan.GamePath, new ResourceReplacement { SourcePath = plan.Source });
+            return compile;
+        }
+
+        // A held part makes no recipe; the mod keeps what it has at its game path.
+        void Hold(Target part, string gamePath)
+        {
+            compile.HeldPaths.Add(PathNormalizer.GamePath(gamePath));
+            if (!compile.Held.Contains(held[part]))
+                compile.Held.Add(held[part]);
+        }
+
+        bool Put(OptionRef? option, string gamePath, ResourceReplacement recipe)
+        {
+            gamePath = PathNormalizer.GamePath(gamePath);
+            if (option is not { } where)
+            {
+                if (!compile.Unplaced.Contains(gamePath))
+                    compile.Unplaced.Add(gamePath);
+                return false;
+            }
+            recipe.GamePath = gamePath;
+            recipe.Option   = where.Serialize();
+            compile.Files.TryAdd(WriteConflict.KeyFor(where, gamePath), recipe);
+            return true;
+        }
+
+        // What the item claims in the Eqdp tables, per place and race, as a build claims it: the model
+        // bit for each race a model is made for that the game has none for, the material bit for each
+        // race a material copy is made for.
+        var claims = new Dictionary<string, Dictionary<RaceGender, ushort>>(StringComparer.OrdinalIgnoreCase);
+        void Claim(string? place, RaceGender race, ushort bits)
+        {
+            if (subject is not GearSubject || place == null || inputs.OptionOf(place) == null)
+                return;
+            if (!claims.TryGetValue(place, out var placeClaims))
+                claims[place] = placeClaims = new Dictionary<RaceGender, ushort>();
+            placeClaims[race] = (ushort)(placeClaims.GetValueOrDefault(race) | bits);
+        }
+
+        // ── Models ───────────────────────────────────────────────────────
+        bool namesMaterials = false;   // a model recipe is made, so the item's material names are what it asks for
+        for (int i = 0; i < item.Models.Count; i++)
+        {
+            var model = item.Models[i];
+            var gamePath = subject.ModelGamePath(model.RaceGender);
+            var modelTarget = new Target(TargetKind.Model, subject.Key, i);
+            if (held.ContainsKey(modelTarget))
+            {
+                Hold(modelTarget, gamePath);
+                continue;
+            }
+            var materialRace = item.MaterialRaceByModel.TryGetValue(model.RaceGender.RaceCode, out var race) ? race : model.RaceGender;
+            bool made = false;
+            var place = model.Option;
+
+            if (model.UseDummy)
+            {
+                if (item.Materials.Count == 0 || !item.DummyBasePaths.TryGetValue(model.RaceGender.RaceCode, out var basePath))
+                    continue;
+                made = Put(inputs.OptionOf(model.Option), gamePath, new ResourceReplacement
+                {
+                    Generated = new GeneratedFile
+                    {
+                        Kind          = GeneratedKind.DummyModel,
+                        BaseModelPath = basePath,
+                        WrittenNames  = item.Materials.Select(m => $"{MaterialNaming.SanitizeFileName(subject.MaterialNameFor(m.Name, materialRace))}.mtrl").ToList(),
+                    },
+                });
+            }
+            else if (model.UseVariants)
+            {
+                var files = model.VariantPaths.Select((path, index) => (Path: path, Index: index)).Where(v => !string.IsNullOrWhiteSpace(v.Path)).ToList();
+                var placeOf = VariantPlaceOf(inputs, model.VariantGroup, files.Select(f => f.Path).ToList());
+                foreach (var (path, index) in files)
+                    made |= Put(placeOf(path), gamePath, ModelRecipe(item, path, model.VariantLinks(index), materialRace));
+                place = item.Option;   // some option of the group is always picked, so the claim goes where the item goes
+            }
+            else if (!string.IsNullOrWhiteSpace(model.SourcePath))
+            {
+                made = Put(inputs.OptionOf(model.Option), gamePath, ModelRecipe(item, model.SourcePath, model.MaterialLinks, materialRace));
+            }
+
+            if (made && subject is GearSubject gear && !item.NativeRaces.Contains(model.RaceGender))
+                Claim(place, model.RaceGender, EqdpInfo.Model(gear.Item.Slot));
+            namesMaterials |= made;
+        }
+
+        // ── Textures, once per material: what each slot's material points at ──
+        // A material made dyeable writes no diffuse: its index and mask are made from it, its normal takes its alpha.
+        var points = new Dictionary<int, Dictionary<int, string>>();
+        var dyeables = new Dictionary<int, DyeableBuildSource>();
+        for (int m = 0; m < item.Materials.Count; m++)
+        {
+            var mat = item.Materials[m];
+            var pointed = points[m] = new Dictionary<int, string>();
+            var dyeable = DyeableSetup.SourceFor(item, m);
+            if (dyeable != null)
+                dyeables[m] = dyeable;
+            var dyeableDiffuse = DyeableSetup.DiffuseOf(mat);
+            for (int t = 0; t < mat.Textures.Count; t++)
+            {
+                var tex = mat.Textures[t];
+                if (DyeableSetup.DropsSharedDiffuse(dyeable, tex))
+                    continue;   // a copy of a dyeable material: the original writes no diffuse to point at
+                if (tex.IsShared)
+                {
+                    pointed[t] = PathNormalizer.GamePath(tex.SharedGamePath);   // another material writes it
+                    continue;
+                }
+
+                var gamePath = TexturePath(subject, mat, tex);
+                var texTarget = new Target(TargetKind.Texture, subject.Key, m, t);
+                bool texHeld = held.ContainsKey(texTarget);
+                if (texHeld)
+                    Hold(texTarget, gamePath);
+                if (ReferenceEquals(tex, dyeableDiffuse))
+                    continue;   // made dyeable: the material points at no diffuse, so it stays in the Default texture mode
+                bool makesIndex = DyeableSetup.MakesIndex(dyeable, tex), shadesMask = DyeableSetup.ShadesMask(dyeable, tex);
+                bool takesOpacity = DyeableSetup.TakesOpacity(mat, tex);
+                if (tex.UseVariants && !makesIndex && !shadesMask)   // made from the dyeable diffuse wins over variants
+                {
+                    var images = TextureSources.VariantImages(tex);
+                    if (images.Count == 0)
+                        continue;
+                    pointed[t] = gamePath;
+                    if (texHeld)
+                        continue;
+                    var placeOf = VariantPlaceOf(inputs, tex.VariantGroup, images);
+                    foreach (var image in images)
+                        Put(placeOf(image), gamePath, new ResourceReplacement { SourcePath = image, Compression = tex.Compression });
+                }
+                else if (tex.UseWhiteDummy || tex.UseMadeMask && tex.Type == TextureType.Mask || !string.IsNullOrWhiteSpace(tex.SourcePath)
+                         || makesIndex || shadesMask)
+                {
+                    pointed[t] = gamePath;
+                    if (texHeld)
+                        continue;
+                    // A normal taking the diffuse's alpha reads the shader's opacity, whatever its file.
+                    bool shaderMatters = ShaderMatters(tex) || takesOpacity;
+                    Put(inputs.OptionOf(tex.Option), gamePath, new ResourceReplacement
+                    {
+                        SourcePath  = tex.SourcePath,
+                        Compression = tex.Compression,
+                        Generated   = new GeneratedFile
+                        {
+                            Kind         = GeneratedKind.Texture,
+                            Slot         = tex.Clone(),
+                            Shader       = shaderMatters ? mat.ShaderType : default,
+                            OpacityScale = shaderMatters && tex.Type == TextureType.Normal ? inputs.OpacityScale(mat) : 1f,
+                            Dyeable      = makesIndex || shadesMask ? dyeable : null,
+                            OpacityFrom  = takesOpacity ? dyeableDiffuse!.SourcePath : string.Empty,
+                        },
+                    });
+                }
+            }
+        }
+
+        // ── Materials: one per mesh slot and race ────────────────────────
+        for (int s = 0; s < item.ModelMaterialSlots.Count && item.Materials.Count > 0; s++)
+        {
+            var slot = item.ModelMaterialSlots[s];
+            int m = Math.Clamp(slot.MaterialIndex, 0, item.Materials.Count - 1);
+            var mat = item.Materials[m];
+            if (points[m].Count == 0)
+                continue;   // a material with no texture made is not written, as in a build
+            var materialTarget = new Target(TargetKind.Material, subject.Key, m);
+            bool materialHeld = held.ContainsKey(materialTarget);
+            bool overridden = !string.IsNullOrWhiteSpace(slot.NameOverride);
+            // A read material renamed is written under its new name only when a model this compile makes
+            // names it; the model the game loads otherwise (the game's own for a recolor, the mod's while
+            // it is held back) still asks for the old name, so each copy stays as it is.
+            bool renamed = !overridden && namesMaterials && RenamedSinceRead(mat);
+            var effectiveName = overridden ? slot.NameOverride : mat.Name;
+
+            foreach (var race in item.MaterialRaces)
+            {
+                // The item's models use the copy whoever writes it, so the race's claim is made either way.
+                if (subject is GearSubject materialGear && race is { } materialRace)
+                    Claim(mat.Option, materialRace, EqdpInfo.Material(materialGear.Item.Slot));
+
+                // A copy the mod has stays where it is (another variant folder, its own name); with no race
+                // (an item with no models), each copy the mod has is written where it is. A renamed copy
+                // stays in its folder under the new name, made from the mod's copy.
+                var read = overridden ? new List<string>()
+                    : race == null && mat.ModPaths.Count > 0 ? mat.ModPaths.Values.ToList()
+                    : mat.ModPaths.TryGetValue(race?.RaceCode ?? string.Empty, out var ownPath) ? new List<string> { ownPath }
+                    : new List<string>();
+                // Where each copy is written and the mod's copy it is made from: "" for the mod's own file there, null for none.
+                var copies = read.Select(path => (GamePath: renamed ? RenamedCopy(subject, path, effectiveName, race) : path, From: (string?)(renamed ? path : string.Empty))).ToList();
+                if (copies.Count == 0)
+                    copies.Add((subject.MaterialGamePath(subject.MaterialNameFor(effectiveName, race), race), null));
+                foreach (var (gamePath, from) in copies)
+                {
+                    if (materialHeld)
+                    {
+                        Hold(materialTarget, gamePath);
+                        continue;
+                    }
+
+                    // The material only points at its textures, so a texture edit leaves the material's recipe as it was.
+                    var authored = mat.Clone();
+                    for (int t = 0; t < authored.Textures.Count; t++)
+                    {
+                        var tex = authored.Textures[t];
+                        authored.Textures[t] = new TextureSlot
+                        {
+                            Type           = tex.Type,
+                            Postfix        = tex.Postfix,
+                            SharedGamePath = points[m].TryGetValue(t, out var texPath) ? texPath : string.Empty,
+                        };
+                    }
+                    var recipe = new ResourceReplacement { Authored = authored, Dyeable = dyeables.GetValueOrDefault(m) };
+
+                    // The mod's material while its shader stays (or for a recolor, the game's); else the preset; else the game's material.
+                    if (mat.FromMod.Length > 0 && mat.ModShader == mat.ShaderType)
+                    {
+                        recipe.CloneModMaterial = true;
+                        recipe.TemplatePath = from ?? mat.FromMod;
+                    }
+                    else if (mat.FromGame.Length > 0 && mat.ModShader == mat.ShaderType)
+                    {
+                        recipe.CloneGameMaterial = true;
+                        recipe.TemplatePath = from ?? mat.FromGame;
+                    }
+                    else if (inputs.PresetPath(mat) == null
+                             && item.VanillaTemplates.TryGetValue(BuildRequest.TemplateKey(effectiveName, race), out var template) && template is { } found)
+                    {
+                        recipe.CloneGameMaterial = true;
+                        recipe.TemplatePath = found.GamePath;
+                    }
+                    Put(inputs.OptionOf(mat.Option), gamePath, recipe);
+                }
+            }
+        }
+
+        // ── Metadata: where the item goes ────────────────────────────────
+        foreach (var race in item.VanillaModelsOff)
+            Claim(PackPlace.Default, race, 0);   // a race whose vanilla model is off needs an entry even claiming nothing
+        foreach (var (place, eqdp) in ItemEqdp.Overrides(item, claims))
+            AddManipulations(compile, inputs.OptionOf(place), subject.DisplayName, ModMetaWriter.ManipulationJsons([eqdp], [], [], []));
+
+        var imc = item.Materials.Count > 0 && item.ImcOverrides != null ? item.ImcOverrides : [];
+        var eqp = item.EqpOverride is { } entry ? [entry] : new List<ModEqpOverride>();
+        AddManipulations(compile, inputs.OptionOf(item.Option), subject.DisplayName,
+            ModMetaWriter.ManipulationJsons([], imc, eqp, item.EstOverrides ?? []));
+
+        if (PartToggleGroup(item, inputs) is { } group)
+            compile.Groups.Add(group);
+
+        return compile;
+    }
+
+    /// <summary>
+    /// What the problems hold back of an item, each with the message that holds it: a part with a
+    /// problem; a material whose texture has one, or that points at a held texture of another
+    /// material; and while any material is held, every model, since a model takes in the names of
+    /// all the item's materials. A problem with the item itself holds all of it.
+    /// </summary>
+    internal static Dictionary<Target, string> HeldParts(ItemBuildRequest item, IReadOnlyDictionary<Target, string> problems)
+    {
+        var key = item.Subject.Key;
+        var held = new Dictionary<Target, string>();
+        foreach (var (target, why) in problems)
+            if (target.Item == key && target.Kind is TargetKind.Item or TargetKind.Model or TargetKind.Material or TargetKind.Texture)
+                held.TryAdd(target, why);
+        if (held.Count == 0)
+            return held;
+
+        var heldTextures = new Dictionary<string, string>(StringComparer.Ordinal);
+        for (int m = 0; m < item.Materials.Count; m++)
+        {
+            var mat = item.Materials[m];
+            for (int t = 0; t < mat.Textures.Count; t++)
+            {
+                if (!held.TryGetValue(new Target(TargetKind.Texture, key, m, t), out var why))
+                    continue;
+                if (!mat.Textures[t].IsShared)
+                    heldTextures.TryAdd(TexturePath(item.Subject, mat, mat.Textures[t]), why);
+                held.TryAdd(new Target(TargetKind.Material, key, m), why);
+            }
+        }
+        for (int m = 0; m < item.Materials.Count; m++)
+            foreach (var tex in item.Materials[m].Textures)
+                if (tex.IsShared && heldTextures.TryGetValue(PathNormalizer.GamePath(tex.SharedGamePath), out var why))
+                    held.TryAdd(new Target(TargetKind.Material, key, m), why);
+
+        var material = Enumerable.Range(0, item.Materials.Count)
+            .Select(m => held.GetValueOrDefault(new Target(TargetKind.Material, key, m))).FirstOrDefault(why => why != null);
+        if (material != null)
+            for (int i = 0; i < item.Models.Count; i++)
+                held.TryAdd(new Target(TargetKind.Model, key, i), material);
+        return held;
+    }
+
+    /// <summary>The game path a texture slot is written at: the mod's own, else the one made from the material's name.</summary>
+    private static string TexturePath(PortSubject subject, MaterialSetup mat, TextureSlot tex)
+        => PathNormalizer.GamePath(!string.IsNullOrWhiteSpace(tex.GamePath)
+            ? tex.GamePath
+            : subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)));
+
+    /// <summary>
+    /// Whether a read material's name is no longer the one it was read under: the file name of its
+    /// copies, with the set-up's race code put in, as the reader names a set-up.
+    /// </summary>
+    private static bool RenamedSinceRead(MaterialSetup mat)
+    {
+        if (mat.ModPaths.Count == 0)
+            return false;
+        var raceCode = MaterialNaming.RaceCodeIn(mat.Name);
+        var name = MaterialNaming.SanitizeFileName(mat.Name);
+        return !mat.ModPaths.Values.Any(path => MaterialNaming.SanitizeFileName(
+            MaterialNaming.WithRaceCode(Path.GetFileNameWithoutExtension(path), raceCode)) == name);
+    }
+
+    /// <summary>
+    /// Where a copy of a renamed material is written: in the folder the mod has the copy in (the IMC
+    /// variant the game looks in stays the same), under the new name with the copy's own race code.
+    /// </summary>
+    private static string RenamedCopy(PortSubject subject, string copy, string name, RaceGender? race)
+    {
+        var file = subject.MaterialNameFor(name, race);
+        var raceCode = MaterialNaming.RaceCodeIn(Path.GetFileNameWithoutExtension(copy));
+        if (raceCode.Length > 0)
+            file = MaterialNaming.WithRaceCode(file, raceCode);
+        var path = PathNormalizer.GamePath(copy);
+        return $"{path[..(path.LastIndexOf('/') + 1)]}{MaterialNaming.SanitizeFileName(file)}.mtrl";
+    }
+
+    /// <summary>Adds each manipulation into an option; one whose option the mod has no option for yet is listed as not placed.</summary>
+    private static void AddManipulations(LiveCompile compile, OptionRef? option, string label, IReadOnlyList<string> jsons)
+    {
+        foreach (var text in jsons)
+        {
+            var json = JObject.Parse(text);
+            var identity = PenumbraModMeta.IdentityOf(json);
+            if (option is not { } where)
+            {
+                if (!compile.Unplaced.Contains("meta:" + identity))
+                    compile.Unplaced.Add("meta:" + identity);
+                continue;
+            }
+            if (!compile.Manipulations.Exists(m => m.Option == where && m.Identity == identity))
+                compile.Manipulations.Add(new LiveManipulation(where, identity, json, Label: label));
+        }
+    }
+
+    /// <summary>
+    /// The IMC group a build makes for a gear item whose models carry the slot's part tags (see
+    /// <see cref="PartToggleGroups"/>); none when the mod already has a toggle group of its own for the item.
+    /// </summary>
+    private static ModGroupOut? PartToggleGroup(ItemBuildRequest item, LiveCompileInputs inputs)
+    {
+        if (item.Subject is not GearSubject gear || item.PartAttributes.Count == 0)
+            return null;
+        bool forcesMaterial = item.Materials.Count > 0 && item.ImcOverrides != null;
+        bool inOption = inputs.OptionOf(item.Option) is { IsDefault: false };
+        var names = inputs.Groups.Select(g => g.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var name = $"{gear.DisplayName} Parts";
+        for (int n = 2; names.Contains(name); n++)
+            name = $"{gear.DisplayName} Parts ({n})";
+        var group = PartToggleGroups.Plan(name, gear.Item.Slot, gear.Item.ModelId, item.PartAttributes,
+            item.ImcOverrides, forcesMaterial, inputs.GroupPriority, inOption).Group;
+        if (group == null)
+            return null;
+        if (inputs.PartToggles.TryGetValue(gear.Key, out var own) && !(Guid.TryParse(own, out var id) && id == group.Id))
+            return null;   // the mod's own group: edited in Penumbra, never replaced by one made here
+        return group;
+    }
+
+    /// <summary>
+    /// Whether the writer reads the material's shader (and opacity scale) for a slot: to pick an Auto
+    /// format for an image, and for a normal made from an image, whose opacity goes where the shader
+    /// reads it. A .tex kept at its format or a placeholder is the same file whatever the shader, so a
+    /// shader edit leaves it alone.
+    /// </summary>
+    private static bool ShaderMatters(TextureSlot tex)
+    {
+        if (tex.UseWhiteDummy)
+            return false;
+        bool fromImage = tex.UseMadeMask && tex.Type == TextureType.Mask || tex.UseDiffuseNormal || tex.UseHairDiffuseMask || tex.UseAlphaOverlay
+                         || !TextureSources.IsTex(tex.SourcePath);
+        return fromImage && (tex.Compression == TextureCompression.Auto || tex.Type == TextureType.Normal);
+    }
+
+    private static ResourceReplacement ModelRecipe(ItemBuildRequest item, string sourcePath, IReadOnlyList<int>? links, RaceGender materialRace)
+    {
+        var written = ModelMaterialLinks.WrittenNames(item.Subject, item.Materials, materialRace);
+        return new ResourceReplacement
+        {
+            SourcePath = sourcePath,
+            Generated  = new GeneratedFile
+            {
+                Kind         = GeneratedKind.Model,
+                Links        = links?.ToList(),
+                WrittenNames = written,
+                HairNames    = ModelFiles.HairNames(item.Materials, written.Count),
+            },
+        };
+    }
+
+    /// <summary>
+    /// The option each file of a slot of variants goes into: the one the reader found it in, else the
+    /// option of the slot's group made for its name, as a build places it.
+    /// </summary>
+    private static Func<string, OptionRef?> VariantPlaceOf(LiveCompileInputs inputs, Guid? groupId, IReadOnlyList<string> files)
+    {
+        var group = groupId is { } id ? inputs.Groups.FirstOrDefault(g => g.Id == id) : null;
+        var keys = PortSession.VariantKeys(files);
+        return file =>
+        {
+            if (inputs.VariantOptions.TryGetValue(file, out var read))
+                return read;
+            return group != null && keys.TryGetValue(file, out var key) && PortSession.OptionFor(group, key) is { } option
+                ? inputs.OptionOf(PackPlace.Of(group.Id, option.Id))
+                : null;
+        };
+    }
+}

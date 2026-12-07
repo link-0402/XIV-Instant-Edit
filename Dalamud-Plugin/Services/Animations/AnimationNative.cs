@@ -1,5 +1,4 @@
-// Havok load/save and animation construction adapted from VFXEditor (GPL-3.0).
-// IK setup/solver calls adapted from Caraxi/LivePose (GPL-3.0). See THIRD-PARTY-NOTICES.md.
+// Havok load/save and animation construction adapted from VFXEditor (GPL-3.0). See THIRD-PARTY-NOTICES.md.
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -12,6 +11,7 @@ using FFXIVClientStructs.Havok.Animation.Playback;
 using FFXIVClientStructs.Havok.Animation.Playback.Control;
 using FFXIVClientStructs.Havok.Animation.Rig;
 using FFXIVClientStructs.Havok.Common.Base.Container.Array;
+using FFXIVClientStructs.Havok.Common.Base.Container.String;
 using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using FFXIVClientStructs.Havok.Common.Base.System.IO.OStream;
 using FFXIVClientStructs.Havok.Common.Base.Types;
@@ -31,11 +31,7 @@ internal unsafe sealed class AnimationNative
     private readonly nint splineVtbl;
     private readonly delegate* unmanaged<TrackCompression*, TrackCompression*> splineTrackDefaults;
     private readonly delegate* unmanaged<Spline*, Interleaved*, TrackCompression*, AnimationCompression*, void> splineInit;
-    private readonly delegate* unmanaged<void*, int, float, void> ccdCtor;
-    private readonly delegate* unmanaged<void*, byte*, hkArray<CcdConstraint>*, hkaPose*, byte*> ccdSolve;
-    private readonly delegate* unmanaged<byte*, TwoJointSetup*, hkaPose*, byte*> twoJointSolve;
     public string? UnavailableReason { get; }
-    public string? IkUnavailableReason { get; }
 
     public AnimationNative(ISigScanner scanner)
     {
@@ -45,24 +41,14 @@ internal unsafe sealed class AnimationNative
             interleavedVtbl = relative + 4 + Marshal.ReadInt32(relative);
             compress = (delegate* unmanaged<Spline*, Interleaved*, Spline*>)scanner.ScanText(
                 "48 89 5C 24 ?? 57 48 83 EC 40 48 8B DA 48 8B F9 E8 ?? ?? ?? ?? 48 8D 05 ?? ?? ?? ??");
-            if (interleavedVtbl == 0 || compress == null) throw new InvalidOperationException("An animation runtime signature was not resolved.");
+            if (interleavedVtbl == 0 || compress == null) throw new InvalidOperationException("A required animation signature was not found.");
             var spline = SplineParts((byte*)compress);
             splineBase = (delegate* unmanaged<Spline*, Interleaved*, Spline*>)spline.Base;
             splineVtbl = spline.Vtable;
             splineTrackDefaults = (delegate* unmanaged<TrackCompression*, TrackCompression*>)spline.TrackDefaults;
             splineInit = (delegate* unmanaged<Spline*, Interleaved*, TrackCompression*, AnimationCompression*, void>)spline.Init;
         }
-        catch (Exception e) { UnavailableReason = "This game build is not compatible with animation baking: " + e.Message; }
-        try
-        {
-            ccdCtor = (delegate* unmanaged<void*, int, float, void>)scanner.ScanText("E8 ?? ?? ?? ?? 48 8D 43 ?? 48 C7 43");
-            ccdSolve = (delegate* unmanaged<void*, byte*, hkArray<CcdConstraint>*, hkaPose*, byte*>)scanner.ScanText(
-                "E8 ?? ?? ?? ?? 8B 44 24 ?? 48 8B 5C 24 ?? 48 3B 5C 24");
-            twoJointSolve = (delegate* unmanaged<byte*, TwoJointSetup*, hkaPose*, byte*>)scanner.ScanText("E8 ?? ?? ?? ?? 0F 28 55 ?? 41 0F 28 D8");
-            if (ccdCtor == null || ccdSolve == null || twoJointSolve == null)
-                throw new InvalidOperationException("An animation runtime signature was not resolved.");
-        }
-        catch (Exception e) { IkUnavailableReason = "IK is unavailable for this game build: " + e.Message; }
+        catch (Exception e) { UnavailableReason = "This game version doesn't support animation baking: " + e.Message; }
     }
 
     public void EnsureAvailable()
@@ -127,41 +113,12 @@ internal unsafe sealed class AnimationNative
         [FieldOffset(0xB0)] public hkaSkeleton* Skeleton;
         [FieldOffset(0xB8)] public int MaxCompressedBytesPerFrame;
     }
-    [StructLayout(LayoutKind.Explicit, Size = 0x20)]
-    private struct CcdConstraint
-    {
-        [FieldOffset(0)] public short Start;
-        [FieldOffset(2)] public short End;
-        [FieldOffset(0x10)] public Vector4 Target;
-    }
-    [StructLayout(LayoutKind.Explicit, Size = 0x90)]
-    private struct TwoJointSetup
-    {
-        [FieldOffset(0)] public short First;
-        [FieldOffset(2)] public short Second;
-        [FieldOffset(4)] public short End;
-        [FieldOffset(6)] public short FirstTwist;
-        [FieldOffset(8)] public short SecondTwist;
-        [FieldOffset(0x10)] public Vector4 Axis;
-        [FieldOffset(0x20)] public float MaxAngle;
-        [FieldOffset(0x24)] public float MinAngle;
-        [FieldOffset(0x28)] public float FirstGain;
-        [FieldOffset(0x2c)] public float SecondGain;
-        [FieldOffset(0x30)] public float EndGain;
-        [FieldOffset(0x40)] public Vector4 Target;
-        [FieldOffset(0x50)] public Quaternion TargetRotation;
-        [FieldOffset(0x60)] public Vector4 Offset;
-        [FieldOffset(0x70)] public Quaternion OffsetRotation;
-        [FieldOffset(0x80)] public byte EnforcePosition;
-        [FieldOffset(0x81)] public byte EnforceRotation;
-    }
-
     internal sealed class Arena : IDisposable
     {
         private readonly List<nint> allocations = [];
         public T* Alloc<T>(int count = 1) where T : unmanaged
         {
-            if (count < 0 || (long)count * sizeof(T) > AnimationPap.MaxFileSize) throw new InvalidDataException("Native allocation limit exceeded.");
+            if (count < 0 || (long)count * sizeof(T) > AnimationPap.MaxFileSize) throw new InvalidDataException("Animation data exceeds the memory limit.");
             var size = (nuint)Math.Max(16, checked(count * sizeof(T)));
             size = (size + 15) & ~(nuint)15;
             var ptr = NativeMemory.AlignedAlloc(size, 16);
@@ -212,11 +169,12 @@ internal unsafe sealed class AnimationNative
             try
             {
                 resource = hkSerializeUtil.LoadFromBuffer((byte*)input.AddrOfPinnedObject(), bytes.Length, null, &options);
-                if (resource == null) throw new InvalidDataException("Havok could not load the animation resource.");
+                if (resource == null) throw new InvalidDataException("Havok could not load the animation data.");
                 Root = (hkRootLevelContainer*)resource->GetContentsPointer("hkRootLevelContainer", registry->GetTypeInfoRegistry());
                 if (Root == null) throw new InvalidDataException("Missing Havok root container.");
-                Container = (hkaAnimationContainer*)Root->findObjectByName("hkaAnimationContainer", null);
-                if (Container == null) throw new InvalidDataException("The Havok resource has no named hkaAnimationContainer.");
+                // By type, as the game finds it: other tools name the variant freely ("Merged Animation Container").
+                Container = (hkaAnimationContainer*)Root->findObjectByType("hkaAnimationContainer", null);
+                if (Container == null) throw new InvalidDataException("The Havok data has no animation container.");
                 if (Container->Bindings.Length is < 0 or > 4096 || Container->Animations.Length is < 0 or > 4096 ||
                     Container->Skeletons.Length is < 0 or > 16)
                     throw new InvalidDataException($"Invalid Havok animation container (bindings={Container->Bindings.Length}, animations={Container->Animations.Length}, skeletons={Container->Skeletons.Length}).");
@@ -227,7 +185,26 @@ internal unsafe sealed class AnimationNative
             catch { Dispose(); throw; }
         }
         public void Save(string path)
-            => SaveObject(Root, "hkRootLevelContainer", path);
+        {
+            // Other tools find the container by name (Mare Synchronos' bone cache, for one): a file saved here
+            // names it as the game's own do, whatever its source called it ("Merged Animation Container").
+            const string name = "hkaAnimationContainer";
+            using var arena = new Arena();
+            var renamed = new List<(int Index, hkStringPtr Name)>();
+            try
+            {
+                for (var i = 0; i < Root->NamedVariants.Length; i++)
+                {
+                    var variant = &Root->NamedVariants.Data[i];
+                    if (variant->ClassName.String != name || variant->Name.String == name) continue;
+                    renamed.Add((i, variant->Name));
+                    variant->Name = AnimationSkeleton.String(name, arena);
+                }
+                SaveObject(Root, "hkRootLevelContainer", path);
+            }
+            // The loaded resource keeps its own names; the arena's goes with it.
+            finally { foreach (var (i, old) in renamed) Root->NamedVariants.Data[i].Name = old; }
+        }
 
         public static void SaveObject(void* value, string type, string path)
         {
@@ -238,10 +215,10 @@ internal unsafe sealed class AnimationNative
             stream.Ctor(path);
             try
             {
-                if (stream.StreamWriter.ptr == null) throw new IOException("Could not open staged Havok output.");
+                if (stream.StreamWriter.ptr == null) throw new IOException("Could not open the Havok output file.");
                 hkResult result = default;
                 hkSerializeUtil.Save(&result, value, klass, stream.StreamWriter.ptr, new hkSerializeUtil.SaveOptions());
-                if (result.Result != hkResult.hkResultEnum.Success) throw new IOException("Havok serialization failed.");
+                if (result.Result != hkResult.hkResultEnum.Success) throw new IOException("Could not save the Havok data.");
             }
             finally { stream.Dtor(); }
         }
@@ -339,13 +316,87 @@ internal unsafe sealed class AnimationNative
         var motion = binding->Animation.ptr->ExtractedMotion.ptr;
         if (motion == null) return "none";
         if (motion->FrameType != FFXIVClientStructs.Havok.Animation.Motion.hkaAnimatedReferenceFrame.hkaReferenceFrameTypeEnum.Default)
-            throw new InvalidDataException("The extracted-motion class is unsupported for lossless verification.");
+            throw new InvalidDataException("This extracted-motion type isn't supported.");
         try
         {
             Document.SaveObject(motion, "hkaDefaultAnimatedReferenceFrame", temporaryPath);
             return AnimationPap.Hash(File.ReadAllBytes(temporaryPath));
         }
         finally { if (File.Exists(temporaryPath)) File.Delete(temporaryPath); }
+    }
+
+    /// <summary>
+    /// One Havok container holding each source's binding and that binding's animation, in order: binding i animates
+    /// animation i. The first source's container is the base and keeps its skeletons. The result is reloaded and every
+    /// binding checked against its source. Framework thread only: callers hop there.
+    /// </summary>
+    public static byte[] MergeBindings(IReadOnlyList<(byte[] Havok, int Binding)> sources, string workDirectory)
+    {
+        if (sources.Count is < 1 or > 4096) throw new InvalidDataException("A merge takes 1 to 4096 animations.");
+        if (sources.Any(s => s.Havok is not { Length: > 0 })) throw new InvalidDataException("A merge source has no Havok data.");
+        Directory.CreateDirectory(workDirectory);
+        var path = Path.Combine(workDirectory, $"merge-{Guid.NewGuid():N}.hkx");
+        var motionPath = Path.Combine(workDirectory, $"merge-{Guid.NewGuid():N}.motion.hkx");
+        // Each buffer loads once; every document stays loaded until the merged file is saved and checked.
+        var documents = new Dictionary<byte[], Document>(ReferenceEqualityComparer.Instance);
+        Document? target = null;
+        hkArray<hkRefPtr<hkaAnimationBinding>> baseBindings = default;
+        hkArray<hkRefPtr<hkaAnimation>> baseAnimations = default;
+        using var arena = new Arena();
+        try
+        {
+            var bindings = arena.Array<hkRefPtr<hkaAnimationBinding>>(sources.Count);
+            var animations = arena.Array<hkRefPtr<hkaAnimation>>(sources.Count);
+            var prints = new string[sources.Count];
+            var motions = new string[sources.Count];
+            for (var i = 0; i < sources.Count; i++)
+            {
+                var (havok, index) = sources[i];
+                if (!documents.TryGetValue(havok, out var document))
+                    documents[havok] = document = new Document(havok);
+                if (index < 0 || index >= document.Container->Bindings.Length)
+                    throw new InvalidDataException($"Merge source {i} has no animation binding {index}.");
+                var source = document.Container->Bindings[index].ptr;
+                prints[i] = Fingerprint(source);
+                motions[i] = ExtractedMotionFingerprint(source, motionPath);
+                // A borrowed binding still points into its own resource: its animation, the animation's extracted motion
+                // and annotation tracks, its track maps and skeleton name. The serializer writes whatever it reaches from
+                // the root, whichever resource holds it, so borrowing from several is safe while all stay loaded; Havok
+                // frees none of it (the copies don't count references, the arena arrays don't deallocate).
+                bindings.Data[i] = new hkRefPtr<hkaAnimationBinding> { ptr = arena.BorrowBinding(source) };
+                animations.Data[i] = new hkRefPtr<hkaAnimation> { ptr = source->Animation.ptr };
+            }
+            target = documents[sources[0].Havok];
+            baseBindings = target.Container->Bindings;
+            baseAnimations = target.Container->Animations;
+            target.Container->Bindings = bindings;
+            target.Container->Animations = animations;
+            target.Save(path);
+            var bytes = File.ReadAllBytes(path);
+            using var check = new Document(bytes);
+            if (check.Container->Bindings.Length != sources.Count || check.Container->Animations.Length != sources.Count)
+                throw new InvalidDataException("The merged result doesn't include every source animation.");
+            for (var i = 0; i < sources.Count; i++)
+            {
+                var binding = check.Container->Bindings[i].ptr;
+                if (Fingerprint(binding) != prints[i] || ExtractedMotionFingerprint(binding, motionPath) != motions[i] ||
+                    check.Container->Animations[i].ptr != binding->Animation.ptr)
+                    throw new InvalidDataException($"Merged animation {i} doesn't match its source.");
+            }
+            return bytes;
+        }
+        finally
+        {
+            // The base's resource owns its own arrays again before the arena goes.
+            if (target != null)
+            {
+                target.Container->Bindings = baseBindings;
+                target.Container->Animations = baseAnimations;
+            }
+            foreach (var document in documents.Values) document.Dispose();
+            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(motionPath)) File.Delete(motionPath);
+        }
     }
     private static void ValidateCounts(hkaAnimation* a)
     {
@@ -365,7 +416,7 @@ internal unsafe sealed class AnimationNative
                 a->NumberOfFloatTracks > 0 && value->Floats.Length % a->NumberOfFloatTracks != 0 ||
                 a->NumberOfTransformTracks > 0 && a->NumberOfFloatTracks > 0 &&
                     value->Transforms.Length / a->NumberOfTransformTracks != value->Floats.Length / a->NumberOfFloatTracks)
-                throw new InvalidDataException("Interleaved track frame counts disagree.");
+                throw new InvalidDataException("Interleaved animation tracks have mismatched frame counts.");
             var frames = Math.Max(value->Transforms.Length / Math.Max(1, a->NumberOfTransformTracks),
                 value->Floats.Length / Math.Max(1, a->NumberOfFloatTracks));
             if (frames > 216001 || frames == 0 && (a->NumberOfTransformTracks > 0 || a->NumberOfFloatTracks > 0))
@@ -381,7 +432,13 @@ internal unsafe sealed class AnimationNative
             ValidateArray(value->FloatOffsets, AnimationPap.MaxFileSize / sizeof(uint), "spline float offsets");
             if (value->NumFrames is < 1 or > 216001 || value->NumBlocks is < 1 or > 216001 ||
                 value->Data.Length is < 1 or > AnimationPap.MaxFileSize || !float.IsFinite(value->FrameDuration) || value->FrameDuration < 0)
-                throw new InvalidDataException("Invalid spline frame/block data.");
+                throw new InvalidDataException("Invalid spline frame or block data.");
+            // Havok reads every block at these offsets into Data without checking them.
+            if (value->BlockOffsets.Length < value->NumBlocks || a->NumberOfFloatTracks > 0 && value->FloatBlockOffsets.Length < value->NumBlocks)
+                throw new InvalidDataException("Spline block offsets are missing.");
+            // A block must start inside the data (Data.Length is at least 1 here); float offsets count from the block start.
+            ValidateBounds(value->BlockOffsets, value->Data.Length - 1);
+            ValidateBounds(value->FloatBlockOffsets, value->Data.Length);
         }
         else if (a->Type == hkaAnimation.AnimationType.PredictiveCompressedAnimation)
         {
@@ -403,15 +460,21 @@ internal unsafe sealed class AnimationNative
             var value = (Quantized*)a;
             ValidateArray(value->Data, AnimationPap.MaxFileSize, "quantized data");
             if (value->Data.Length < sizeof(QuantizedHeader))
-                throw new InvalidDataException("Quantized animation header is missing.");
+                throw new InvalidDataException("Quantised animation header is missing.");
             var header = (QuantizedHeader*)value->Data.Data;
             if (header->HeaderSize < sizeof(QuantizedHeader) || header->HeaderSize > value->Data.Length ||
                 header->NumBones > 4096 || header->NumFloats > 4096 || header->NumFrames < 2 ||
                 !float.IsFinite(header->Duration) || header->Duration < 0 || header->Duration > 3600 ||
                 header->FrameSize == 0 || (long)header->HeaderSize + (long)header->NumFrames * header->FrameSize > value->Data.Length)
-                throw new InvalidDataException("Invalid quantized frame or channel data.");
+                throw new InvalidDataException("Invalid quantised frame or channel data.");
         }
         else throw new InvalidDataException($"Unsupported animation encoding: {a->Type}.");
+    }
+
+    private static void ValidateBounds(hkArray<uint> offsets, int length)
+    {
+        for (var i = 0; i < offsets.Length; i++)
+            if (offsets[i] > (uint)length) throw new InvalidDataException("Invalid spline data offsets.");
     }
 
     private static void ValidateOffsets(ReadOnlySpan<int> offsets, int length)
@@ -511,7 +574,7 @@ internal unsafe sealed class AnimationNative
         }
         public void SetPose(ReadOnlySpan<hkQsTransformf> transforms)
         {
-            if (transforms.Length != BoneCount) throw new InvalidDataException("Pose does not fit target skeleton.");
+            if (transforms.Length != BoneCount) throw new InvalidDataException("The pose doesn't fit the target skeleton.");
             transforms.CopyTo(new Span<hkQsTransformf>(Transforms, BoneCount));
             var values = new hkArray<hkQsTransformf> { Data = Transforms, Length = BoneCount, CapacityAndFlags = unchecked((int)0x80000000) | BoneCount };
             Pose->SetPoseLocalSpace(&values);
@@ -528,15 +591,15 @@ internal unsafe sealed class AnimationNative
             {
                 var predictive = (Predictive*)b->Animation.ptr;
                 if (predictive->NumBones != s->Bones.Length || predictive->NumFloatSlots != s->FloatSlots.Length)
-                    throw new InvalidDataException($"Predictive animation requires {predictive->NumBones} reference bones and {predictive->NumFloatSlots} reference floats; " +
-                        $"the selected source has {s->Bones.Length} bones and {s->FloatSlots.Length} floats. Rebuild the skeleton library in Settings to find a compatible source before retargeting.");
+                    throw new InvalidDataException($"This animation needs a source skeleton with {predictive->NumBones} bones and {predictive->NumFloatSlots} floats; the selected one has " +
+                        $"{s->Bones.Length} and {s->FloatSlots.Length}. Rebuild the skeleton library in Settings, then retarget.");
             }
             if (b->Animation.ptr->Type == hkaAnimation.AnimationType.QuantizedCompressedAnimation)
             {
                 var header = (QuantizedHeader*)((Quantized*)b->Animation.ptr)->Data.Data;
                 if (header->NumBones != s->Bones.Length || header->NumFloats != s->FloatSlots.Length)
-                    throw new InvalidDataException($"Quantized animation requires {header->NumBones} reference bones and {header->NumFloats} reference floats; " +
-                        $"the selected source has {s->Bones.Length} bones and {s->FloatSlots.Length} floats. Rebuild the skeleton library in Settings to find a compatible source before retargeting.");
+                    throw new InvalidDataException($"This animation needs a source skeleton with {header->NumBones} bones and {header->NumFloats} floats; the selected one has {s->Bones.Length} and " +
+                        $"{s->FloatSlots.Length}. Rebuild the skeleton library in Settings, then retarget.");
             }
             ValidateArray(s->Bones, 4096, "bones");
             ValidateArray(s->ParentIndices, 4096, "parents");
@@ -549,7 +612,7 @@ internal unsafe sealed class AnimationNative
             ValidateArray(b->FloatTrackToFloatSlotIndices, 4096, "float bindings");
             if (b->TransformTrackToBoneIndices.Length != b->Animation.ptr->NumberOfTransformTracks ||
                 b->FloatTrackToFloatSlotIndices.Length != b->Animation.ptr->NumberOfFloatTracks)
-                throw new InvalidDataException("Implicit or mismatched animation bindings are unsupported.");
+                throw new InvalidDataException("This animation's track bindings aren't supported.");
             var names = new HashSet<string>();
             for (var i = 0; i < s->Bones.Length; i++)
             {
@@ -560,15 +623,15 @@ internal unsafe sealed class AnimationNative
             var boundBones = new HashSet<short>();
             for (var i = 0; i < b->TransformTrackToBoneIndices.Length; i++)
                 if (b->TransformTrackToBoneIndices[i] < 0 || b->TransformTrackToBoneIndices[i] >= s->Bones.Length || !boundBones.Add(b->TransformTrackToBoneIndices[i]))
-                    throw new InvalidDataException("Animation track does not fit the resolved skeleton.");
+                    throw new InvalidDataException("An animation track doesn't fit the matched skeleton.");
             var boundFloats = new HashSet<short>();
             for (var i = 0; i < b->FloatTrackToFloatSlotIndices.Length; i++)
                 if (b->FloatTrackToFloatSlotIndices[i] < 0 || b->FloatTrackToFloatSlotIndices[i] >= s->FloatSlots.Length ||
                     !boundFloats.Add(b->FloatTrackToFloatSlotIndices[i]))
-                    throw new InvalidDataException("Animation float track does not fit the resolved skeleton.");
+                    throw new InvalidDataException("An animation float track doesn't fit the matched skeleton.");
             for (var i = 0; i < b->PartitionIndices.Length; i++)
                 if (b->PartitionIndices[i] < 0 || b->PartitionIndices[i] >= s->Partitions.Length)
-                    throw new InvalidDataException("Animation partition does not fit the resolved skeleton.");
+                    throw new InvalidDataException("An animation partition doesn't fit the matched skeleton.");
             for (var i = 0; i < s->Partitions.Length; i++)
                 if (s->Partitions[i].StartBoneIndex < 0 || s->Partitions[i].NumBones < 0 ||
                     s->Partitions[i].StartBoneIndex + s->Partitions[i].NumBones > s->Bones.Length)
@@ -585,75 +648,6 @@ internal unsafe sealed class AnimationNative
         }
     }
 
-    public void Apply(Sampler sampler, ImmutableArray<PoseBone> bones, int partial, PoseComponents components,
-        ImmutableHashSet<PoseBoneId> selected)
-    {
-        var byName = bones.Where(b => b.Id.Slot == 0 && b.Id.Partial == partial && selected.Contains(b.Id))
-            .ToDictionary(b => b.Id.Name, StringComparer.Ordinal);
-        for (var i = 0; i < sampler.BoneCount; i++)
-        {
-            if (!byName.Remove(sampler.Skeleton->Bones[i].Name.String!, out var bone)) continue;
-            foreach (var original in bone.Stacks)
-            {
-                var s = AnimationPoseRules.Filter(original, components);
-                AnimationPoseRules.Validate(s);
-                if (s.Ik.Enabled && IkUnavailableReason != null) throw new InvalidOperationException(IkUnavailableReason);
-                var pose = sampler.Pose;
-                var model = pose->AccessBoneModelSpace(i, Prop(s.Propagate, PoseComponents.Position));
-                var position = Translation(*model) + s.Position;
-                if (s.Ik.Enabled) SolveIk(pose, i, s.Ik, position, bone.IkChain);
-                if (!s.Ik.Enabled || !s.Ik.EnforceConstraints)
-                {
-                    model = pose->AccessBoneModelSpace(i, Prop(s.Propagate, PoseComponents.Position));
-                    model->Translation.X = position.X; model->Translation.Y = position.Y; model->Translation.Z = position.Z;
-                }
-                model = pose->AccessBoneModelSpace(i, Prop(s.Propagate, PoseComponents.Rotation));
-                SetRotation(model, Quaternion.Normalize(Rotation(*model) * s.Rotation));
-                model = pose->AccessBoneModelSpace(i, Prop(s.Propagate, PoseComponents.Scale));
-                model->Scale.X += s.Scale.X; model->Scale.Y += s.Scale.Y; model->Scale.Z += s.Scale.Z;
-            }
-        }
-        if (byName.Count != 0) throw new InvalidDataException("Selected pose bones are missing from the animation skeleton: " + string.Join(", ", byName.Keys));
-        sampler.Pose->SyncLocalSpace();
-    }
-    private static hkaPose.PropagateOrNot Prop(PoseComponents flags, PoseComponents component) =>
-        flags.HasFlag(component) ? hkaPose.PropagateOrNot.Propagate : hkaPose.PropagateOrNot.DontPropagate;
-    private void SolveIk(hkaPose* pose, int bone, PoseIk ik, Vector3 target, ImmutableArray<string> capturedChain)
-    {
-        using var scratch = new Arena();
-        var chain = new List<short>();
-        if (capturedChain.IsDefaultOrEmpty) throw new InvalidDataException("The captured IK hierarchy is missing.");
-        for (var cursor = bone; cursor >= 0 && chain.Count < capturedChain.Length; cursor = pose->Skeleton->ParentIndices[cursor])
-        {
-            if (pose->Skeleton->Bones[cursor].Name.String != capturedChain[chain.Count])
-                throw new InvalidDataException("The captured IK hierarchy does not match the isolated skeleton.");
-            chain.Add((short)cursor);
-        }
-        if (chain.Count != capturedChain.Length) throw new InvalidDataException("The captured IK chain crosses skeletons.");
-        byte result = 0;
-        if (ik.Type == 0)
-        {
-            if (ik.Depth <= 0 || chain.Count <= 1) return;
-            var solver = scratch.Alloc<byte>(0x20);
-            ccdCtor(solver, ik.Iterations, 1f);
-            var constraints = scratch.Array<CcdConstraint>(1);
-            constraints.Data->Start = chain[Math.Min(ik.Depth, chain.Count - 1)];
-            constraints.Data->End = chain[0]; constraints.Data->Target = new Vector4(target, 0);
-            ccdSolve(solver, &result, &constraints, pose);
-        }
-        else
-        {
-            if (ik.First >= chain.Count || ik.Second >= chain.Count || ik.End >= chain.Count ||
-                ik.First <= ik.Second || ik.Second <= ik.End || ik.Axis.LengthSquared() < 1e-12f)
-                throw new InvalidDataException("Two-joint IK chain is not valid for this skeleton.");
-            var setup = scratch.Alloc<TwoJointSetup>();
-            *setup = new TwoJointSetup { First = chain[ik.First], Second = chain[ik.Second], End = chain[ik.End],
-                FirstTwist = -1, SecondTwist = -1, Axis = new Vector4(ik.Axis, 0), MaxAngle = -1, MinAngle = 1,
-                FirstGain = 1, SecondGain = 1, EndGain = 1, Target = new Vector4(target, 0),
-                TargetRotation = Quaternion.Identity, OffsetRotation = Quaternion.Identity, EnforcePosition = 1 };
-            twoJointSolve(&result, setup, pose);
-        }
-    }
     public static Vector3 Translation(hkQsTransformf t) => new(t.Translation.X, t.Translation.Y, t.Translation.Z);
     public static Quaternion Rotation(hkQsTransformf t) => new(t.Rotation.X, t.Rotation.Y, t.Rotation.Z, t.Rotation.W);
     public static Vector3 Scale(hkQsTransformf t) => new(t.Scale.X, t.Scale.Y, t.Scale.Z);
@@ -661,10 +655,14 @@ internal unsafe sealed class AnimationNative
     { t->Rotation.X = q.X; t->Rotation.Y = q.Y; t->Rotation.Z = q.Z; t->Rotation.W = q.W; }
     public static void CheckTransform(hkQsTransformf t)
     {
-        if (!float.IsFinite(Translation(t).LengthSquared()) || !float.IsFinite(Scale(t).LengthSquared()) ||
-            !float.IsFinite(Rotation(t).LengthSquared()) || Math.Abs(Rotation(t).LengthSquared() - 1) > 0.01f)
-            throw new InvalidDataException("The baked animation contains invalid transforms.");
+        if (!Valid(t))
+            throw new InvalidDataException(InvalidTransforms);
     }
+    public const string InvalidTransforms = "The baked animation contains invalid transforms.";
+    /// <summary>Whether <paramref name="t"/> is finite with a rotation of unit length, as <see cref="CheckTransform"/> asks.</summary>
+    public static bool Valid(hkQsTransformf t) =>
+        float.IsFinite(Translation(t).LengthSquared()) && float.IsFinite(Scale(t).LengthSquared()) &&
+        float.IsFinite(Rotation(t).LengthSquared()) && Math.Abs(Rotation(t).LengthSquared() - 1) <= 0.01f;
     public static bool Near(hkQsTransformf a, hkQsTransformf b, float tolerance = 0.0002f) =>
         Vector3.Distance(Translation(a), Translation(b)) <= tolerance && Vector3.Distance(Scale(a), Scale(b)) <= tolerance &&
         1 - Math.Abs(Quaternion.Dot(Quaternion.Normalize(Rotation(a)), Quaternion.Normalize(Rotation(b)))) <= tolerance;
@@ -758,9 +756,9 @@ internal unsafe sealed class AnimationNative
             splineInit(spline, animation, track, settings);
         }
         else if (compress(spline, animation) != spline)
-            throw new InvalidDataException("The native spline compressor did not construct an animation.");
+            throw new InvalidDataException("Could not compress the spline animation.");
         if (*(nint*)spline == 0)
-            throw new InvalidDataException("The native spline compressor did not construct an animation.");
+            throw new InvalidDataException("Could not compress the spline animation.");
         return (hkaAnimation*)spline;
     }
     public void Initialize(Interleaved* animation, hkaAnimation* original)

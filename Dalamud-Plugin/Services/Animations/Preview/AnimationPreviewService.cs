@@ -12,7 +12,8 @@ namespace InstantEdit.Services.Animations.Preview;
 /// in Penumbra's memory. Every revision gets a new folder, because the game and Penumbra never
 /// re-read a file path they already loaded. Replaying the clip is not enough: the character keeps its
 /// loaded animation files until it is redrawn (<see cref="RedrawAsync"/>; seen in game 2026-10-07,
-/// a removed expression kept playing), while an effect is asked for again whenever it starts. A record
+/// a removed expression kept playing), and the same goes for the effects and sounds its timeline loaded
+/// (2026-10-29: a tint changed while a preview played never showed). A record
 /// in the config folder is saved before Penumbra is called, so a crash or a failed unload is cleaned
 /// up on the next load.
 /// </summary>
@@ -49,11 +50,36 @@ internal sealed class AnimationPreviewService : IDisposable
     private bool _shared;
     private string _status = string.Empty;
     private string _error = string.Empty;
+    private readonly string _tag;
+    private readonly bool _sweepStale;
+    private readonly string _configDirectory;
+
+    /// <summary>A partner workspace's temporary mod tag: <see cref="Tag"/> and the preset's Id.</summary>
+    public static string PartnerTag(Guid preset) => $"{Tag} {preset:N}";
+
+    /// <summary>A partner workspace's record file in the config folder.</summary>
+    public static string PartnerRecord(Guid preset) => $"AnimationPreview-{preset:N}.json";
+
+    /// <summary>The presets whose partner workspaces left a record in <paramref name="configDirectory"/>, for the crash cleanup.</summary>
+    public static IEnumerable<Guid> PartnerRecords(string configDirectory)
+    {
+        if (!Directory.Exists(configDirectory))
+            return [];
+        return Directory.EnumerateFiles(configDirectory, "AnimationPreview-*.json")
+            .Select(path => Path.GetFileNameWithoutExtension(path)["AnimationPreview-".Length..])
+            .Where(id => id.Length == 32)
+            .Select(id => Guid.TryParseExact(id, "N", out var preset) ? preset : (Guid?)null)
+            .OfType<Guid>()
+            .ToArray();
+    }
 
     /// <param name="cacheRoot">The managed cache root (TextureFiles.EnsureCacheRoot); may throw while the cache is broken.</param>
     /// <param name="clientState">When given, leaving GPose ends the preview.</param>
+    /// <param name="tag">The temporary mod's tag: a partner's workspace has its own (<see cref="PartnerTag"/>).</param>
+    /// <param name="recordFile">The record's file in the config folder: a partner's workspace has its own (<see cref="PartnerRecord"/>).</param>
+    /// <param name="sweepStale">Whether the startup cleanup deletes day-old session folders; only one service should.</param>
     public AnimationPreviewService(PenumbraIpc penumbra, AnimationModService animationMods, PreviewModWriter previewMods, IFramework framework, IPluginLog log, string configDirectory, Func<string> cacheRoot,
-        IClientState? clientState = null)
+        IClientState? clientState = null, string tag = Tag, string recordFile = AnimationPreviewStore.FileName, bool sweepStale = true)
     {
         _penumbra = penumbra;
         _animationMods = animationMods;
@@ -61,7 +87,10 @@ internal sealed class AnimationPreviewService : IDisposable
         _framework = framework;
         _log = log;
         _cacheRoot = cacheRoot;
-        _store = new AnimationPreviewStore(configDirectory);
+        _tag = tag;
+        _sweepStale = sweepStale;
+        _configDirectory = configDirectory;
+        _store = new AnimationPreviewStore(configDirectory, recordFile);
         _store.Load();
         if (_store.LoadError.Length > 0)
         {
@@ -94,7 +123,7 @@ internal sealed class AnimationPreviewService : IDisposable
             {
                 await _startup.ConfigureAwait(false);
                 await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
-                try { await StopLockedAsync("GPose ended. The preview ended.").ConfigureAwait(false); }
+                try { await StopLockedAsync("Preview stopped because GPose ended.").ConfigureAwait(false); }
                 finally { _gate.Release(); }
             }
             catch (OperationCanceledException) { }
@@ -109,6 +138,9 @@ internal sealed class AnimationPreviewService : IDisposable
 
     /// <summary> A preview is registered in Penumbra. </summary>
     public bool Active { get { lock (_sync) return _sessionFolder != null; } }
+
+    /// <summary> This preview's session folder, which every revision's files are under; null when none is registered. </summary>
+    public string? SessionFolder { get { lock (_sync) return _sessionFolder; } }
 
     /// <summary> The registered revision, counted from 1 per preview session; 0 when none is. </summary>
     public int Revision { get { lock (_sync) return _revision; } }
@@ -130,23 +162,25 @@ internal sealed class AnimationPreviewService : IDisposable
     /// <paramref name="objectIndex"/>: writes them to a new revision folder, saves the record,
     /// registers or updates the temporary mod, checks Penumbra resolves every game path to its new
     /// file, then deletes the older revisions. Any failure after Penumbra was called ends the preview.
+    /// <paramref name="manipulations"/> are meta manipulations the mod carries too, encoded (see <see cref="PenumbraMetaEncoder"/>),
+    /// empty for none, such as placed props' attach overrides; like the files, the character shows them once redrawn.
     /// </summary>
-    public Task<AnimationPreviewRevision> ShowAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, CancellationToken token)
+    public Task<AnimationPreviewRevision> ShowAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, string manipulations, CancellationToken token)
     {
         ArgumentNullException.ThrowIfNull(files);
         ObjectDisposedException.ThrowIf(_disposed, this);
         // Off the caller's thread: from ImGui draw, framework calls would otherwise run inline with the file work.
-        return Task.Run(() => ShowCoreAsync(objectIndex, files, token), CancellationToken.None);
+        return Task.Run(() => ShowCoreAsync(objectIndex, files, manipulations, token), CancellationToken.None);
     }
 
-    private async Task<AnimationPreviewRevision> ShowCoreAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, CancellationToken token)
+    private async Task<AnimationPreviewRevision> ShowCoreAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, string manipulations, CancellationToken token)
     {
         await _startup.ConfigureAwait(false);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, _life.Token);
         await _gate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            var shown = await ShowLockedAsync(objectIndex, files, linked.Token).ConfigureAwait(false);
+            var shown = await ShowLockedAsync(objectIndex, files, manipulations, linked.Token).ConfigureAwait(false);
             SetMessages(shown.CollectionShared ? "Preview on. Others using this collection see it too." : "Preview on.", string.Empty);
             return shown;
         }
@@ -193,7 +227,42 @@ internal sealed class AnimationPreviewService : IDisposable
         }
     }
 
-    private async Task<AnimationPreviewRevision> ShowLockedAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, CancellationToken token)
+    /// <summary>
+    /// Removes the temporary mod only while it still shows <paramref name="shown"/> (its revision's folder), decided under the gate, so a show
+    /// that came since keeps its files: true when it removed it. A look reload's job that ended on another epoch takes its files down so
+    /// (TimelinePreview.ShowAndReload, phase 4 Task 8).
+    /// </summary>
+    public Task<bool> StopIfAsync(AnimationPreviewRevision shown)
+    {
+        ArgumentNullException.ThrowIfNull(shown);
+        return _disposed ? Task.FromResult(false) : Task.Run(() => StopIfCoreAsync(shown), CancellationToken.None);
+    }
+
+    private async Task<bool> StopIfCoreAsync(AnimationPreviewRevision shown)
+    {
+        await _startup.ConfigureAwait(false);
+        await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
+        try
+        {
+            string? current;
+            lock (_sync) current = _sessionFolder is { } session && _revision > 0 ? AnimationPreviewRules.RevisionFolder(session, _revision) : null;
+            if (current == null || !PathRules.SamePhysicalPath(current, shown.Folder))
+                return false;
+            await StopLockedAsync("Preview off.").ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            SetMessages(Status, e.Message);
+            throw;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<AnimationPreviewRevision> ShowLockedAsync(ushort objectIndex, IReadOnlyDictionary<string, byte[]> files, string manipulations, CancellationToken token)
     {
         var bytes = new Dictionary<string, byte[]>(StringComparer.Ordinal);
         long total = 0;
@@ -203,7 +272,7 @@ internal sealed class AnimationPreviewService : IDisposable
             if (data is not { Length: > 0 and <= AnimationPreviewRules.MaxFileBytes })
                 throw new InvalidDataException($"The preview file {gamePath} is empty or too large.");
             if (!bytes.TryAdd(gamePath, data))
-                throw new InvalidDataException($"The preview has {gamePath} twice.");
+                throw new InvalidDataException($"Duplicate preview file: {gamePath}.");
             total += data.Length;
         }
         if (total > AnimationPreviewRules.MaxTotalBytes)
@@ -218,7 +287,7 @@ internal sealed class AnimationPreviewService : IDisposable
         if (string.IsNullOrWhiteSpace(modRoot))
             throw new IOException("Penumbra's mod folder is unavailable.");
         if (AnimationPreviewRules.Overlaps(previewRoot, modRoot))
-            throw new IOException("The cache folder is inside Penumbra's mod folder. Choose another cache folder in Settings.");
+            throw new IOException("The cache folder is inside Penumbra's mod folder. Choose another one in Settings.");
         TextureFiles.EnsureLocalPath(previewRoot);
         token.ThrowIfCancellationRequested();
 
@@ -258,14 +327,14 @@ internal sealed class AnimationPreviewService : IDisposable
             {
                 var cleared = await RemoveOnFrameworkAsync(leftover.Tag, leftover.CollectionId, leftover.Priority).ConfigureAwait(false);
                 if (!cleared.Gone)
-                    throw new IOException(cleared.Error ?? "Penumbra could not remove the last preview.");
+                    throw new IOException(cleared.Error ?? "Penumbra could not remove the previous preview.");
                 TryDelete(leftover.SessionFolder, leftover.SessionFolder);
                 _store.Clear();
             }
             // A preview moves with the character's collection: take it out of the old one first.
             if (oldSession != null && oldCollection != collection.Id)
             {
-                var moved = await RemoveOnFrameworkAsync(Tag, oldCollection, Priority).ConfigureAwait(false);
+                var moved = await RemoveOnFrameworkAsync(_tag, oldCollection, Priority).ConfigureAwait(false);
                 if (!moved.Gone)
                     throw new IOException(moved.Error ?? "Penumbra could not remove the preview.");
             }
@@ -274,7 +343,7 @@ internal sealed class AnimationPreviewService : IDisposable
                 ? current
                 : new AnimationPreviewRecord
                 {
-                    Tag = Tag,
+                    Tag = _tag,
                     CollectionId = collection.Id,
                     Priority = Priority,
                     SessionFolder = sessionFolder,
@@ -298,7 +367,7 @@ internal sealed class AnimationPreviewService : IDisposable
             var added = await _framework.RunOnFrameworkThread(() =>
             {
                 ObjectDisposedException.ThrowIf(_disposed, this);
-                return _penumbra.AddTemporaryModOnFramework(Tag, collection.Id, plan, Priority);
+                return _penumbra.AddTemporaryModOnFramework(_tag, collection.Id, plan, manipulations, Priority);
             }).ConfigureAwait(false);
             if (added != PenumbraApiEc.Success)
                 throw new IOException($"Penumbra could not add the preview ({added}).");
@@ -343,7 +412,7 @@ internal sealed class AnimationPreviewService : IDisposable
             if (missing.Length == 0)
                 return;
             if (attempt >= VerifyAttempts)
-                throw new IOException($"Penumbra did not use the preview for {missing[0]}. Check that mods are enabled.");
+                throw new IOException($"Penumbra did not apply the preview for {missing[0]}. Check that mods are enabled.");
             await Task.Delay(VerifyDelay, _life.Token).ConfigureAwait(false);
         }
     }
@@ -394,7 +463,7 @@ internal sealed class AnimationPreviewService : IDisposable
                 if (!removed.Gone)
                 {
                     _log.Warning($"Could not remove the last animation preview from Penumbra: {removed.Error}");
-                    SetMessages(string.Empty, "The last preview is still in Penumbra. Restart Penumbra to remove it.");
+                    SetMessages(string.Empty, "The previous preview is still in Penumbra. Restart Penumbra to remove it.");
                     return;
                 }
                 TryDelete(record.SessionFolder, record.SessionFolder);
@@ -402,20 +471,30 @@ internal sealed class AnimationPreviewService : IDisposable
             }
             else if (_recordLost)
             {
-                var removed = await _penumbra.RemoveTemporaryModEverywhereAsync(Tag, Priority).ConfigureAwait(false);
+                var removed = await _penumbra.RemoveTemporaryModEverywhereAsync(_tag, Priority).ConfigureAwait(false);
                 if (!removed.Gone)
                 {
                     _log.Warning($"Could not remove a lost animation preview from Penumbra: {removed.Error}");
                     return;
                 }
             }
+            if (!_sweepStale)
+                return;
             string previewRoot;
             try { previewRoot = AnimationPreviewRules.PreviewRoot(_cacheRoot()); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
             {
                 return;
             }
-            var sessions = SubfolderNames(previewRoot).Select(name => (name, LastWriteUtc(Path.Combine(previewRoot, name))));
+            // A partner workspace's leftover is its own service's to remove, folder included.
+            var others = PartnerRecords(_configDirectory).Select(preset =>
+            {
+                var store = new AnimationPreviewStore(_configDirectory, PartnerRecord(preset));
+                store.Load();
+                return store.Record is { } record ? Path.GetFileName(record.SessionFolder) : null;
+            }).OfType<string>().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var sessions = SubfolderNames(previewRoot).Where(name => !others.Contains(name))
+                .Select(name => (name, LastWriteUtc(Path.Combine(previewRoot, name))));
             foreach (var stale in AnimationPreviewRules.StaleSessions(sessions, null, DateTime.UtcNow - AnimationPreviewRules.StaleSessionAge))
                 TryDelete(Path.Combine(previewRoot, stale), Path.Combine(previewRoot, stale));
         }
@@ -436,7 +515,7 @@ internal sealed class AnimationPreviewService : IDisposable
             {
                 await _startup.ConfigureAwait(false);
                 await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
-                try { await StopLockedAsync("Penumbra restarted. The preview ended.").ConfigureAwait(false); }
+                try { await StopLockedAsync("Preview stopped because Penumbra restarted.").ConfigureAwait(false); }
                 finally { _gate.Release(); }
             }
             catch (OperationCanceledException) { }

@@ -34,9 +34,10 @@ internal readonly record struct PhysicsFrame(Vector3 Position, Quaternion Rotati
 /// <summary>
 /// A model the character draws, to measure: its file, the racial deformer that reshapes it for the
 /// character (null for the character's own race), and the parts and shapes it turns on (null parts
-/// counts every part).
+/// counts every part). <paramref name="Accessory"/> names its slot when it's an accessory's (5 to 9).
 /// </summary>
-internal sealed record PhysicsBodyModel(string Name, byte[] Bytes, RacialDeformer? Deformer, uint? EnabledAttributes, uint EnabledShapes);
+internal sealed record PhysicsBodyModel(string Name, byte[] Bytes, RacialDeformer? Deformer, uint? EnabledAttributes, uint EnabledShapes,
+    string? Accessory = null);
 
 /// <summary>
 /// The body as the game draws it this frame: every drawn part of the body models (skin, and the
@@ -54,7 +55,7 @@ internal sealed class PhysicsBody
     private readonly Dictionary<string, int> boneIndex;
 
     private PhysicsBody(string[] bones, Vector3[] points, Vector3[] normals, int[] pointBones, float[] pointWeights, float[] areas,
-        IReadOnlyDictionary<string, PhysicsFrame> pose, IReadOnlyList<string> models, int missingBones)
+        string?[] pointAccessory, IReadOnlyDictionary<string, PhysicsFrame> pose, IReadOnlyList<string> models, int missingBones)
     {
         Bones = bones;
         Points = points;
@@ -62,6 +63,7 @@ internal sealed class PhysicsBody
         PointBones = pointBones;
         PointWeights = pointWeights;
         Areas = areas;
+        PointAccessory = pointAccessory;
         Pose = pose;
         Models = models;
         MissingBones = missingBones;
@@ -88,6 +90,9 @@ internal sealed class PhysicsBody
     /// <summary> How much skin each point stands for: a third of its drawn triangles' area. </summary>
     public float[] Areas { get; }
 
+    /// <summary> The accessory slot each point's model is on ("right ring"), or null for the body, hands, legs and feet. </summary>
+    public string?[] PointAccessory { get; }
+
     /// <summary> The live skeleton, by bone name, as the game drew it. </summary>
     public IReadOnlyDictionary<string, PhysicsFrame> Pose { get; }
 
@@ -101,20 +106,26 @@ internal sealed class PhysicsBody
 
     /// <summary> A body from points already posed, such as a measurement kept from before or a test's. </summary>
     internal static PhysicsBody Of(IReadOnlyList<string> bones, Vector3[] points, int[] pointBones, float[] pointWeights, float[] areas,
-        IReadOnlyDictionary<string, PhysicsFrame> pose, Vector3[]? normals = null)
+        IReadOnlyDictionary<string, PhysicsFrame> pose, Vector3[]? normals = null, string?[]? accessory = null)
     {
         if (pointBones.Length != points.Length * Influences || pointWeights.Length != pointBones.Length || areas.Length != points.Length ||
-            normals is { } given && given.Length != points.Length)
+            normals is { } given && given.Length != points.Length || accessory is { } slots && slots.Length != points.Length)
             throw new ArgumentException("Each point needs its bones, weights and area.");
-        return new PhysicsBody(bones.ToArray(), points, normals ?? new Vector3[points.Length], pointBones, pointWeights, areas, pose, [], 0);
+        return new PhysicsBody(bones.ToArray(), points, normals ?? new Vector3[points.Length], pointBones, pointWeights, areas,
+            accessory ?? new string?[points.Length], pose, [], 0);
     }
 
     /// <summary> The bone that moves point <paramref name="point"/> most. </summary>
     public int Owner(int point) => PointBones[point * Influences];
 
-    /// <summary> How much of point <paramref name="point"/> these bones move, from 0 to 1. </summary>
-    public float WeightOn(int point, IReadOnlySet<int> bones)
+    /// <summary>
+    /// How much of point <paramref name="point"/> these bones move, from 0 to 1. A point of an accessory's model counts only
+    /// with <paramref name="accessories"/>, where an area measures its own part: a ring moves with the hand, but isn't its thickness.
+    /// </summary>
+    public float WeightOn(int point, IReadOnlySet<int> bones, bool accessories = false)
     {
+        if (!accessories && PointAccessory[point] != null)
+            return 0;
         var total = 0f;
         for (var i = 0; i < Influences; i++)
         {
@@ -140,13 +151,20 @@ internal sealed class PhysicsBody
         var pointBones = new List<int>();
         var pointWeights = new List<float>();
         var areas = new List<float>();
+        var accessory = new List<string?>();
         var names = new List<string>();
         var missing = new HashSet<string>(StringComparer.Ordinal);
         var heaviest = new int[Influences];
         var heaviestWeights = new float[Influences];
         foreach (var model in models)
         {
-            var mesh = ModelMeshReader.Read(model.Bytes, shapes: model.EnabledShapes != 0, skin: true);
+            ModelMesh mesh;
+            try { mesh = ModelMeshReader.Read(model.Bytes, shapes: model.EnabledShapes != 0, skin: true); }
+            // An accessory the reader can't read, like an old earring, only leaves out the bit of an area it may carry.
+            catch (Exception e) when (model.Accessory != null && e is InvalidDataException or NotSupportedException)
+            {
+                continue;
+            }
             if (mesh.Bones.Count == 0)
                 continue;
             names.Add(model.Name);
@@ -197,6 +215,7 @@ internal sealed class PhysicsBody
                     points.Add(posed);
                     normals.Add(Vector3.Zero);
                     areas.Add(0);
+                    accessory.Add(model.Accessory);
                     for (var i = 0; i < Influences; i++)
                     {
                         pointBones.Add(heaviest[i] >= 0 ? ids[heaviest[i]] : -1);
@@ -225,11 +244,11 @@ internal sealed class PhysicsBody
             }
         }
         if (points.Count == 0)
-            throw new InvalidDataException("None of your body's skin is drawn, so there is nothing to measure.");
+            throw new InvalidDataException("None of your body's skin is visible, so there is nothing to measure.");
         for (var i = 0; i < normals.Count; i++)
             normals[i] = normals[i].LengthSquared() > 1e-20f ? Vector3.Normalize(normals[i]) : Vector3.Zero;
         return new PhysicsBody(bones.ToArray(), points.ToArray(), normals.ToArray(), pointBones.ToArray(), pointWeights.ToArray(), areas.ToArray(),
-            pose, names, missing.Count);
+            accessory.ToArray(), pose, names, missing.Count);
     }
 
     /// <summary> 1 when a triangle of the unposed model winds the way its vertex normals face, -1 when the other way. </summary>
@@ -321,6 +340,104 @@ internal sealed class PhysicsBody
             }
         }
         return swaps;
+    }
+
+    /// <summary> How close a bone and its other side's must be, mirrored, to count as shaped alike: a millimetre, a degree and half a percent of scale. </summary>
+    private const float EvenDistance = 0.001f, EvenDegrees = 1f, EvenScale = 0.005f;
+
+    /// <summary>
+    /// The body with its sides averaged where they are shaped alike, so a body mod whose weights or vertices differ a little
+    /// between the sides measures the same on both. A point whose bones all sit as mirror images of their other side's (each
+    /// bone's move from its <paramref name="rest"/> place, within <see cref="EvenDistance"/>, <see cref="EvenDegrees"/> and
+    /// <see cref="EvenScale"/>) gets a mirrored twin on the other side, each counting half; those bones become exact mirrors.
+    /// A centre bone is its own other side. Bones the pose shapes differently, such as a Customize+ profile with other values
+    /// per side, keep their own skin; <paramref name="uneven"/> names them once (the left one), when their rest places are mirrors.
+    /// </summary>
+    public PhysicsBody Symmetric(IReadOnlyDictionary<string, PhysicsFrame> rest, out IReadOnlyList<string> uneven)
+    {
+        static Vector3 Flip(Vector3 value) => value with { X = -value.X };
+        // A model-space turn seen in a mirror: about the mirrored axis, the other way round.
+        static Quaternion FlipTurn(Quaternion turn) => new(turn.X, -turn.Y, -turn.Z, turn.W);
+        static Quaternion Moved(PhysicsFrame frame, PhysicsFrame from) => Quaternion.Normalize(frame.Rotation * Quaternion.Conjugate(from.Rotation));
+        static float Degrees(Quaternion a, Quaternion b) => 2 * MathF.Acos(Math.Clamp(MathF.Abs(Quaternion.Dot(a, b)), 0, 1)) * 180 / MathF.PI;
+
+        bool RestEven(string bone, string other)
+            => rest.TryGetValue(bone, out var a) && rest.TryGetValue(other, out var b) && Vector3.Distance(a.Position, Flip(b.Position)) <= EvenDistance;
+        bool Even(string bone, string other)
+            => RestEven(bone, other) && Pose.TryGetValue(bone, out var a) && Pose.TryGetValue(other, out var b) &&
+               Vector3.Distance(a.Position, Flip(b.Position)) <= EvenDistance && Vector3.Distance(a.Scale, b.Scale) <= EvenScale &&
+               Degrees(Moved(a, rest[bone]), FlipTurn(Moved(b, rest[other]))) <= EvenDegrees;
+
+        var pose = new Dictionary<string, PhysicsFrame>(Pose, StringComparer.Ordinal);
+        foreach (var bone in Pose.Keys)
+        {
+            var other = PhysicsAreas.Mirror(bone) ?? bone;
+            // Each pair once, from its left bone.
+            if (bone.EndsWith("_r", StringComparison.Ordinal) && Pose.ContainsKey(other) || !Even(bone, other))
+                continue;
+            PhysicsFrame a = Pose[bone], b = Pose[other];
+            var position = (a.Position + Flip(b.Position)) / 2;
+            Quaternion moved = Moved(a, rest[bone]), mirrored = FlipTurn(Moved(b, rest[other]));
+            var turn = Quaternion.Normalize(moved + (Quaternion.Dot(moved, mirrored) < 0 ? -mirrored : mirrored));
+            var scale = (a.Scale + b.Scale) / 2;
+            pose[bone] = new PhysicsFrame(position, Quaternion.Normalize(turn * rest[bone].Rotation), scale);
+            pose[other] = new PhysicsFrame(Flip(position), Quaternion.Normalize(FlipTurn(turn) * rest[other].Rotation), scale);
+        }
+
+        var bones = Bones.ToList();
+        var twin = new int[bones.Count];
+        var even = new bool[bones.Count];
+        var unevenNames = new List<string>();
+        for (var i = 0; i < twin.Length; i++)
+        {
+            var other = PhysicsAreas.Mirror(bones[i]) ?? bones[i];
+            even[i] = Even(bones[i], other);
+            if (!even[i])
+            {
+                twin[i] = -1;
+                var left = bones[i].EndsWith("_r", StringComparison.Ordinal) ? other : bones[i];
+                if (RestEven(bones[i], other) && Pose.ContainsKey(bones[i]) && Pose.ContainsKey(other) && !unevenNames.Contains(left))
+                    unevenNames.Add(left);
+                continue;
+            }
+            if (BoneIndex(other) is var index and >= 0)
+                twin[i] = index;
+            else
+            {
+                twin[i] = bones.Count;
+                bones.Add(other);
+            }
+        }
+        uneven = unevenNames;
+
+        var points = Points.ToList();
+        var normals = Normals.ToList();
+        var pointBones = PointBones.ToList();
+        var pointWeights = PointWeights.ToList();
+        var areas = Areas.ToList();
+        var accessory = PointAccessory.ToList();
+        for (var p = 0; p < Points.Length; p++)
+        {
+            var mirrors = true;
+            for (var i = 0; i < Influences && mirrors; i++)
+                if (PointBones[p * Influences + i] is var bone and >= 0 && PointWeights[p * Influences + i] > 0 && !even[bone])
+                    mirrors = false;
+            if (!mirrors)
+                continue;
+            areas[p] = Areas[p] / 2;
+            points.Add(Flip(Points[p]));
+            normals.Add(Flip(Normals[p]));
+            areas.Add(Areas[p] / 2);
+            accessory.Add(PointAccessory[p]);
+            for (var i = 0; i < Influences; i++)
+            {
+                var bone = PointBones[p * Influences + i];
+                pointBones.Add(bone >= 0 && PointWeights[p * Influences + i] > 0 ? twin[bone] : -1);
+                pointWeights.Add(bone >= 0 ? PointWeights[p * Influences + i] : 0);
+            }
+        }
+        return new PhysicsBody(bones.ToArray(), points.ToArray(), normals.ToArray(), pointBones.ToArray(), pointWeights.ToArray(), areas.ToArray(),
+            accessory.ToArray(), pose, Models, MissingBones);
     }
 
     /// <summary> The skeleton's rest places in model space, from each bone's rest place relative to its parent. </summary>

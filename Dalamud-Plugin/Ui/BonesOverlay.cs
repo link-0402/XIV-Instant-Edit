@@ -7,7 +7,7 @@ namespace InstantEdit.Ui;
 /// <summary>
 /// The bones on the posed character: a window over the whole game screen, kept behind every other
 /// window, where the Timeline window draws the GPose character's bones and the gizmo while the Bones
-/// window is open. It takes no input itself, so it never covers the game or other windows; the dots and
+/// window is open, or a selected VFX event's gizmo in their place. It takes no input itself, so it never covers the game or other windows; the dots and
 /// the gizmo read the mouse on their own, and only a gizmo drag makes it take the mouse.
 /// </summary>
 internal sealed class BonesOverlay : Window
@@ -36,7 +36,8 @@ internal sealed class BonesOverlay : Window
     {
         // A drag the overlay no longer draws ends here, even while the Timeline window doesn't draw.
         timeline.CheckGizmo();
-        return timeline.OverlayWanted;
+        timeline.CheckEffectGizmo();
+        return timeline.OverlayWanted || timeline.EffectGizmoWanted;
     }
 
     public override void PreDraw()
@@ -45,7 +46,7 @@ internal sealed class BonesOverlay : Window
         ImGui.SetNextWindowPos(viewport.Pos);
         ImGui.SetNextWindowSize(viewport.Size);
         // While the gizmo is dragged the window takes the mouse, so the game's camera stays put.
-        Flags = timeline.OverlayDragging ? Still & ~ImGuiWindowFlags.NoInputs : Still;
+        Flags = timeline.OverlayDragging || timeline.EffectGizmoHeld ? Still & ~ImGuiWindowFlags.NoInputs : Still;
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
     }
@@ -56,6 +57,10 @@ internal sealed class BonesOverlay : Window
     {
         // Behind every other window, the Bones window included.
         ImGuiP.BringWindowToDisplayBack(ImGuiP.GetCurrentWindow());
-        timeline.DrawBonesOverlay();
+        // A selected VFX event's gizmo shows in place of the bones.
+        if (timeline.EffectGizmoWanted)
+            timeline.DrawEffectGizmo();
+        else
+            timeline.DrawBonesOverlay();
     }
 }

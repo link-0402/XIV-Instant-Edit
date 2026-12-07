@@ -4,10 +4,12 @@ using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Ui.Pose;
+using InstantEdit.Ui.Timeline;
 
 /// <summary>
 /// Key pose sources without the game: .pose files as Anamnesis, Ktisis and Brio write them, poses made
 /// local on the clip's skeleton with their moved bones and proportions, and keying them into a pose layer.
+/// The pose browser's picks replacing each other, and its folders as it reads them.
 /// </summary>
 internal static class PoseFileFixture
 {
@@ -17,6 +19,9 @@ internal static class PoseFileFixture
         Model(check);
         Local(check);
         Keys(check);
+        Trial(check);
+        Library(check);
+        Saving(check, reject);
     }
 
     private static Quaternion Q(Vector3 axis, float degrees) => Quaternion.CreateFromAxisAngle(axis, degrees * MathF.PI / 180);
@@ -75,6 +80,9 @@ internal static class PoseFileFixture
         check(PoseFiles.Parse(Json("""{"TypeName":"Ktisis Pose","Bones":{"j_kao":{"Position":"0, 1, 0","Rotation":"0, 0, 0, 1"}}}""")).Tool == "Ktisis" &&
               PoseFiles.Parse(Json("""{"Bones":{"j_kao":{"Position":"0, 1, 0","Rotation":"0, 0, 0, 1"}}}""")).Tool == "",
             "the tool that wrote the pose is named when the file says");
+        var huge = PoseFiles.Parse(Json("""{"Bones":{"j_kao":{"Position":"0, 1, 0","Rotation":"1e20, 0, 0, 0"},"j_far":{"Position":"0, 5000, 0","Rotation":"0, 0, 0, 1"},"j_ok":{"Position":"0, 1, 0","Rotation":"0, 0, 0, 1"}}}"""));
+        check(huge.Bones["j_kao"].Rotation == new Quaternion(1, 0, 0, 0) && !huge.Bones.ContainsKey("j_far") && huge.Bones.ContainsKey("j_ok"),
+            "a rotation too large to square is still a unit rotation, not a zero quaternion that turns into NaN, and a bone a kilometre away is skipped");
         reject(() => PoseFiles.Parse(Json("not a pose")), "a file that isn't JSON is refused");
         reject(() => PoseFiles.Parse(Json("""{"TypeName":"Brio Pose"}""")), "a file without bones is refused");
         reject(() => PoseFiles.Parse(Json("""{"Bones":{"j_kao":{"Position":"x"}}}""")), "a file with no readable bone is refused");
@@ -114,7 +122,7 @@ internal static class PoseFileFixture
         file["j_extra"] = MotionTransform.Identity;
         var partial = PoseImports.FromModel(body, file, posed);
         check(!partial.Local.ContainsKey("j_sebo_a") && Degrees(partial.Local["j_ude_a_l"].Rotation, posed[4].Rotation) < 1e-2f && partial.Missing == 1,
-            "a bone the file lacks is filled in from the clip, and bones the skeleton lacks are counted");
+            "a bone the file lacks is filled in from the clip, and bones the skeleton is missing are counted");
 
         // A moved hand counts; a tail sitting elsewhere doesn't, since other skeletons put tails elsewhere anyway.
         var reached = posed.ToArray();
@@ -122,6 +130,23 @@ internal static class PoseFileFixture
         reached[6] = reached[6] with { Position = reached[6].Position + new Vector3(.05f, 0, 0) };
         check(PoseImports.FromModel(body, File(body, reached), Rest(body)).Moved.SetEquals(["n_hara", "j_te_l"]),
             "a moved body bone counts as moved, a tail node elsewhere doesn't");
+
+        // The body saved half round with the hips turned back under it: it faces with the hips again, nothing else moves.
+        var flipped = File(body, posed);
+        flipped["n_hara"] = flipped["n_hara"] with { Rotation = Quaternion.Normalize(Q(Vector3.UnitY, 171) * flipped["n_hara"].Rotation) };
+        var facing = PoseImports.FromModel(body, flipped, Rest(body));
+        var back = MotionEvaluator.ModelSpace(body, [.. body.Bones.Select(bone => facing.Local[bone.Name])]);
+        check(Degrees(facing.Local["n_hara"].Rotation, posed[1].Rotation) < 1e-2f &&
+              body.Bones.Select((bone, i) => (bone.Name, i)).Skip(2).All(pair => Degrees(back[pair.i].Rotation, flipped[pair.Name].Rotation) < 1e-2f &&
+                  Near(back[pair.i].Position, flipped[pair.Name].Position)),
+            "a body bone saved facing away from its hips faces with them, and the bones below stay where the file puts them");
+        var whole = File(body, posed).ToDictionary(pair => pair.Key, pair => pair.Key == "n_root" ? pair.Value : pair.Value with
+        {
+            Position = Vector3.Transform(pair.Value.Position, Q(Vector3.UnitY, 171)),
+            Rotation = Quaternion.Normalize(Q(Vector3.UnitY, 171) * pair.Value.Rotation),
+        });
+        check(Degrees(PoseImports.FromModel(body, whole, Rest(body)).Local["n_hara"].Rotation, Q(Vector3.UnitY, 171) * posed[1].Rotation) < 1e-2f,
+            "a pose turned round as a whole keeps its turn on the body");
 
         // Saved on a body a quarter larger: every bone sits elsewhere, so the pose's positions don't fit.
         var larger = Body(1.25f);
@@ -169,5 +194,193 @@ internal static class PoseFileFixture
         check(PoseEdits.PoseBones(available, null, leftOut).SequenceEqual(["n_hara", "j_kosi", "j_te_l"]) &&
               PoseEdits.PoseBones(available, ["j_te_l", "j_sk_f_a_l", "j_gone"], leftOut).SequenceEqual(["j_sk_f_a_l", "j_te_l"]),
             "the whole body leaves out the root nodes, the face and the chosen groups; selected bones are keyed as chosen");
+    }
+
+    private static void Trial(Action<bool, string> check)
+    {
+        var body = Body();
+        var rest = Rest(body);
+        var bent = PoseImports.FromModel(body, File(body, Posed(body)), rest);
+        var standing = PoseImports.FromLocal(body, body.Bones.Select((bone, i) => (bone.Name, rest[i], bone.Reference.Position)));
+        var doc = new TimelineDocument(30, 30, null, [], 1)
+        {
+            Motion = [new("m1", MotionLayerKind.Pose, "P", 0, 30, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear, [], [])],
+            NextMotionKey = 2,
+        };
+        var index = MotionEvaluator.Index(body);
+        MotionTransform? Own(string bone) => index.TryGetValue(bone, out var at) ? rest[at] : null;
+        var editor = new TimelineEditor(doc);
+        var trial = new PoseTrial();
+        // As the browser keys a click: over the document from before the last pick while it still shows that pick.
+        void Pick(PoseImport pose, string path, string[] bones, int frame = 12)
+        {
+            var before = trial.Base(editor.Document, "m1", frame, out var replaces);
+            var next = PoseEdits.KeyPose(before, "m1", frame, pose, bones, true, Own);
+            if (replaces)
+                editor.Amend(next);
+            else
+                editor.Commit(next);
+            trial.Keyed(before, editor.Document, "m1", frame, path);
+        }
+
+        Pick(bent, "bent.pose", ["n_hara", "j_ude_a_l"]);
+        Pick(standing, "standing.pose", ["n_hara"]);
+        var key = editor.Document.Motion[0].Keys.Single();
+        check(key.Bones.Count == 1 && Degrees(key.Bones["n_hara"].Rotation, rest[1].Rotation) < 1e-3f,
+            "a second pick replaces the first, the bones only the first keyed included");
+        check(trial.Replacing(editor.Document, "m1", 12) == "standing.pose" && trial.Replacing(editor.Document, "m1", 13) == null &&
+              trial.Replacing(editor.Document, "m2", 12) == null, "a pick can be replaced only in its layer at its frame");
+        check(editor.History.UndoCount == 1 && editor.Undo() && ReferenceEquals(editor.Document, doc),
+            "picks replacing each other are one undo step, back to before the first");
+
+        editor.Redo();
+        editor.Commit(PoseEdits.KeyPose(editor.Document, "m1", 20, bent, ["j_kosi"], false, Own));
+        Pick(bent, "bent.pose", ["j_ude_a_l"]);
+        var kept = editor.Document.Motion[0].Keys.Single(k => k.Frame == 12);
+        check(kept.Bones.ContainsKey("n_hara") && kept.Bones.ContainsKey("j_ude_a_l") && editor.History.UndoCount == 3,
+            "after another edit the next pick keys over the last one, as an undo step of its own");
+
+        var history = new TimelineHistory(doc);
+        var keyed = PoseEdits.KeyPose(doc, "m1", 12, bent, ["n_hara"], true, Own);
+        history.Amend(keyed);
+        check(history.UndoCount == 1 && history.Undo() && ReferenceEquals(history.Current, doc), "amending with no step to fold into makes one");
+    }
+
+    private static void Library(Action<bool, string> check)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "InstantEditPoseLibrary-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            void Make(string relative, string text = "{}")
+            {
+                var path = Path.Combine(root, relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                System.IO.File.WriteAllText(path, text);
+            }
+            Make("Pack A/Pack A.png");
+            Make("Pack A/x.pose");
+            Make("Pack A/y.pose");
+            Make("Pack A/y.jpg");
+            Make("Lone/only.png");
+            Make("Lone/p.pose");
+            Make("solo/z.pose");
+            Make("[Tag] Last/w.pose");
+            Make("top.pose");
+            Make("notes.txt");
+
+            var top = PoseLibrary.List(root, CancellationToken.None);
+            check(top.Select(entry => entry.Name).SequenceEqual(["Lone", "Pack A", "solo", "[Tag] Last", "top"]) &&
+                  top.Take(4).All(entry => entry.Folder) && !top[4].Folder,
+                "a folder lists its folders, then its poses, each in name order and brackets last");
+            check(top[0].Own?.EndsWith("only.png") == true && top[1].Own?.EndsWith("Pack A.png") == true && top[2].Own == null,
+                "a folder's picture is the image named like it, or the only one in it");
+            var pack = PoseLibrary.List(Path.Combine(root, "Pack A"), CancellationToken.None);
+            check(pack.Count == 2 && pack[0].Own == null && pack[0].Shared?.EndsWith("Pack A.png") == true && pack[1].Own?.EndsWith("y.jpg") == true,
+                "a pose shows the image named like it, else its folder's");
+            check(PoseLibrary.Search(root, "Y", 10, CancellationToken.None).Select(entry => entry.Name).SequenceEqual(["y"]) &&
+                  PoseLibrary.Search(root, "pack", 10, CancellationToken.None) is [{ Folder: true, Name: "Pack A" }] &&
+                  PoseLibrary.Search(root, ".pose", 10, CancellationToken.None).Count == 0 &&
+                  PoseLibrary.Search(root, "o", 2, CancellationToken.None).Count == 2,
+                "a search finds folders and poses below by name, up to its limit");
+            check(PoseLibrary.Roots([root, Path.Combine(root, "gone")], CancellationToken.None) is [{ Folder: true }, { Name: "gone", Own: null }],
+                "a library folder that is gone stays listed");
+
+            // A copy keeps its old write time but is made when it arrives: that counts.
+            void Dated(string relative, int made, int written)
+            {
+                var path = Path.Combine(root, relative);
+                System.IO.File.SetCreationTimeUtc(path, new DateTime(made, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+                System.IO.File.SetLastWriteTimeUtc(path, new DateTime(written, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            }
+            Make("Pack A/q.pose");
+            Dated("Pack A/x.pose", 2020, 2020);
+            Dated("Pack A/y.pose", 2021, 2024);
+            Dated("Pack A/q.pose", 2025, 2019);
+            var dated = PoseLibrary.List(Path.Combine(root, "Pack A"), CancellationToken.None);
+            check(PoseLibrary.Sorted(dated, true).Select(entry => entry.Name).SequenceEqual(["q", "y", "x"]) &&
+                  PoseLibrary.Sorted(dated, false).Select(entry => entry.Name).SequenceEqual(["q", "x", "y"]),
+                "newest first goes by when a pose was made or written, whichever is later; by name otherwise");
+            var mixed = PoseLibrary.Sorted(PoseLibrary.List(root, CancellationToken.None), true);
+            check(mixed.Take(4).All(entry => entry.Folder) && !mixed[4].Folder, "folders come before poses in either order");
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+        // Moving a real file would leave it in your Recycle Bin, so only the refusal is checked here.
+        var gone = InstantEdit.Services.RecycleBin.MoveAsync(Path.Combine(root, "gone.pose"));
+        check(((IAsyncResult)gone).AsyncWaitHandle.WaitOne(5000) && gone.Exception?.InnerException is FileNotFoundException,
+            "a pose that is gone can't be moved to the Recycle Bin, and says so");
+        check(PoseLibrary.EmbeddedImage(Json("""{"Base64Image":"AQID","Bones":{}}""", bom: true)) is [1, 2, 3] &&
+              PoseLibrary.EmbeddedImage(Json("""{"Base64Image":""}""")) == null &&
+              PoseLibrary.EmbeddedImage(Json("""{"Base64Image":"not base64!"}""")) == null &&
+              PoseLibrary.EmbeddedImage(Json("not a pose")) == null,
+            "a pose file's own picture is read, and none is found in one without");
+    }
+
+    /// <summary>Saving the pose at the playhead: the file Anamnesis writes, read back the same, under any language, written whole.</summary>
+    private static void Saving(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var body = Body();
+        var model = MotionEvaluator.ModelSpace(body, Posed(body));
+        model[3] = model[3] with { Scale = new Vector3(1.05f, .95f, 1) };
+        var bones = body.Bones.Select((bone, i) => (bone.Name, model[i])).ToList();
+        var culture = System.Globalization.CultureInfo.CurrentCulture;
+        byte[] bytes;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = new System.Globalization.CultureInfo("de-DE");
+            bytes = PoseFiles.Write(bones);
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = culture;
+        }
+        var text = Encoding.UTF8.GetString(bytes);
+        var back = PoseFiles.Parse(bytes);
+        check(back.Bones.Count == body.Bones.Length && bones.All(pair => back.Bones[pair.Name] is var read &&
+                  Near(read.Position, pair.Item2.Position, 1e-6f) && Degrees(read.Rotation, pair.Item2.Rotation) < 1e-3f &&
+                  Near(read.Scale, pair.Item2.Scale, 1e-6f)),
+            "a saved pose reads back as the same bones in model space");
+        check(!System.Text.RegularExpressions.Regex.IsMatch(text, @"\d,\d") && text.Contains("0.4"),
+            "a saved pose's numbers don't follow the system's language");
+        using (var document = System.Text.Json.JsonDocument.Parse(bytes))
+        {
+            var root = document.RootElement;
+            check(bytes[0] == (byte)'{' && root.GetProperty("FileExtension").GetString() == ".pose" &&
+                  root.GetProperty("TypeName").GetString() == "Anamnesis Pose" && !root.TryGetProperty("FileVersion", out _) &&
+                  root.GetProperty("Position").GetString() == "0, 0, 0" && root.GetProperty("Rotation").GetString() == "0, 0, 0, 1" &&
+                  root.GetProperty("Scale").GetString() == "1, 1, 1" &&
+                  root.EnumerateObject().Select(property => property.Name).SequenceEqual(["FileExtension", "TypeName", "Position", "Rotation", "Scale", "Bones"]),
+                "a saved pose has Anamnesis's header, without a byte order mark");
+        }
+        reject(() => PoseFiles.Write([]), "a pose without bones is refused");
+
+        check(PoseFiles.NameProblem("Sitting 2") == null && PoseFiles.NameProblem(" [Tag] bow ") == null,
+            "an ordinary name is taken");
+        check(new[] { "", "  ", "a/b", "a\\b", "what?", "a:b", "x*", "<x>", "a|b", "\"q\"", "end.", "CON", "nul", "com1" }
+                .All(name => PoseFiles.NameProblem(name) != null),
+            "a name with characters files can't have, or a device's name, is refused");
+
+        var root2 = Path.Combine(Path.GetTempPath(), "InstantEditPoseSave-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root2);
+        try
+        {
+            var path = PoseFiles.PathFor(root2, " Bow ");
+            check(Path.GetFileName(path) == "Bow.pose", "a pose is named as typed, without the spaces around it");
+            PoseFiles.Save(path, bytes);
+            check(System.IO.File.ReadAllBytes(path).SequenceEqual(bytes) && Directory.GetFiles(root2).Length == 1,
+                "a pose is written whole and leaves no other file");
+            var other = PoseFiles.Write(bones.Take(2));
+            PoseFiles.Save(path, other);
+            check(System.IO.File.ReadAllBytes(path).SequenceEqual(other) && Directory.GetFiles(root2).Length == 1,
+                "saving over a pose replaces it and leaves no other file");
+            reject(() => PoseFiles.Save(Path.Combine(root2, "gone", "x.pose"), bytes), "a pose can't be saved into a folder that is gone");
+            check(Directory.GetFiles(root2, "*", SearchOption.AllDirectories).Length == 1, "a failed save leaves nothing behind");
+        }
+        finally
+        {
+            Directory.Delete(root2, true);
+        }
     }
 }

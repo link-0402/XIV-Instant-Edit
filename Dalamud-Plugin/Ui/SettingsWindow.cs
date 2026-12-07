@@ -1,27 +1,33 @@
+using System.Collections.Immutable;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Dalamud.Interface.ImGuiFileDialog;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using Dalamud.Plugin.Services;
 using InstantEdit.Services;
 using InstantEdit.Services.Animations;
+using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui;
 
 /// <summary>Dedicated Dalamud configuration surface; kept separate from model selection.</summary>
-public sealed class SettingsWindow : Window
+public sealed class SettingsWindow : LinkUi.ToolWindow
 {
-    private enum SettingsTab { Editors, Cache, Interface, Advanced }
+    private enum SettingsTab { General, Editors, Cache, Interface, Advanced }
 
-    // Most important first: the editors files are handed to, where the files live, display toggles, then ports.
-    private static readonly (SettingsTab Tab, FontAwesomeIcon Icon, string Label)[] Tabs =
+    // Most important first: who new mods are by, the editors files are handed to, where the files live, display toggles, then ports.
+    private static readonly (SettingsTab Tab, string Label)[] Tabs =
     [
-        (SettingsTab.Editors, FontAwesomeIcon.Tools, "Editors"),
-        (SettingsTab.Cache, FontAwesomeIcon.Hdd, "Cache"),
-        (SettingsTab.Interface, FontAwesomeIcon.Desktop, "Interface"),
-        (SettingsTab.Advanced, FontAwesomeIcon.Plug, "Advanced"),
+        (SettingsTab.General, "General"),
+        (SettingsTab.Editors, "Editors"),
+        (SettingsTab.Cache, "Cache"),
+        (SettingsTab.Interface, "Interface"),
+        (SettingsTab.Advanced, "Advanced"),
     ];
+
+    private static readonly string[] TabLabels = [.. Tabs.Select(t => t.Label)];
 
     private readonly Configuration _config;
     private readonly Action _saveConfig;
@@ -31,16 +37,53 @@ public sealed class SettingsWindow : Window
     private readonly Action _openSetup;
     private readonly ToolSetupViews _tools;
     private readonly string _cacheStartupError;
+    private readonly Action _openCacheFolder;
+    private readonly Func<string> _cacheMoveReport;
+    private string? _cacheTemporaryFor;
+    private bool _cacheTemporary;
+    private (string For, string Root, string? Error)? _cacheRootShown;
+    private (string For, string Root, string? Error)? _pendingRootShown;
     private AnimationEditService? _animations;
     private string? _animationError;
     private DateTime? _savedSkeletonLibrary;
+    private DateTime? _savedFaceLibraries;
     private int? _pendingListenPort;
     private SettingsTab _tab;
+    private readonly FileDialogManager _fileDialog = new();
+    private Services.Audio.MediaTools? _soundTools;
+    private Task? _soundToolsTask;
+    private CancellationTokenSource? _soundToolsCancel;
+    private volatile string? _soundToolsProgress;
+    private string? _soundToolsMessage;
+    private bool _soundToolsFailed;
+    private Action<string>? _openSoundLibrary;
+    // The sound and effect libraries section: Penumbra's mods, the registered ones' files, and a mod being added (its files read on a worker).
+    private sealed record LibraryRead(ImmutableArray<(string Directory, string Name, string Root)> Mods, Dictionary<string, ImmutableDictionary<string, string>> Files);
+    private Task<LibraryRead>? _libraryTask;
+    private bool _libraryRequested;
+    private bool _libraryLoaded;
+    private ImmutableArray<(string Directory, string Name, string Root)> _libraryMods = [];
+    private readonly Dictionary<string, ImmutableDictionary<string, string>> _libraryFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (bool Sounds, bool Effects, string Text)> _libraryCounts = new(StringComparer.OrdinalIgnoreCase);
+    private (string Directory, string Name, InstantEditLibrary? Expressions, Task<ImmutableDictionary<string, string>> Files)? _libraryAdding;
+    private string? _libraryError;
+    private string _libraryFilter = "";
+    // Set on Penumbra's thread when a mod was added, deleted or moved: the list is read again.
+    private volatile bool _modsChanged;
+    // The expression libraries Instant Edit made (read on a worker), a new library's name while it is typed, and its check once per name.
+    private Task<ImmutableArray<InstantEditLibrary>>? _expressionTask;
+    private ImmutableArray<InstantEditLibrary>? _expressionLibraries;
+    private string? _expressionNewName;
+    private bool _expressionFocus;
+    private readonly Dictionary<string, string?> _expressionChecks = new(StringComparer.Ordinal);
 
     internal SettingsWindow(Configuration config, Action saveConfig, Action restartExportListener, IPluginLog log,
-        Action requestCacheSynchronization, Action openSetup, ToolSetupViews tools, string cacheStartupError = "")
+        Action requestCacheSynchronization, Action openSetup, ToolSetupViews tools, Action openCacheFolder, Func<string> cacheMoveReport,
+        string cacheStartupError = "")
         : base("XIV Instant Edit Settings##Settings")
     {
+        _openCacheFolder = openCacheFolder;
+        _cacheMoveReport = cacheMoveReport;
         _config = config;
         _saveConfig = saveConfig;
         _restartExportListener = restartExportListener;
@@ -50,7 +93,7 @@ public sealed class SettingsWindow : Window
         _tools = tools;
         _cacheStartupError = cacheStartupError;
         // A cache that failed to open blocks most features, so Settings opens where it is fixed.
-        _tab = cacheStartupError.Length > 0 ? SettingsTab.Cache : SettingsTab.Editors;
+        _tab = cacheStartupError.Length > 0 ? SettingsTab.Cache : SettingsTab.General;
 
         Size = new Vector2(640, 520);
         SizeCondition = ImGuiCond.FirstUseEver;
@@ -73,14 +116,31 @@ public sealed class SettingsWindow : Window
         _animationError = error;
     }
 
+    internal void AttachSoundTools(Services.Audio.MediaTools tools) => _soundTools = tools;
+
+    /// <summary>What a library row's Edit button opens: the Sound library window on that library's mod directory.</summary>
+    internal void AttachSoundLibrary(Action<string> open) => _openSoundLibrary = open;
+
+    /// <summary>Penumbra added, deleted or moved a mod (on its thread): the library list is read again on the next draw.</summary>
+    internal void ModsChanged() => _modsChanged = true;
+
+    /// <summary> Stops a sound tools download or update started here (the plugin unloads). </summary>
+    internal void StopSoundTools() => _soundToolsCancel?.Cancel();
+
     // Before the library is loaded this session, Settings shows when the saved one was built.
     public override void OnOpen()
     {
         _savedSkeletonLibrary = _animations?.SavedSkeletonLibraryUtc();
+        _savedFaceLibraries = _animations?.FaceLibraries.SavedUtc();
         _tools.Refresh();
+        _libraryRequested = false;
+        _expressionNewName = null;
+        if (_soundTools is { } sound && _soundToolsTask is not { IsCompleted: false })
+            _ = sound.RefreshAsync(CancellationToken.None).ContinueWith(t => _log.Debug(t.Exception!, "Could not read the sound tools' version."),
+                TaskContinuationOptions.OnlyOnFaulted);
     }
 
-    public override void Draw()
+    protected override void DrawContent()
     {
         ImGui.TextColored(Theme.Accent, "XIV INSTANT EDIT SETTINGS");
         ImGui.TextColored(Theme.Muted, "Changes are saved as you make them.");
@@ -97,21 +157,21 @@ public sealed class SettingsWindow : Window
         {
             case SettingsTab.Cache: DrawCacheTab(); break;
             case SettingsTab.Interface: DrawInterfaceTab(); break;
+            case SettingsTab.Editors: DrawEditorsTab(); break;
             case SettingsTab.Advanced: DrawAdvancedTab(); break;
-            default: DrawEditorsTab(); break;
+            default: DrawGeneralTab(); break;
         }
     }
 
     /// <summary> The tab row, with the setup wizard's button at its right edge. Returns true when the wizard was opened instead. </summary>
     private bool DrawTabs()
     {
+        var tab = 0;
         for (var i = 0; i < Tabs.Length; i++)
-        {
-            if (i > 0)
-                ImGui.SameLine(0, Theme.Gap);
-            if (Widgets.TabButton(Tabs[i].Icon, Tabs[i].Label, _tab == Tabs[i].Tab))
-                _tab = Tabs[i].Tab;
-        }
+            if (Tabs[i].Tab == _tab)
+                tab = i;
+        if (Lu.TabStrip("##settings-tabs", TabLabels, ref tab))
+            _tab = Tabs[tab].Tab;
 
         const string setup = "Run setup again";
         ImGui.SameLine();
@@ -128,25 +188,154 @@ public sealed class SettingsWindow : Window
         return true;
     }
 
+    // ---- General ---------------------------------------------------------------------------
+
+    private void DrawGeneralTab()
+    {
+        Lu.SectionHeader("New mods");
+        Lu.HintWrapped("Added to every new mod Instant Edit creates.");
+        ImGui.Spacing();
+        var author = _config.Studio.ModAuthor;
+        ImGui.SetNextItemWidth(Theme.Scaled(320));
+        if (ImGui.InputTextWithHint("Author##new-mod-author", "XIV Instant Edit", ref author, 128))
+        {
+            _config.Studio.ModAuthor = author;
+            Save();
+        }
+        Lu.Hint("Also used in the Mod Browser's build window.");
+    }
+
     // ---- Editors ---------------------------------------------------------------------------
 
     private void DrawEditorsTab()
     {
-        Widgets.SectionHeader("Blender", "model editing");
-        Widgets.MutedWrapped("Model editing requires Blender with the XIV Instant Edit add-on. Quick Export writes back to the model's original Penumbra mod.");
+        Lu.SectionHeader("Blender", "model editing");
+        Lu.HintWrapped("Needs Blender with the XIV Instant Edit add-on. Quick Export saves back to the original Penumbra mod.");
         ImGui.Spacing();
         _tools.DrawBlender();
 
         Divider();
-        Widgets.SectionHeader("Texture editor", "texture editing");
-        Widgets.MutedWrapped("Open a texture, edit it, then save your changes to the same file (in place, as a 32-bit TGA with alpha). " +
-                             "Texture editing works after the cache has synchronized once.");
+        Lu.SectionHeader("Magic Fit", "optional");
+        Lu.HintWrapped("Weight transfer, body fit and resizing in Blender.");
+        ImGui.Spacing();
+        _tools.DrawMagicFit();
+
+        Divider();
+        Lu.SectionHeader("Texture editor", "texture editing");
+        Lu.HintWrapped("Open a texture in your editor and save it to update the game.");
         ImGui.Spacing();
         _tools.DrawTextureEditors(_config.TextureEditorPath, path => { _config.TextureEditorPath = path; Save(); });
 
         Divider();
-        Widgets.SectionHeader("Substance Painter", "optional");
+        Lu.SectionHeader("Substance Painter", "optional");
         _tools.DrawPainter(advanced: true);
+
+        if (_soundTools is not { } sound)
+            return;
+        Divider();
+        Lu.SectionHeader("Sound tools", "sounds from links");
+        Lu.HintWrapped("yt-dlp and ffmpeg turn YouTube links and audio or video files into game sounds.");
+        ImGui.Spacing();
+        DrawSoundTools(sound);
+    }
+
+    /// <summary> Whether the sound tools are installed, with Download, Update and Remove, and links to both projects. </summary>
+    private void DrawSoundTools(Services.Audio.MediaTools sound)
+    {
+        if (_soundToolsTask is { IsCompleted: true } done)
+        {
+            _soundToolsTask = null;
+            _soundToolsCancel?.Dispose();
+            _soundToolsCancel = null;
+            _soundToolsFailed = done.IsFaulted;
+            _soundToolsMessage = done.IsCanceled || done.Exception?.InnerException is OperationCanceledException ? null
+                : done.Exception is { } error ? Timeline.TimelineSession.ErrorText(error) : _soundToolsMessage;
+            _ = sound.RefreshAsync(CancellationToken.None).ContinueWith(t => _log.Debug(t.Exception!, "Could not read the sound tools' version."),
+                TaskContinuationOptions.OnlyOnFaulted);
+        }
+        var running = _soundToolsTask != null;
+        var status = sound.Status;
+        if (running)
+            Lu.StatusDot("Sound tools", Theme.Offline, _soundToolsProgress ?? "working");
+        else if (status.Installed)
+            Lu.StatusDot("Sound tools", Theme.Online, status.YtDlpVersion is { } version ? $"installed, yt-dlp {version}" : "installed");
+        else
+        {
+            Lu.StatusDot("Sound tools", Theme.Offline, "not installed");
+            Lu.HintWrapped("Needed for links and files other than .wav, .ogg and .scd.");
+        }
+
+        if (running)
+        {
+            Lu.Spinner();
+            ImGui.SameLine(0, Theme.Gap);
+            if (ImGui.Button("Cancel##sound-tools"))
+                _soundToolsCancel?.Cancel();
+        }
+        else if (!status.Installed)
+        {
+            if (ImGui.Button("Download##sound-tools"))
+                StartSoundTools(token => sound.InstallAsync(new SoundToolsProgress(this), token), "Installed.");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("About 230 MB from GitHub.");
+        }
+        else
+        {
+            if (ImGui.Button("Update##sound-tools"))
+                StartSoundTools(sound.UpdateYtDlpAsync, "yt-dlp is up to date.", "updating yt-dlp");
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip("Downloads the latest yt-dlp. It also updates once a week.");
+            ImGui.SameLine();
+            using (ImRaii.Disabled(sound.Busy))
+            {
+                if (ImGui.Button("Remove##sound-tools"))
+                {
+                    try
+                    {
+                        sound.Remove();
+                        _soundToolsFailed = false;
+                        _soundToolsMessage = "Removed.";
+                    }
+                    catch (IOException e)
+                    {
+                        _soundToolsFailed = true;
+                        _soundToolsMessage = e.Message;
+                    }
+                }
+            }
+        }
+        if (_soundToolsMessage != null)
+            ImGui.TextColored(_soundToolsFailed ? Theme.Warning : Theme.Muted, _soundToolsMessage);
+
+        ImGui.TextColored(Theme.Hint, "Projects:");
+        ImGui.SameLine(0, Theme.Gap);
+        if (ImGui.SmallButton("yt-dlp##sound-tools-link"))
+            Dalamud.Utility.Util.OpenLink("https://github.com/yt-dlp/yt-dlp");
+        ImGui.SameLine(0, Theme.Gap);
+        if (ImGui.SmallButton("ffmpeg (GPL)##sound-tools-link"))
+            Dalamud.Utility.Util.OpenLink("https://github.com/yt-dlp/FFmpeg-Builds");
+    }
+
+    private void StartSoundTools(Func<CancellationToken, Task> work, string doneMessage, string? phase = null)
+    {
+        _soundToolsMessage = null;
+        _soundToolsFailed = false;
+        _soundToolsProgress = phase;
+        _soundToolsCancel = new CancellationTokenSource();
+        var token = _soundToolsCancel.Token;
+        _soundToolsTask = Task.Run(async () =>
+        {
+            await work(token).ConfigureAwait(false);
+            _soundToolsMessage = doneMessage;
+        }, token);
+    }
+
+    private sealed class SoundToolsProgress(SettingsWindow window) : IProgress<Services.Audio.MediaToolsProgress>
+    {
+        public void Report(Services.Audio.MediaToolsProgress value) =>
+            window._soundToolsProgress = value.Fraction is { } done
+                ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $"downloading {value.File} {done * 100:0}%")
+                : $"downloading {value.File}";
     }
 
     // ---- Cache -----------------------------------------------------------------------------
@@ -155,35 +344,47 @@ public sealed class SettingsWindow : Window
     {
         if (_cacheStartupError.Length > 0)
         {
-            Widgets.Banner("##settings-cache-error", FeedbackSeverity.Error,
-                $"The cache could not be opened when the plugin loaded: {_cacheStartupError} " +
-                "Choose another cache directory (or empty this one), then reload the plugin. " +
-                "Model backups are kept in the plugin's config folder until then.");
+            Lu.Banner("##settings-cache-error", LinkUi.Severity.Error,
+                $"Could not open the cache at startup: {_cacheStartupError} Choose " +
+                "another cache folder or empty this one, then reload Instant Edit.");
             ImGui.Spacing();
         }
 
-        Widgets.SectionHeader("Cache folder");
-        Widgets.MutedWrapped("The plugin and the Blender add-on exchange model files here, and texture edits keep their working files here.");
-        ImGui.Spacing();
-        var cacheDirectory = _config.TextureCacheDirectory;
-        ImGui.SetNextItemWidth(-1);
-        if (ImGui.InputTextWithHint("##cache-directory", "Base folder shared by the in-game plugin and Blender add-on", ref cacheDirectory, 4096))
+        var moveReport = _cacheMoveReport();
+        if (moveReport.Length > 0)
         {
-            _config.TextureCacheDirectory = cacheDirectory.Trim().Trim('"');
-            Save();
-            SynchronizeCache();
+            Lu.Banner("##settings-cache-move", LinkUi.Severity.Warning, moveReport);
+            ImGui.Spacing();
         }
-        try { Widgets.HintWrapped($"Managed cache: {TextureFiles.CacheRootFor(_config.TextureCacheDirectory)}"); }
-        catch (Exception e)
+
+        Lu.SectionHeader("Cache folder");
+        Lu.HintWrapped("Stores backups, models and working texture files.");
+        ImGui.Spacing();
+        if (CacheIsTemporary())
+        {
+            Lu.Banner("##settings-cache-temp", LinkUi.Severity.Warning, "The cache is in a temporary folder, where backups can be lost.");
+            ImGui.Spacing();
+        }
+        // The folder changes only through the Cache folder window, which moves it when Instant Edit next starts.
+        var (cacheRoot, cacheError) = CacheRootText(ref _cacheRootShown, _config.TextureCacheDirectory);
+        if (cacheError is null)
+            ImGui.TextWrapped(cacheRoot);
+        else
         {
             using var wrap = ImRaii.TextWrapPos(0f);
-            ImGui.TextColored(Theme.Error, $"Cache directory is invalid: {e.Message}");
+            ImGui.TextColored(Theme.Error, $"Invalid cache folder: {cacheError}");
+        }
+        if (ImGui.Button("Change"))
+            _openCacheFolder();
+        if (_config.PendingCacheDirectory.Length > 0)
+        {
+            var (pendingRoot, pendingError) = CacheRootText(ref _pendingRootShown, _config.PendingCacheDirectory);
+            Lu.HintWrapped($"Moves to {(pendingError is null ? pendingRoot : _config.PendingCacheDirectory)} when Instant Edit reloads.");
         }
         ImGui.Spacing();
         var automaticCleanup = _config.AutomaticCacheCleanup;
         if (Toggle("Automatic cache cleanup", ref automaticCleanup,
-                "Completed model cache jobs and inactive texture-edit sessions older than 24 hours are removed, and Game Files " +
-                "exports and backups in the cache folder after the days set below. Active sessions and unsaved texture edits are kept."))
+                "Removes old cache files. Active sessions and unsaved edits are kept."))
         {
             _config.AutomaticCacheCleanup = automaticCleanup;
             Save();
@@ -202,63 +403,525 @@ public sealed class SettingsWindow : Window
             // Blender sweeps the shared backups folder too, with these days.
             SynchronizeCache();
         }
-        Widgets.HintWrapped("All backups, Game Files exports, links between exports and their mods, and Timeline edits " +
-                            $"(Undo), {Configuration.MinCacheCleanupDays} to {Configuration.MaxCacheCleanupDays} days. " +
-                            "Model backups, export links and Timeline edits expire even with automatic cache cleanup off.");
+        Lu.HintWrapped("How long backups, Game Files exports and Timeline Undo edits are kept.");
 
         Divider();
-        Widgets.SectionHeader("Skeleton library", "animations");
+        Lu.SectionHeader("Your mods", "animations");
+        DrawReadInstalledMods();
+
+        Divider();
+        Lu.SectionHeader("Skeleton library", "animations");
         DrawSkeletonLibrary();
+
+        Divider();
+        Lu.SectionHeader("Expression sets", "animations");
+        DrawFaceLibraries();
+
+        Divider();
+        Lu.SectionHeader("Libraries", "animations");
+        DrawLibraries();
+    }
+
+    /// <summary>Whether the skeleton library and the expression set list may be built from the installed mods (off by default).</summary>
+    private void DrawReadInstalledMods()
+    {
+        Lu.HintWrapped("The Timeline can scan your installed Penumbra mods for skeletons and expression sets.");
+        ImGui.Spacing();
+        var read = _config.ReadInstalledMods;
+        if (Toggle("Read my installed mods", ref read, "Builds the two lists below and saves them in the cache folder."))
+        {
+            _config.ReadInstalledMods = read;
+            Save();
+            if (read)
+                _animations?.StartModLibraries();
+        }
+    }
+
+    private const string TurnOnToRebuild = " Turn on Read my installed mods to rebuild it.";
+
+    /// <summary>The expression sets the installed mods add, which the Timeline's face pickers offer when the mod is on.</summary>
+    private void DrawFaceLibraries()
+    {
+        Lu.HintWrapped("Face pickers in the Timeline also list expression sets from your enabled mods.");
+        ImGui.Spacing();
+        if (_animations is not { } service)
+        {
+            Lu.Hint(_animationError ?? "Animation features are unavailable.");
+            return;
+        }
+        var status = service.FaceLibraries.Status;
+        var read = _config.ReadInstalledMods;
+        const string off = "Off. Face pickers show the game's expressions only.";
+        if (read)
+        {
+            using (ImRaii.Disabled(status.State is FaceLibraryState.Loading or FaceLibraryState.Building))
+            {
+                if (ImGui.Button("Rebuild expression sets"))
+                    service.RebuildFaceLibraries();
+            }
+            ImGui.SameLine();
+            Lu.Hint("Use after installing, updating or removing expression mods.");
+        }
+        switch (status.State)
+        {
+            case FaceLibraryState.Off:
+                Lu.HintWrapped(off);
+                break;
+            case FaceLibraryState.NotLoaded:
+                Lu.HintWrapped(_savedFaceLibraries is { } saved
+                    ? $"Saved {saved.ToLocalTime():g}. Loads when you first open a face picker."
+                    : read ? "Not built yet. Builds when you first open a face picker, or click Rebuild expression sets." : off);
+                break;
+            case FaceLibraryState.Loading or FaceLibraryState.Building:
+                Lu.HintWrapped(TimelineWindowViews.FaceLibraryNote(status) ?? "");
+                break;
+            case FaceLibraryState.Ready:
+                Lu.HintWrapped(TimelineWindowViews.FaceLibrarySummary(status) + (read ? "" : TurnOnToRebuild));
+                if (read && (status.Missing > 0 || status.Changed > 0))
+                    Lu.Banner("##face-libraries-stale", LinkUi.Severity.Warning,
+                        $"{Sets(status.Missing)} removed and {Sets(status.Changed)} changed since the last build. Rebuild to update.");
+                if (status.Error is { } saveError)
+                    Lu.Banner("##face-libraries-save", LinkUi.Severity.Warning, saveError);
+                break;
+            case FaceLibraryState.Failed:
+                Lu.Banner("##face-libraries-failed", LinkUi.Severity.Error, $"The last build failed: {status.Error}" +
+                    (status.Libraries > 0 ? " The previous list is still in use." : ""));
+                break;
+        }
+
+        static string Sets(int count) => count == 1 ? "1 set" : $"{count} sets";
+    }
+
+    /// <summary>
+    /// The mods the Timeline's pickers list the files of, each with Sounds, Effects, Expressions (the one library faces from several
+    /// sets are copied into) and Remove; Add a mod below, which also makes a new expression library.
+    /// </summary>
+    private void DrawLibraries()
+    {
+        Lu.HintWrapped("Timeline pickers list files from these mods. When saving expressions to a library, copied faces go into the mod ticked for Expressions.");
+        ImGui.Spacing();
+        if (_animations is not { } service)
+        {
+            Lu.Hint(_animationError ?? "Animation features are unavailable.");
+            return;
+        }
+        if (!_libraryRequested || _modsChanged && _libraryTask == null && _expressionTask == null)
+        {
+            _libraryRequested = true;
+            _modsChanged = false;
+            ReadLibraries(service);
+            if (_expressionTask is not { IsCompleted: false })
+                _expressionTask = service.InstantEditLibrariesAsync();
+        }
+        PollLibraries();
+        PollExpressionLibraries();
+
+        var expression = _config.ExpressionLibrary;
+        var made = _expressionLibraries ?? [];
+        var auto = made.FirstOrDefault(library => library.Marker.Automatic);
+        var libraries = TimelineLibraries.WithExpressionLibrary(_config.SoundEffectLibraries, expression);
+        if (libraries.Count == 0 && _expressionNewName == null)
+            Lu.Hint("No libraries yet.");
+        var remove = -1;
+        (int Index, bool Tick, InstantEditLibrary? Library)? expressionClick = null;
+        var style = ImGui.GetStyle();
+        var button = ImGui.GetFrameHeight();
+        for (var index = 0; index < libraries.Count; index++)
+        {
+            var setting = libraries[index];
+            using var id = ImRaii.PushId(index);
+            var live = _libraryLoaded ? _libraryMods.FirstOrDefault(mod => string.Equals(mod.Directory, setting.ModDirectory, StringComparison.OrdinalIgnoreCase)) : default;
+            var installed = !_libraryLoaded || live.Directory != null;
+            var library = made.FirstOrDefault(other => string.Equals(other.ModDirectory, setting.ModDirectory, StringComparison.OrdinalIgnoreCase));
+            var ticked = TimelineLibraries.ExpressionTicked(expression, setting.ModDirectory, auto?.ModDirectory);
+            // A new library no save has made yet: only its name, with Expressions ticked.
+            var waiting = ticked && expression.New && !installed && library == null;
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(TimelineLibraries.DisplayName(live.Name, setting.Name, setting.ModDirectory));
+            ImGui.SameLine(Theme.Scaled(200));
+            if (waiting)
+            {
+                using (ImRaii.Disabled())
+                {
+                    var off = false;
+                    ImGui.Checkbox("Sounds##library-sounds", ref off);
+                    ImGui.SameLine();
+                    ImGui.Checkbox("Effects##library-effects", ref off);
+                }
+                ImGui.SameLine();
+                var on = true;
+                if (ImGui.Checkbox("Expressions##library-expressions", ref on))
+                    expressionClick = (index, false, null);
+            }
+            else if (!installed)
+                ImGui.TextColored(Theme.Warning, "Not installed");
+            else
+            {
+                var sounds = setting.Sounds;
+                var effects = setting.Effects;
+                var changed = ImGui.Checkbox("Sounds##library-sounds", ref sounds);
+                ImGui.SameLine();
+                changed |= ImGui.Checkbox("Effects##library-effects", ref effects);
+                if (changed)
+                {
+                    var next = new TimelineLibrarySetting { ModDirectory = setting.ModDirectory, Name = setting.Name, Sounds = sounds, Effects = effects };
+                    _config.SoundEffectLibraries = [.. libraries.Select((other, at) => at == index ? next : other)];
+                    Save();
+                }
+                ImGui.SameLine();
+                var on = ticked;
+                using (ImRaii.Disabled(library == null && !ticked))
+                {
+                    if (ImGui.Checkbox("Expressions##library-expressions", ref on))
+                        expressionClick = (index, on, library);
+                }
+                if (library == null && !ticked && ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                    ImGui.SetTooltip("Only available for expression libraries created by Instant Edit.");
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Muted, library != null && !setting.Sounds && !setting.Effects ? $"Plays as {library.Marker.Pack}" : LibraryCount(setting));
+            }
+            // A library with Sounds ticked opens in the Sound library window.
+            if (_openSoundLibrary != null && setting.Sounds && _libraryLoaded && live.Directory != null)
+            {
+                var edit = ImGui.CalcTextSize("Edit").X + style.FramePadding.X * 2;
+                ImGui.SameLine(ImGui.GetWindowContentRegionMax().X - button - edit - style.ItemSpacing.X * 2);
+                if (ImGui.Button("Edit##library-edit"))
+                    _openSoundLibrary(setting.ModDirectory);
+                if (ImGui.IsItemHovered())
+                    ImGui.SetTooltip("Add, edit or remove sounds in this library.");
+            }
+            ImGui.SameLine(ImGui.GetWindowContentRegionMax().X - button - style.ItemSpacing.X);
+            if (Lu.GhostIconButton("##library-remove", FontAwesomeIcon.Trash, "Remove from list", size: new Vector2(button)))
+                remove = index;
+            // The ticked library saves can't use as it is: a new one's name (or what is wrong with it), on a line of its own under the ticks.
+            if (ticked && library == null && (waiting || installed) && _expressionLibraries != null)
+            {
+                ImGui.SetCursorPosX(Theme.Scaled(200));
+                if (!expression.New)
+                    ImGui.TextColored(Theme.Warning, "Not an expression library created by Instant Edit.");
+                else
+                    DrawNewLibraryNote(service, setting.ModDirectory, made);
+            }
+        }
+        if (remove >= 0)
+        {
+            var directory = libraries[remove].ModDirectory;
+            _config.SoundEffectLibraries = [.. libraries.Where((_, at) => at != remove)];
+            _config.ExpressionLibrary = TimelineLibraries.WithoutExpressionRow(expression, directory);
+            Save();
+        }
+        else if (expressionClick is { } click)
+        {
+            var row = libraries[click.Index];
+            ChooseExpressionLibrary(libraries, click is { Tick: true, Library: { } chosen }
+                ? TimelineLibraries.ExpressionChosen(chosen.ModDirectory, chosen.Marker.Name, chosen.Marker.Automatic)
+                : TimelineLibraries.WithoutExpressionRow(expression, row.ModDirectory));
+        }
+
+        if (_expressionNewName != null)
+            DrawNewLibraryName(service, made);
+        if (expression.ModDirectory.Length == 0 && _expressionLibraries != null && _expressionNewName == null &&
+            !libraries.Any(row => string.Equals(row.ModDirectory, auto?.ModDirectory, StringComparison.OrdinalIgnoreCase)))
+            Lu.HintWrapped(auto != null ? $"Faces from multiple sets are saved to {auto.Marker.Name}."
+                : $"Faces from multiple sets are saved to {FaceLibraryMod.AutoLibraryName}, created on the next save that mixes sets.");
+
+        ImGui.Spacing();
+        DrawLibraryAdd();
+        if (_libraryTask != null || _libraryAdding != null || _expressionTask != null)
+        {
+            Lu.Spinner();
+            ImGui.SameLine(0, Theme.Gap);
+            Lu.Hint(_libraryAdding != null ? "Reading the mod" : "Reading the mod list");
+        }
+        if (_libraryError != null)
+            ImGui.TextColored(Theme.Warning, _libraryError);
+    }
+
+    /// <summary>Takes in the expression libraries Instant Edit made once they are read.</summary>
+    private void PollExpressionLibraries()
+    {
+        if (_expressionTask is not { IsCompleted: true } read)
+            return;
+        _expressionTask = null;
+        if (!read.IsCompletedSuccessfully)
+            _log.Debug(read.Exception!, "Could not read the expression libraries.");
+        _expressionLibraries = read.IsCompletedSuccessfully ? read.Result : [];
+        _expressionChecks.Clear();
+    }
+
+    /// <summary>Makes <paramref name="next"/> the expression library, with <paramref name="rows"/> as the list (a new library not made yet leaves it when another is chosen).</summary>
+    private void ChooseExpressionLibrary(IReadOnlyList<TimelineLibrarySetting> rows, ExpressionLibrarySetting next)
+    {
+        var made = _expressionLibraries ?? [];
+        _config.SoundEffectLibraries = [.. TimelineLibraries.ExpressionMoved(rows, _config.ExpressionLibrary, next,
+            directory => made.Any(library => string.Equals(library.ModDirectory, directory, StringComparison.OrdinalIgnoreCase)))];
+        _config.ExpressionLibrary = next;
+        Save();
+    }
+
+    /// <summary>Why a new expression library can't be named <paramref name="name"/>, or null; checked once per name until the lists are read again.</summary>
+    private string? NewLibraryProblem(AnimationEditService service, string name, ImmutableArray<InstantEditLibrary> made)
+    {
+        if (!_expressionChecks.TryGetValue(name, out var problem))
+            _expressionChecks[name] = problem = _libraryMods.Any(mod => string.Equals(mod.Directory, name, StringComparison.OrdinalIgnoreCase))
+                ? "Another mod has that folder name." : service.NewLibraryProblem(name, made);
+        return problem;
+    }
+
+    /// <summary>A new library's note on its row: what is wrong with its name, or when it is made and the pack it plays as.</summary>
+    private void DrawNewLibraryNote(AnimationEditService service, string name, ImmutableArray<InstantEditLibrary> made)
+    {
+        if (NewLibraryProblem(service, name, made) is { } problem)
+            ImGui.TextColored(Theme.Warning, problem);
+        else
+            ImGui.TextColored(Theme.Muted, $"Created on the next save that mixes sets. Plays as {FaceLibraryMod.PackName(name)}.");
+    }
+
+    /// <summary>The name field New expression library opens; the name is taken once the field is let go, and an empty one closes it.</summary>
+    private void DrawNewLibraryName(AnimationEditService service, ImmutableArray<InstantEditLibrary> made)
+    {
+        ImGui.SetNextItemWidth(Theme.Scaled(190));
+        if (_expressionFocus)
+        {
+            ImGui.SetKeyboardFocusHere();
+            _expressionFocus = false;
+        }
+        var name = _expressionNewName ?? "";
+        if (ImGui.InputTextWithHint("##expression-library-name", "Library name", ref name, 64))
+            _expressionNewName = PathRules.PlainDashes(name);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip("Name for the new expression library.");
+        var done = ImGui.IsItemDeactivated();
+        ImGui.SameLine(0, Theme.Gap);
+        var typed = (_expressionNewName ?? "").Trim();
+        if (typed.Length == 0)
+            Lu.Hint("Enter a name for the new library.");
+        else if (made.Any(library => SameLibrary(library, typed)))
+            Lu.Hint("Adds this existing library.");
+        else if (NewLibraryProblem(service, typed, made) is { } problem)
+            ImGui.TextColored(Theme.Warning, problem);
+        else
+            Lu.Hint($"Plays as {FaceLibraryMod.PackName(typed)}.");
+        if (done)
+            StoreNewExpressionLibrary(service, made);
+    }
+
+    private static bool SameLibrary(InstantEditLibrary library, string name) =>
+        string.Equals(library.ModDirectory, name, StringComparison.OrdinalIgnoreCase) || string.Equals(library.Marker.Name, name, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Takes the typed new library name: an installed library's name adds and ticks that library; an empty one closes the field;
+    /// a refused one keeps it open, so saves keep the library they had.
+    /// </summary>
+    private void StoreNewExpressionLibrary(AnimationEditService service, ImmutableArray<InstantEditLibrary> made)
+    {
+        var name = (_expressionNewName ?? "").Trim();
+        if (name.Length == 0)
+        {
+            _expressionNewName = null;
+            return;
+        }
+        var rows = TimelineLibraries.WithExpressionLibrary(_config.SoundEffectLibraries, _config.ExpressionLibrary);
+        if (made.FirstOrDefault(library => SameLibrary(library, name)) is { } existing)
+        {
+            _expressionNewName = null;
+            ChooseExpressionLibrary(TimelineLibraries.Added(rows, existing.ModDirectory, existing.Marker.Name, ImmutableDictionary<string, string>.Empty, true),
+                TimelineLibraries.ExpressionChosen(existing.ModDirectory, existing.Marker.Name, existing.Marker.Automatic));
+        }
+        else if (NewLibraryProblem(service, name, made) == null)
+        {
+            _expressionNewName = null;
+            ChooseExpressionLibrary(TimelineLibraries.Added(rows, name, name, ImmutableDictionary<string, string>.Empty, true),
+                new ExpressionLibrarySetting { ModDirectory = name, Name = name, New = true });
+        }
+    }
+
+    /// <summary>"84 sounds, 40 effects" for a registered mod, worked out again only when its ticks or files change.</summary>
+    private string LibraryCount(TimelineLibrarySetting setting)
+    {
+        if (!_libraryFiles.TryGetValue(setting.ModDirectory, out var files))
+            return _libraryTask != null || _libraryAdding != null ? "" : "No sounds or effects";
+        if (!_libraryCounts.TryGetValue(setting.ModDirectory, out var cached) || cached.Sounds != setting.Sounds || cached.Effects != setting.Effects)
+            _libraryCounts[setting.ModDirectory] = cached = (setting.Sounds, setting.Effects, TimelineLibraries.CountText(setting, files));
+        return cached.Text;
+    }
+
+    /// <summary>
+    /// The Add a mod combo: New expression library, then Penumbra's mods with a search, the TimelinePickers.DrawModChoice pattern.
+    /// A mod already on the list shows "(added)".
+    /// </summary>
+    private void DrawLibraryAdd()
+    {
+        var libraries = TimelineLibraries.WithExpressionLibrary(_config.SoundEffectLibraries, _config.ExpressionLibrary);
+        ImGui.SetNextItemWidth(Theme.Scaled(320));
+        using var combo = ImRaii.Combo("Add a mod##library-add", "Choose a mod");
+        if (!combo.Success)
+        {
+            // Wheel-stepping would add mods without a click, so the steps are read and dropped; the wheel stays with the combo while it is hovered.
+            _ = LinkUi.ComboWheel.Steps();
+            return;
+        }
+        if (ImGui.Selectable("New expression library", false, _expressionNewName != null ? ImGuiSelectableFlags.Disabled : ImGuiSelectableFlags.None))
+        {
+            _expressionNewName = "";
+            _expressionFocus = true;
+        }
+        ImGui.Separator();
+        if (ImGui.IsWindowAppearing())
+            ImGui.SetKeyboardFocusHere();
+        ImGui.SetNextItemWidth(-1);
+        ImGui.InputTextWithHint("##library-mod-filter", "Search mods", ref _libraryFilter, 128);
+        var filter = _libraryFilter.Trim();
+        var shown = filter.Length == 0 ? _libraryMods : [.. _libraryMods.Where(mod => mod.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
+                                                                                     mod.Directory.Contains(filter, StringComparison.OrdinalIgnoreCase))];
+        var clipper = ImGui.ImGuiListClipper();
+        try
+        {
+            clipper.Begin(shown.Length, -1);
+            while (clipper.Step())
+                for (var index = clipper.DisplayStart; index < clipper.DisplayEnd; index++)
+                {
+                    var mod = shown[index];
+                    using var id = ImRaii.PushId(index);
+                    var added = libraries.Any(setting => string.Equals(setting.ModDirectory, mod.Directory, StringComparison.OrdinalIgnoreCase));
+                    if (ImGui.Selectable(added ? $"{mod.Name} (added)" : mod.Name, false, added || _libraryAdding != null ? ImGuiSelectableFlags.Disabled : ImGuiSelectableFlags.None))
+                    {
+                        _libraryError = null;
+                        var root = mod.Root;
+                        var expressions = _expressionLibraries?.FirstOrDefault(library => string.Equals(library.ModDirectory, mod.Directory, StringComparison.OrdinalIgnoreCase));
+                        _libraryAdding = (mod.Directory, mod.Name, expressions, Task.Run(() => TimelineCatalogBuilder.ModFiles(root)));
+                    }
+                }
+            clipper.End();
+        }
+        finally
+        {
+            clipper.Destroy();
+        }
+    }
+
+    /// <summary>Penumbra's mod list, then each registered mod's files, read on a worker so the window never waits on the disk.</summary>
+    private void ReadLibraries(AnimationEditService service)
+    {
+        if (_libraryTask is { IsCompleted: false })
+            return;
+        var registered = _config.SoundEffectLibraries.Select(setting => setting.ModDirectory).ToArray();
+        var asked = service.InstalledModsAsync();
+        _libraryTask = Task.Run(async () =>
+        {
+            var mods = await asked.ConfigureAwait(false);
+            var files = new Dictionary<string, ImmutableDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (var mod in mods)
+            {
+                if (!registered.Contains(mod.Directory, StringComparer.OrdinalIgnoreCase))
+                    continue;
+                try { files[mod.Directory] = TimelineCatalogBuilder.ModFiles(mod.Root); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log.Debug(e, $"Could not read the files of {mod.Directory}."); }
+            }
+            return new LibraryRead(mods, files);
+        });
+    }
+
+    /// <summary>Takes in the mod list and files once they are read, and registers the mod being added once its files are in.</summary>
+    private void PollLibraries()
+    {
+        if (_libraryTask is { IsCompleted: true } read)
+        {
+            _libraryTask = null;
+            if (read.IsCompletedSuccessfully)
+            {
+                _libraryMods = read.Result.Mods;
+                foreach (var (directory, files) in read.Result.Files)
+                    _libraryFiles[directory] = files;
+                // The files were read again: so are their counts.
+                _libraryCounts.Clear();
+                _expressionChecks.Clear();
+                _libraryLoaded = true;
+                _libraryError = null;
+            }
+            else
+                _libraryError = $"Could not read the mod list. {Timeline.TimelineSession.ErrorText(read.Exception)}";
+        }
+        if (_libraryAdding is not { } adding || !adding.Files.IsCompleted)
+            return;
+        _libraryAdding = null;
+        if (!adding.Files.IsCompletedSuccessfully)
+        {
+            _libraryError = $"Could not read {adding.Name}. {Timeline.TimelineSession.ErrorText(adding.Files.Exception)}";
+            return;
+        }
+        var current = TimelineLibraries.WithExpressionLibrary(_config.SoundEffectLibraries, _config.ExpressionLibrary);
+        var next = TimelineLibraries.Added(current, adding.Directory, adding.Name, adding.Files.Result, adding.Expressions != null);
+        if (ReferenceEquals(next, current))
+            return;
+        _libraryFiles[adding.Directory] = adding.Files.Result;
+        _libraryCounts.Remove(adding.Directory);
+        // An expression library added is the one faces from several sets go into.
+        if (adding.Expressions is { } library)
+            ChooseExpressionLibrary(next, TimelineLibraries.ExpressionChosen(library.ModDirectory, library.Marker.Name, library.Marker.Automatic));
+        else
+        {
+            _config.SoundEffectLibraries = [.. next];
+            Save();
+        }
     }
 
     /// <summary>The library of the installed mods' full skeletons, each once, that animations are matched against.</summary>
     private void DrawSkeletonLibrary()
     {
-        Widgets.MutedWrapped("Animations are matched to the skeleton they were made for from a library of the full skeletons in your " +
-                             "Penumbra mods, each kept once. It is built once, saved in the cache folder, and only built again with this button.");
+        Lu.HintWrapped("Matches animations to skeletons found in your Penumbra mods.");
         ImGui.Spacing();
         var service = _animations;
         if (service is null)
         {
-            Widgets.Hint(_animationError ?? "Animation integration is unavailable.");
+            Lu.Hint(_animationError ?? "Animation features are unavailable.");
             return;
         }
         var library = service.SkeletonLibrary;
-        var working = library.State is SkeletonLibraryState.Loading or SkeletonLibraryState.Building;
-        using (ImRaii.Disabled(working))
+        var read = _config.ReadInstalledMods;
+        const string off = "Off. Animations match the game's skeletons and your collection only.";
+        if (read)
         {
-            if (ImGui.Button("Rebuild skeleton library"))
-                service.RebuildSkeletonLibrary();
+            var working = library.State is SkeletonLibraryState.Loading or SkeletonLibraryState.Building;
+            using (ImRaii.Disabled(working))
+            {
+                if (ImGui.Button("Rebuild skeleton library"))
+                    service.RebuildSkeletonLibrary();
+            }
+            ImGui.SameLine();
+            Lu.Hint("Use after installing, updating or removing skeleton mods.");
         }
-        ImGui.SameLine();
-        Widgets.Hint("After installing, updating or removing skeleton mods.");
         switch (library.State)
         {
+            case SkeletonLibraryState.Off:
+                Lu.HintWrapped(off);
+                break;
             case SkeletonLibraryState.NotLoaded:
-                Widgets.HintWrapped(_savedSkeletonLibrary is { } saved
-                    ? $"Saved {saved.ToLocalTime():g}. It loads the first time an animation is matched."
-                    : "Not built yet. It is built the first time an animation is matched, or now with the button.");
+                Lu.HintWrapped(_savedSkeletonLibrary is { } saved
+                    ? $"Saved {saved.ToLocalTime():g}. Loads the first time an animation is matched."
+                    : read ? "Not built yet. Builds the first time an animation is matched, or click Rebuild skeleton library." : off);
                 break;
             case SkeletonLibraryState.Loading:
-                Widgets.HintWrapped("Loading the saved library");
+                Lu.HintWrapped("Loading the saved library");
                 break;
             case SkeletonLibraryState.Building:
-                Widgets.HintWrapped(library.Total == 0
+                Lu.HintWrapped(library.Total == 0
                     ? "Building: looking for skeletons in your mods"
-                    : $"Building: {library.Progress} of {library.Total} skeleton files read. Animations are matched once it is done.");
+                    : $"Building: {library.Progress} of {library.Total} skeleton files read. Animations will match once finished.");
                 break;
             case SkeletonLibraryState.Ready:
-                Widgets.HintWrapped($"{library.Skeletons} skeletons from {library.Files} files, built {library.BuiltUtc?.ToLocalTime():g}.");
-                if (library.Missing > 0 || library.Changed > 0)
-                    Widgets.Banner("##skeleton-library-stale", FeedbackSeverity.Warning,
-                        $"Since then, {Files(library.Missing)} of it were removed and {Files(library.Changed)} changed. Rebuild to pick those changes up.");
+                Lu.HintWrapped($"{library.Skeletons} skeletons from {library.Files} files, built {library.BuiltUtc?.ToLocalTime():g}." +
+                                    (read ? "" : TurnOnToRebuild));
+                if (read && (library.Missing > 0 || library.Changed > 0))
+                    Lu.Banner("##skeleton-library-stale", LinkUi.Severity.Warning,
+                        $"{Files(library.Missing)} removed and {Files(library.Changed)} changed since the last build. Rebuild to update.");
                 if (library.Error is { } saveError)
-                    Widgets.Banner("##skeleton-library-save", FeedbackSeverity.Warning, saveError);
+                    Lu.Banner("##skeleton-library-save", LinkUi.Severity.Warning, saveError);
                 break;
             case SkeletonLibraryState.Failed:
-                Widgets.Banner("##skeleton-library-failed", FeedbackSeverity.Error,
+                Lu.Banner("##skeleton-library-failed", LinkUi.Severity.Error,
                     $"The last build failed: {library.Error}" +
-                    (library.Skeletons > 0 ? " The previous library stays in use." : ""));
+                    (library.Skeletons > 0 ? " The previous library is still in use." : ""));
                 break;
         }
 
@@ -269,28 +932,39 @@ public sealed class SettingsWindow : Window
 
     private void DrawInterfaceTab()
     {
-        Widgets.SectionHeader("Lists");
+        Lu.SectionHeader("Lists");
         var autoRefresh = _config.AutoRefreshOnScreen;
         if (Toggle("Refresh On Screen when Penumbra or Glamourer changes", ref autoRefresh,
-                "Reloads the on-screen list a second after a mod setting changes or a character is redrawn."))
+                "Reloads the On Screen list when a mod setting changes or a character redraws."))
         {
             _config.AutoRefreshOnScreen = autoRefresh;
             Save();
         }
         ImGui.Spacing();
         var thumbnails = _config.RenderModelThumbnails;
-        if (Toggle("Render model thumbnails on hover", ref thumbnails,
-                "Draws a small shaded view of Dawntrail (V6) models in the hover card. Textures and materials always preview."))
+        if (Toggle("Show model thumbnails on hover", ref thumbnails,
+                "Shows a shaded preview of Dawntrail (V6) models on hover. Textures and materials always preview."))
         {
             _config.RenderModelThumbnails = thumbnails;
             Save();
         }
 
         Divider();
-        Widgets.SectionHeader("Notifications");
+        Lu.SectionHeader("GPose");
+        var gposeIcon = _config.ShowGPoseTimelineIcon;
+        if (Toggle("Show the Timeline icon in GPose", ref gposeIcon,
+                "A small Instant Edit icon at the top left opens the Timeline."))
+        {
+            _config.ShowGPoseTimelineIcon = gposeIcon;
+            Save();
+        }
+
+
+        Divider();
+        Lu.SectionHeader("Notifications");
         var showNotifications = _config.ShowNotifications;
         if (Toggle("Show notifications", ref showNotifications,
-                "Warnings, errors, model handoff results and texture optimizations also appear as Dalamud notifications, even while the window is closed."))
+                "Also shows warnings, errors and results as Dalamud notifications."))
         {
             _config.ShowNotifications = showNotifications;
             Save();
@@ -304,20 +978,12 @@ public sealed class SettingsWindow : Window
     private void DrawModBrowserSettings()
     {
         var studio = _config.Studio;
-        Widgets.SectionHeader("Mod Browser");
+        Lu.SectionHeader("Mod Browser");
         var thumbnails = studio.ShowThumbnails;
         if (Toggle("Show mod images and texture previews", ref thumbnails,
-                "Pictures on the library's tiles, and previews of textures in mod windows and the build window."))
+                "Shows images on library tiles and texture previews in mod and build windows."))
         {
             studio.ShowThumbnails = thumbnails;
-            Save();
-        }
-        ImGui.Spacing();
-        var redraw = studio.RedrawAfterBuild;
-        if (Toggle("Redraw everyone after each change written into a mod", ref redraw,
-                "Characters only show changed files once they are redrawn. Applies to builds too."))
-        {
-            studio.RedrawAfterBuild = redraw;
             Save();
         }
         ImGui.Spacing();
@@ -331,29 +997,73 @@ public sealed class SettingsWindow : Window
         ImGui.SameLine(0, Theme.Gap);
         if (ImGui.Button("Reset pane sizes"))
         {
-            studio.ContentsWidth = Studio.Windows.UI.Theme.DefaultContentsWidth;
-            studio.InspectorWidth = Studio.Windows.UI.Theme.DefaultInspectorWidth;
-            studio.BrowserWidth = Studio.Windows.UI.Theme.DefaultBrowserWidth;
+            studio.ContentsWidth = Theme.DefaultContentsWidth;
+            studio.InspectorWidth = Theme.DefaultInspectorWidth;
+            studio.BrowserWidth = Theme.DefaultBrowserWidth;
             studio.MetaPaneHeight = 220;
             studio.TileScale = 1f;
             Save();
         }
     }
 
+    /// <summary> An image path with a browse button. Returns true when it was changed. </summary>
+    private bool ImagePath(string label, string id, string value, Action<string> set)
+    {
+        var path = value;
+        ImGui.SetNextItemWidth(Theme.Scaled(320));
+        var changed = ImGui.InputTextWithHint(id, "png / jpeg / tga / dds / .tex file", ref path, 1024);
+        if (changed)
+            set(path);
+        if (ImGui.IsItemHovered() && path.Length > 0)
+            ImGui.SetTooltip(File.Exists(path) ? path : $"{path}\n\nFile not found.");
+        ImGui.SameLine(0, ImGui.GetStyle().ItemInnerSpacing.X);
+        using (ImRaii.PushId(id))
+        {
+            if (ImGui.Button("Browse"))
+            {
+                _fileDialog.OpenFileDialog($"Choose the {label.ToLowerInvariant()}", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (success, files) =>
+                {
+                    if (!success || files.Count == 0)
+                        return;
+                    set(files[0]);
+                    Save();
+                }, 1, path.Length > 0 ? Path.GetDirectoryName(path) : null);
+            }
+            ImGui.SameLine(0, ImGui.GetStyle().ItemInnerSpacing.X);
+            using (ImRaii.Disabled(path.Length == 0))
+            {
+                if (ImGui.Button("Clear"))
+                {
+                    set(string.Empty);
+                    changed = true;
+                }
+            }
+        }
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        return changed;
+    }
+
+    public void DrawFileDialog()
+    {
+        _fileDialog.Draw();
+    }
+
     // ---- Advanced --------------------------------------------------------------------------
 
     private void DrawAdvancedTab()
     {
-        Widgets.SectionHeader("Ports");
-        Widgets.MutedWrapped("The plugin, Blender and Substance Painter talk to each other over these local ports. " +
-                             "Change one only when another program already uses it.");
+        Lu.SectionHeader("Ports");
+        Lu.HintWrapped("Instant Edit, Blender and Substance Painter communicate over these local ports. " +
+                             "Change a port only if another program already uses it.");
         ImGui.Spacing();
 
         var portWidth = Theme.Scaled(110);
         var blenderPort = _config.BlenderPort;
         ImGui.SetNextItemWidth(portWidth);
         if (ImGui.InputInt("Blender port", ref blenderPort, 0, 0)) { _config.BlenderPort = blenderPort; Save(); }
-        Widgets.Hint("Must match Blender Listen Port in the add-on's preferences.");
+        Lu.Hint("Must match Blender Listen Port in the add-on's preferences.");
         ImGui.Spacing();
 
         var listenPort = _pendingListenPort ?? _config.ListenPort;
@@ -372,11 +1082,54 @@ public sealed class SettingsWindow : Window
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log.Debug(e.Message); }
             }
         }
-        Widgets.Hint("Blender and Substance Painter send their exports back to this port.");
+        Lu.Hint("Blender and Substance Painter send their exports back to this port.");
         ImGui.Spacing();
 
         _tools.DrawPainterPort(portWidth);
-        Widgets.Hint("The XIV Instant Edit plugin inside Substance Painter listens on this port.");
+        Lu.Hint("The XIV Instant Edit plugin inside Substance Painter listens on this port.");
+
+        Divider();
+        Lu.SectionHeader("New hair materials");
+        Lu.HintWrapped("A new hair's mask takes its red, green and blue from this file, and its alpha when the file has one. Without a file, the mask is made with highlight bands and strands.");
+        ImGui.Spacing();
+        var studio = _config.Studio;
+        if (ImagePath("Base mask", "##hair-base-mask", studio.HairBaseMask, path => studio.HairBaseMask = path))
+            Save();
+    }
+
+    // The key box waiting for a key press, by its id; null for none.
+    private string? _bindingFor;
+
+    /// <summary>
+    /// A key box: click it, then press a key (with any Ctrl, Shift or Alt) to bind it; Esc cancels, the X clears it. Saved at once.
+    /// </summary>
+    private void DrawKeyBinding(string label, string id, KeyBinding? current, Action<KeyBinding?> set)
+    {
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(label);
+        ImGui.SameLine(Theme.Scaled(160));
+        var waiting = _bindingFor == id;
+        if (waiting)
+        {
+            if (Timeline.ShortcutKeys.Down(Dalamud.Game.ClientState.Keys.VirtualKey.ESCAPE))
+                _bindingFor = null;
+            else if (Timeline.ShortcutKeys.BindableDown() is { } key)
+            {
+                var io = ImGui.GetIO();
+                set(new KeyBinding(key, io.KeyCtrl, io.KeyShift, io.KeyAlt));
+                _bindingFor = null;
+                Save();
+            }
+        }
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Warning, waiting))
+            if (ImGui.Button($"{(waiting ? "Press a key" : current?.ToString() ?? "Not set")}{id}", new Vector2(Theme.Scaled(160), 0)))
+                _bindingFor = waiting ? null : id;
+        ImGui.SameLine();
+        if (Lu.IconButton($"{id}-clear", FontAwesomeIcon.Times, "Clear", current != null))
+        {
+            set(null);
+            Save();
+        }
     }
 
     // ---- Shared ----------------------------------------------------------------------------
@@ -386,7 +1139,7 @@ public sealed class SettingsWindow : Window
     {
         var changed = ImGui.Checkbox(label, ref value);
         using (ImRaii.PushIndent(ImGui.GetFrameHeight() + ImGui.GetStyle().ItemInnerSpacing.X, false))
-            Widgets.HintWrapped(hint);
+            Lu.HintWrapped(hint);
         return changed;
     }
 
@@ -395,6 +1148,31 @@ public sealed class SettingsWindow : Window
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
+    }
+
+    /// <summary>Whether the cache folder is in a temp folder; checked again only when the setting changes, since the check reads the disk.</summary>
+    private bool CacheIsTemporary()
+    {
+        var directory = _config.TextureCacheDirectory;
+        if (_cacheTemporaryFor != directory)
+        {
+            _cacheTemporaryFor = directory;
+            _cacheTemporary = CacheFolderRules.IsTemporary(directory, CacheFolderRules.TempRoots());
+        }
+        return _cacheTemporary;
+    }
+
+    /// <summary>
+    /// A base folder's cache root, or why it is invalid; worked out again only when the setting changes, since the check reads the disk.
+    /// </summary>
+    private static (string Root, string? Error) CacheRootText(ref (string For, string Root, string? Error)? shown, string directory)
+    {
+        if (shown is not { } last || last.For != directory)
+        {
+            try { shown = (directory, TextureFiles.CacheRootFor(directory), null); }
+            catch (Exception e) { shown = (directory, "", e.Message); }
+        }
+        return (shown.Value.Root, shown.Value.Error);
     }
 
     private void SynchronizeCache()

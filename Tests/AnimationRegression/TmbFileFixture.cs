@@ -30,13 +30,16 @@ internal static partial class TmbFileFixture
         EffectLoops(check);
         EffectCopies(check, reject);
         EffectLooks(check, reject);
+        ItemEffects(check, reject);
         Expressions(check, reject);
+        FaceLength(check);
+        Props(check, reject);
     }
 
     /// <summary>
     /// An expression's own timeline (chara/action/facial/pose/smile.tmb: length 150, one face with
     /// time control 0 to 1 over 150 frames and the 0x08000000 bit vanilla sets) and Keep, which
-    /// writes what "Permanent Facial Expressions" does: the face's length -1, nothing else.
+    /// writes what mods that keep a face on do: the face's length -1, nothing else.
     /// </summary>
     private static void Expressions(Action<bool, string> check, Action<Action, string> reject)
     {
@@ -62,14 +65,14 @@ internal static partial class TmbFileFixture
         var savedFace = TmbFile.Parse(saved).Entries.Single();
         check(saved.Length == smile.Length && changed.Length == 4 && savedFace.Int32(12) == -1 && savedFace.Int32(20) == 0x08000001 &&
               savedFace.Single(24) == 0 && savedFace.Single(28) == 1 && TmbFile.Parse(saved).Length == 150,
-            "keeping a face changes only its length to -1, as Permanent Facial Expressions does");
+            "keeping a face changes only its length to -1, as mods that keep a face on do");
         var reread = TimelineConvert.Read(TmbFile.Parse(saved), 150);
         check(TimelineDocument.Kept(reread.Events.Single()) &&
               TimelineEdits.Keep(reread, reread.Events.Single().Key, false) is var unkept &&
               unkept.Events.Single().Duration == 150 && TimelineConvert.Apply(saved, unkept).SequenceEqual(smile),
             "a kept face reads back kept, and letting it go holds it to the end again: the vanilla file");
 
-        // Permanent Facial Expressions' own file: the header -1 too.
+        // Such a mod's own file: the header -1 too.
         var permanent = new Tmb().Head(-1, "smile", 2).Actor(2, 3).Track(3, 4).Face(4, 0, -1, 0x08000001, 1, "cfxf_smile").Build();
         var permanentDoc = TimelineConvert.Read(TmbFile.Parse(permanent), TimelineDocument.ExpressionFrames(-1));
         check(permanentDoc is { Length: 150, HeaderLength: -1, LengthChanged: false } && TimelineDocument.Kept(permanentDoc.Events.Single()) &&
@@ -143,10 +146,94 @@ internal static partial class TmbFileFixture
         check(copies.Length == 1 && TmbFile.Parse(TimelineConvert.Apply(smile, duplicated)).Entries.Count(e => e.Int32(12) == -1) == 2,
             "a kept face can be duplicated");
         Loops(check, reject);
+        FaceRetime(check);
+        Carrier(check, reject);
     }
 
     /// <summary>
-    /// A kept moving face on an expression's timeline loops: Panting Face [Taunt]'s 600-frame face
+    /// A face opened on its own plays through a carrier: a vanilla expression's timeline whose one face entry names the
+    /// face, and whose face pack is the face's library (none for an always-loaded face). Everything else stays.
+    /// </summary>
+    private static void Carrier(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var vanilla = new Tmb().Head(150, "f_umm", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_f_umm").Build();
+        var carried = TmbFile.Parse(FaceCarrier.Build(vanilla, "cfxf_mine", "myfaces"));
+        var face = carried.Entries.Single();
+        var before = TmbFile.Parse(vanilla).Entries.Single();
+        check(face.Text == "cfxf_mine" && carried.FacePack == "myfaces" && face.Time == before.Time && face.Int32(12) == before.Int32(12) &&
+              face.Int32(20) == before.Int32(20) && face.Single(28) == before.Single(28) && carried.Length == 150,
+            "the carrier plays the face from its library, timed as the vanilla expression");
+        check(TmbFile.Parse(FaceCarrier.Build(vanilla, "cfxf_angry", null)).FacePack == null, "an always-loaded face needs no face pack");
+        var moving = TmbFile.Parse(FaceCarrier.Build(vanilla, "cfxf_mine", "myfaces", 168)).Entries.Single();
+        check(moving.Int32(12) == 168 && moving.Single(24) == 0 && moving.Single(28) == 168 && (moving.Int32(20) & 1) == 1,
+            "a moving face plays its whole length through the carrier, not its first frame stretched over it");
+        var two = new Tmb().Head(150, null, 2).Actor(2, 3).Track(3, 4, 5).Face(4, 0, 150, 1, 1, "cfxf_a").Face(5, 10, 150, 1, 1, "cfxf_b").Build();
+        reject(() => FaceCarrier.Build(two, "cfxf_mine", null), "a timeline with two faces is no carrier");
+        check(FaceCarrier.PackOf("chara/human/c0801/animation/f0002/nonresident/myfaces.pap") == "myfaces" &&
+              FaceCarrier.PackOf("chara/human/c0801/animation/f0002/resident/face.pap") == null, "a face's library is its file's");
+    }
+
+    /// <summary>
+    /// A face edited to a new length on an expression's timeline: every vanilla expression times its face (0 to 1 over
+    /// 150 frames, time control on), so a moving face put in its place gets its whole range over its own length; a still
+    /// one keeps the vanilla timing, and a kept face is left to Keep, which loops it at the edited length.
+    /// </summary>
+    private static void FaceRetime(Action<bool, string> check)
+    {
+        var smile = new Tmb().Head(150, "smile", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_smile").Build();
+        var moving = TmbFile.Parse(TimelineConvert.RetimeFace(smile, "cfxf_smile", 300)).Entries.Single();
+        check(moving.Int32(12) == 300 && moving.Single(24) == 0 && moving.Single(28) == 300 && (moving.Int32(20) & 1) == 1,
+            "a moving face replacing a still one plays its whole length with time control");
+        check(ReferenceEquals(TimelineConvert.RetimeFace(smile, "cfxf_smile", 1), smile), "a still face keeps the vanilla timing");
+        check(ReferenceEquals(TimelineConvert.RetimeFace(smile, "cfxf_angry", 300), smile), "another face's entries are left alone");
+        var doc = TimelineConvert.Read(TmbFile.Parse(smile), 150) with { Expression = true };
+        var kept = TimelineConvert.Apply(smile, TimelineEdits.Keep(doc, "t4", true));
+        check(ReferenceEquals(TimelineConvert.RetimeFace(kept, "cfxf_smile", 300), kept), "a kept face is left to Keep");
+        var edited = new Dictionary<string, int> { ["cfxf_smile"] = 400 };
+        var looping = TimelineConvert.Apply(smile, TimelineEdits.Keep(doc, "t4", true, edited), edited);
+        var plays = TmbFile.Parse(looping).Entries.Where(e => e.Magic == "C010").Select(e => (int)e.Time).Order().Take(3).ToArray();
+        check(plays.SequenceEqual([0, 400, 800]), "a kept face edited to move loops at its edited length");
+        FaceLengths(check, smile, doc, looping);
+    }
+
+    /// <summary>
+    /// A face session's save of the expression's own timeline: the header as loaded, a loop already saved and a mod's
+    /// moving face looped at the face's edited length, and a kept face that starts or stops moving looping or holding.
+    /// </summary>
+    private static void FaceLengths(Action<bool, string> check, byte[] smile, TimelineDocument doc, byte[] looping)
+    {
+        static int[] Plays(byte[] tmb) => [.. TmbFile.Parse(tmb).Entries.Where(e => e.Magic == "C010").Select(e => (int)e.Time).Order().Take(3)];
+        var moving = TimelineFace.WithFrames(TimelineFace.Open(doc, 0, 1, 150), 300, 150);
+        var written = TmbFile.Parse(AnimationEditService.ExpressionTimeline(smile, moving, null, "cfxf_smile"));
+        check(written.Length == 150 && written.Entries.Single().Int32(12) == 300, "a face made to move keeps the expression's own length");
+
+        var reread = TimelineConvert.Read(TmbFile.Parse(looping), 150) with { Expression = true };
+        var longer = TimelineFace.WithFrames(TimelineFace.Open(reread, 0, 400, 150), 500, 150);
+        var rechained = AnimationEditService.ExpressionTimeline(looping, longer, null, "cfxf_smile");
+        check(Plays(rechained).SequenceEqual([0, 500, 1000]) &&
+              TmbFile.Parse(rechained).Entries.Where(e => e.Magic == "C010").All(e => e.Int32(12) == 500),
+            "a saved loop given a longer face loops at the new length");
+
+        var mod = new Tmb().Head(600, "smile", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 600, 0x08000001, 600, "cfxf_smile").Build();
+        var modDoc = TimelineConvert.Read(TmbFile.Parse(mod), 600) with { Expression = true };
+        var kept = TimelineEdits.Keep(modDoc, "t4", true, new Dictionary<string, int> { ["cfxf_smile"] = 600 });
+        var shorter = TimelineFace.WithFrames(TimelineFace.Open(kept, 0, 600, 600), 400, 600);
+        check(Plays(AnimationEditService.ExpressionTimeline(mod, shorter, null, "cfxf_smile")).SequenceEqual([0, 400, 800]),
+            "a mod's moving face kept and made shorter loops at its new length");
+
+        var still = new TimelineEditor(TimelineFace.Open(TimelineEdits.Keep(doc, "t4", true), 0, 1, 150))
+        {
+            MotionFrames = new Dictionary<string, int> { ["cfxf_smile"] = 1 }, FaceMotion = "cfxf_smile",
+        };
+        check(still.HoldFace(new MotionReplacement([1], "p", "h", 400, AnimationEditService.StillPoseFrame(0), "", null, ReplacementKind.Still)) &&
+              still.Document.Events.Single(e => e.Key == "t4").Loop, "a kept face made to move loops");
+        check(still.HoldFace(new MotionReplacement([1], "p", "h", 1, AnimationEditService.StillPoseFrame(0), "", null, ReplacementKind.Still)) &&
+              still.Document.Events.Single(e => e.Key == "t4") is { Loop: false } held && TimelineDocument.Kept(held),
+            "a kept face made still again is held, not looped");
+    }
+
+    /// <summary>
+    /// A kept moving face on an expression's timeline loops: a face mod's 600-frame face
     /// (comeon.tmb: 0 to 600 over 600, header 150) written back to back on its track to the last
     /// frame a timeline reaches, then the face returns to neutral. Seen in game 2026-10-05: copies
     /// past the header play; one entry can't loop (a range past the face's length drops it at once).
@@ -193,7 +280,7 @@ internal static partial class TmbFileFixture
         check(Faces(TimelineConvert.Apply(saved, reread with { Events = [untimed] }, frames)) is [{ Time: 0, Flags: 0x08000000 }],
             "a loop without time control is one face at its own speed");
 
-        // The mod's other speeds: Static Infinite holds still until ticked again; Half Speed loops at half speed.
+        // The mod's other speeds: one holds still until ticked again, another loops at half speed.
         var still = Open(Taunt(-1, 600));
         var stillFace = still.Events.Single();
         check(TimelineDocument.Kept(stillFace) && !TimelineDocument.Loops(stillFace) &&
@@ -250,12 +337,29 @@ internal static partial class TmbFileFixture
             "a save refuses a loop of a face too short to loop");
     }
 
+    /// <summary>
+    /// A face's own timeline in its PAP at a new length: its header and its whole-face motion entry follow, as mods' moving
+    /// faces have them (a vanilla pose says 1 frame, a mod's 455-frame face 455 with its motion 453).
+    /// </summary>
+    private static void FaceLength(Action<bool, string> check)
+    {
+        static (int Header, int Motion) Lengths(byte[] tmb) =>
+            TmbFile.Parse(tmb) is var file ? (file.Length, file.Entries.Single(e => e.Magic == "C009").Int32(12)) : default;
+        var pose = new Tmb().Head(1, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 1).Build();
+        var moving = AnimationEditService.FaceTimeline(pose, 1, 300);
+        check(Lengths(moving) == (300, 300) && Lengths(AnimationEditService.FaceTimeline(moving, 300, 1)) == (1, 1) &&
+              ReferenceEquals(AnimationEditService.FaceTimeline(pose, 1, 1), pose),
+            "a still face made to move says its new length in its own timeline, and back");
+        var mod = new Tmb().Head(455, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 453).Build();
+        check(Lengths(AnimationEditService.FaceTimeline(mod, 453, 600)) == (600, 600), "a mod's face whose header counts two frames more than its motion follows too");
+    }
+
     private readonly record struct C010(short Time, int Duration, int Flags, float From, float To);
 
     /// <summary>
     /// Async VFX (C173) loop/wait: the editor reads and writes it, and the check finds looping
     /// effects that stop after one loop (1 at frame 0, or a wait) and keeps them looping, as the
-    /// Red Carpet dance's 909 needed. Effects that don't loop, aren't read, or already loop pass.
+    /// one dance mod's 909 needed. Effects that don't loop, aren't read, or already loop pass.
     /// </summary>
     private static void EffectLoops(Action<bool, string> check)
     {
@@ -313,7 +417,7 @@ internal static partial class TmbFileFixture
     }
 
     /// <summary>
-    /// Effects that stop even at loop/wait -1, as the Red Carpet dance's did: its effects schedule
+    /// Effects that stop even at loop/wait -1, as one dance mod's did: its effects schedule
     /// their own KILL at frame 908 and its music is marked to loop but has no loop points. The check
     /// finds both, and keeping them going swaps in a copy with the kill turned off and the sound
     /// looping, mapped beside the originals. Effects that clean up after themselves are left alone.
@@ -415,14 +519,14 @@ internal static partial class TmbFileFixture
         var problems = TimelineEffectCheck.Find(doc, effects);
         check(problems.Select(p => (p.Key, p.Issue, p.Frames)).SequenceEqual([("t4", TimelineEffectIssue.Pauses, 455),
                   ("t4", TimelineEffectIssue.EndsItself, 908), ("t4", TimelineEffectIssue.SoundStops, 910), ("t7", TimelineEffectIssue.LoopsOnce, 130)]) &&
-              problems[1].Text == "carpet ends itself after 30.3 s." && problems[2].Text == "carpet's sound stops after 30.3 s.",
+              problems[1].Text == "carpet stops on its own after 30.3 s." && problems[2].Text == "carpet's sound stops after 30.3 s.",
             "an effect that ends itself or whose sound stops is found when a copy that keeps it going exists");
         check(!TimelineEffectCheck.Find(doc, effects, clipLoops: false).Any(p => p.Issue == TimelineEffectIssue.EndsItself) &&
               TimelineEffectCheck.Find(doc with { Length = 1000 }, effects, clipLoops: false).Count(p => p.Issue == TimelineEffectIssue.EndsItself) == 1,
             "a clip that doesn't loop warns of an effect ending itself only when the stop falls inside the clip");
         check(InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning(problems) == "2 effects stop: carpet, cloud." &&
               InstantEdit.Ui.TimelineWindowViews.EffectLoopWarning([.. problems.Take(2)]) ==
-                  "carpet plays its loop once, then pauses for 30.3 s. carpet ends itself after 30.3 s.",
+                  "carpet plays its loop once, then pauses for 30.3 s. carpet stops on its own after 30.3 s.",
             "the warning names each effect once and says how one effect stops");
 
         var fixedDoc = TimelineEffectCheck.Fix(doc, problems);
@@ -692,6 +796,70 @@ internal static partial class TmbFileFixture
               Timed(Lip(1), null).Single(28) == 1 && Timed(Lip(0), null).Single(28) == 25,
             "lip sync given time control gets the range 0 to its own length; unknown, an empty range becomes 0 to its stored length");
 
+        // A 600-frame moving face on a shorter event plays at its own speed up to the event's end, not all of it squeezed in.
+        var pant = new Dictionary<string, int> { ["cfxf_pant"] = 600 };
+        byte[] Panting(int duration) => new Tmb().Head(1200, null, 2).Actor(2, 3, 4).Track(3, 5).Track(4, 6).Motion(5, 1200)
+            .Face(6, 0, duration, 1, 600, "cfxf_pant").Build();
+        TmbFile.Entry Resized(byte[] bytes, int duration)
+        {
+            var faceDoc = TimelineConvert.Read(TmbFile.Parse(bytes));
+            return TmbFile.Parse(TimelineConvert.Apply(bytes, faceDoc with
+            {
+                Events = [.. faceDoc.Events.Select(x => x.Key == "t6" ? x with { Duration = duration } : x)],
+            }, pant)).Find(6)!;
+        }
+        var shortened = Resized(Panting(600), 198);
+        var lengthened = TimelineConvert.Apply(Panting(600), TimelineConvert.Read(TmbFile.Parse(Panting(600))) is var whole
+            ? whole with { Events = [.. whole.Events.Select(x => x.Key == "t6" ? x with { Duration = 198 } : x)] } : null!, pant);
+        check(shortened.Int32(12) == 198 && shortened.Single(24) == 0 && shortened.Single(28) == 198 &&
+              Resized(lengthened, 600).Single(28) == 600 && Resized(Panting(1200), 900).Single(28) == 450,
+            "a moving face made shorter plays at its own speed to its end and gets its whole range back made longer; a slowed one keeps its speed");
+
+        // Speed: read from the range over the length, saved as the range the event plays at it.
+        var halfDoc = TimelineConvert.Read(TmbFile.Parse(Panting(1200)));
+        TmbFile.Entry Paced(byte[] bytes, int percent)
+        {
+            var faceDoc = TimelineConvert.Read(TmbFile.Parse(bytes));
+            return TmbFile.Parse(TimelineConvert.Apply(bytes, faceDoc with
+            {
+                Events = [.. faceDoc.Events.Select(x => x.Key == "t6" ? TimelineEdits.WithSpeed(x, percent) : x)],
+            }, pant)).Find(6)!;
+        }
+        check(halfDoc.Events.Single(x => x.Key == "t6").Speed == .5f && TimelineConvert.Read(TmbFile.Parse(Panting(600))).Events.Single(x => x.Key == "t6").Speed == null &&
+              TimelineConvert.Read(TmbFile.Parse(Panting(198))).Events.Single(x => x.Key == "t6").Speed is > 3f,
+            "a face's speed is its range over its length, none at its own speed");
+        // A face squeezed onto 198 frames reads at a rounded 303%; set back to 100%, or made longer, it still follows its speed.
+        check(Paced(Panting(198), 100) is { } normal && normal.Int32(12) == 198 && normal.Single(28) == 198 && Resized(Panting(198), 99).Single(28) is > 299.9f and < 300.1f,
+            "a face whose read speed was rounded takes a new speed or length");
+        var squeezed = TimelineConvert.Read(TmbFile.Parse(Panting(198)));
+        var copied = TmbFile.Parse(TimelineConvert.Apply(Panting(198), squeezed with
+        {
+            Events = squeezed.Events.Add(TimelineEdits.WithSpeed(squeezed.Events.Single(x => x.Key == "t6"), 100) with { Key = "n1", CloneOf = "t6" }),
+            NextKey = 2,
+        }, pant)).Entries.Where(x => x.Magic == "C010").ToArray();
+        check(copied.Length == 2 && copied.Count(x => x.Single(28) == 198) == 1 && copied.Count(x => x.Single(28) == 600) == 1,
+            "a pasted copy of a face takes its own speed");
+        check(Paced(Panting(600), 50) is { } half && half.Int32(12) == 600 && half.Single(28) == 300 &&
+              Paced(Panting(1200), 100).Single(28) == 600 && Paced(Panting(600), 200).Single(28) == 600,
+            "a face at half speed plays half its motion over its event; one that would run past its end plays all of it over the event");
+        var moving = TimelineConvert.Read(TmbFile.Parse(Panting(600))).Events.Single(x => x.Key == "t6");
+        check(TimelineEdits.TakesSpeed(moving, pant) && !TimelineEdits.TakesSpeed(moving, null) &&
+              !TimelineEdits.TakesSpeed(moving with { Values = moving.Values.SetItem(TmbEntrySchema.TimeControlField, 0) }, pant) &&
+              !TimelineEdits.TakesSpeed(moving with { Duration = TimelineDocument.KeptDuration }, pant) &&
+              TimelineEdits.SpeedPercent(TimelineEdits.WithSpeed(moving, 50)) == 50 && TimelineEdits.WithSpeed(moving, 100).Speed == null &&
+              TimelineEdits.WithSpeed(moving, 1).Speed == TimelineEdits.MinSpeed / 100f && TimelineEdits.WithSpeed(moving, 9000).Speed == TimelineEdits.MaxSpeed / 100f,
+            "only a timed moving face that isn't kept has a speed, in whole percent, 100 storing none");
+        var bare6 = new Tmb().Head(1200, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 1200).Build();
+        var bareFaceDoc = TimelineConvert.Read(TmbFile.Parse(bare6));
+        var placed = TimelineTemplates.Create(new(TimelineAddKind.Expression, 0, "cfxf_pant", 198)).Single() with { Key = "n1" };
+        var addedFace = TmbFile.Parse(TimelineConvert.Apply(bare6, bareFaceDoc with { Events = bareFaceDoc.Events.Add(placed), NextKey = 2 }, pant))
+            .Entries.Single(x => x.Magic == "C010" && x.Text == "cfxf_pant");
+        check(addedFace.Int32(12) == 198 && (addedFace.Int32(20) & 1) == 1 && addedFace.Single(24) == 0 && addedFace.Single(28) == 198,
+            "an added moving face shorter than its own length plays at its own speed up to its end");
+        var slowPlaced = TimelineConvert.Apply(bare6, bareFaceDoc with { Events = bareFaceDoc.Events.Add(TimelineEdits.WithSpeed(placed, 50)), NextKey = 2 }, pant);
+        check(TmbFile.Parse(slowPlaced).Entries.Single(x => x.Magic == "C010" && x.Text == "cfxf_pant").Single(28) == 99,
+            "an added face at half speed plays half as many of its frames as its event has");
+
         // Removing the effect drops its track; the sound's track stays for its condition. Ids close up
         // and the push follows its curve to its new id.
         var removed = TimelineConvert.Apply(original, doc with { Events = doc.Events.RemoveAll(x => x.Key is "t10" or "t12") });
@@ -786,10 +954,10 @@ internal static partial class TmbFileFixture
     }
 
     /// <summary>
-    /// A mod's header length (TMDH) that isn't its motion's, like Red Carpet's Popoto Step dance: a
+    /// A mod's header length (TMDH) that isn't its motion's, like one dance mod's: a
     /// 455-frame motion under a header copied from a 30-frame walk, laid out for two loops. The
-    /// document takes the motion's length, saving keeps the header unless the length changes (then
-    /// it scales with the motion), and a length change retimes the real motion.
+    /// document takes the motion's length, saving writes the timeline's length into the header, and
+    /// a length change retimes the real motion.
     /// </summary>
     private static void HeaderLength(Action<bool, string> check, Action<Action, string> reject)
     {
@@ -814,13 +982,15 @@ internal static partial class TmbFileFixture
         check(TimelineEdits.PastEnd(doc).Select(e => e.Key).SequenceEqual(["t11", "t12"]) && TimelineEdits.PastEnd(header).Length == 3,
             "only events past the motion's end count as past the end");
 
-        check(ReferenceEquals(TimelineConvert.Apply(dance, doc), dance), "an unchanged document gives back the original bytes");
+        check(TmbFile.Parse(TimelineConvert.Apply(dance, doc)) is { Length: 455 } fixedHeader && fixedHeader.Find(7)!.Int32(12) == 455,
+            "saving fixes a header the motion disagrees with, even with nothing else changed");
+        check(ReferenceEquals(TimelineConvert.Apply(dance, header), dance), "an unchanged document whose header agrees gives back the original bytes");
         var moved = TmbFile.Parse(TimelineConvert.Apply(dance, doc with
         {
             Events = [.. doc.Events.Select(e => e.Key == "t9" ? e with { Start = 210 } : e)],
         }));
-        check(moved.Length == 30 && moved.Find(7)!.Int32(12) == 455 && moved.Find(9)!.Time == 210,
-            "an edit that keeps the length keeps the mod's header length");
+        check(moved.Length == 455 && moved.Find(7)!.Int32(12) == 455 && moved.Find(9)!.Time == 210,
+            "an edit that keeps the length writes the motion's length into the header");
 
         var doubled = TimelineEdits.SetLength(doc, 910, false, doc);
         var saved = TmbFile.Parse(TimelineConvert.Apply(dance, doubled));
@@ -828,17 +998,17 @@ internal static partial class TmbFileFixture
               AnimationEditService.RetimeSeconds(doubled) is { } seconds && Math.Abs(seconds - 910 / 30f) < 1e-4 &&
               AnimationEditService.RetimeSeconds(doc) == null,
             "doubling the length makes the 15 s motion 30 s, not 2 s from the header's 1 s");
-        check(saved.Length == 60 && doubled.SavedHeaderLength == 60,
-            "a mod's own header length scales with the motion");
-        check(TmbFile.Parse(TimelineConvert.Apply(dance, doc with { Length = 600 })) is { Length: 40 } longer && longer.Find(7)!.Int32(12) == 600,
+        check(saved.Length == 910 && doubled.SavedHeaderLength == 910,
+            "a mod's own header length becomes the new length");
+        check(TmbFile.Parse(TimelineConvert.Apply(dance, doc with { Length = 600 })) is { Length: 600 } longer && longer.Find(7)!.Int32(12) == 600,
             "the clip's motion entry follows a length change on its own");
         // A 2 s pose loop whose header and events run past the motion, as some mods lay them out.
         var pose = new Tmb().Head(369, null, 2).Actor(2, 3, 4).Track(3, 5).Track(4, 6).Motion(5, 60).Sound(6, 351).Build();
         var poseDoc = TimelineConvert.Read(TmbFile.Parse(pose), 60);
         check(poseDoc is { Length: 60, HeaderLength: 369 } &&
-              TmbFile.Parse(TimelineConvert.Apply(pose, TimelineEdits.SetLength(poseDoc, 120, true, poseDoc))) is { Length: 738 } posed &&
+              TmbFile.Parse(TimelineConvert.Apply(pose, TimelineEdits.SetLength(poseDoc, 120, true, poseDoc))) is { Length: 120 } posed &&
               posed.Find(6)!.Time == 702 && posed.Find(5)!.Int32(12) == 120,
-            "a header longer than its motion stays as much longer, so the events laid out up to it still fit");
+            "a header longer than its motion becomes the motion's new length; the events laid out past it scale with it");
         var empty = new Tmb().Head(0, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 60).Build();
         check(TimelineEdits.SetLength(TimelineConvert.Read(TmbFile.Parse(dance), 31), 50, false).SavedHeaderLength == 50 &&
               TimelineEdits.SetLength(TimelineConvert.Read(TmbFile.Parse(pose)), 400, false).SavedHeaderLength == 400 &&
@@ -846,15 +1016,44 @@ internal static partial class TmbFileFixture
               TmbFile.Parse(TimelineConvert.Apply(empty, emptyDoc with { Length = 90 })).Length == 90,
             "a header that matched the motion, said 0 or is the only length known becomes the new length");
         var back = TimelineEdits.SetLength(doubled, 455, false, doc);
-        check(!back.LengthChanged && ReferenceEquals(TimelineConvert.Apply(dance, back), dance),
-            "going back to the motion's length leaves the file as it was, header included");
+        check(!back.LengthChanged && TmbFile.Parse(TimelineConvert.Apply(dance, back)) is { Length: 455 } backed && backed.Find(7)!.Int32(12) == 455,
+            "going back to the motion's length leaves the motion as it was and fixes the header");
 
         var counted = new Tmb().Head(30, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 456).Build();
         var countedDoc = TimelineConvert.Read(TmbFile.Parse(counted), 455);
         check(countedDoc.Length == 455 && TimelineEdits.SetLength(countedDoc, 910, false, countedDoc).Events[0].Duration == 910 &&
-              TmbFile.Parse(TimelineConvert.Apply(counted, countedDoc with { Length = 910 })) is { Length: 60 } stretched &&
+              TmbFile.Parse(TimelineConvert.Apply(counted, countedDoc with { Length = 910 })) is { Length: 910 } stretched &&
               stretched.Find(4)!.Int32(12) == 910,
             "a motion entry one frame longer than its motion still lasts the whole clip");
+
+        // A 195-frame idle under a 70-frame vanilla timeline whose header an earlier save fixed: its motion entry still
+        // says 70, so the pose's face came back every 157 frames (its end) while the motion looped every 195.
+        var idle = new Tmb().Head(195, null, 2).Actor(2, 3, 4).Track(3, 5).Track(4, 6).Motion(5, 70).Face(6, 32, 125, 1, 1, "cfxf_test").Build();
+        var idleDoc = TimelineConvert.Read(TmbFile.Parse(idle), 195);
+        var idleMoved = idleDoc with { Events = [.. idleDoc.Events.Select(e => e.Key == "t6" ? e with { Start = 40 } : e)] };
+        check(idleDoc is { Length: 195, HeaderLength: 195 } &&
+              TmbFile.Parse(TimelineConvert.Apply(idle, idleMoved, clipMotion: "cbem_test")) is { Length: 195 } idleSaved &&
+              idleSaved.Find(5)!.Int32(12) == 195 && idleSaved.Find(6) is { Time: 40 } idleFace && idleFace.Int32(12) == 125 &&
+              TimelineConvert.Read(idleSaved).Events.Single(e => e.Key == "t5").Duration == 195,
+            "a save writes the clip's own motion entry at the clip's length when the header already agrees");
+        var vanillaIdle = new Tmb().Head(70, null, 2).Actor(2, 3).Track(3, 4).Motion(4, 70).Build();
+        check(TmbFile.Parse(TimelineConvert.Apply(vanillaIdle, TimelineConvert.Read(TmbFile.Parse(vanillaIdle), 195), clipMotion: "cbem_test"))
+                  is { Length: 195 } swapped && swapped.Find(4)!.Int32(12) == 195,
+            "a save fixes the header and the clip's own motion entry together");
+        check(TmbFile.Parse(TimelineConvert.Apply(idle, idleMoved)).Find(5)!.Int32(12) == 70 &&
+              TmbFile.Parse(TimelineConvert.Apply(idle, idleMoved, clipMotion: "cbem_other")).Find(5)!.Int32(12) == 70 &&
+              TmbFile.Parse(TimelineConvert.Apply(counted, countedDoc, clipMotion: "cbem_test")).Find(4)!.Int32(12) == 456,
+            "another clip's motion entry, or one a frame off the clip's length, stays as loaded");
+        // Its face, from a mod's library whose length an earlier save didn't know, was stored with a pose's range.
+        static (float From, float To, int Duration) Range(byte[] bytes) =>
+            TmbFile.Parse(bytes).Find(6) is { } face ? (face.Single(24), face.Single(28), face.Int32(12)) : default;
+        var faceFrames = new Dictionary<string, int> { ["cfxf_test"] = 120 };
+        check(Range(TimelineConvert.Apply(idle, idleMoved, faceFrames)) == (0, 120, 125) && Range(TimelineConvert.Apply(idle, idleMoved)) == (0, 1, 125) &&
+              Range(TimelineConvert.Apply(idle, idleMoved, new Dictionary<string, int> { ["cfxf_test"] = 2 })) == (0, 1, 125),
+            "a save plays a clip's moving face whole over its length where a pose's range was stored, once its length is known");
+        check(Range(TimelineConvert.Apply(idle, idleMoved with { Expression = true }, faceFrames)) == (0, 1, 125) &&
+              Range(TimelineConvert.Apply(idle, TimelineEdits.Keep(idleDoc, "t6", true, faceFrames), faceFrames)) == (0, 1, -1),
+            "an expression's own timeline and a kept face keep the range they have");
         reject(() => TimelineConvert.Apply(dance, doc with { HeaderLength = 455 }), "a document whose header length isn't the file's is refused");
     }
 
@@ -874,34 +1073,36 @@ internal static partial class TmbFileFixture
 
         var prop = TimelineTemplates.Create(new(TimelineAddKind.Prop, 10, "", 60, Prop: new TimelinePropModel(1926, 1, 1, 274)));
         var still = TimelineTemplates.Create(new(TimelineAddKind.Prop, 10, "", 0, Prop: new TimelinePropModel(1926, 1, 1, null)));
-        check(prop.Select(x => x.Magic).SequenceEqual(["C173", "C198", "C031", "C094", "C094"]) &&
+        check(prop.Select(x => x.Magic).SequenceEqual(["C173", "C198", "C031", "C094", "C094", "C094", "C094"]) &&
               prop.Select(x => x.Group).Distinct().Single() is { } group && still.Select(x => x.Group).Distinct().Single() != group &&
-              prop[2].Start == 15 && prop[1].Duration == 60 && still.Select(x => x.Magic).SequenceEqual(["C173", "C198"]),
-            "a prop is the sync effect and model, plus an animation behind a hide and fade-in, sharing one group");
+              prop[2].Start == 15 && prop[1].Duration == 60 && still.Select(x => x.Magic).SequenceEqual(["C173", "C198", "C094", "C094"]),
+            "a prop is the sync effect and model, plus an animation behind a hide and fade-in, and a fade-out, sharing one group");
 
         var bare = Sample(null);
         var doc = TimelineConvert.Read(TmbFile.Parse(bare));
         IEnumerable<TimelineEvent> keyed = [.. prop, face, lip];
         var output = TmbFile.Parse(TimelineConvert.Apply(bare, doc with
         {
-            FacePack = "smile", Events = doc.Events.AddRange(keyed.Select((x, i) => x with { Key = "n" + (i + 1) })), NextKey = 8,
+            FacePack = "smile", Events = doc.Events.AddRange(keyed.Select((x, i) => x with { Key = "n" + (i + 1) })), NextKey = 10,
         }));
         var added = output.Entries.Skip(6).SkipLast(1).ToList();
-        check(output.FacePack == "smile" && output.Entries[^1].Magic == "TMFC" && output.Tracks.Length == 13 &&
+        check(output.FacePack == "smile" && output.Entries[^1].Magic == "TMFC" && output.Tracks.Length == 15 &&
               output.Entries.Single(x => x.Magic == "C117").Int32(TmbFile.CurveIdOffset) == output.Entries[^1].Id &&
-              added.Select(x => x.Magic).SequenceEqual(["C173", "C198", "C031", "C094", "C094", "C010", "C010"]) &&
+              added.Select(x => x.Magic).SequenceEqual(["C173", "C198", "C031", "C094", "C094", "C094", "C094", "C010", "C010"]) &&
               added[0] is { Text: TimelineTemplates.SyncEffect, Time: 10 } && added[0].Int32(12) == 1 && added[0].Int16(26) == -1 &&
               added[0].Int32(28) == 1 && added[0].Int32(32) == 1 &&
               added[1].Int16(32) == 1926 && added[1].Int16(34) == 1 && added[1].Int32(36) == 1 && added[1].Int32(12) == 60 &&
               added[2] is { Time: 15 } && added[2].UInt16(20) == 274 && added[2].Int16(22) == 2 &&
               added[3].Block(28)!.SequenceEqual(SummonFilter) && added[3].Int32(12) == 5 && added[3].Single(24) == 0 &&
               added[4] is { Time: 15 } && added[4].Int32(12) == 7 && added[4].Single(24) == 1 &&
-              added[5] is { Text: "cfxf_smile", Time: 12 } && added[5].Int32(20) == 1 && added[5].Single(28) == 1 && added[5].Int32(12) == 30 &&
-              added[6] is { Text: "cfxl_lip_nor1" } && added[6].Int32(20) == 0 && added[6].Single(28) == 40,
+              added[5] is { Time: 65 } && added[5].Int32(12) == 5 && added[5].Single(20) == 1 && added[5].Single(24) == 0 &&
+              added[6] is { Time: 70 } && added[6].Int32(12) == 1 && added[6].Single(24) == 0 && added[6].Block(28)!.SequenceEqual(SummonFilter) &&
+              added[7] is { Text: "cfxf_smile", Time: 12 } && added[7].Int32(20) == 1 && added[7].Single(28) == 1 && added[7].Int32(12) == 30 &&
+              added[8] is { Text: "cfxl_lip_nor1" } && added[8].Int32(20) == 0 && added[8].Single(28) == 40,
             "added props, faces and lip sync are written with their template bytes and the new face pack");
         var lanes = TimelineConvert.Read(output).Events.Skip(6).Select(x => x.Lane);
         check(lanes.SequenceEqual([TimelineLane.Effect, TimelineLane.Prop, TimelineLane.Prop, TimelineLane.Prop, TimelineLane.Prop,
-                  TimelineLane.Expression, TimelineLane.LipSync]),
+                  TimelineLane.Prop, TimelineLane.Prop, TimelineLane.Expression, TimelineLane.LipSync]),
             "added entries read back on their lanes");
 
         // Given time control, an added lip plays its whole motion over its length, as a loaded one does (test 172).
@@ -972,6 +1173,22 @@ internal static partial class TmbFileFixture
         });
         check(TmbFile.Parse(Share(1)).Entries.Length == 3, "one entry pointing at a large range of data reads");
         reject(() => TmbFile.Parse(Share(2)), "entries sharing one large range of data are refused");
+        // Tracks pointing at one long id list would each copy it too.
+        var lists = new Tmb().Head(30, null, 2).Actor(2, 3, 4, 5).Track(3, [.. Enumerable.Repeat((short)9, 1000)]).Track(4).Track(5)
+            .Sound(9, 0).Build();
+        byte[] ShareList(int count) => Patch(lists, b =>
+        {
+            var first = At(lists, "TMTR");
+            var list = first + 8 + Read(lists, first + 12);
+            for (var i = 1; i <= count; i++)
+            {
+                var at = first + i * 0x18;
+                Int(b, at + 12, list - (at + 8));
+                Int(b, at + 16, 1000);
+            }
+        });
+        check(TmbFile.Parse(ShareList(0)).Tracks.Sum(t => t.Entries.Length) == 1000, "one track with a long id list reads");
+        reject(() => TmbFile.Parse(ShareList(2)), "tracks sharing one long id list are refused");
     }
 
     private static int Read(byte[] bytes, int at) => BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(at));
@@ -1020,7 +1237,7 @@ internal static partial class TmbFileFixture
     }
 
     /// <summary>A PAP whose footer starts at an odd offset: 3 entries after the 26-byte header, 9 Havok bytes.</summary>
-    private static byte[] BuildPap((string Name, short Binding)[] entries, byte[][] timelines, bool absolute, byte[] tail)
+    internal static byte[] BuildPap((string Name, short Binding)[] entries, byte[][] timelines, bool absolute, byte[] tail)
     {
         using var stream = new MemoryStream();
         using var writer = new BinaryWriter(stream);
@@ -1072,7 +1289,7 @@ internal static partial class TmbFileFixture
     /// Assembles a timeline the way VFXEditor writes one: items, then extra data, id lists and strings
     /// stored once, every pointer from its item + 8 (a TMFC's from + 12).
     /// </summary>
-    private sealed class Tmb
+    internal sealed class Tmb
     {
         private readonly record struct Pointer(int Offset, int Region, byte[] Data, int Count, bool Curve);
         private readonly List<(byte[] Bytes, List<Pointer> Pointers)> items = [];
@@ -1099,6 +1316,28 @@ internal static partial class TmbFileFixture
         /// <summary>One curve group of two rows at frames 0 and 8 (rows: u32, time, velocity, distance, two more floats).</summary>
         public Tmb Curve(short id) => Item("TMFC", 0x20, id).I32(16, 1)
             .Point(new(12, 0, [.. Ints(1, 0, 0, 2), .. Ints(1), .. Floats(0, 0.125f, 0, 0, 0), .. Ints(1), .. Floats(8, 0, 1, 0, 0)], -1, true));
+        /// <summary>The sync effect every animated emote prop plays, as vanilla writes it: loop 1, bind -1, visibility 1, limit 1.</summary>
+        public Tmb Sync(short id, int time = 0) =>
+            Item("C173", 0x44, id, time).I32(12, 1).Text(20, TimelineTemplates.SyncEffect).I16(26, -1).I32(28, 1).I32(32, 1);
+        /// <summary>A summoned model (C198) on summon slot 0 or 1.</summary>
+        public Tmb Summon(short id, int time, int duration, int slot, int model) =>
+            Item("C198", 0x28, id, time).I32(12, duration).U8(28, slot).I16(32, model).I16(34, 1).I32(36, 1);
+        /// <summary>A summoned weapon (C043) given by its id, which vanilla marks with unk2 8.</summary>
+        public Tmb Weapon(short id, int time, int duration, int weapon) =>
+            Item("C043", 0x20, id, time).I32(12, duration).I32(20, 8).I16(24, weapon).I16(26, 1).I32(28, 1);
+        /// <summary>A summon animation (C031): a weapon timeline row played on a target (2 summon 0, 3 summon 1).</summary>
+        public Tmb Animation(short id, int time, int timeline, int target) => Item("C031", 0x18, id, time).I32(12, 1).I16(20, timeline).I16(22, target);
+        /// <summary>A fade (C094) with a filter block on for <paramref name="flags"/> (8 the summon only, 15 everything); -1 for no block.</summary>
+        public Tmb Fade(short id, int time, int frames, float from, float to, int flags = 8)
+        {
+            Item("C094", 0x20, id, time).I32(12, frames).F32(20, from).F32(24, to);
+            return flags < 0 ? this : Extra(28, [.. Ints(1, flags), .. new byte[12]]);
+        }
+        /// <summary>A removed part (C187).</summary>
+        public Tmb Part(short id, int time, int duration, int part) => Item("C187", 0x20, id, time).I32(12, duration).I32(20, part);
+        /// <summary>A C014, C015, C174 or C175: +12 1, a state at +20 and the object it acts on at +24.</summary>
+        public Tmb Control(string magic, short id, int time, int state, int target) =>
+            Item(magic, TmbEntrySchema.Get(magic).Size, id, time).I32(12, 1).I32(20, state).I32(24, target);
 
         public Tmb Item(string magic, int size, int id = -1, int time = 0)
         {

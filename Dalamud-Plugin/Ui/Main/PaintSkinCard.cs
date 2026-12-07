@@ -25,8 +25,7 @@ internal sealed class PaintSkinCard
         _painter = painter;
         _openSettings = openSettings;
         Card = new QuickAction("paint-skin", FontAwesomeIcon.PaintRoller, "Paint my skin",
-            "Opens your character's bare skin in Substance Painter as one project: the torso, hands, legs and feet based on your mods affecting Smallclothes / Nothing. " +
-            "The head can be optionally included if you need to paint across the neck seam for tattoos covering the neck.",
+            "Opens your character's bare skin in Substance Painter as one project. Include the head to paint across the neck.",
             DrawPaintSkinAction);
     }
 
@@ -36,21 +35,21 @@ internal sealed class PaintSkinCard
     {
         if (_painter.Service is null)
         {
-            Widgets.Hint("Unavailable: the Substance Painter tools did not start.");
+            Lu.Hint("Unavailable: the Substance Painter tools did not start.");
             return;
         }
         if (!_config.PainterIntegrationEnabled)
         {
-            Widgets.HintWrapped("Turn on Paint textures in Substance Painter on the Editors tab of Settings to use this.");
+            Lu.HintWrapped("Turn on Paint textures in Substance Painter on the Editors tab of Settings to use this.");
             if (ImGui.Button("Open Settings##quick-paint-skin"))
                 _openSettings();
             return;
         }
         if (PaintSkinCharacter() is not ({ } character, { } face))
         {
-            Widgets.HintWrapped(_onScreen.IsRefreshing
+            Lu.HintWrapped(_onScreen.IsRefreshing
                 ? "Looking for your character"
-                : "Your character has no face model loaded. Refresh the list once your character is drawn.");
+                : "Your character has no face model loaded. Refresh the list once your character is visible.");
             return;
         }
 

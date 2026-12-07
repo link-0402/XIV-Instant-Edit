@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using InstantEdit.Services.Materials;
 
 namespace InstantEdit.Studio.Models;
 
@@ -10,6 +11,12 @@ namespace InstantEdit.Studio.Models;
 [Serializable]
 public class MaterialSetup
 {
+    /// <summary>
+    /// Stays the same through renames and reordering, so a mesh part of another item can be set to
+    /// this material (see <see cref="SharedMaterialLink"/>). A copy pasted as a material of its own gets a new one.
+    /// </summary>
+    public Guid Id { get; set; } = Guid.NewGuid();
+
     /// <summary>Display name of the material.</summary>
     public string Name { get; set; } = "Material";
 
@@ -22,13 +29,48 @@ public class MaterialSetup
     /// <summary>Build mode: where its .mtrl files (and its textures, unless put elsewhere) go in the mod — see <see cref="PackPlace"/>. Null goes with the item.</summary>
     public string? Option { get; set; }
 
+    /// <summary>
+    /// Written with the Translucent flag: the normal's opacity blends instead of being cut off at the
+    /// alpha cutoff, for parts that are mostly see-through. Never on skin or stockings (that crashes the game).
+    /// </summary>
+    public bool Translucent { get; set; }
+
+    /// <summary>Written without the Hide backfaces flag, so faces seen from behind are drawn. Off keeps the template's flag.</summary>
+    public bool ShowBackfaces { get; set; }
+
+    /// <summary>
+    /// The bundled .mtrl the build starts from instead of the shader's usual one, set by a preset that
+    /// has its own (Metal). Only read while the shader is still the preset's; empty for the usual one.
+    /// </summary>
+    public string Template { get; set; } = string.Empty;
+
+    /// <summary>The mod's .mtrl this set-up was read from, by game path; empty for the builder's own.</summary>
+    public string FromMod { get; set; } = string.Empty;
+
+    /// <summary>The game's .mtrl this set-up was read from, for a mod that replaces only its textures (a recolor); empty otherwise.</summary>
+    public string FromGame { get; set; } = string.Empty;
+
+    /// <summary>The shader the mod's .mtrl was read with; null for the builder's own. An edit keeps the mod's material while the shader stays this.</summary>
+    public ShaderType? ModShader { get; set; }
+
+    /// <summary>The game path of each copy the reader folded into this set-up, by race code ("" for a material without races); empty for the builder's own.</summary>
+    public Dictionary<string, string> ModPaths { get; set; } = new();
+
     public MaterialSetup Clone()
     {
         var copy = new MaterialSetup
         {
-            Name       = Name,
-            ShaderType = ShaderType,
-            Option     = Option,
+            Id          = Id,
+            Name        = Name,
+            ShaderType  = ShaderType,
+            Option      = Option,
+            Translucent = Translucent,
+            ShowBackfaces = ShowBackfaces,
+            Template    = Template,
+            FromMod     = FromMod,
+            FromGame    = FromGame,
+            ModShader   = ModShader,
+            ModPaths    = new Dictionary<string, string>(ModPaths),
         };
         foreach (var t in Textures)
             copy.Textures.Add(t.Clone());
@@ -45,19 +87,43 @@ public class MaterialSetup
         {
             Name       = name,
             ShaderType = preset.Shader,
+            Template   = preset.Template,
         };
         foreach (var type in preset.Textures)
         {
-            material.Textures.Add(new TextureSlot
+            var slot = new TextureSlot
             {
                 Type        = type,
                 Postfix     = MaterialNaming.DefaultPostfix(type),
                 Compression = TextureCompression.Auto,
-            });
+            };
+            FillPlaceholder(slot, preset);
+            material.Textures.Add(slot);
         }
         return material;
     }
+
+    /// <summary>A gear material made new in the builder starts Translucent and showing its backfaces.</summary>
+    public static void NewGearDefaults(MaterialSetup material)
+    {
+        if (!Services.GameNormal.ReadsBlueAsOpacity(material.ShaderType))
+            return;
+        material.Translucent   = true;
+        material.ShowBackfaces = true;
+    }
+
+    /// <summary>A new slot of a role the preset fills with a placeholder gets that placeholder.</summary>
+    public static void FillPlaceholder(TextureSlot slot, MaterialPreset preset)
+    {
+        if (preset.Placeholders == null || !preset.Placeholders.TryGetValue(slot.Type, out var key))
+            return;
+        slot.UseWhiteDummy = true;
+        slot.DummyPreset   = key;
+    }
 }
+
+/// <summary>How a normal file's green is taken: read from it, kept as it is (OpenGL), or flipped (DirectX).</summary>
+public enum NormalGreenMode { Auto, OpenGl, DirectX }
 
 /// <summary>One texture assignment inside a material.</summary>
 [Serializable]
@@ -108,6 +174,13 @@ public class TextureSlot
     public bool UseVariants { get; set; }
 
     /// <summary>
+    /// The image files that become variants when <see cref="UseVariants"/> is set. Empty reads the
+    /// images of the folder in <see cref="SourcePath"/> instead, as set-ups did before files could be
+    /// picked — see <see cref="Services.TextureSources.VariantImages"/>.
+    /// </summary>
+    public List<string> VariantPaths { get; set; } = new();
+
+    /// <summary>
     /// When true, this slot is filled with a placeholder texture instead of a local file (or
     /// variant folder) — a quick way to bind a slot without a source image of your own. Which
     /// placeholder depends on the texture role: a mask can use a white or a metal square; a normal
@@ -124,6 +197,70 @@ public class TextureSlot
     public string DummyPreset { get; set; } = string.Empty;
 
     /// <summary>
+    /// When true (normal slots), the texture is <see cref="SourcePath"/> — a base normal map — with
+    /// the image at <see cref="AlphaSourcePath"/> written into its opacity: black where there is no
+    /// hair (or cloth), white where there is. Hair reads it from the alpha, gear from the blue.
+    /// See <see cref="Services.AlphaNormal"/> and <see cref="Services.GameNormal"/>.
+    /// </summary>
+    public bool UseAlphaOverlay { get; set; }
+
+    /// <summary>The black-and-white alpha map put into the base normal's opacity when <see cref="UseAlphaOverlay"/> is set.</summary>
+    public string AlphaSourcePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// When true (mask slots), the mask is made from another game's maps the way the game's own are
+    /// laid out: <see cref="SourcePath"/> is the roughness (or gloss) map, or empty, and
+    /// <see cref="MetallicSourcePath"/> and <see cref="OcclusionSourcePath"/> the other two. See <see cref="Services.GameMask"/>.
+    /// </summary>
+    public bool UseMadeMask { get; set; }
+
+    /// <summary>The metallic map a made mask reads, or empty.</summary>
+    public string MetallicSourcePath { get; set; } = string.Empty;
+
+    /// <summary>The ambient occlusion map a made mask reads, or empty.</summary>
+    public string OcclusionSourcePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// When true (gear normal slots), <see cref="SourcePath"/> is a diffuse texture and the normal is
+    /// made from its shading, with its alpha as the opacity. See <see cref="Services.DiffuseNormal"/>.
+    /// </summary>
+    public bool UseDiffuseNormal { get; set; }
+
+    /// <summary>How strong the bumps of a normal made from a diffuse are; 1 is the default.</summary>
+    public float DiffuseNormalStrength { get; set; } = 1f;
+
+    /// <summary>
+    /// When true (hair mask slots), <see cref="SourcePath"/> is the hair's diffuse and the mask is made
+    /// at its size. See <see cref="Services.HairMask"/>.
+    /// </summary>
+    public bool UseHairDiffuseMask { get; set; }
+
+    /// <summary>
+    /// The slot's own file, kept aside while <see cref="UseDiffuseNormal"/> or <see cref="UseHairDiffuseMask"/>
+    /// has a diffuse in <see cref="SourcePath"/>, and put back when that is switched off.
+    /// </summary>
+    public string NormalSourcePath { get; set; } = string.Empty;
+
+    /// <summary>
+    /// When true (character.shpk diffuse slots), the build makes the material dyeable from this diffuse: its
+    /// index map and colortable, and with <see cref="DyeableKeepShading"/> the mask's shading. See <see cref="Services.DyeableSetup"/>.
+    /// </summary>
+    public bool UseDyeable { get; set; }
+
+    /// <summary>How the diffuse's colours are grouped into parts, from 0 (Loose) to 1 (Strict).</summary>
+    public float DyeableGrouping { get; set; } = DyeableParts.DefaultSlider;
+
+    /// <summary>Whether the mask keeps the diffuse's shading once its colours move into the colortable.</summary>
+    public bool DyeableKeepShading { get; set; } = true;
+
+    /// <summary>
+    /// Which way the green of a normal file points. Auto reads it from the image (and its name when
+    /// the image does not say); a DirectX normal has its green flipped, as the game's point up.
+    /// See <see cref="Services.NormalGreen"/>.
+    /// </summary>
+    public NormalGreenMode GreenDirection { get; set; } = NormalGreenMode.Auto;
+
+    /// <summary>
     /// When set, this slot writes no texture of its own: the material points at this game path,
     /// which another material (usually on another model, e.g. the same hair for a second race)
     /// already writes. Set when a material is pasted with "keep texture paths". The source fields
@@ -132,6 +269,12 @@ public class TextureSlot
     public string SharedGamePath { get; set; } = string.Empty;
 
     public bool IsShared => !string.IsNullOrEmpty(SharedGamePath);
+
+    /// <summary>
+    /// The material a shared slot was pasted from (its <see cref="MaterialSetup.Id"/>), so
+    /// <see cref="SharedGamePath"/> follows that material when it is renamed. Null for a slot shared some other way.
+    /// </summary>
+    public Guid? SharedFrom { get; set; }
 
     /// <summary>
     /// Studio: the game path this slot's own texture is written at, typed in by the user. Empty
@@ -150,6 +293,7 @@ public class TextureSlot
         Option         = Option,
         VariantGroup   = VariantGroup,
         SharedGamePath = SharedGamePath,
+        SharedFrom     = SharedFrom,
         GamePath       = GamePath,
         Type           = Type,
         Postfix        = Postfix,
@@ -157,7 +301,21 @@ public class TextureSlot
         CompressBc7     = CompressBc7,
         CompressionMode = CompressionMode,
         UseVariants    = UseVariants,
+        VariantPaths   = new List<string>(VariantPaths),
         UseWhiteDummy  = UseWhiteDummy,
         DummyPreset    = DummyPreset,
+        UseAlphaOverlay = UseAlphaOverlay,
+        AlphaSourcePath = AlphaSourcePath,
+        UseMadeMask         = UseMadeMask,
+        MetallicSourcePath  = MetallicSourcePath,
+        OcclusionSourcePath = OcclusionSourcePath,
+        UseDiffuseNormal      = UseDiffuseNormal,
+        DiffuseNormalStrength = DiffuseNormalStrength,
+        UseHairDiffuseMask    = UseHairDiffuseMask,
+        NormalSourcePath      = NormalSourcePath,
+        UseDyeable            = UseDyeable,
+        DyeableGrouping       = DyeableGrouping,
+        DyeableKeepShading    = DyeableKeepShading,
+        GreenDirection        = GreenDirection,
     };
 }

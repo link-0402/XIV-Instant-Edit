@@ -34,7 +34,18 @@ internal sealed class PhysicsCustomizePlus
     /// with <paramref name="installed"/> false when Customize+ isn't running, and a problem when a profile
     /// exists but couldn't be read.
     /// </summary>
-    public IReadOnlyDictionary<string, PhysicsPlusBone>? Read(ushort objectIndex, out bool installed, out string? problem)
+    public IReadOnlyDictionary<string, PhysicsPlusBone>? Read(ushort objectIndex, out bool installed, out string? problem) =>
+        Read(() => activeProfile.InvokeFunc(objectIndex) is (Success, { } id) ? id : null, out installed, out problem);
+
+    /// <summary>
+    /// The bones of the profile <paramref name="profileId"/>, as <see cref="Read(ushort, out bool, out string?)"/> gives them: for a
+    /// profile put on a character as a temporary one, which Customize+ doesn't report as the character's.
+    /// </summary>
+    public IReadOnlyDictionary<string, PhysicsPlusBone>? Read(Guid profileId, out bool installed, out string? problem) =>
+        Read(() => profileId, out installed, out problem);
+
+    /// <summary>The bones of the profile <paramref name="find"/> names once Customize+ is there; null when it names none.</summary>
+    private IReadOnlyDictionary<string, PhysicsPlusBone>? Read(Func<Guid?> find, out bool installed, out string? problem)
     {
         installed = false;
         problem = null;
@@ -46,16 +57,15 @@ internal sealed class PhysicsCustomizePlus
             installed = true;
             if (breaking != ApiVersion)
             {
-                problem = $"Customize+'s IPC version {breaking} isn't one this version reads";
+                problem = $"Customize+ IPC version {breaking} isn't supported";
                 return null;
             }
-            var (found, id) = activeProfile.InvokeFunc(objectIndex);
-            if (found != Success || id is not { } unique)
+            if (find() is not { } unique)
                 return null;
             var (result, json) = profile.InvokeFunc(unique);
             if (result != Success || json is null)
             {
-                problem = $"Customize+ didn't share the profile (error {result})";
+                problem = $"Customize+ didn't provide the profile (error {result})";
                 return null;
             }
             return PhysicsPose.ParsePlus(json);
@@ -67,7 +77,7 @@ internal sealed class PhysicsCustomizePlus
         catch (Exception e)
         {
             log.Warning(e, "Could not read the Customize+ profile to measure the body.");
-            problem = "the Customize+ profile couldn't be read: " + e.Message;
+            problem = "couldn't read the Customize+ profile: " + e.Message;
             return null;
         }
     }

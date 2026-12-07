@@ -90,55 +90,112 @@ internal static class PhysicsPose
     /// (in model space, parents before children: scale, then turn, then a move along the turned bone;
     /// with any carry on, the bones under it follow the move, and its scale and turn spread about it
     /// when those carry), then the bust's scale on the breast bones, which the game applies after
-    /// Customize+.
+    /// Customize+. <paramref name="rest"/> gives the rest places to start from, for bones past the body's such as the face's;
+    /// the body's own rest pose without it.
     /// </summary>
     public static Dictionary<string, PhysicsFrame> Reference(PhysicsSkeleton skeleton, IReadOnlyDictionary<string, PhysicsPlusBone>? plus,
-        Vector3 bust)
+        Vector3 bust, IReadOnlyDictionary<string, PhysicsFrame>? rest = null)
     {
-        var frames = PhysicsBody.RestPose(skeleton);
-        if (plus is { Count: > 0 })
-        {
-            var children = skeleton.Body.ToLookup(bone => bone.Parent, StringComparer.Ordinal);
-            foreach (var bone in Ordered(skeleton))
-            {
-                if (!plus.TryGetValue(bone, out var change) || !frames.TryGetValue(bone, out var initial))
-                    continue;
-                var rotation = Quaternion.Normalize(initial.Rotation * Turn(change.Rotation));
-                var changed = new PhysicsFrame(initial.Position + Vector3.Transform(change.Translation, rotation), rotation, initial.Scale * change.Scaling);
-                frames[bone] = changed;
-                if (!change.Propagates)
-                    continue;
-                var childScale = change.ChildScalingIndependent ? initial.Scale * change.ChildScaling : changed.Scale;
-                var spreadScale = change.PropagateScale && (change.Scaling != Vector3.One || change.ChildScalingIndependent && change.ChildScaling != Vector3.One);
-                var spreadTurn = change.PropagateRotation && change.Rotation != Vector3.Zero;
-                var deltaScale = Divide(childScale, initial.Scale);
-                var deltaTurn = Quaternion.Normalize(changed.Rotation * Quaternion.Inverse(initial.Rotation));
-                var deltaMove = changed.Position - initial.Position;
-                foreach (var below in Descendants(bone, children))
-                {
-                    if (!frames.TryGetValue(below, out var child))
-                        continue;
-                    var offset = child.Position - changed.Position;
-                    var scale = child.Scale;
-                    var turn = child.Rotation;
-                    if (spreadScale)
-                    {
-                        scale *= deltaScale;
-                        offset *= deltaScale;
-                    }
-                    if (spreadTurn)
-                    {
-                        turn = Quaternion.Normalize(deltaTurn * turn);
-                        offset = Vector3.Transform(offset, deltaTurn);
-                    }
-                    frames[below] = new PhysicsFrame(deltaMove + changed.Position + offset, turn, scale);
-                }
-            }
-        }
+        var frames = rest is null ? PhysicsBody.RestPose(skeleton) : new Dictionary<string, PhysicsFrame>(rest, StringComparer.Ordinal);
+        Shape(frames, skeleton.ParentOf, plus);
         foreach (var breast in Breasts)
             if (frames.TryGetValue(breast, out var frame))
                 frames[breast] = frame with { Scale = frame.Scale * bust };
         return frames;
+    }
+
+    /// <summary> Applies a Customize+ profile to model-space <paramref name="frames"/> as <see cref="Reference"/> describes. </summary>
+    internal static void Shape(Dictionary<string, PhysicsFrame> frames, Func<string, string> parentOf, IReadOnlyDictionary<string, PhysicsPlusBone>? plus)
+    {
+        if (plus is not { Count: > 0 })
+            return;
+        var (order, children) = Tree(frames.Keys, parentOf);
+        foreach (var bone in order)
+        {
+            if (!plus.TryGetValue(bone, out var change) || !frames.TryGetValue(bone, out var initial))
+                continue;
+            var rotation = Quaternion.Normalize(initial.Rotation * Turn(change.Rotation));
+            var changed = new PhysicsFrame(initial.Position + Vector3.Transform(change.Translation, rotation), rotation, initial.Scale * change.Scaling);
+            frames[bone] = changed;
+            if (!change.Propagates)
+                continue;
+            var (spreadScale, deltaScale, spreadTurn, deltaTurn) = Spread(change, initial, changed);
+            var deltaMove = changed.Position - initial.Position;
+            foreach (var below in Descendants(bone, children))
+            {
+                if (!frames.TryGetValue(below, out var child))
+                    continue;
+                var offset = child.Position - changed.Position;
+                var scale = child.Scale;
+                var turn = child.Rotation;
+                if (spreadScale)
+                {
+                    scale *= deltaScale;
+                    offset *= deltaScale;
+                }
+                if (spreadTurn)
+                {
+                    turn = Quaternion.Normalize(deltaTurn * turn);
+                    offset = Vector3.Transform(offset, deltaTurn);
+                }
+                frames[below] = new PhysicsFrame(deltaMove + changed.Position + offset, turn, scale);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Takes a Customize+ profile back off model-space <paramref name="frames"/> that <see cref="Shape"/> (or Customize+
+    /// in the game) shaped: children first, each bone's change and what it carried undone. The game applies the
+    /// profile after physics, so this is where physics has the bones. A zero scale can't be undone and stays.
+    /// </summary>
+    internal static void Unshape(Dictionary<string, PhysicsFrame> frames, Func<string, string> parentOf, IReadOnlyDictionary<string, PhysicsPlusBone>? plus)
+    {
+        if (plus is not { Count: > 0 })
+            return;
+        var (order, children) = Tree(frames.Keys, parentOf);
+        for (var i = order.Count - 1; i >= 0; i--)
+        {
+            var bone = order[i];
+            if (!plus.TryGetValue(bone, out var change) || !frames.TryGetValue(bone, out var changed))
+                continue;
+            var deltaMove = Vector3.Transform(change.Translation, changed.Rotation);
+            var initial = new PhysicsFrame(changed.Position - deltaMove, Quaternion.Normalize(changed.Rotation * Quaternion.Inverse(Turn(change.Rotation))),
+                Undo(changed.Scale, change.Scaling));
+            frames[bone] = initial;
+            if (!change.Propagates)
+                continue;
+            var (spreadScale, deltaScale, spreadTurn, deltaTurn) = Spread(change, initial, changed);
+            var unturn = Quaternion.Inverse(deltaTurn);
+            foreach (var below in Descendants(bone, children))
+            {
+                if (!frames.TryGetValue(below, out var child))
+                    continue;
+                var offset = child.Position - deltaMove - changed.Position;
+                var scale = child.Scale;
+                var turn = child.Rotation;
+                if (spreadTurn)
+                {
+                    turn = Quaternion.Normalize(unturn * turn);
+                    offset = Vector3.Transform(offset, unturn);
+                }
+                if (spreadScale)
+                {
+                    scale = Undo(scale, deltaScale);
+                    offset = Undo(offset, deltaScale);
+                }
+                frames[below] = new PhysicsFrame(changed.Position + offset, turn, scale);
+            }
+        }
+    }
+
+    /// <summary> What a bone's change carries to the bones under it: the scale and the turn, each when it spreads. </summary>
+    internal static (bool SpreadScale, Vector3 DeltaScale, bool SpreadTurn, Quaternion DeltaTurn) Spread(PhysicsPlusBone change, PhysicsFrame initial,
+        PhysicsFrame changed)
+    {
+        var childScale = change.ChildScalingIndependent ? initial.Scale * change.ChildScaling : changed.Scale;
+        var spreadScale = change.PropagateScale && (change.Scaling != Vector3.One || change.ChildScalingIndependent && change.ChildScaling != Vector3.One);
+        var spreadTurn = change.PropagateRotation && change.Rotation != Vector3.Zero;
+        return (spreadScale, Divide(childScale, initial.Scale), spreadTurn, Quaternion.Normalize(changed.Rotation * Quaternion.Inverse(initial.Rotation)));
     }
 
     /// <summary> Customize+'s turn for its angles in degrees: X as yaw, Y as pitch, Z as roll. </summary>
@@ -147,29 +204,31 @@ internal static class PhysicsPose
             ? Quaternion.Identity
             : Quaternion.CreateFromYawPitchRoll(degrees.X * MathF.PI / 180, degrees.Y * MathF.PI / 180, degrees.Z * MathF.PI / 180);
 
-    /// <summary> The skeleton's bones, every parent before its children. </summary>
-    private static IEnumerable<string> Ordered(PhysicsSkeleton skeleton)
+    /// <summary> The bones, every parent before its children, and each bone's children; a bone whose parent isn't among them is a root. </summary>
+    private static (List<string> Order, ILookup<string, string> Children) Tree(IEnumerable<string> bones, Func<string, string> parentOf)
     {
-        var known = skeleton.Body.Select(bone => bone.Name).ToHashSet(StringComparer.Ordinal);
-        var children = skeleton.Body.ToLookup(bone => bone.Parent, StringComparer.Ordinal);
-        var roots = skeleton.Body.Where(bone => bone.Parent.Length == 0 || !known.Contains(bone.Parent)).Select(bone => bone.Name);
+        var names = bones.ToList();
+        var known = names.ToHashSet(StringComparer.Ordinal);
+        var children = names.ToLookup(parentOf, StringComparer.Ordinal);
+        var order = new List<string>(names.Count);
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        var queue = new Queue<string>(roots);
+        var queue = new Queue<string>(names.Where(bone => parentOf(bone) is var parent && (parent.Length == 0 || !known.Contains(parent))));
         while (queue.Count > 0)
         {
             var bone = queue.Dequeue();
             if (!seen.Add(bone))
                 continue;
-            yield return bone;
+            order.Add(bone);
             foreach (var child in children[bone])
-                queue.Enqueue(child.Name);
+                queue.Enqueue(child);
         }
+        return (order, children);
     }
 
-    private static IEnumerable<string> Descendants(string bone, ILookup<string, PhysicsBone> children)
+    private static IEnumerable<string> Descendants(string bone, ILookup<string, string> children)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal) { bone };
-        var stack = new Stack<string>(children[bone].Select(child => child.Name));
+        var stack = new Stack<string>(children[bone]);
         while (stack.Count > 0)
         {
             var next = stack.Pop();
@@ -177,10 +236,15 @@ internal static class PhysicsPose
                 continue;
             yield return next;
             foreach (var child in children[next])
-                stack.Push(child.Name);
+                stack.Push(child);
         }
     }
 
     private static Vector3 Divide(Vector3 value, Vector3 by)
         => new(MathF.Abs(by.X) > 1e-6f ? value.X / by.X : 1, MathF.Abs(by.Y) > 1e-6f ? value.Y / by.Y : 1, MathF.Abs(by.Z) > 1e-6f ? value.Z / by.Z : 1);
+
+    /// <summary> Divides by a scale, leaving an axis it can't divide by as it is. </summary>
+    private static Vector3 Undo(Vector3 value, Vector3 by)
+        => new(MathF.Abs(by.X) > 1e-6f ? value.X / by.X : value.X, MathF.Abs(by.Y) > 1e-6f ? value.Y / by.Y : value.Y,
+            MathF.Abs(by.Z) > 1e-6f ? value.Z / by.Z : value.Z);
 }

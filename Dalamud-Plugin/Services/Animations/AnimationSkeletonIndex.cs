@@ -1,4 +1,5 @@
 // Discovery/ranking adapted from VFXEditor's SkeletonMatcher (GPL-3.0).
+using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
@@ -9,7 +10,8 @@ using InstantEdit.Services.PenumbraMods;
 
 namespace InstantEdit.Services.Animations;
 
-internal enum SkeletonLibraryState { NotLoaded, Loading, Building, Ready, Failed }
+/// <summary>Off: nothing saved, and reading the installed mods is off in Settings, so nothing was built.</summary>
+internal enum SkeletonLibraryState { NotLoaded, Loading, Building, Ready, Failed, Off }
 
 /// <summary>
 /// Where the skeleton library stands, for Settings. Missing and changed count the library's
@@ -19,11 +21,14 @@ internal enum SkeletonLibraryState { NotLoaded, Loading, Building, Ready, Failed
 internal sealed record SkeletonLibraryStatus(SkeletonLibraryState State, int Skeletons = 0, int Files = 0, int Missing = 0,
     int Changed = 0, DateTime? BuiltUtc = null, int Progress = 0, int Total = 0, string? Error = null);
 
+/// <param name="readMods">Whether the library may be built from the installed mods (Settings); a saved one loads either way.</param>
 internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, AnimationResources resources, IFramework framework,
-    IPluginLog log, Func<string> configuredCacheRoot)
+    IPluginLog log, Func<string> configuredCacheRoot, Func<bool> readMods)
 {
-    private readonly Dictionary<string, SkeletonDescription> descriptions = [];
-    private readonly Dictionary<SkeletonSource, (long Length, DateTime Write, SkeletonCandidate Candidate)> files = [];
+    // Read, written and cleared by every ResolveAsync, which the observer, a refresh of its matches, the send dialog and the
+    // face loader can run at once on thread-pool continuations; plain Dictionaries are not safe for that.
+    private readonly ConcurrentDictionary<string, SkeletonDescription> descriptions = new();
+    private readonly ConcurrentDictionary<SkeletonSource, (long Length, DateTime Write, SkeletonCandidate Candidate)> files = new();
     private readonly object libraryLock = new();
     private readonly object cacheLock = new();
     private ImmutableArray<SessionSkeleton> sessionLibrary = [];
@@ -82,8 +87,8 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         => InModPath(resource) is { Length: > 0 } path &&
            path.Replace('\\', '/').Split('/').SkipLast(1).Any(folder => string.Equals(folder.Trim(), "Posing", StringComparison.OrdinalIgnoreCase));
 
-    /// <summary>The file's path inside its mod: its relative path, or its resolved path below the mod root and the mod's folder.</summary>
-    private static string? InModPath(AnimationResource resource)
+    /// <summary>The file's path inside its mod: its relative path, or its resolved path below the mod's folder (ModRoot).</summary>
+    internal static string? InModPath(AnimationResource resource)
     {
         if (!string.IsNullOrEmpty(resource.RelativePath))
             return resource.RelativePath;
@@ -92,11 +97,7 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         {
             var root = resource.ModRoot.Replace('\\', '/').TrimEnd('/') + "/";
             if (resolved.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            {
-                var below = resolved[root.Length..];
-                var slash = below.IndexOf('/');
-                return slash < 0 ? below : below[(slash + 1)..];
-            }
+                return resolved[root.Length..];
         }
         return resolved;
     }
@@ -178,6 +179,20 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         return new(mapped, mappedModel, normalizedPap, mappedModel ?? normalizedPap, MappingFingerprint(mapped));
     }
 
+    /// <summary>
+    /// The identity a file is matched with: the capture's, with the file's own header race when it names another. A save that
+    /// rebuilt the clip for another race wrote a new header, and the game plays the file as that race.
+    /// </summary>
+    internal static AnimationSourceIdentity FileIdentity(AnimationSourceIdentity? captured, string? papModel)
+    {
+        var identity = captured ?? SourceIdentity([], papModel);
+        return papModel == null || identity.PapModel == papModel ? identity
+            : identity with { PapModel = papModel, CanonicalModel = identity.MappedModel ?? papModel };
+    }
+
+    /// <summary>Whether a file matched again keeps the skeleton its capture had: not when its header race changed since.</summary>
+    internal static bool KeepsSelection(string? capturedModel, string? fileModel) => capturedModel == null || capturedModel == fileModel;
+
     internal static ImmutableArray<string> AliasesFor(IReadOnlyDictionary<string, HashSet<string>>? paths, string resolvedPath)
     {
         if (paths == null || string.IsNullOrWhiteSpace(resolvedPath)) return [];
@@ -253,6 +268,7 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         lock (libraryLock)
         {
             if (sessionLibraryBuild is { IsCompleted: false } running) return running;
+            if (!readMods()) return Task.CompletedTask;
             return sessionLibraryBuild = BuildSessionLibraryAsync(token, true);
         }
     }
@@ -262,6 +278,9 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         lock (libraryLock)
         {
             if (sessionLibraryBuild is { IsCanceled: true } or { IsFaulted: true }) sessionLibraryBuild = null;
+            // Left off with nothing saved: once reading the mods is turned on, the next use builds it.
+            if (sessionLibraryBuild is { IsCompletedSuccessfully: true } && status.State == SkeletonLibraryState.Off && readMods())
+                sessionLibraryBuild = null;
             return sessionLibraryBuild ??= LoadOrBuildSessionLibraryAsync(lifetimeToken);
         }
     }
@@ -277,7 +296,12 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
             log.Debug($"Loaded the saved skeleton library with {loaded.Library.Length} unique skeletons.");
             return;
         }
-        // Nothing saved yet, or the saved file is unreadable: build it this once.
+        // Nothing saved yet, or the saved file is unreadable: build it this once, if Settings allows reading the mods.
+        if (!readMods())
+        {
+            status = new(SkeletonLibraryState.Off);
+            return;
+        }
         await BuildSessionLibraryAsync(token, false);
     }
 
@@ -422,7 +446,7 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
         {
             log.Warning(e, "Could not save the skeleton library to the cache folder.");
-            return "It could not be saved to the cache folder, so it is built again next session: " + e.Message;
+            return "Could not save to the cache folder, so it will be rebuilt next session: " + e.Message;
         }
     }
 
@@ -636,9 +660,9 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
                 var bound = channels.Bones.ToHashSet();
                 var referenceOnly = c.Skeleton.Bones.Select((bone, index) => (bone.Name, index))
                     .Where(bone => !bound.Contains((short)bone.index)).Select(bone => bone.Name).ToArray();
-                var referenceOnlyText = referenceOnly.Length == 0 ? "0 reference-only bones" : referenceOnly.Length <= 4
-                    ? $"{referenceOnly.Length} reference-only bone{(referenceOnly.Length == 1 ? "" : "s")} ({string.Join(", ", referenceOnly)})"
-                    : $"{referenceOnly.Length} reference-only bones";
+                var referenceOnlyText = referenceOnly.Length == 0 ? "0 unanimated bones" : referenceOnly.Length <= 4
+                    ? $"{referenceOnly.Length} unanimated bone{(referenceOnly.Length == 1 ? "" : "s")} ({string.Join(", ", referenceOnly)})"
+                    : $"{referenceOnly.Length} unanimated bones";
                 var layout = c.Source.LeadingBones > 0 && namedLayouts.Contains(Layout(c)) ? 1 : 0;
                 // Among first bones of that layout, those of the character's own skeleton file are the ones
                 // the animation plays on: the game decodes it against their rest pose. That outweighs another
@@ -650,9 +674,9 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
                 var rank = modelScore * 10000000000000000L + layout * 4000000000000000L + live * 2000000000000000L +
                     name * 1000000000000000L + provenance * 10000000000000L + closest * 100000000000L + overlap * 10000000L - referenceOnly.Length;
                 var leadingText = c.Source.LeadingBones > 0
-                    ? $"; only its first {c.Source.LeadingBones} bones of {c.Source.LeadingBones + cut}, as no whole skeleton fits" : "";
+                    ? $"; using first {c.Source.LeadingBones} of {c.Source.LeadingBones + cut} bones (no full skeleton fits)" : "";
                 return c with { Rank = rank,
-                    Rationale = $"Source model {(model ?? "unconfirmed")} (score {modelScore}); skeleton name {(name == 1 ? "matches" : "unconfirmed")}; variant match {provenance}; {overlap} ordered bones/parents match; {referenceOnlyText}{leadingText}" };
+                    Rationale = $"Model {(model ?? "unconfirmed")} (score {modelScore}); skeleton name {(name == 1 ? "matches" : "unconfirmed")}; variant match {provenance}; {overlap} matching bones; {referenceOnlyText}{leadingText}" };
             }).GroupBy(c => c.Skeleton.Fingerprint).Select(g => g.OrderByDescending(c => c.Rank).ThenBy(c => c.Source.Resource.ResolvedPath, StringComparer.Ordinal).First())
                 .OrderByDescending(c => c.Rank).ThenBy(c => c.Source.Resource.ResolvedPath, StringComparer.Ordinal).ToImmutableArray();
         }
@@ -680,9 +704,9 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         if (ranked.IsEmpty)
             return new(SkeletonResolutionState.Incompatible, [], Reason: channels.ReferenceBones is { } bones
                 ? channels.ExactReferenceModel
-                    ? $"The quantized animation requires a {exactReferenceModel ?? "PAP"} skeleton with {bones} reference bones and {channels.ReferenceFloats} reference floats, or a longer one's first {bones} bones; none was found."
-                    : $"No source skeleton fits the predictive animation ({bones} reference bones, {channels.ReferenceFloats} reference floats). A compatible source reference pose is required before retargeting."
-                : "No source skeleton has valid animation track, float, and partition bindings.");
+                    ? $"No matching {exactReferenceModel ?? "PAP"} skeleton found (needs {bones} bones and {channels.ReferenceFloats} float channels, or the first {bones} bones of a longer skeleton)."
+                    : $"No matching source skeleton found (needs {bones} bones and {channels.ReferenceFloats} float channels). A matching skeleton is required to retarget this animation."
+                : "No source skeleton matches this animation's tracks, float channels and partitions.");
         var chosen = ranked.FirstOrDefault(c => SelectionId(c) == selectedIdentity);
         if (chosen == null && (ranked.Length == 1 || ranked[0].Rank > ranked[1].Rank)) chosen = ranked[0];
         return chosen == null ? new(SkeletonResolutionState.Ambiguous, ranked, Reason: "Several skeletons fit equally well. Choose the source skeleton.") :
@@ -732,9 +756,7 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
         var parsed = new AnimationPap(pap);
         var expected = clip.SkeletonPath;
         var papModel = parsed.ModelType == 0 ? ModelCode(parsed.ModelId) : null;
-        var sourceIdentity = clip.SourceIdentity ?? SourceIdentity([], papModel);
-        if (sourceIdentity.PapModel == null && papModel != null)
-            sourceIdentity = sourceIdentity with { PapModel = papModel, CanonicalModel = sourceIdentity.MappedModel ?? papModel };
+        var sourceIdentity = FileIdentity(clip.SourceIdentity, papModel);
         // PAP model metadata helps identify a source, but the captured live
         // skeleton remains the retargeting destination. Only use PAP metadata
         // to discover a target when the runtime did not provide one.
@@ -747,25 +769,97 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
             expected = $"chara/human/{race}/skeleton/{(face ? "face" : "base")}/{variant}/skl_{race}{variant}.sklb";
             relevant = relevant.Append(expected).Distinct(StringComparer.Ordinal).ToArray();
         }
-        var sources = relevant.SelectMany(p => new[]
-        {
-            new SkeletonSource(SkeletonSourceKind.Game, new(p, p, ""), [], ModelFromPath(p), ""),
-            new SkeletonSource(SkeletonSourceKind.Collection, new(p, p, ""), [], ModelFromPath(p), ""),
-        }).ToArray();
+        // Repair standards are the header race's: a Miqo'te file at a Hyur path got Hyur rests, its hips and thighs widened (in game 2026-11-17).
+        var standardsPath = StandardsPath(expected, papModel);
+        if (standardsPath != expected)
+            relevant = relevant.Append(standardsPath).Distinct(StringComparer.Ordinal).ToArray();
+        var sources = relevant.SelectMany(SourcesOf).ToArray();
         var candidates = await ReadCandidatesAsync(sources, source => Describe(collection, source, pathMap, token),
             (source, error) => log.Debug($"Skeleton candidate {source.Resource.ResolvedPath}: {error.Message}"), token);
         ImmutableArray<SessionSkeleton> library;
         lock (libraryLock) library = sessionLibrary;
         candidates.AddRange(library.Select(entry => entry.CandidateFor(expected, sourceIdentity)));
         var baseline = candidates.FirstOrDefault(c => c.Source.Kind == SkeletonSourceKind.Game && c.Source.Resource.GamePath == expected)?.Skeleton;
-        // Repair targets: the live path's own skeleton files, and every library file mapped to it.
-        var mapped = candidates.Where(c => c.Source.Kind == SkeletonSourceKind.Collection).Concat(library.SelectMany(entry =>
-            entry.Sources.Select(s => new SkeletonCandidate(s, entry.Skeleton, 0, "")))).ToArray();
+        var standardsGame = candidates.FirstOrDefault(c => c.Source.Kind == SkeletonSourceKind.Game && c.Source.Resource.GamePath == standardsPath)?.Skeleton;
+        var mapped = Mapped(candidates, library);
         // Every file of a library skeleton, not only the one a candidate names, can show it is a posing variant.
         var posing = PosingSkeletons(mapped.Concat(candidates));
+        // Only body clips are rebuilt for the character's race; face and hair clips keep theirs.
+        var actorBase = expected.Contains("/skeleton/base/", StringComparison.Ordinal) ? AnimationCatalog.BaseSkeleton(loaded) : null;
+        var (actorModel, actorStandards) = ActorStandards(actorBase, papModel ?? ModelFromPath(expected),
+            candidates, mapped, posing);
         // Keep which bones the clip animates; the selected source names them.
         return Rank(channels, candidates, baseline, expected, manual, sourceIdentity, posing) with
-            { TrackBones = channels.Bones, Standards = Standards(baseline, mapped, expected, posing) };
+        {
+            TrackBones = channels.Bones, Standards = Standards(standardsGame, mapped, standardsPath, posing),
+            ActorModel = actorModel, ActorStandards = actorStandards,
+        };
+    }
+
+    /// <summary>A skeleton path's two sources: the game's own file and what the collection gives there.</summary>
+    private static SkeletonSource[] SourcesOf(string path) =>
+    [
+        new(SkeletonSourceKind.Game, new(path, path, ""), [], ModelFromPath(path), ""),
+        new(SkeletonSourceKind.Collection, new(path, path, ""), [], ModelFromPath(path), ""),
+    ];
+
+    /// <summary>Repair targets: the paths' own skeleton files in the collection, and every library file mapped to a path.</summary>
+    private static SkeletonCandidate[] Mapped(IEnumerable<SkeletonCandidate> candidates, ImmutableArray<SessionSkeleton> library) =>
+        [.. candidates.Where(c => c.Source.Kind == SkeletonSourceKind.Collection).Concat(library.SelectMany(entry =>
+            entry.Sources.Select(s => new SkeletonCandidate(s, entry.Skeleton, 0, ""))))];
+
+    /// <summary>A playable race's base skeleton path.</summary>
+    internal static string BaseSkeletonPath(ushort race) => $"chara/human/c{race:D4}/skeleton/base/b0001/skl_c{race:D4}b0001.sklb";
+
+    /// <summary>
+    /// The skeleton path a clip's repair standards come from: the header race's base skeleton when the header names
+    /// another race than a base skeleton path (the game plays the file as the header's race), else <paramref name="expected"/>.
+    /// </summary>
+    internal static string StandardsPath(string expected, string? papModel)
+    {
+        var parts = expected.Replace('\\', '/').Split('/');
+        if (papModel == null || parts.Length != 7 || parts[3] != "skeleton" || parts[4] != "base" ||
+            ModelFromPath(expected) is not { } model || model == papModel)
+            return expected;
+        return $"chara/human/{papModel}/skeleton/base/{parts[5]}/skl_{papModel}{parts[5]}.sklb";
+    }
+
+    /// <summary>
+    /// The standard skeletons of <paramref name="race"/>, whichever race the character or the clip is: for a save that writes
+    /// a copy for every race. None without the game's own skeleton for it.
+    /// </summary>
+    public async Task<ImmutableArray<StandardSkeleton>> StandardsForAsync(Guid collection, ushort race, CancellationToken token)
+    {
+        if (loadedRevision != Revision) { files.Clear(); loadedRevision = Revision; }
+        await GetSessionLibraryBuild(CancellationToken.None).WaitAsync(token);
+        var path = BaseSkeletonPath(race);
+        var candidates = await ReadCandidatesAsync(SourcesOf(path), source => Describe(collection, source, null, token),
+            (source, error) => log.Debug($"Skeleton candidate {source.Resource.ResolvedPath}: {error.Message}"), token);
+        ImmutableArray<SessionSkeleton> library;
+        lock (libraryLock) library = sessionLibrary;
+        return StandardsFrom(path, candidates, library);
+    }
+
+    /// <summary>The standards at <paramref name="path"/> from what was read there and the skeleton library, as a clip's own are picked.</summary>
+    internal static ImmutableArray<StandardSkeleton> StandardsFrom(string path, IReadOnlyCollection<SkeletonCandidate> candidates, ImmutableArray<SessionSkeleton> library)
+    {
+        var game = candidates.FirstOrDefault(c => c.Source.Kind == SkeletonSourceKind.Game && SameGamePath(c.Source.Resource.GamePath, path))?.Skeleton;
+        var mapped = Mapped(candidates, library);
+        return Standards(game, mapped, path, PosingSkeletons(mapped.Concat(candidates)));
+    }
+
+    /// <summary>
+    /// The character's race and its standard skeletons when the clip is another race's: none
+    /// when the character's base skeleton is unknown or of the clip's race. The clip's race is
+    /// its header's, since the game converts a borrowed clip by the header.
+    /// </summary>
+    internal static (string? Model, ImmutableArray<StandardSkeleton> Standards) ActorStandards(string? actorPath, string? clipModel,
+        IEnumerable<SkeletonCandidate> candidates, IEnumerable<SkeletonCandidate> mapped, IReadOnlySet<string>? posing)
+    {
+        // A clip whose header and path name no human race is never offered a human rebuild.
+        if (clipModel == null || actorPath == null || ModelFromPath(actorPath) is not { } model || model == clipModel) return (null, []);
+        var game = candidates.FirstOrDefault(c => c.Source.Kind == SkeletonSourceKind.Game && c.Source.Resource.GamePath == actorPath)?.Skeleton;
+        return (model, Standards(game, mapped, actorPath, posing));
     }
 
     /// <summary>

@@ -23,6 +23,13 @@ internal static class TextureSources
         return ext is ".tex" or ".atex";
     }
 
+    /// <summary>
+    /// Why a source can't become a texture at its size (<see cref="InstantEdit.Services.TextureFiles.SizeProblem"/>),
+    /// or empty when it can. A size that can't be read is left to the conversion, which says why.
+    /// </summary>
+    public static string SizeProblem(ImageFacts facts)
+        => facts.Ok ? InstantEdit.Services.TextureFiles.SizeProblem(facts.Width, facts.Height) : string.Empty;
+
     /// <summary>Whether neither converter reads the file itself, so it is decoded to a PNG first (see <see cref="DecodeToPng"/>).</summary>
     public static bool NeedsDecoding(string path)
         => Path.GetExtension(path).Equals(".tga", StringComparison.OrdinalIgnoreCase);
@@ -32,6 +39,68 @@ internal static class TextureSources
         => Directory.EnumerateFiles(folder)
             .Where(f => ImageExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The images a slot of variants is made from: its picked files, or, for a set-up from before
+    /// files could be picked, the images of its folder. Empty when there are none or the folder can't be read.
+    /// </summary>
+    public static List<string> VariantImages(Models.TextureSlot tex)
+    {
+        if (tex.VariantPaths.Count > 0)
+            return tex.VariantPaths.Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        try
+        {
+            return !string.IsNullOrWhiteSpace(tex.SourcePath) && Directory.Exists(tex.SourcePath)
+                ? EnumerateImages(tex.SourcePath).ToList()
+                : new List<string>();
+        }
+        catch (Exception)
+        {
+            return new List<string>();
+        }
+    }
+
+    /// <summary>
+    /// Adds image files to a slot's variants, and the images of any folders among them, skipping
+    /// files already there and files named like one in the same folder (each becomes an option, named
+    /// after its folder when its file name is taken, see <see cref="Models.PortSession.VariantKeys"/>).
+    /// A slot still reading a folder gets that folder's images as its list first. Returns how many were added.
+    /// </summary>
+    public static int AddVariantImages(Models.TextureSlot tex, IEnumerable<string> paths)
+    {
+        if (tex.VariantPaths.Count == 0 && !string.IsNullOrWhiteSpace(tex.SourcePath) && Directory.Exists(tex.SourcePath))
+        {
+            tex.VariantPaths.AddRange(VariantImages(tex));
+            tex.SourcePath = string.Empty;   // a folder is no file for File mode either
+        }
+
+        int added = 0;
+        foreach (var path in paths)
+        {
+            IEnumerable<string> files;
+            try
+            {
+                files = Directory.Exists(path) ? EnumerateImages(path).ToList()
+                      : ImageExtensions.Contains(Path.GetExtension(path).ToLowerInvariant()) ? new[] { path }
+                      : Array.Empty<string>();
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+            foreach (var file in files)
+            {
+                var name = Path.GetFileNameWithoutExtension(file);
+                var folder = Path.GetDirectoryName(Path.GetFullPath(file));
+                if (tex.VariantPaths.Any(p => string.Equals(Path.GetFileNameWithoutExtension(p), name, StringComparison.OrdinalIgnoreCase)
+                                              && string.Equals(Path.GetDirectoryName(Path.GetFullPath(p)), folder, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                tex.VariantPaths.Add(file);
+                added++;
+            }
+        }
+        return added;
+    }
 
     /// <summary>Decodes an image ImageSharp reads (TGA) into a temporary PNG, or null with why. The caller deletes the file.</summary>
     public static string? DecodeToPng(string sourcePath, out string error)

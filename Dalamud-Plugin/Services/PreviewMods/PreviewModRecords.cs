@@ -61,9 +61,10 @@ internal sealed record PreviewModFile
     /// <summary> What else uses the source file, shown before applying (options of its mod that map it). </summary>
     public string Note { get; init; } = string.Empty;
     /// <summary>
-    /// A new file rather than a changed one: <see cref="Source"/> is the material that reads it at
-    /// <see cref="GamePath"/>. Applying adds it to that material's mod, mapped wherever the material
-    /// is, or puts it in the new mod with the game files when the material is game data.
+    /// A new file rather than a changed one, at <see cref="GamePath"/>: <see cref="Source"/> is the file
+    /// it is added beside (a material, or for a face the model or material). Applying adds it to that
+    /// file's mod, mapped wherever that file is, or puts it in the new mod with the game files when
+    /// that file is game data.
     /// </summary>
     public bool NewFile { get; init; }
 
@@ -92,6 +93,10 @@ internal sealed record PreviewMod : IPreviewModRecord
     public required DateTimeOffset Created { get; init; }
     public required List<PreviewModFile> Files { get; init; }
     public List<string> Changes { get; init; } = [];
+    /// <summary> What applying leaves alone, found when the preview was made (other options of a source mod); shown before applying. </summary>
+    public List<string> Warnings { get; init; } = [];
+    /// <summary> The hash of the files the preview was made from, for a tool that keys its automatic runs by it; empty when it doesn't. </summary>
+    public string SourceHash { get; init; } = string.Empty;
 }
 
 /// <summary> A file for a new mod: its bytes at a relative path, mapped from one or more game paths. </summary>
@@ -107,7 +112,7 @@ internal sealed record PreviewModEntry(string RelativePath, byte[] Bytes, IReadO
 
 /// <summary>
 /// What a write puts where: mod files over their sources (backed up), new files into the mod of the
-/// material that reads them, and game files into a new mod.
+/// file they are added beside, and game files into a new mod.
 /// </summary>
 internal sealed record PreviewWrites(
     IReadOnlyList<(PreviewSource Source, byte[] Bytes)> ModWrites,
@@ -141,6 +146,12 @@ internal class PreviewModStore<TPreview> : IPreviewModRegistry where TPreview : 
 
     public string LoadError { get; private set; } = string.Empty;
 
+    /// <summary> Why the last save failed, or empty; a good save clears it. </summary>
+    public string SaveError { get; private set; } = string.Empty;
+
+    /// <summary> Told each time a save fails, for the log. </summary>
+    public Action<string>? Warn { get; init; }
+
     public IReadOnlyList<TPreview> Previews
     {
         get { lock (_lock) return _previews.ToArray(); }
@@ -167,8 +178,8 @@ internal class PreviewModStore<TPreview> : IPreviewModRegistry where TPreview : 
                 var aside = $"{_path}.unreadable-{DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss", System.Globalization.CultureInfo.InvariantCulture)}";
                 try { File.Move(_path, aside); }
                 catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException) { aside = _path; }
-                LoadError = $"Could not read the {_description} ({e.Message}); the file was kept as {Path.GetFileName(aside)}. " +
-                            "Their preview mods are still in Penumbra; apply or delete them there.";
+                LoadError = $"Could not read the {_description} ({e.Message}). The file was kept as {Path.GetFileName(aside)}. " +
+                            "The preview mods are still in Penumbra; apply or delete them there.";
                 _previews = [];
             }
         }
@@ -193,11 +204,28 @@ internal class PreviewModStore<TPreview> : IPreviewModRegistry where TPreview : 
         }
     }
 
+    /// <summary>
+    /// Writes the list. A failure is reported through <see cref="SaveError"/> and <see cref="Warn"/>, not thrown: the
+    /// callers add a preview right after Penumbra has created and enabled its mod, and an exception here would lose track
+    /// of a mod that is already active on the character. The list stays in memory and the next save writes it again.
+    /// </summary>
     private void Save()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var temporary = _path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(_previews, Json));
-        File.Move(temporary, _path, true);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            DurableFile.WriteAllText(temporary, JsonSerializer.Serialize(_previews, Json));
+            File.Move(temporary, _path, true);
+            SaveError = string.Empty;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(temporary); }
+            catch (Exception) { /* a leftover .tmp is overwritten by the next save */ }
+            SaveError = $"Couldn't save the {_description}: {e.Message}";
+            Warn?.Invoke($"The {_description} could not be saved ({e.Message}). Their preview mods are still in Penumbra; " +
+                         "if the plugin forgets them after a reload, apply or delete them there.");
+        }
     }
 }

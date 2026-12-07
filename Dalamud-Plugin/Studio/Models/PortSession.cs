@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Sims;
+using InstantEdit.Studio.Services.Stash;
 
 namespace InstantEdit.Studio.Models;
 
@@ -41,17 +42,38 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     private static readonly TimeSpan StatusLifetime = TimeSpan.FromSeconds(10);
 
     private readonly StudioHost _host;
+    private readonly IPackStore _store;
+    private readonly DraftStore? _draft;
+    private readonly ModStore? _mod;
     private readonly Stopwatch _sinceDirty = new();
     private bool _dirty;
 
-    public PortSession(StudioHost host)
+    public PortSession(StudioHost host, DraftStore draft)
     {
-        _host = host;
-        var cfg = host.Configuration;
-        ActiveStage    = (StageId)Math.Clamp(cfg.LastStage, 0, (int)StageId.Build);
-        ModName        = cfg.ModName;
-        ModDescription = cfg.ModDescription;
+        _host  = host;
+        _store = draft;
+        _draft = draft;
+        ActiveStage    = (StageId)Math.Clamp(draft.LastStage, 0, (int)StageId.Build);
+        ModName        = draft.ModName;
+        ModDescription = draft.ModDescription;
     }
+
+    /// <summary>An open mod's items, read from its files; edits are saved into the mod.</summary>
+    public PortSession(StudioHost host, ModStore mod)
+    {
+        _host  = host;
+        _store = mod;
+        _mod   = mod;
+        ActiveStage    = StageId.Details;
+        ModName        = mod.ModName;
+        ModDescription = mod.ModDescription;
+    }
+
+    /// <summary>The draft modpack this session edits; an open mod has none.</summary>
+    private DraftStore Draft => _draft ?? throw new InvalidOperationException("An open mod has no modpack.");
+
+    /// <summary>Whether this session shows an open mod rather than the draft modpack.</summary>
+    public bool ForMod => _mod != null;
 
     // ── Document ─────────────────────────────────────────────────────────────
 
@@ -91,21 +113,25 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// </summary>
     public bool EnsureLoaded()
     {
+        if (_mod != null) return FollowMod(_mod);
         if (Loaded) return true;
         if (!_host.GameData.IsItemCacheReady) return false;
 
-        var cfg = _host.Configuration;
+        var draft = Draft;
         // Animation items resolve from the emote list, read on a worker: wait for it here rather
         // than blocking the frame inside FromKey.
         var animations = _host.GameData.AnimationScanStatus;
-        if (!ModpackLoading.CanResolve(cfg.ModpackItems, animations))
+        if (!ModpackLoading.CanResolve(draft.Keys, animations))
             return false;
+
+        // Links saved per material slot of the file: every mesh takes what its slot had.
+        draft.MigrateLinks(ReadMeshSlots);
 
         var folded = new List<string>();
         bool pruned = false;
         int unreadable = 0;
 
-        foreach (var key in cfg.ModpackItems.ToList())
+        foreach (var key in draft.Keys.ToList())
         {
             var subject = PortSubject.FromKey(key, _host.GameData);
             if (subject == null)
@@ -115,7 +141,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                     unreadable++;   // stays saved; it comes back once the emote list can be read
                     continue;
                 }
-                cfg.ModpackItems.Remove(key);
+                draft.Keys.Remove(key);
                 pruned = true;
                 continue;
             }
@@ -126,54 +152,80 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         }
 
         Loaded = true;
-        if (pruned) cfg.Save();
+        if (pruned) draft.SaveSettings();
         SyncVariantGroups();   // set-ups from before groups were the user's get one per slot of variants
 
         // Restore the last selection, if it is still in the pack.
-        var last = cfg.LastItemRowId;
+        var last = draft.LastItem;
         if (FindItem(last) != null)
             Selection = new Target(TargetKind.Item, last);
 
         if (folded.Count > 0)
         {
             MarkDirty();   // saves the folded form
-            Notify("Mesh slots are now the materials themselves. Materials no slot used were kept and will now be written too — " +
+            Notify("Mesh slots now map directly to materials. Unused materials were kept and will still be written: " +
                    string.Join("; ", folded), Severity.Warning);
         }
         if (unreadable > 0)
-            Notify($"The game's emote list could not be read, so {unreadable} animation item(s) are left out for now. " +
-                   "Their set-ups are kept and come back the next time the plugin loads.", Severity.Warning);
+            Notify($"Could not read the emote list, so {unreadable} animation item(s) were skipped. They will return next time the plugin loads.", Severity.Warning);
         Revision++;
         return true;
     }
 
+    /// <summary>
+    /// An open mod's session takes its items from each new read of the mod (called every frame), but
+    /// keeps its own copy of an item while the hold says so (see <see cref="ModStore.Merge"/>). The
+    /// selection stays while its item is still there. Returns whether the mod has been read.
+    /// </summary>
+    private bool FollowMod(ModStore mod)
+    {
+        if (!mod.Refresh())
+            return Loaded;
+
+        var merged = mod.Merge(Items);
+        Items.Clear();
+        Items.AddRange(merged);
+        // A name or description typed here and not saved yet stays.
+        if (!_dirty)
+        {
+            ModName        = mod.ModName;
+            ModDescription = mod.ModDescription;
+        }
+        RefreshVariantFiles();
+        if (Selection is { } selected && FindItem(selected.Item) == null)
+            Selection = null;
+        Loaded = true;
+        Revision++;
+        return true;
+    }
+
+    /// <summary>The material slot each mesh of a local .mdl uses, or null when it cannot be read.</summary>
+    /// <summary>Converts the per-slot links of files that couldn't be read before (see <see cref="ModelMaterialLinks.ConvertPending"/>). True when any changed.</summary>
+    private static bool ConvertPendingLinks(IEnumerable<RaceModelEntry> models)
+    {
+        bool changed = false;
+        foreach (var model in models)
+            changed |= ModelMaterialLinks.ConvertPending(model, ReadMeshSlots);
+        return changed;
+    }
+
+    private static IReadOnlyList<int>? ReadMeshSlots(string path)
+    {
+        try
+        {
+            return File.Exists(path) ? ModelMaterialRewriter.ReadMeshMaterialSlots(File.ReadAllBytes(path)) : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
     private PortItem LoadItem(PortSubject subject, out List<string> unused)
     {
-        var cfg = _host.Configuration;
-        var key = subject.Key;
-        var item = new PortItem(subject)
-        {
-            Models = cfg.ModelsByItem.TryGetValue(key, out var models)
-                ? models.Select(m => m.Clone()).ToList()
-                : new List<RaceModelEntry>(),
-        };
-
-        var materials = cfg.MaterialsByItem.TryGetValue(key, out var mats)
-            ? mats.Select(m => m.Clone()).ToList()
-            : new List<MaterialSetup>();
-        var slots = cfg.ModelMaterialSlotsByItem.TryGetValue(key, out var s)
-            ? s.Select(x => x.Clone()).ToList()
-            : new List<ModelMaterialSlot>();
-        item.Materials = MeshSlotFolding.Fold(materials, slots, out unused);
-        item.Meta = cfg.MetaByItem.TryGetValue(key, out var meta) ? meta.Clone() : new ItemMeta();
-
-        if (subject is AnimationSubject animation)
-        {
-            item.Animation = cfg.AnimationsByItem.TryGetValue(key, out var saved) ? saved.Clone() : AnimationSetup.For(animation.Target);
-            item.Models.Clear();
-            item.Materials.Clear();
+        var item = Draft.Restore(subject, out unused);
+        if (subject is AnimationSubject)
             return item;
-        }
 
         EnsureFixedModel(item);
         SortModels(item);
@@ -187,10 +239,10 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public PortItem? FindItem(uint key) => key == 0 ? null : Items.Find(i => i.Key == key);
 
     /// <summary>Whether <paramref name="key"/> is one of the items in the current modpack.</summary>
-    public bool IsInModpack(uint key) => _host.Configuration.ModpackItems.Contains(key);
+    public bool IsInModpack(uint key) => _draft?.Keys.Contains(key) ?? FindItem(key) != null;
 
     /// <summary>Whether a set-up is saved for <paramref name="key"/>, in the modpack or kept from before it was removed.</summary>
-    public bool HasWork(uint key) => FindItem(key) is { } item ? item.HasWork : _host.Configuration.HasWork(key);
+    public bool HasWork(uint key) => FindItem(key) is { } item ? item.HasWork : _draft?.HasSavedWork(key) ?? false;
 
     /// <summary>
     /// Adds a subject to the modpack (loading any set-up saved for it earlier), or finds it if it
@@ -202,18 +254,35 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var item = FindItem(subject.Key);
         if (item == null)
         {
+            bool fresh = !Draft.HasSavedSetup(subject.Key);
             item = LoadItem(subject, out var unused);
+            if (fresh)
+                ShowEverything(item);
             Items.Add(item);
-            var cfg = _host.Configuration;
-            if (!cfg.ModpackItems.Contains(subject.Key))
-                cfg.ModpackItems.Add(subject.Key);
+            Draft.Add(subject.Key);
             MarkDirty();
             if (unused.Count > 0)
-                Notify($"Kept {string.Join(", ", unused)} as materials of their own — mesh slots are now the materials themselves.", Severity.Warning);
+                Notify($"Kept {string.Join(", ", unused)} as separate materials because mesh slots now map directly to materials.", Severity.Warning);
         }
 
         Focus(new Target(TargetKind.Item, subject.Key));
         return item;
+    }
+
+    /// <summary>
+    /// A new gear item starts with EQP flags that hide nothing (see <see cref="EqpInfo.ShowAll"/>), marked as the default:
+    /// an item with no set-up doesn't write it (<see cref="ItemMeta.EqpToBuild"/>).
+    /// </summary>
+    private void ShowEverything(PortItem item)
+    {
+        if (item.Subject is not GearSubject gear || !EqpInfo.HasEntry(gear.Item.Slot))
+            return;
+        ulong vanilla = _host.GameData.VanillaEqp(gear.Item.ModelId);
+        if (vanilla == 0)
+            return;   // the table couldn't be read or has no row: leave it to the user
+        ulong all = EqpInfo.ShowAll(gear.Item.Slot, vanilla);
+        item.Meta.EqpEntry     = all == vanilla ? null : all;
+        item.Meta.EqpIsDefault = item.Meta.EqpEntry != null;
     }
 
     // The game's item browser adds to the modpack.
@@ -224,21 +293,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     void   IItemShelf.AddToShelf(PortSubject subject) => AddItem(subject);
 
     /// <summary>Removes an item from the modpack. Its saved models/materials are kept, so adding it back restores them.</summary>
-    public void RemoveItem(uint key)
+    /// <param name="tell">False when the caller says what happened (an open mod's item was removed from the mod).</param>
+    public void RemoveItem(uint key, bool tell = true)
     {
         var item = FindItem(key);
         if (item == null) return;
 
         Flush();   // keep its latest edits
         Items.Remove(item);
-        var cfg = _host.Configuration;
-        cfg.ModpackItems.Remove(key);
-        cfg.Save();
+        Draft.Remove(key);
 
         if (Selection is { } sel && sel.Item == key)
             Selection = null;
         Revision++;
-        Notify($"Removed {item.Subject.DisplayName} from the modpack — its set-up is kept if you add it again.", Severity.Info);
+        if (tell)
+            Notify($"Removed {item.Subject.DisplayName} from the modpack. Its setup will be restored if you add it again.", Severity.Info);
     }
 
     /// <summary>
@@ -248,31 +317,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// </summary>
     public void ResetModpack()
     {
-        var cfg = _host.Configuration;
+        var draft = Draft;
         int count = Items.Count;
-        foreach (var key in Items.Select(i => i.Key).Concat(cfg.ModpackItems).Distinct().ToList())
-        {
-            cfg.ModelsByItem.Remove(key);
-            cfg.MaterialsByItem.Remove(key);
-            cfg.ModelMaterialSlotsByItem.Remove(key);
-            cfg.MetaByItem.Remove(key);
-            cfg.AnimationsByItem.Remove(key);
-        }
+        var keys = Items.Select(i => i.Key).ToList();
         Items.Clear();
-        cfg.ModpackItems.Clear();
-        cfg.PackGroups.Clear();
         _variantFiles.Clear();
         ModName        = string.Empty;
         ModDescription = string.Empty;
-        cfg.ModName        = string.Empty;
-        cfg.ModDescription = string.Empty;
-        cfg.ModId          = null;
         Selection = null;
         _reveal = null;
         _dirty = false;
-        cfg.Save();
+        PendingDyeableFit = null;
+        DyeableBuild.Clear();
+        draft.Reset(keys);   // also forgets the last build's report: the new modpack has not been built
         Revision++;
-        Notify($"Started a new mod — {count} item(s) removed from the modpack.", Severity.Info);
+        Notify($"Started a new mod. {count} item(s) removed from the modpack.", Severity.Info);
     }
 
     /// <summary>
@@ -377,6 +436,14 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         return _host.GameData.Exists(path) ? (path, source) : (own, null);
     }
 
+    /// <summary>Switches a race's own vanilla model of this gear on or off (see <see cref="VanillaModels"/>).</summary>
+    public void SetVanillaModel(PortItem item, RaceGender race, bool on)
+    {
+        if (on) item.Meta.VanillaModelsOff.Remove(race.RaceCode);
+        else    item.Meta.VanillaModelsOff.Add(race.RaceCode);
+        MarkDirty();
+    }
+
     /// <summary>The race a feature port was opened for, which cannot be removed: it is what the port replaces.</summary>
     public static bool IsBaseRace(PortItem item, RaceGender race) => item.Subject.BaseRace == race;
 
@@ -395,13 +462,187 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             return;
         }
 
-        ApplyTextureDefaults(layout.SelectMany(m => m.Textures));
+        foreach (var material in layout)
+            ApplyTextureDefaults(material);
         item.Materials.Clear();
         item.Materials.AddRange(layout);
         ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Reset);
         Focus(new Target(TargetKind.Material, item.Key, 0));
         MarkDirty();
         Notify($"Matched {layout.Count} vanilla material(s): {string.Join(", ", layout.Select(m => m.Name))}.", Severity.Info);
+    }
+
+    // ── Materials fitted to a model ──────────────────────────────────────────
+
+    private readonly MaterialFitJobs _fits = new();
+
+    /// <summary>
+    /// Sets <paramref name="item"/>'s materials up from the model at <paramref name="modelPath"/>: one for each
+    /// material it names, with textures from the stash (see <see cref="MaterialFit"/>). The work runs off the
+    /// render thread, and <see cref="ApplyFinishedFit"/> puts the materials in once it is done, while the item
+    /// still has the materials it has now and still builds from that model. Asked again for the same item, the
+    /// earlier fit is dropped.
+    /// </summary>
+    /// <param name="otherPreset">The preset + Material suggests for a subject other than gear or a weapon, or null.</param>
+    /// <param name="onlyFromStash">Fit only a model of a stash folder (a model dropped or picked); any other keeps its own material paths, and nothing is said.</param>
+    /// <param name="alsoOpened">Folders of loose files read as if opened in the stash, for this fit only (XIV Bridge's build tool).</param>
+    public void FitMaterialsToModel(PortItem item, string modelPath, MaterialPreset? otherPreset, bool onlyFromStash = false,
+        IReadOnlyList<string>? alsoOpened = null)
+    {
+        if (item.Animation != null)
+            return;
+        var request = new MaterialFitRequest(item.Key, modelPath, item.Materials.ToArray(), item.Subject, NamingRace(item), otherPreset, onlyFromStash);
+        var cfg = _host.Configuration;
+        var saved = cfg.LastSimsOutputDir;
+        var opened = cfg.StashOpenedFolders.Concat(alsoOpened ?? []).ToList();
+        var merged = cfg.StashMergedFolders.Select(g => g.ToList()).ToList();
+        var host = _host;
+        _fits.Start(request, cancel =>
+        {
+            // The cache folder is made sure of on disk, so it is looked up here rather than on the render thread.
+            var cache = Services.Backups.BackupFolder.TryResolve(() => host.CacheRoot, out _);
+            var roots = PackageImportPaths.StashRoots(saved, cache, Path.GetTempPath());
+            return MaterialFitJobs.Run(request, roots, StashFolders.Opened(opened), cancel, StashFolders.Merged(merged));
+        });
+        // Whether a dropped model is from the stash is only known once the fit has looked, so only Fit to model says it started.
+        if (!onlyFromStash)
+            Notify(MaterialFitJobs.Starting(modelPath), Severity.Info);
+    }
+
+    /// <summary>
+    /// A finished fit with materials that could be made dyeable from their diffuse, held until the user picks which
+    /// (<see cref="ConfirmDyeableFit"/>, <see cref="KeepDiffuses"/>, <see cref="CancelDyeableFit"/>). While it waits,
+    /// no other finished fit is taken.
+    /// </summary>
+    public PendingFit? PendingDyeableFit { get; private set; }
+
+    /// <summary>Whether a fit for the item is still being worked out (it may end without a change, see <see cref="ApplyFinishedFit"/>).</summary>
+    public bool FitRunning(uint item) => _fits.IsRunning(item);
+
+    /// <summary>Whether any fit is still being worked out.</summary>
+    public bool AnyFitRunning => _fits.Count > 0;
+
+    /// <summary>
+    /// Called once per frame from the Build draw: puts in the materials of a fit that has finished, if its item still
+    /// wants them. A fit with candidates to make dyeable waits in <see cref="PendingDyeableFit"/> for the user.
+    /// </summary>
+    public void ApplyFinishedFit()
+    {
+        // A waiting fit whose item changed meanwhile goes: its popup closes without a change.
+        if (PendingDyeableFit is { } waiting && DyeableFit.Stale(waiting, FindItem(waiting.Done.Request.Item)))
+            PendingDyeableFit = null;
+        if (!DyeableFit.TakeNextFit(_fits, PendingDyeableFit, out var done))
+            return;
+        var request = done.Request;
+        if (done.Error != null)
+            StudioServices.Log.Warning(done.Error, "[Studio] Could not fit materials to {0}", request.ModelPath);
+        var item = FindItem(request.Item);
+        if (!MaterialFitJobs.StillWanted(request, item))
+            return;
+
+        var file = Path.GetFileName(request.ModelPath);
+        if (done.Outcome is not { } outcome)
+        {
+            if (done.Error != null)
+                Notify($"Could not set up materials from {file}.", Severity.Warning);
+            return;
+        }
+        if (outcome.NotInStash)
+            return;   // dropped from outside the stash: the model keeps its own material paths
+        if (MaterialFitJobs.Problem(outcome, request.ModelPath, ModelStamp.Of(request.ModelPath)) is { } problem)
+        {
+            Notify(problem, Severity.Warning);
+            return;
+        }
+
+        var fit = outcome.Fit!;
+        if (fit.Candidates.Count > 0)
+        {
+            // Nothing is made dyeable without the user's say: the popup shows these choices.
+            PendingDyeableFit = new PendingFit(done, request.OnlyFromStash, DyeableFit.Defaults(fit.Candidates).ToList());
+            return;
+        }
+        PutFit(item, request, fit, 0);
+    }
+
+    /// <summary>Puts in the pending fit with the choices the user made, while its item still wants it.</summary>
+    public void ConfirmDyeableFit()
+    {
+        if (TakePending() is not { } taken)
+            return;
+        var fit = taken.Pending.Done.Outcome!.Fit!;
+        PutFit(taken.Item, taken.Pending.Done.Request, fit, DyeableFit.Apply(fit, taken.Pending.Choices));
+    }
+
+    /// <summary>Puts in the pending fit as it was found, none made dyeable, while its item still wants it.</summary>
+    public void KeepDiffuses()
+    {
+        if (TakePending() is { } taken)
+            PutFit(taken.Item, taken.Pending.Done.Request, taken.Pending.Done.Outcome!.Fit!, 0);
+    }
+
+    /// <summary>Drops the pending fit: the item keeps what it has.</summary>
+    public void CancelDyeableFit() => PendingDyeableFit = null;
+
+    /// <summary>
+    /// The pending fit, taken out, and its item while it still wants the fit; null when there is none or it is stale, and
+    /// with a warning when its model was written again while the popup was open.
+    /// </summary>
+    private (PendingFit Pending, PortItem Item)? TakePending()
+    {
+        var pending = PendingDyeableFit;
+        PendingDyeableFit = null;
+        if (pending?.Done.Outcome is not { Fit: not null } outcome)
+            return null;
+        var request = pending.Done.Request;
+        var item = FindItem(request.Item);
+        if (!MaterialFitJobs.StillWanted(request, item))
+            return null;
+        if (MaterialFitJobs.Problem(outcome, request.ModelPath, ModelStamp.Of(request.ModelPath)) is { } problem)
+        {
+            Notify(problem, Severity.Warning);
+            return null;
+        }
+        return (pending, item);
+    }
+
+    private void PutFit(PortItem item, MaterialFitRequest request, MaterialFitResult fit, int dyeable)
+    {
+        foreach (var material in fit.Materials)
+            ApplyFitDefaults(material);
+        item.Materials.Clear();
+        item.Materials.AddRange(fit.Materials);
+        ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Reset);
+        if (MaterialFitJobs.TakesSelection(request, Selection))
+            Focus(new Target(TargetKind.Material, item.Key, 0));
+        MarkDirty();
+        Notify(MaterialFitJobs.Message(fit, request.ModelPath, dyeable), Severity.Info);
+    }
+
+    private void ApplyFitDefaults(MaterialSetup material) => FitDefaults(material, _host.Configuration.HairBaseMask);
+
+    /// <summary>
+    /// What a fitted material starts with (see <see cref="TextureDefaults"/>). A hair's made mask
+    /// takes the base mask picked in Settings as its base; one with no diffuse takes the base mask as its file, and
+    /// keeps its placeholder without one. A placeholder keeps an alpha map picked for it (a hair with no diffuse to
+    /// make its normal from) but doesn't use it. A base mask moved or deleted since it was picked is left out.
+    /// </summary>
+    internal static void FitDefaults(MaterialSetup material, string hairBaseMask = "")
+    {
+        if (material.ShaderType == ShaderType.Hair && File.Exists(hairBaseMask)
+            && material.Textures.FirstOrDefault(t => t.Type == TextureType.Mask) is { UseVariants: false, IsShared: false } mask)
+        {
+            if (mask.UseHairDiffuseMask && string.IsNullOrWhiteSpace(mask.NormalSourcePath))
+                mask.NormalSourcePath = hairBaseMask;
+            else if (mask.UseWhiteDummy && string.IsNullOrWhiteSpace(mask.SourcePath))
+            {
+                mask.UseWhiteDummy = false;
+                mask.SourcePath    = hairBaseMask;
+            }
+        }
+        TextureDefaults(material, hairBaseMask);
+        foreach (var slot in material.Textures.Where(t => t.UseWhiteDummy))
+            slot.UseAlphaOverlay = false;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -412,7 +653,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public void GoToStage(StageId stage)
     {
         ActiveStage = stage;
-        _host.Configuration.LastStage = (int)stage;
+        if (_draft != null)
+            _draft.LastStage = (int)stage;
     }
 
     /// <summary>Selects <paramref name="target"/>, opens its stage, and asks the tree to open its parents and scroll to it.</summary>
@@ -421,8 +663,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (target.Kind != TargetKind.Build)
         {
             Selection = target;
-            if (target.Item != 0 && _host.Configuration.LastItemRowId != target.Item)
-                _host.Configuration.LastItemRowId = target.Item;   // any subject key; saved with the next flush
+            if (target.Item != 0 && _draft != null && _draft.LastItem != target.Item)
+                _draft.LastItem = target.Item;   // any subject key; saved with the next flush
         }
         GoToStage(target.Stage);
         _reveal = target;
@@ -479,6 +721,14 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         MarkDirty();
     }
 
+    /// <summary>Sets a race to build from one model file, as picking one does.</summary>
+    public void SetModelFile(RaceModelEntry model, string path)
+    {
+        model.SourcePath = path;
+        model.UseVariants = model.UseDummy = model.IsVanillaDummy = false;
+        MarkDirty();
+    }
+
     public void RemoveModel(PortItem item, int index)
     {
         if (index < 0 || index >= item.Models.Count || !item.Subject.MultiRace) return;
@@ -498,7 +748,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var subject = item.Subject;
         if (item.Materials.Count == 0)
         {
-            Notify("Add at least one material first — each becomes an empty mesh part in the dummy model.", Severity.Warning);
+            Notify("Add a material first. Each material becomes an empty mesh part.", Severity.Warning);
             return;
         }
 
@@ -522,7 +772,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         catch (Exception ex)
         {
             StudioServices.Log.Warning(ex, "[Studio] Failed to build dummy model for {0}", gamePath);
-            Notify($"Failed to build dummy model: {ex.Message}", Severity.Error);
+            Notify($"Could not build the dummy model: {ex.Message}", Severity.Error);
             return;
         }
 
@@ -535,9 +785,9 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         File.WriteAllBytes(path, bytes);
 
         ImGuiSetClipboard(path);
-        var borrowed = fromHair != null ? $", on hair {fromHair}'s skeleton" : string.Empty;
-        Notify($"Dummy model for {entry.RaceGender.DisplayName} written to {path} " +
-               $"({materialNames.Count} empty mesh part(s){borrowed}); the path is on your clipboard.", Severity.Info);
+        var borrowed = fromHair != null ? $", using hair {fromHair}'s skeleton" : string.Empty;
+        Notify($"Saved dummy model for {entry.RaceGender.DisplayName} to {path} " +
+               $"({materialNames.Count} empty mesh part(s){borrowed}). Path copied to clipboard.", Severity.Info);
     }
 
     /// <summary>Copies text to the clipboard through ImGui, which owns it while the game runs.</summary>
@@ -558,21 +808,65 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var material = preset != null
             ? MaterialSetup.FromPreset(preset, name)
             : new MaterialSetup { Name = name, ShaderType = emptyShader };
-        ApplyTextureDefaults(material.Textures);
+        ApplyTextureDefaults(material);
+        MaterialSetup.NewGearDefaults(material);
         item.Materials.Add(material);
         Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
         MarkDirty();
     }
 
-    /// <summary>Re-applies a preset to a material, replacing its shader and textures.</summary>
+    /// <summary>
+    /// Re-applies a preset to a material: its shader, and its texture slots in preset order. Slots of a
+    /// role the preset also has are kept as they are (files and settings); the rest are dropped.
+    /// </summary>
     public void ApplyPreset(MaterialSetup mat, MaterialPreset preset)
     {
+        ApplyPresetTo(mat, preset, _host.Configuration.HairBaseMask);
+        MarkDirty();
+    }
+
+    /// <summary><see cref="ApplyPreset(MaterialSetup, MaterialPreset)"/> without a session, with the hair base mask picked in Settings given.</summary>
+    internal static void ApplyPresetTo(MaterialSetup mat, MaterialPreset preset, string hairBaseMask = "")
+    {
         mat.ShaderType = preset.Shader;
+        mat.Template   = preset.Template;
+        var old   = mat.Textures.ToList();
+        var added = new List<TextureSlot>();
         mat.Textures.Clear();
         foreach (var type in preset.Textures)
-            mat.Textures.Add(new TextureSlot { Type = type, Postfix = MaterialNaming.DefaultPostfix(type) });
-        ApplyTextureDefaults(mat.Textures);
-        MarkDirty();
+        {
+            var same = old.Where(t => t.Type == type).ToList();
+            if (same.Count == 0)
+            {
+                var slot = new TextureSlot { Type = type, Postfix = MaterialNaming.DefaultPostfix(type) };
+                MaterialSetup.FillPlaceholder(slot, preset);
+                same.Add(slot);
+                added.Add(slot);
+            }
+            mat.Textures.AddRange(same);
+        }
+        // Add alpha, From diffuse and From maps belong to some shaders' slots (see TextureSlotEditor); the build applies them on any.
+        foreach (var slot in mat.Textures)
+        {
+            if (preset.Shader != ShaderType.Hair && !GameNormal.ReadsBlueAsOpacity(preset.Shader))
+                slot.UseAlphaOverlay = false;
+            if (preset.Shader != ShaderType.Character)
+            {
+                slot.UseMadeMask = false;
+                slot.UseDyeable  = false;
+            }
+            if (preset.Shader is not (ShaderType.Character or ShaderType.Hair) && slot.UseDiffuseNormal)
+            {
+                (slot.SourcePath, slot.NormalSourcePath) = (slot.NormalSourcePath, string.Empty);
+                slot.UseDiffuseNormal = false;
+            }
+            if (preset.Shader != ShaderType.Hair && slot.UseHairDiffuseMask)
+            {
+                (slot.SourcePath, slot.NormalSourcePath) = (slot.NormalSourcePath, string.Empty);
+                slot.UseHairDiffuseMask = false;
+            }
+        }
+        TextureDefaults(mat, hairBaseMask, added);
     }
 
     // ── Material clipboard ───────────────────────────────────────────────────
@@ -581,12 +875,52 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public MaterialSetup? CopiedMaterial { get; private set; }
     public PortSubject?   CopiedFrom     { get; private set; }
 
+    /// <summary>The item the material was copied from.</summary>
+    private uint _copiedItem;
+
+    /// <summary>Called after a material is copied: the mod window copies its file too, for an option's Paste.</summary>
+    public Action<PortItem, MaterialSetup>? MaterialCopied { get; set; }
+
     public void CopyMaterial(PortItem item, int index)
     {
         if (index < 0 || index >= item.Materials.Count) return;
         CopiedMaterial = item.Materials[index].Clone();
         CopiedFrom     = item.Subject;
-        Notify($"Copied \"{CopiedMaterial.Name}\" — paste it onto any model from its right-click menu or + Material.", Severity.Info);
+        _copiedItem    = item.Key;
+        Notify($"Copied \"{CopiedMaterial.Name}\". Right-click a model or an option to paste it.", Severity.Info);
+        MaterialCopied?.Invoke(item, item.Materials[index]);
+    }
+
+    /// <summary>Why the copied material can't go into <paramref name="place"/> as that option's own copy, or null when it can.</summary>
+    public string? WhyNoPasteInto(string place)
+    {
+        if (CopiedMaterial is not { } copied)
+            return "Copy a material first.";
+        if (FindItem(_copiedItem) is not { } item)
+            return "The source item is no longer in the modpack.";
+        return item.Materials.Any(m => string.Equals(m.Name, copied.Name, StringComparison.OrdinalIgnoreCase) && PlaceOf(item, m) == place)
+            ? "This option already has this material."
+            : null;
+    }
+
+    /// <summary>
+    /// Pastes the copied material into <paramref name="place"/> as that option's own copy (see
+    /// <see cref="MaterialCopy.IntoPlace"/>): the same name, so it replaces the original while the option is on.
+    /// </summary>
+    public void PasteMaterialInto(string place)
+    {
+        if (WhyNoPasteInto(place) is { } why)
+        {
+            Notify(why, Severity.Warning);
+            return;
+        }
+        var item = FindItem(_copiedItem)!;
+        var copy = MaterialCopy.IntoPlace(CopiedMaterial!, CopiedFrom!, place);
+        // At the end: a material put in between would move the meshes that follow the order.
+        item.Materials.Add(copy);
+        Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
+        MarkDirty();
+        Notify($"Pasted \"{copy.Name}\" into {Label(place)}.", Severity.Info);
     }
 
     /// <summary>
@@ -600,14 +934,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         if (CopiedMaterial is not { } source || CopiedFrom is not { } from) return;
 
-        var copy = source.Clone();
-        copy.Name = UniqueMaterialName(item, RetargetMaterialName(source.Name, from, item.Subject));
-        foreach (var tex in copy.Textures)
-        {
-            tex.SharedGamePath = !keepTexturePaths ? string.Empty
-                : tex.IsShared ? tex.SharedGamePath   // already shared: keep pointing at the original
-                : from.TextureGamePath(MaterialNaming.ComposeTextureName(source.Name, tex.Postfix));
-        }
+        var copy = MaterialCopy.For(source, from, item.Subject, item.Materials.Select(m => m.Name), keepTexturePaths);
 
         int at = afterIndex >= 0 && afterIndex < item.Materials.Count ? afterIndex + 1 : item.Materials.Count;
         item.Materials.Insert(at, copy);
@@ -630,41 +957,25 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         return race is { } rg ? _host.GameData.MaterialRaceFor(item.Subject, rg) : null;
     }
 
-    /// <summary>Swaps the source subject's naming stem for the target's, when the name follows it.</summary>
-    private static string RetargetMaterialName(string name, PortSubject from, PortSubject to)
-    {
-        static string Stem(PortSubject s, RaceGender? race)
-        {
-            var n = s.DefaultMaterialName(1, race);   // "mt_c0201h0005_hir_a"
-            int cut = n.LastIndexOf('_');
-            return cut > 0 ? n[..cut] : n;            // "mt_c0201h0005_hir"
-        }
+    /// <summary>
+    /// The materials of the pack's other items a mesh part of <paramref name="item"/> can be set to,
+    /// in the order the items are listed. The build writes a copy of the one picked for this item.
+    /// </summary>
+    public List<(PortItem Item, MaterialSetup Material)> SharableMaterials(PortItem item)
+        => Items.Where(other => other != item && other.Animation == null)
+                .SelectMany(other => other.Materials.Select(m => (other, m)))
+                .ToList();
 
-        // Gear is named per gender, so a copied name can follow either of the two stems.
-        foreach (var race in new RaceGender?[] { null, RaceInfo.BaseFor(PlayerGender.Female) })
-        {
-            var fromStem = Stem(from, race);
-            if (name.StartsWith(fromStem, StringComparison.OrdinalIgnoreCase))
-                return Stem(to, race) + name[fromStem.Length..];
-        }
-        return name;
-    }
+    /// <summary>Points textures pasted with "keep texture paths" at what their original material writes now.</summary>
+    public void FollowPastedTextures()
+        => MaterialCopy.FollowOriginals(Items.Where(i => i.Animation == null)
+            .SelectMany(i => i.Materials.Select(m => (i.Subject, m))).ToList());
 
-    /// <summary>Makes a name unique within the item, by bumping a trailing "_a" letter (or adding one).</summary>
-    private static string UniqueMaterialName(PortItem item, string name)
-    {
-        bool Taken(string n) => item.Materials.Any(m => string.Equals(m.Name, n, StringComparison.OrdinalIgnoreCase));
-        if (!Taken(name)) return name;
-
-        bool lettered = name.Length > 2 && name[^2] == '_' && char.IsAsciiLetterLower(name[^1]);
-        var stem = lettered ? name[..^2] : name;
-        for (char c = lettered ? (char)(name[^1] + 1) : 'b'; c <= 'z'; c++)
-            if (!Taken($"{stem}_{c}"))
-                return $"{stem}_{c}";
-        for (int i = 2; ; i++)
-            if (!Taken($"{name}_{i}"))
-                return $"{name}_{i}";
-    }
+    /// <summary>The material a shared link names, if its item is still in the pack and still has it.</summary>
+    public (PortItem Item, MaterialSetup Material)? FindShared(PortItem owner, uint itemKey, Guid material)
+        => itemKey != owner.Key && FindItem(itemKey) is { Animation: null } other && other.Materials.Find(m => m.Id == material) is { } found
+            ? (other, found)
+            : null;
 
     public void RemoveMaterial(PortItem item, int index)
     {
@@ -707,16 +1018,30 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (materialIndex < 0 || materialIndex >= item.Materials.Count) return;
         var mat = item.Materials[materialIndex];
         if (index < 0 || index >= mat.Textures.Count) return;
+        DyeableSetup.ReleaseIndex(mat, mat.Textures[index]);
         mat.Textures.RemoveAt(index);
         Selection = new Target(TargetKind.Material, item.Key, materialIndex);
         MarkDirty();
     }
 
-    /// <summary>New slots start on Auto: compressed unless the check finds it would change how the texture looks.</summary>
-    private static void ApplyTextureDefaults(IEnumerable<TextureSlot> slots)
+    /// <summary>
+    /// What a new material's slots start with: Auto compression (compressed unless the check finds it would change how
+    /// the texture looks), and for hair, the base mask picked in Settings in its empty mask slot.
+    /// </summary>
+    /// <param name="added">When given, only these slots are new and get the default compression.</param>
+    private void ApplyTextureDefaults(MaterialSetup material, ICollection<TextureSlot>? added = null)
+        => TextureDefaults(material, _host.Configuration.HairBaseMask, added);
+
+    private static void TextureDefaults(MaterialSetup material, string hairBaseMask, ICollection<TextureSlot>? added = null)
     {
-        foreach (var slot in slots)
-            slot.Compression = TextureCompression.Auto;
+        foreach (var slot in material.Textures)
+        {
+            if (added == null || added.Contains(slot))
+                slot.Compression = TextureCompression.Auto;
+            if (material.ShaderType == ShaderType.Hair && slot.Type == TextureType.Mask && File.Exists(hairBaseMask)
+                && string.IsNullOrWhiteSpace(slot.SourcePath) && !slot.UseWhiteDummy && !slot.IsShared && !slot.UseMadeMask)
+                slot.SourcePath = hairBaseMask;
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -753,19 +1078,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (mat == null)
             return "Select a material in the main window first.";
 
-        var applied = new List<string>();
-        foreach (var (type, path, folder) in plan)
-        {
-            if (folder ? !Directory.Exists(path) : !File.Exists(path))
-                continue;
-            var slot = GetOrAddTextureSlot(mat, type);
-            slot.SourcePath    = path;
-            slot.UseVariants   = folder;
-            slot.UseWhiteDummy = false;
-            var label = TextureTypeInfo.Labels[(int)type].ToLowerInvariant();
-            applied.Add(folder ? $"{label} ({Services.Stash.StashFolders.CountImages(path)} variant(s))" : label);
-        }
-
+        var applied = Services.Stash.StashApply.Fill(mat, plan);
         if (applied.Count == 0)
             return $"Nothing to apply: {source} has no diffuse, normal, mask or specular textures.";
 
@@ -773,18 +1086,6 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var message = $"Applied {string.Join(", ", applied)} to material \"{mat.Name}\".";
         Notify(message, Severity.Info);
         return message;
-    }
-
-    /// <summary>Finds the material's slot for a texture role, adding one when it has none.</summary>
-    private static TextureSlot GetOrAddTextureSlot(MaterialSetup mat, TextureType type)
-    {
-        var existing = mat.Textures.FirstOrDefault(t => t.Type == type);
-        if (existing != null)
-            return existing;
-
-        var slot = new TextureSlot { Type = type, Postfix = MaterialNaming.DefaultPostfix(type), Compression = TextureCompression.Auto };
-        mat.Textures.Add(slot);
-        return slot;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -799,141 +1100,17 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         EnsureLoaded();
         SyncVariantGroups();
-        var cfg = _host.Configuration;
-        var gameData = _host.GameData;
+        // A file that came back since loading has its old per-slot links converted before they are built.
+        if (ConvertPendingLinks(Items.SelectMany(item => item.Models)))
+            MarkDirty();
 
         var items = new List<ItemBuildRequest>();
         foreach (var source in Items)
-        {
-            var subject   = source.Subject;
-            if (source.Animation is { } animation)
-            {
-                items.Add(new ItemBuildRequest
-                {
-                    Option             = PlaceOf(source),
-                    Subject            = subject,
-                    Models             = new List<RaceModelEntry>(),
-                    Materials          = new List<MaterialSetup>(),
-                    ModelMaterialSlots = new List<ModelMaterialSlot>(),
-                    NativeRaces        = new HashSet<RaceGender>(),
-                    AnimationFiles     = AnimationPlan(animation),
-                });
-                continue;
-            }
-            var models    = source.Models.Select(x => x.Clone()).ToList();
-            var materials = source.Materials.Select(x => x.Clone()).ToList();
-
-            // Where each file goes, worked out here: the build only reads the place each one says.
-            for (int i = 0; i < models.Count; i++)
-                models[i].Option = PlaceOf(source, source.Models[i]);
-            for (int m = 0; m < materials.Count; m++)
-            {
-                materials[m].Option = PlaceOf(source, source.Materials[m]);
-                for (int t = 0; t < materials[m].Textures.Count; t++)
-                    materials[m].Textures[t].Option = PlaceOf(source, source.Materials[m], source.Materials[m].Textures[t]);
-            }
-
-            // Which races each material is written for, and so which names exist: gear follows the
-            // gender of its models, hair every configured race (see GameDataService.MaterialRaces).
-            var materialRaces = gameData.MaterialRaces(subject, models);
-
-            // Vanilla materials to clone, only for materials whose shader has no bundled preset —
-            // looked up here, on the render thread, per material and per race copy.
-            var templates = new Dictionary<string, (string GamePath, MtrlInfo Material)?>(StringComparer.OrdinalIgnoreCase);
-            foreach (var mat in materials)
-            {
-                if (MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet()) != null)
-                    continue;
-
-                foreach (var race in materialRaces)
-                {
-                    var tkey = BuildRequest.TemplateKey(mat.Name, race);
-                    if (!templates.ContainsKey(tkey))
-                        templates[tkey] = gameData.FindVanillaMaterial(subject, mat.Name, race);
-                }
-            }
-
-            List<ModImcOverride>? imc = null;
-            if (subject is GearSubject gear && materials.Count > 0)
-                imc = gameData.GetImcOverridesForcingV1(gear.Item.Slot, gear.Item.ModelId);
-            else if (subject is WeaponSubject weapon && materials.Count > 0)
-                imc = gameData.GetWeaponImcOverridesForcingV1(weapon.Model);
-
-            // Metadata the user set on this item, as manipulations. Both are overrides of what
-            // the game ships, so only what differs is carried into the build.
-            ModEqpOverride? eqp = null;
-            if (subject is GearSubject eqpGear && source.Meta.EqpEntry is { } entry
-                && entry != gameData.VanillaEqp(eqpGear.Item.ModelId))
-                eqp = new ModEqpOverride { Slot = eqpGear.Item.Slot, SetId = eqpGear.Item.ModelId, Entry = entry };
-
-            // Every race of a hair port carries its skeleton entry, whether or not it differs from
-            // the game's: the mod then says outright which skeleton its hair loads on that race,
-            // rather than depending on an entry the game may not have.
-            List<ModEstOverride>? est = null;
-            if (subject is FeatureSubject { Kind: SubjectKind.Hair } hair)
-            {
-                foreach (var race in models.Select(m => m.RaceGender).Distinct())
-                {
-                    if (EffectiveHairSkeleton(source, race) is not { } skeleton)
-                        continue;
-                    (est ??= new List<ModEstOverride>()).Add(new ModEstOverride
-                    {
-                        RaceGender = race,
-                        SetId      = hair.Id,
-                        SkeletonId = skeleton,
-                    });
-                }
-            }
-
-            // A race set to "dummy" builds its model from the game's own, so the vanilla model is
-            // read here, on the render thread.
-            var dummyBases = new Dictionary<string, VanillaModelInfo>();
-            foreach (var model in models.Where(m => m.UseDummy))
-            {
-                var vanilla = gameData.GetVanillaModel(DummyBase(source, model.RaceGender).GamePath, out _);
-                if (vanilla != null)
-                    dummyBases[model.RaceGender.RaceCode] = vanilla;
-            }
-
-            // Which race each model's materials resolve to, so the models this build writes point at
-            // the .mtrl the game will actually ask them for.
-            var materialRaceByModel = new Dictionary<string, RaceGender>();
-            foreach (var race in models.Select(m => m.RaceGender).Distinct())
-                materialRaceByModel[race.RaceCode] = gameData.MaterialRaceFor(subject, race);
-
-            // What the game already grants each race for this item, so the build only adds what is
-            // missing: every configured race, plus the base races its materials are named after.
-            var vanillaEqdp = new Dictionary<string, ushort>();
-            if (subject is GearSubject eqdpGear)
-            {
-                bool accessory = SlotInfo.IsAccessory(eqdpGear.Item.Slot);
-                var races = models.Select(m => m.RaceGender)
-                    .Concat(materialRaces.OfType<RaceGender>())
-                    .Distinct();
-                foreach (var race in races)
-                    vanillaEqdp[race.RaceCode] = gameData.VanillaEqdp(race, accessory, eqdpGear.Item.ModelId);
-            }
-
-            items.Add(new ItemBuildRequest
-            {
-                Option             = PlaceOf(source),
-                Subject            = subject,
-                Models             = models,
-                Materials          = materials,
-                ModelMaterialSlots = source.IdentitySlots(),
-                NativeRaces        = gameData.GetNativeRaces(subject),
-                MaterialRaces      = materialRaces,
-                MaterialRaceByModel = materialRaceByModel,
-                VanillaEqdp        = vanillaEqdp,
-                VanillaTemplates   = templates,
-                ImcOverrides       = imc,
-                EqpOverride        = eqp,
-                EstOverrides       = est,
-                DummyBases         = dummyBases,
-            });
-        }
+            if (ItemRequest(source) is { } request)
+                items.Add(request);
 
         var displayName = string.IsNullOrWhiteSpace(ModName) ? DefaultModName() : ModName.Trim();
+        var draft = Draft;
         return new BuildRequest
         {
             ModRoot         = modRoot,
@@ -945,14 +1122,198 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             CheckTexture    = _host.PenumbraTextures.Available ? _host.PenumbraTextures.ConvertChecked : null,
             Meta = new ModMetaInfo
             {
-                Identifier  = GetOrCreateModId(),
-                Author      = cfg.ModAuthor,
+                Identifier  = draft.GetOrCreateModId(),
+                Author      = draft.ModAuthor,
                 Description = ModDescription,
-                Version     = cfg.ModVersion,
-                Website     = cfg.ModWebsite,
+                Version     = draft.ModVersion,
+                Website     = draft.ModWebsite,
             },
             Items  = items,
             Groups = Groups.Select(g => g.Clone()).ToList(),
+            HairSkeletons = _host.HairSkeletons,
+        };
+    }
+
+    /// <summary>
+    /// What the build needs for one item, deep-copied on the render thread with the game data it reads.
+    /// Live saving compiles the same request (see <see cref="Services.Live.LiveCompiler"/>).
+    /// </summary>
+    public ItemBuildRequest? ItemRequest(PortItem source)
+    {
+        var gameData = _host.GameData;
+        var subject   = source.Subject;
+        if (source.Animation is { } animation)
+        {
+            return new ItemBuildRequest
+            {
+                Option             = PlaceOf(source),
+                Subject            = subject,
+                Models             = new List<RaceModelEntry>(),
+                Materials          = new List<MaterialSetup>(),
+                ModelMaterialSlots = new List<ModelMaterialSlot>(),
+                NativeRaces        = new HashSet<RaceGender>(),
+                AnimationFiles     = AnimationPlan(animation),
+            };
+        }
+        FollowPastedTextures();
+        var models    = source.Models.Select(x => x.Clone()).ToList();
+        var materials = source.Materials.Select(x => x.Clone()).ToList();
+
+        // Where each file goes, worked out here: the build only reads the place each one says.
+        for (int i = 0; i < models.Count; i++)
+            models[i].Option = PlaceOf(source, source.Models[i]);
+        for (int m = 0; m < materials.Count; m++)
+        {
+            materials[m].Option = PlaceOf(source, source.Materials[m]);
+            for (int t = 0; t < materials[m].Textures.Count; t++)
+                materials[m].Textures[t].Option = PlaceOf(source, source.Materials[m], source.Materials[m].Textures[t]);
+        }
+
+        // Mesh parts set to another item's material get a copy of it written for this item, in
+        // this item's folder and going where the item goes, that points at the original's textures.
+        var sharedCopies = MaterialCopy.AddShared(subject, materials, models,
+            (key, id) => FindShared(source, key, id) is { } found ? (found.Item.Subject, found.Material) : null,
+            PlaceOf(source),
+            (key, material, texture) => FindItem(key) is { } owner ? PlaceOf(owner, material, texture) : PackPlace.Default);
+        var copiedFrom = sharedCopies.ToDictionary(c => c.Copy, c => (c.From, c.Source.Name));
+
+        // A copy of a material made dyeable takes the original's source, so its colour table matches the original's index.
+        var sharedDyeables = new Dictionary<int, Services.DyeableBuildSource>();
+        foreach (var copy in sharedCopies)
+        {
+            var owner = Items.FirstOrDefault(i => i.Materials.Exists(m => ReferenceEquals(m, copy.Source)));
+            if (owner != null && Services.DyeableSetup.SourceFor(owner, owner.Materials.FindIndex(m => ReferenceEquals(m, copy.Source)),
+                    race => gameData.MaterialRaceFor(owner.Subject, race)) is { } shared)
+                sharedDyeables[materials.FindIndex(m => ReferenceEquals(m, copy.Copy))] = shared;
+        }
+        // So does one pasted with Keep texture paths, which points at the original's diffuse: the original writes none.
+        Services.DyeableSetup.TakePasted(Items, materials, sharedDyeables, owner => race => gameData.MaterialRaceFor(owner.Subject, race));
+
+        // Which races each material is written for, and so which names exist: gear follows the
+        // gender of its models, hair every configured race (see GameDataService.MaterialRaces).
+        var materialRaces = gameData.MaterialRaces(subject, models);
+
+        // Vanilla materials to clone, only for materials whose shader has no bundled preset —
+        // looked up here, on the render thread, per material and per race copy.
+        var templates = new Dictionary<string, (string GamePath, MtrlInfo Material)?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var mat in materials)
+        {
+            if (MaterialPresetLibrary.FindPresetPath(mat.ShaderType, mat.Textures.Select(t => t.Type).ToHashSet()) != null)
+                continue;
+
+            // A shared copy clones what its original clones: the vanilla material of the original's item.
+            var (lookIn, lookFor) = copiedFrom.TryGetValue(mat, out var origin) ? origin : (subject, mat.Name);
+            foreach (var race in materialRaces)
+            {
+                var tkey = BuildRequest.TemplateKey(mat.Name, race);
+                if (!templates.ContainsKey(tkey))
+                    templates[tkey] = gameData.FindVanillaMaterial(lookIn, lookFor, race);
+            }
+        }
+
+        // Gear's variants are read even without materials of its own: a part toggle group starts
+        // from them. The build only writes them as overrides when it writes materials.
+        List<ModImcOverride>? imc = null;
+        if (subject is GearSubject gear)
+            imc = gameData.GetImcOverridesForcingV1(gear.Item.Slot, gear.Item.ModelId);
+        else if (subject is WeaponSubject weapon && materials.Count > 0)
+            imc = gameData.GetWeaponImcOverridesForcingV1(weapon.Model);
+        else if (subject is CreatureSubject creature && materials.Count > 0)
+            imc = gameData.GetCreatureImcOverridesForcingV1(creature.Model);
+
+        // Metadata the user set on this item, as manipulations. Both are overrides of what
+        // the game ships, so only what differs is carried into the build. The Show-all a new
+        // item starts with goes in only once the item has work.
+        ModEqpOverride? eqp = null;
+        if (subject is GearSubject eqpGear && source.Meta.EqpEntry != null
+            && source.Meta.EqpToBuild(gameData.VanillaEqp(eqpGear.Item.ModelId), source.HasWork) is { } entry)
+            eqp = new ModEqpOverride { Slot = eqpGear.Item.Slot, SetId = eqpGear.Item.ModelId, Entry = entry };
+
+        // Every race of a hair port carries its skeleton entry, whether or not it differs from
+        // the game's: the mod then says outright which skeleton its hair loads on that race,
+        // rather than depending on an entry the game may not have.
+        List<ModEstOverride>? est = null;
+        if (subject is FeatureSubject { Kind: SubjectKind.Hair } hair)
+        {
+            foreach (var race in models.Select(m => m.RaceGender).Distinct())
+            {
+                if (EffectiveHairSkeleton(source, race) is not { } skeleton)
+                    continue;
+                (est ??= new List<ModEstOverride>()).Add(new ModEstOverride
+                {
+                    RaceGender = race,
+                    SetId      = hair.Id,
+                    SkeletonId = skeleton,
+                });
+            }
+        }
+
+        // The part tags of the item's model files, for its part toggle group, as a build reads them.
+        var partAttributes = new HashSet<string>(StringComparer.Ordinal);
+        if (subject is GearSubject)
+            foreach (var model in models.Where(m => !m.UseDummy))
+                foreach (var path in model.UseVariants ? model.VariantPaths : [model.SourcePath])
+                    if (!string.IsNullOrWhiteSpace(path))
+                        partAttributes.UnionWith(_host.ModelFiles.Read(path).Attributes);
+
+        // A race set to "dummy" builds its model from the game's own, so the vanilla model is
+        // read here, on the render thread.
+        var dummyBases = new Dictionary<string, VanillaModelInfo>();
+        var dummyBasePaths = new Dictionary<string, string>();
+        foreach (var model in models.Where(m => m.UseDummy))
+        {
+            var basePath = DummyBase(source, model.RaceGender).GamePath;
+            var vanilla = gameData.GetVanillaModel(basePath, out _);
+            if (vanilla == null)
+                continue;
+            dummyBases[model.RaceGender.RaceCode] = vanilla;
+            dummyBasePaths[model.RaceGender.RaceCode] = basePath;
+        }
+
+        // Which race each model's materials resolve to, so the models this build writes point at
+        // the .mtrl the game will actually ask them for.
+        var materialRaceByModel = new Dictionary<string, RaceGender>();
+        foreach (var race in models.Select(m => m.RaceGender).Distinct())
+            materialRaceByModel[race.RaceCode] = gameData.MaterialRaceFor(subject, race);
+
+        // What the game already grants each race for this item, so the build only adds what is
+        // missing: every configured race, plus the base races its materials are named after.
+        // Races whose own vanilla model is switched off fall back to another race's, so they are
+        // looked up too: their entry loses the slot's bits.
+        var nativeRaces = gameData.GetNativeRaces(subject);
+        var modelsOff = VanillaModels.Off(source, nativeRaces);
+        var vanillaEqdp = new Dictionary<string, ushort>();
+        if (subject is GearSubject eqdpGear)
+        {
+            bool accessory = SlotInfo.IsAccessory(eqdpGear.Item.Slot);
+            var races = models.Select(m => m.RaceGender)
+                .Concat(materialRaces.OfType<RaceGender>())
+                .Concat(modelsOff)
+                .Distinct();
+            foreach (var race in races)
+                vanillaEqdp[race.RaceCode] = gameData.VanillaEqdp(race, accessory, eqdpGear.Item.ModelId);
+        }
+
+        return new ItemBuildRequest
+        {
+            Option             = PlaceOf(source),
+            Subject            = subject,
+            Models             = models,
+            Materials          = materials,
+            ModelMaterialSlots = Enumerable.Range(0, materials.Count).Select(i => new ModelMaterialSlot { MaterialIndex = i }).ToList(),
+            NativeRaces        = nativeRaces,
+            VanillaModelsOff   = modelsOff,
+            MaterialRaces      = materialRaces,
+            MaterialRaceByModel = materialRaceByModel,
+            SharedDyeables     = sharedDyeables,
+            VanillaEqdp        = vanillaEqdp,
+            VanillaTemplates   = templates,
+            ImcOverrides       = imc,
+            EqpOverride        = eqp,
+            EstOverrides       = est,
+            PartAttributes     = partAttributes,
+            DummyBases         = dummyBases,
+            DummyBasePaths     = dummyBasePaths,
         };
     }
 
@@ -963,18 +1324,6 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// <summary>Every playable race's code, in the order the race lists show them.</summary>
     public static IReadOnlyList<string> AllRaceCodes { get; } = RaceInfo.AllRaces.Select(r => r.RaceCode).ToList();
 
-    private Guid GetOrCreateModId()
-    {
-        var cfg = _host.Configuration;
-        if (cfg.ModId is not { } id)
-        {
-            id = Guid.NewGuid();
-            cfg.ModId = id;
-            cfg.Save();
-        }
-        return id;
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
     // Persistence
     // ─────────────────────────────────────────────────────────────────────────
@@ -982,6 +1331,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// <summary>Records that the document changed.</summary>
     public void MarkDirty()
     {
+        FollowPastedTextures();
         Revision++;
         _dirty = true;
         _sinceDirty.Restart();
@@ -999,22 +1349,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         if (!_dirty) return;
         _dirty = false;
-
-        var cfg = _host.Configuration;
-        foreach (var item in Items)
-        {
-            cfg.ModelsByItem[item.Key]             = item.Models.Select(m => m.Clone()).ToList();
-            cfg.MaterialsByItem[item.Key]          = item.Materials.Select(m => m.Clone()).ToList();
-            cfg.ModelMaterialSlotsByItem[item.Key] = item.IdentitySlots();
-            if (item.Meta.IsEmpty) cfg.MetaByItem.Remove(item.Key);
-            else                   cfg.MetaByItem[item.Key] = item.Meta.Clone();
-            if (item.Animation != null)
-                cfg.AnimationsByItem[item.Key] = item.Animation.Clone();
-        }
-        cfg.ModName        = ModName;
-        cfg.ModDescription = ModDescription;
-        cfg.Save();
+        if (!_store.Keeps) return;
+        _store.Save(Items, ModName, ModDescription);   // an open mod's store saves into the mod (see ModStore.Save)
     }
+
+    /// <summary>After a clean build: the modpack's next build makes a mod with an id of its own.</summary>
+    public void ForgetModId() => Draft.ForgetModId();
 
     /// <summary>Auto-generated mod name used until the user overrides it, based on what's in the modpack.</summary>
     public string DefaultModName() => Items.Count switch
@@ -1028,6 +1368,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     {
         GearSubject gear       => $"XIV Instant Edit - {SanitizeFolderName(gear.Item.Name)}",
         WeaponSubject weapon   => $"XIV Instant Edit - {SanitizeFolderName(weapon.DisplayName)}",
+        CreatureSubject creature => $"XIV Instant Edit - {SanitizeFolderName(creature.DisplayName)}",
         FeatureSubject feature => $"XIV Instant Edit - {FeatureNaming.KindLabel(feature.Kind)} {feature.Id} ({SanitizeFolderName(feature.Race.DisplayName)})",
         _                      => "XIV Instant Edit - Mod",
     };
@@ -1040,7 +1381,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public static string SanitizeFolderName(string name)
     {
         var invalid = Path.GetInvalidFileNameChars();
-        var text = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
+        var text = new string(InstantEdit.Services.PathRules.PlainDashes(name).Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
         if (text.Length == 0)
             return "Mod";
         var stem = text.Split('.')[0].TrimEnd(' ');

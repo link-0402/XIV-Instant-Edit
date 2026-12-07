@@ -16,7 +16,6 @@ public sealed record ModelGeometry(Vector3[] Positions, int[] Indices, (int Star
 /// </summary>
 public static class ModelGeometryReader
 {
-    public const int MaxTriangles = 60_000;
     public const int HardTriangleLimit = 200_000;
     public const int MaxVertexBufferBytes = 8 << 20;
     private const int FileHeaderSize = 68;
@@ -54,7 +53,7 @@ public static class ModelGeometryReader
         if (vertexBufferSize > MaxVertexBufferBytes)
             throw new NotSupportedException("The LOD-0 vertex buffer is larger than the game allows.");
         if (declarationCount > 256)
-            throw new InvalidDataException("The model declares too many vertex layouts.");
+            throw new InvalidDataException("The model has too many vertex layouts.");
 
         var positions = new Element?[declarationCount];
         for (var d = 0; d < declarationCount; d++)
@@ -94,7 +93,6 @@ public static class ModelGeometryReader
             totalTriangles += BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(meshTable + m * MeshSize + 4, 4)) / 3;
         if (totalTriangles > HardTriangleLimit)
             throw new NotSupportedException($"The model has {totalTriangles:N0} triangles; thumbnails stop at {HardTriangleLimit:N0}.");
-        var step = totalTriangles > MaxTriangles ? (int)Math.Ceiling(totalTriangles / (double)MaxTriangles) : 1;
 
         var allPositions = new List<Vector3>();
         var allIndices = new List<int>();
@@ -111,7 +109,7 @@ public static class ModelGeometryReader
             if (vertexCount == 0 || indexCount < 3)
                 continue;
             if (m >= positions.Length || positions[m] is not { } element)
-                throw new NotSupportedException("A mesh has no position stream.");
+                throw new NotSupportedException("A mesh has no position data.");
             var streamOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(mesh + 20 + element.Stream * 4, 4));
             int stride = bytes[mesh + 32 + element.Stream];
             var elementSize = element.Type switch
@@ -156,14 +154,14 @@ public static class ModelGeometryReader
                 throw new InvalidDataException("The index buffer is truncated.");
             var meshStart = allIndices.Count;
             var triangles = (int)(indexCount / 3);
-            for (var t = 0; t < triangles; t += step)
+            for (var t = 0; t < triangles; t++)
             {
                 var at = (int)(firstIndex + t * 6L);
                 int a = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(at, 2));
                 int b = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(at + 2, 2));
                 int c = BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(at + 4, 2));
                 if (a >= vertexCount || b >= vertexCount || c >= vertexCount)
-                    throw new InvalidDataException("An index points outside its mesh.");
+                    throw new InvalidDataException("A vertex index points outside its mesh.");
                 allIndices.Add(vertexBase + a);
                 allIndices.Add(vertexBase + b);
                 allIndices.Add(vertexBase + c);

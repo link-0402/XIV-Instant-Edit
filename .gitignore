@@ -1,6 +1,7 @@
 # Build output
 **/obj/
 **/bin/
+Dalamud-Plugin/dist/
 
 # Python and local tooling
 **/__pycache__/
@@ -43,8 +44,23 @@ coding-agent-release-workflow.txt
 
 # Agent specs, plans and handoffs (the XIV Bridge test docs among them): local and internal only.
 docs/superpowers/
+.superpowers/
+tasks/
+# Internal documentation: code review write-ups, findings and check lists. Local only.
+docs/internal/
+
+# Test checks against your own mods, which stay on your machine.
+Tests/**/*.Local.cs
+
+# In-game checklists and crash notes: local only. The suites' README stays tracked.
+/Tests/*.md
+!/Tests/README.md
 
 # Grill-me skill artifacts.
 **/CONTEXT.md
 **/CONTEXT-MAP.md
 **/docs/adr/
+
+# Generated tool output.
+Tools/EarringBones/
+graphify-out/

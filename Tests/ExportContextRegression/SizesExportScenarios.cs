@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -13,7 +14,9 @@ internal static class SizesExportScenarios
     public static void Run(string testRoot)
     {
         NewGroupGetsAnOptionPerSize(Path.Combine(testRoot, "SizesNewGroup"));
+        SizesAreListedByBody(Path.Combine(testRoot, "SizesByBody"));
         SelectedGroupKeepsItsFiles(Path.Combine(testRoot, "SizesSelectedGroup"));
+        SizesThatReplaceFilesAreOneEntry(Path.Combine(testRoot, "SizesHistory"));
         FilesTheModUsesAreNotTaken(Path.Combine(testRoot, "SizesUsedFiles"));
         SharedOptionFilesAreNotReused(Path.Combine(testRoot, "SizesSharedFiles"));
         UnusableGroupsAndNamesAreRefused(Path.Combine(testRoot, "SizesRefused"));
@@ -34,10 +37,11 @@ internal static class SizesExportScenarios
     private static string ModelFile(string root) => Path.Combine(root, "Files", "top.mdl");
 
     private static JsonNode Plan(string root, string[] sizes, string groupName, string defaultSize,
-        out SizesExportService.SizeGroupPlan plan, string? targetId = null, JsonObject? sourceOption = null)
+        out SizesExportService.SizeGroupPlan plan, string? targetId = null, JsonObject? sourceOption = null,
+        string?[]? sections = null)
     {
         var error = SizesExportService.PlanSizeGroup(root, GamePath, ModelFile(root), sizes, groupName, targetId,
-            defaultSize, sourceOption, out var planned);
+            defaultSize, sourceOption, out var planned, sections);
         Require(error is null && planned is not null, $"sizes: {string.Join(", ", sizes)} planned ({error})");
         Require(ModOptionGroups.CommitVariantGroup(planned!.Group) is null, "sizes: the group commits");
         plan = planned;
@@ -85,14 +89,88 @@ internal static class SizesExportScenarios
         // Exporting again, a size more: the same files, a new one for the new size.
         meta = Plan(root, ["Small", "Large", "Medium Rue", "Rue/Buff"], "size", "Large", out plan);
         group = meta["Groups"]!.AsArray().Single()!;
-        Require(OptionNames(group).SequenceEqual(["Large", "Medium Rue", "Rue/Buff", "Small"]) &&
-                group["DefaultSettings"]!.GetValue<int>() == 1 &&
+        Require(OptionNames(group).SequenceEqual(["Small", "Large", "Medium Rue", "Rue/Buff"]) &&
+                group["DefaultSettings"]!.GetValue<int>() == 2 &&
                 Mapped(group, "Large") == "Files/c0101e0001_top Large.mdl" &&
                 Mapped(group, "Small") == "Files/c0101e0001_top Small.mdl" &&
                 plan.Files[0].RelativePath == "Files/c0101e0001_top Small.mdl" &&
                 plan.Replaced.SetEquals(["Files/c0101e0001_top Large.mdl", "Files/c0101e0001_top Medium Rue.mdl",
                     "Files/c0101e0001_top Rue-Buff.mdl"]),
-            "sizes: exporting again reuses the group by name, keeps its default and each size's file, and adds the new size");
+            "sizes: exporting again reuses the group by name, lists the sizes in the order sent, keeps its default option and each size's file, and adds the new size");
+    }
+
+    /// <summary>Sizes are listed in the order sent, a separator between bodies, also when exported into a group again.</summary>
+    private static void SizesAreListedByBody(string root)
+    {
+        Directory.CreateDirectory(Path.Combine(root, "Files"));
+        File.WriteAllText(Path.Combine(root, "meta.json"), Metadata().ToJsonString());
+        var meta = Plan(root, ["Rue Large", "Rue Large Buff", "YAB Large", "Lava Omoi"], "Size", "YAB Large", out _,
+            sections: ["Rue", "Rue", "YAB", "Lava"]);
+        var group = meta["Groups"]!.AsArray().Single()!;
+        const string separator = ModOptionGroups.SizeSeparatorName;
+        Require(OptionNames(group).SequenceEqual(["Rue Large", "Rue Large Buff", separator, "YAB Large", separator, "Lava Omoi"]) &&
+                group["DefaultSettings"]!.GetValue<int>() == 3 &&
+                group["Options"]!.AsArray().Where(option => option!["Name"]!.GetValue<string>() == separator)
+                    .All(option => option!["Files"] is null),
+            "sizes: a new group lists the sizes by body, an empty separator option between bodies");
+
+        // Another body's options added since, the default on one of them; then the sizes again, one more.
+        var options = group["Options"]!.AsArray();
+        options.Add(new JsonObject { ["Id"] = Guid.NewGuid(), ["Name"] = separator });
+        options.Add(new JsonObject
+        {
+            ["Id"] = Guid.NewGuid(), ["Name"] = "Other Body", ["Files"] = new JsonObject { [GamePath] = "Files/other.mdl" },
+        });
+        group["DefaultSettings"] = 7;
+        File.WriteAllText(Path.Combine(root, "meta.json"), meta.ToJsonString());
+        meta = Plan(root, ["Rue Large", "Rue Medium", "Rue Large Buff", "YAB Large", "Lava Omoi"], "Size", "Rue Large", out _,
+            sections: ["Rue", "Rue", "Rue", "YAB", "Lava"]);
+        group = meta["Groups"]!.AsArray().Single()!;
+        Require(OptionNames(group).SequenceEqual(["Rue Large", "Rue Medium", "Rue Large Buff", separator, "YAB Large", separator,
+                    "Lava Omoi", separator, "Other Body"]) &&
+                group["DefaultSettings"]!.GetValue<int>() == 8 && Mapped(group, "Other Body") == "Files/other.mdl",
+            "sizes: exporting into the group again sorts its sizes, keeps the other options after them and the default option on");
+
+        // Sizes with no body (another devkit, or an older add-on) keep the group's separators but add none between them.
+        meta = Plan(root, ["Other Body", "Second Body"], "Size", "Other Body", out _);
+        group = meta["Groups"]!.AsArray().Single()!;
+        Require(OptionNames(group).SequenceEqual(["Rue Large", "Rue Medium", "Rue Large Buff", separator, "YAB Large", separator,
+                    "Lava Omoi", separator, "Other Body", "Second Body"]),
+            "sizes: sizes without a body stay together where the first of them was");
+    }
+
+    /// <summary>Exporting the sizes again backs up each file it replaces and makes one entry with a file per size; a new size has none.</summary>
+    private static void SizesThatReplaceFilesAreOneEntry(string root)
+    {
+        var mod = Path.Combine(Path.GetFullPath(root), "Ring Mod");
+        Directory.CreateDirectory(Path.Combine(mod, "Files"));
+        File.WriteAllText(Path.Combine(mod, "meta.json"), Metadata().ToJsonString());
+        var store = new ModelBackupStore(Path.Combine(root, "Config"));
+        var writer = new ModelFileWriter(store);
+        var exported = Path.Combine(root, "export.mdl");
+        // Written the way the export writes them: each planned size's file, the ones it replaces backed up.
+        List<HistoryFile> Export(string[] sizes, string contents)
+        {
+            File.WriteAllText(exported, contents);
+            Plan(mod, sizes, "Size", sizes[0], out var plan);
+            var changed = new List<HistoryFile>();
+            foreach (var file in plan.Files)
+                Require(writer.WriteModelToOriginalLocation(mod, Path.Combine(mod, file.RelativePath.Replace('/', Path.DirectorySeparatorChar)),
+                    exported, "Ring Mod", file.RelativePath, changed: changed) is null, $"sizes history: {file.RelativePath} is written");
+            return changed;
+        }
+
+        Require(Export(["Large", "Medium"], "first").Count == 0, "sizes history: sizes written as new files replace nothing");
+        var again = Export(["Large", "Medium", "Small"], "second");
+        var history = new HistoryLog(null);
+        ModelFileWriter.AddToHistory(history, HistorySource.SizesExport, "Sizes export", again, mod, GamePath, null, e => throw e);
+        var entry = history.Entries.Single();
+        Require(entry is { Source: HistorySource.SizesExport, Label: "Sizes export" } &&
+                entry.Files.Select(file => file.RelativePath).SequenceEqual(["Files/c0101e0001_top Large.mdl", "Files/c0101e0001_top Medium.mdl"]) &&
+                entry.Files.All(file => file.BeforeHash == TextureFiles.Hash("first"u8) && file.AfterHash == TextureFiles.Hash("second"u8) &&
+                                        file.GamePath == GamePath && File.ReadAllText(store.Resolve(file.BackupTargetId, file.BackupName)) == "first") &&
+                store.List("Ring Mod", "Files/c0101e0001_top Small.mdl").Count == 0,
+            "sizes history: one entry with a file per size it replaced, each with its backup; the new size has no backup");
     }
 
     private static void SelectedGroupKeepsItsFiles(string root)
@@ -259,6 +337,7 @@ internal static class SizesExportScenarios
                 }).ToList(), ResultCode.InvalidSizes),
             ["one name twice"] = (request => request.Sizes![1].Name = "LARGE", ResultCode.InvalidSizeName),
             ["a control character"] = (request => request.Sizes![1].Name = "Me\tdium", ResultCode.InvalidSizeName),
+            ["a body with spaces around it"] = (request => request.Sizes![1].Section = " Rue", ResultCode.InvalidSizeName),
             ["no file"] = (request => request.Sizes![0].FilePath = "", ResultCode.MissingField),
             ["an empty file"] = (request => request.Sizes![0].Size = 0, ResultCode.InvalidSize),
             ["a bad hash"] = (request => request.Sizes![0].Sha256 = new string('g', 64), ResultCode.InvalidSha256),
@@ -297,6 +376,7 @@ internal static class SizesExportScenarios
             ["the default size"] = request => request.DefaultSize = "Large",
             ["a size's name"] = request => request.Sizes![1].Name = "Small",
             ["a size's file"] = request => request.Sizes![1].Sha256 = new string('c', 64),
+            ["a size's body"] = request => request.Sizes![1].Section = "Rue",
             ["the sizes' order"] = request => request.Sizes!.Reverse(),
             ["backups"] = request => request.BackupExisting = true,
         };

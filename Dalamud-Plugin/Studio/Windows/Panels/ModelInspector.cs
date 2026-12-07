@@ -8,7 +8,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.Build;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Panels;
 
@@ -42,7 +42,7 @@ internal sealed class ModelInspector
     {
         if (_session.Selection is not { } sel || _session.FindItem(sel.Item) is not { } item)
         {
-            Gui.Hint(_session.Items.Count == 0 ? "Add gear or a feature from the game first." : "Pick a tile to see it here.");
+            Lu.Hint(_session.Items.Count == 0 ? "Add gear or a feature from the game first." : "Pick a tile to see it here.");
             return;
         }
 
@@ -71,57 +71,65 @@ internal sealed class ModelInspector
     private void DrawItem(PortItem item)
     {
         var subject = item.Subject;
-        Gui.SectionHeader(subject.DisplayName);
+        Lu.SectionHeader(subject.DisplayName);
 
         if (subject is GearSubject gear)
         {
-            Gui.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
-            Gui.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set id and variant.");
+            Lu.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
+            Lu.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set ID and variant.");
         }
         else if (subject is FeatureSubject feature)
         {
-            Gui.LabeledValue("Race", feature.Race.DisplayName);
-            Gui.LabeledValue("Id", feature.IdDisplay);
+            Lu.LabeledValue("Race", feature.Race.DisplayName);
+            Lu.LabeledValue("ID", feature.IdDisplay);
         }
         else if (subject is WeaponSubject weapon)
         {
-            Gui.LabeledValue("Class", weapon.Model.Category.Length > 0 ? weapon.Model.Category : "Weapon");
-            Gui.LabeledValue("Model", $"{weapon.IdDisplay}-{weapon.Model.Variant}{(weapon.Model.OffHand ? ", off hand" : "")}", "Weapon id, body and variant.");
+            Lu.LabeledValue("Class", weapon.Model.Category.Length > 0 ? weapon.Model.Category : "Weapon");
+            Lu.LabeledValue("Model", $"{weapon.IdDisplay}-{weapon.Model.Variant}{(weapon.Model.OffHand ? ", off hand" : "")}", "Weapon ID, body and variant.");
         }
-        Gui.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace), "Every .mtrl this item writes goes here.");
-        Gui.LabeledValue("Textures", subject.TextureFolder);
+        else if (subject is CreatureSubject creature)
+        {
+            Lu.LabeledValue("Model", $"{creature.IdDisplay}-{creature.Model.Variant}", "Model ID, body and variant.");
+        }
+        Lu.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace), "Every .mtrl file for this item goes here.");
+        Lu.LabeledValue("Textures", subject.TextureFolder);
         PackPlaceUi.Row(_session, "##itemplace", item.Meta.Option ?? PackPlace.Default, null, p => _session.SetPlace(item, p ?? PackPlace.Default),
-            "Where the item goes in the mod: its files, unless one of them is put elsewhere, and its metadata. What is in an option is only used while players have it picked.");
+            "Where the item goes in the mod.");
 
         ImGui.Spacing();
-        Gui.Label("Set up");
+        Lu.Label("Setup");
         ImGui.TextUnformatted($"{item.Models.Count} {(subject.HasRaces ? "race model(s)" : "model(s)")}, {item.Materials.Count} material(s), {item.Materials.Sum(m => m.Textures.Count)} texture(s)");
 
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its set-up is kept — adding it again from the browser brings it back."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from modpack", "Its setup is kept if you add it again."))
             _tree.AskRemoveItem(item);
         ImGui.PopStyleColor();
         if (_session.CopiedMaterial is { } copied)
         {
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Paste, "Paste material", $"Paste \"{copied.Name}\" onto this model."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Paste, "Paste material", $"Paste \"{copied.Name}\" onto this model."))
                 _tree.RequestPaste(item, -1);
         }
 
         ImGui.Spacing();
         ImGui.Spacing();
-        Gui.SectionHeader("In the game", "What the vanilla game already ships.");
+        Lu.SectionHeader("In the game");
+        Lu.Tooltip("What the vanilla game already includes.");
 
-        if (subject is GearSubject or WeaponSubject)
+        if (subject is GearSubject or WeaponSubject or CreatureSubject { UsesImc: true })
         {
             if (!_dyeVariants.TryGetValue(item.Key, out var dyes))
-                _dyeVariants[item.Key] = dyes = (subject is GearSubject g
-                    ? _host.GameData.GetImcOverridesForcingV1(g.Item.Slot, g.Item.ModelId)
-                    : _host.GameData.GetWeaponImcOverridesForcingV1(((WeaponSubject)subject).Model))?.Count ?? 0;
-            Gui.Label("Dye variants");
+                _dyeVariants[item.Key] = dyes = (subject switch
+                {
+                    GearSubject g     => _host.GameData.GetImcOverridesForcingV1(g.Item.Slot, g.Item.ModelId),
+                    WeaponSubject w   => _host.GameData.GetWeaponImcOverridesForcingV1(w.Model),
+                    _                 => _host.GameData.GetCreatureImcOverridesForcingV1(((CreatureSubject)subject).Model),
+                })?.Count ?? 0;
+            Lu.Label(subject is CreatureSubject ? "Variants" : "Dye variants");
             ImGui.TextUnformatted(dyes > 0 ? dyes.ToString() : "—");
-            Gui.Tooltip("Each variant gets an Imc override pointing it at your material, so the mod shows whichever one is equipped.");
+            Lu.Tooltip("Each variant will use your material.");
         }
 
         DrawVanillaMaterials(item);
@@ -133,9 +141,9 @@ internal sealed class ModelInspector
         ImGui.Spacing();
         var nativeRaces = _host.GameData.GetNativeRaces(subject);
         ImGui.TextColored(Theme.Muted, subject is GearSubject ? "Races with their own model" : $"Races that have {subject.KindLabel.ToLowerInvariant()} {((FeatureSubject)subject).Id}");
-        Gui.Tooltip(subject is GearSubject
-            ? "Races not listed fall back to another race's model. Adding a model for one of them adds an Eqdp override automatically."
-            : "Adding a race that does not ship this id may not work: the game might never ask for the file.");
+        Lu.Tooltip(subject is GearSubject
+            ? "Races not listed use another race's model.\n\nUntick a race to turn off its own model."
+            : "A race without this ID may not load the file.");
 
         if (ImGui.BeginTable("##NativeRaces", 2, ImGuiTableFlags.SizingStretchSame))
         {
@@ -143,12 +151,43 @@ internal sealed class ModelInspector
             {
                 ImGui.TableNextColumn();
                 bool native = nativeRaces.Contains(rg);
-                Gui.Icon(native ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, native ? Theme.Good : Theme.Faint);
-                ImGui.SameLine();
-                ImGui.TextColored(native ? Theme.Muted : Theme.Faint, rg.DisplayName);
+                if (native && subject is GearSubject)
+                    DrawVanillaModelTick(item, rg, nativeRaces);
+                else
+                {
+                    Lu.Icon(native ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, native ? Theme.Good : Theme.Faint);
+                    ImGui.SameLine();
+                    ImGui.TextColored(native ? Theme.Muted : Theme.Faint, rg.DisplayName);
+                }
             }
             ImGui.EndTable();
         }
+    }
+
+    /// <summary>
+    /// A race with its own vanilla model of this gear: ticked keeps it, unticked switches it off so
+    /// the race falls back to another race's model. A race the port writes a model for is fixed.
+    /// </summary>
+    private void DrawVanillaModelTick(PortItem item, RaceGender rg, HashSet<RaceGender> nativeRaces)
+    {
+        bool writes = item.Models.Exists(m => m.RaceGender == rg);
+        bool on = !VanillaModels.IsOff(item, rg);
+        using (Lu.Disabled(!VanillaModels.CanTurnOff(item, rg)))
+        {
+            // The click changes on, so the pop follows what was pushed.
+            bool marked = !on;
+            if (marked) ImGui.PushStyleColor(ImGuiCol.Text, Theme.Accent);
+            if (ImGui.Checkbox($"{rg.DisplayName}##vanilla{rg.RaceCode}", ref on))
+                _session.SetVanillaModel(item, rg, on);
+            if (marked) ImGui.PopStyleColor();
+        }
+        Lu.Tooltip(writes
+            ? "This mod includes a model for this race."
+            : rg.RaceCode == "0101"
+                ? "Every other race uses this one, so it keeps its model."
+                : on
+                    ? $"Uses its own vanilla model. Untick to use {VanillaModels.FallbackRace(item, rg, nativeRaces).DisplayName}'s."
+                    : $"Uses {VanillaModels.FallbackRace(item, rg, nativeRaces).DisplayName}'s model. Adds an EQDP override.");
     }
 
     /// <summary>
@@ -160,8 +199,8 @@ internal sealed class ModelInspector
         var subject = item.Subject;
         if (subject.BaseRace is not { } race)
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Magic, "Match vanilla materials",
-                    "Replace this item's materials with the vanilla model's own: their names, shaders and texture slots."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Magic, "Match vanilla materials",
+                    "Replace this item's materials with those from the vanilla model."))
                 _tree.AskMatchVanilla(item);
             return;
         }
@@ -171,7 +210,7 @@ internal sealed class ModelInspector
 
         ImGui.Spacing();
         ImGui.TextColored(Theme.Muted, "Vanilla materials");
-        Gui.Tooltip("The material names the game's own model uses. Your model's mesh parts should reference the same names.");
+        Lu.Tooltip("The vanilla model's material names. Your mesh parts should use the same names.");
         if (names.Count == 0)
         {
             ImGui.TextColored(Theme.Warn, "No vanilla model found.");
@@ -187,8 +226,8 @@ internal sealed class ModelInspector
         }
 
         ImGui.Spacing();
-        if (Gui.IconTextButton(FontAwesomeIcon.Magic, "Match vanilla materials",
-                "Replace this item's materials with these, with their shaders and texture slots."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Magic, "Match vanilla materials",
+                "Replace this item's materials with these, including their shaders and texture slots."))
             _tree.AskMatchVanilla(item);
     }
 
@@ -200,16 +239,16 @@ internal sealed class ModelInspector
     {
         var subject = item.Subject;
         var model = item.Models[index];
-        Gui.SectionHeader(subject.HasRaces ? $"{subject.DisplayName} · {model.RaceGender.DisplayName}" : $"{subject.DisplayName} · model");
+        Lu.SectionHeader(subject.HasRaces ? $"{subject.DisplayName} · {model.RaceGender.DisplayName}" : $"{subject.DisplayName} · model");
 
-        Gui.LabeledValue("Game path", subject.ModelGamePath(model.RaceGender), "Where this model is placed in the mod.");
+        Lu.LabeledValue("Game path", subject.ModelGamePath(model.RaceGender), "Where this model is placed in the mod.");
 
         bool native = _host.GameData.GetNativeRaces(subject).Contains(model.RaceGender);
-        Gui.Label("Vanilla model");
+        Lu.Label("Vanilla model");
         if (native)
             ImGui.TextColored(Theme.Muted, "yes — replaced directly");
         else if (subject is GearSubject)
-            ImGui.TextColored(Theme.Accent, "no — Eqdp override added");
+            ImGui.TextColored(Theme.Accent, "no — EQDP override added");
         else
             ImGui.TextColored(Theme.Warn, "no — the game may not load this");
         if (!model.UseVariants || model.UseDummy)
@@ -217,7 +256,7 @@ internal sealed class ModelInspector
                 "Where this race's model goes in the mod.");
 
         ImGui.Spacing();
-        Gui.Label("Source", "Where this race's .mdl comes from.");
+        Lu.Label("Source", "Where this race's .mdl comes from.");
         var mode = model.UseDummy ? 2 : model.UseVariants ? 1 : 0;
         for (int m = 0; m < 3; m++)
         {
@@ -229,12 +268,11 @@ internal sealed class ModelInspector
                 mode = m;
                 _session.MarkDirty();
             }
-            Gui.Tooltip(m switch
+            Lu.Tooltip(m switch
             {
                 0 => "One .mdl file, copied in as the default.",
-                1 => "Several .mdl files \u2014 each becomes one option of a group in the mod, named after the file.",
-                _ => "No file of your own: the build generates this race's model from its vanilla skeleton, "
-                   + "with one empty mesh part per material. Enough to load the mod in game, and a starting point to model over.",
+                1 => "Several .mdl files: each becomes an option named after the file.",
+                _ => "Builds an empty model from the vanilla skeleton as a starting point.",
             });
         }
 
@@ -253,7 +291,7 @@ internal sealed class ModelInspector
         ImGui.Separator();
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove race", "Removes this race from the mod. The file on disk is not touched."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove race", "Removes this race from the mod without deleting your file."))
             _session.RemoveModel(item, index);
         ImGui.PopStyleColor();
     }
@@ -261,10 +299,10 @@ internal sealed class ModelInspector
     /// <summary>File mode: one .mdl copied into the mod, with its mesh parts pointed at this item's materials.</summary>
     private void DrawFileSource(PortItem item, RaceModelEntry model, FileDropRule drop)
     {
-        Gui.Label("File");
+        Lu.Label("File");
         string src = model.SourcePath;
-        if (Gui.PathPicker("ModelSrc", ref src, "path to a .mdl file", PathKind.File, "Model files{.mdl}",
-                picked => { model.SourcePath = picked; model.IsVanillaDummy = false; _session.MarkDirty(); },
+        if (LocalWidgets.PathPicker("ModelSrc", ref src, "path to a .mdl file", PathKind.File, "Model files{.mdl}",
+                picked => { model.SourcePath = picked; model.IsVanillaDummy = false; _session.MarkDirty(); _tree.FitNewModel(item, new[] { picked }); },
                 "Local .mdl copied into the mod at the game path above.", drop: drop))
         {
             model.SourcePath = src;
@@ -274,10 +312,10 @@ internal sealed class ModelInspector
 
         if (model.IsVanillaDummy)
         {
-            Gui.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
+            Lu.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warn);
             ImGui.SameLine();
             ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
-            ImGui.TextWrapped("This file is an empty dummy exported earlier \u2014 model it in Blender before releasing the mod.");
+            ImGui.TextWrapped("An empty dummy exported earlier. Model it in Blender before releasing.");
             ImGui.PopStyleColor();
         }
 
@@ -285,8 +323,7 @@ internal sealed class ModelInspector
             return;
 
         ImGui.Spacing();
-        DrawMaterialWiring(item, model, model.SourcePath, model.MaterialLinks,
-            (slot, value) => ModelMaterialLinks.Store(model.MaterialLinks, slot, value), "file");
+        DrawMaterialWiring(item, model, model.SourcePath, -1, "file");
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -298,30 +335,34 @@ internal sealed class ModelInspector
     /// made anywhere else references the names it was exported with, so without this the .mtrl files
     /// the build writes would sit in the mod unused.
     /// </summary>
-    private void DrawMaterialWiring(PortItem item, RaceModelEntry model, string path,
-        IReadOnlyList<int>? stored, Action<int, int> onSet, string id)
+    private void DrawMaterialWiring(PortItem item, RaceModelEntry model, string path, int variant, string id)
     {
+        var stored = model.LinksOf(variant);
         var facts = _host.ModelFiles.Read(path);
-        Gui.Label("Materials in this file", "One row per material slot of the file \u2014 the mesh parts reference these by name.");
+        Lu.Label("Meshes in this file", "One row per mesh, numbered as in Penumbra and Blender. Meshes sharing a material can be given different ones.");
 
         if (!facts.Ok)
         {
             ImGui.TextColored(Theme.Warn, facts.Error);
-            Gui.Tooltip("Its materials cannot be read, so the build copies the file through as it is.");
+            Lu.Tooltip("Its materials cannot be read, so the file is copied unchanged.");
             return;
         }
 
         if (facts.Materials.Count == 0)
         {
-            Gui.Hint("(this file has no material slots)");
+            Lu.Hint("This file has no meshes.");
             return;
         }
 
         var written = ModelMaterialLinks.WrittenNames(item.Subject, item.Materials,
             _host.GameData.MaterialRaceFor(item.Subject, model.RaceGender));
-        if (written.Count == 0)
-            Gui.HintWrapped("This item has no materials yet \u2014 add some and they can be assigned here.");
+        // Materials of the pack's other items, listed after this item's own: the build writes a copy
+        // of the one picked for this item, sharing the original's textures.
+        var sharable = _session.SharableMaterials(item);
+        if (written.Count == 0 && sharable.Count == 0)
+            Lu.HintWrapped("No materials yet. Add some to assign them here.");
 
+        int sharedParts = 0;
         ImGui.PushID(id);
         if (ImGui.BeginTable("##wiring", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.PadOuterX))
         {
@@ -338,43 +379,93 @@ internal sealed class ModelInspector
                 ImGui.TableNextRow();
                 ImGui.PushID(slot);
 
+                // A part set to another item's material: which one, and whether it is still in the pack.
+                var sharedLink = link == ModelMaterialLinks.Shared ? model.SharedLink(variant, slot) : null;
+                int sharedChoice = sharedLink == null ? -1
+                    : sharable.FindIndex(s => s.Item.Key == sharedLink.Item && s.Material.Id == sharedLink.Material);
+                bool sharedGone = link == ModelMaterialLinks.Shared && sharedChoice < 0;
+                if (sharedChoice >= 0)
+                    sharedParts++;
+
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
                 bool sharedFeature = ModelMaterialLinks.IsSharedFeature(referenced);
-                bool kept = resolved < 0 && !sharedFeature;
-                ImGui.TextColored(kept && written.Count > 0 ? Theme.Warn : Theme.Muted, Short(referenced));
-                Gui.Tooltip($"Mesh part {slot + 1} references {referenced}."
-                         + (kept && written.Count > 0 ? "\n\nLeft as it is, so this mod does not supply its material."
-                          : sharedFeature ? "\n\nA shared body material (bibo / bibopube / piercings, etc.) — left alone on purpose."
+                bool kept = resolved < 0 && sharedChoice < 0 && !sharedFeature;
+                bool warn = kept && (written.Count > 0 || sharedGone);
+                ImGui.TextColored(Theme.Faint, $"{slot}");
+                ImGui.SameLine();
+                ImGui.TextColored(warn ? Theme.Warn : Theme.Muted, Short(referenced));
+                Lu.Tooltip($"Mesh {slot} references {referenced}."
+                         + (warn ? "\n\nLeft as it is, so this mod does not supply its material."
+                          : sharedFeature ? "\n\nA shared body material (bibo, bibopube, piercings): left alone on purpose."
                           : string.Empty));
 
                 // The options read as what happens, so "Automatic" says which material it lands on.
                 int auto = ModelMaterialLinks.Resolve(ModelMaterialLinks.Auto, slot, facts.Materials, written);
-                var options = new string[written.Count + 2];
-                options[0] = auto >= 0 ? $"Automatic \u2192 {Short(written[auto])}" : "Automatic \u2014 keep";
-                options[1] = "Keep the file's own";
-                for (int m = 0; m < written.Count; m++)
-                    options[m + 2] = Short(written[m]);
+                int count = 2 + written.Count + sharable.Count;
+                string Option(int i) => i switch
+                {
+                    0 => auto >= 0 ? $"Automatic \u2192 {Short(written[auto])}" : "Automatic \u2014 keep",
+                    1 => "Keep original",
+                    _ when i - 2 < written.Count => Short(written[i - 2]),
+                    _ => SharedName(item, sharable[i - 2 - written.Count]),
+                };
 
                 int choice = link == ModelMaterialLinks.Auto ? 0
+                           : link == ModelMaterialLinks.Shared ? (sharedChoice >= 0 ? 2 + written.Count + sharedChoice : -1)
                            : link == ModelMaterialLinks.Keep || link >= written.Count ? 1
                            : link + 2;
 
                 ImGui.TableNextColumn();
                 ImGui.SetNextItemWidth(-1);
-                if (ComboWheel.Combo("##uses", ref choice, options))
+                int picked = choice;
+                if (ImGui.BeginCombo("##uses", choice >= 0 ? Option(choice) : "Missing \u2014 keeps the file's own", ImGuiComboFlags.HeightLarge))
                 {
-                    onSet(slot, choice switch
+                    for (int i = 0; i < 2 + written.Count; i++)
+                        if (ImGui.Selectable($"{Option(i)}##o{i}", i == choice))
+                            picked = i;
+
+                    // Other items' materials after a separator, each with the item it comes from.
+                    if (sharable.Count > 0)
                     {
-                        0 => ModelMaterialLinks.Auto,
-                        1 => ModelMaterialLinks.Keep,
-                        _ => choice - 2,
-                    });
+                        ImGui.Separator();
+                        for (int s = 0; s < sharable.Count; s++)
+                        {
+                            int i = 2 + written.Count + s;
+                            if (ImGui.Selectable($"{Option(i)}##o{i}", i == choice))
+                                picked = i;
+                        }
+                    }
+                    ImGui.EndCombo();
+                }
+                else
+                {
+                    LinkUi.ComboWheel.Scroll(ref picked, count);
+                }
+
+                if (picked != choice && picked >= 0)
+                {
+                    if (picked == 0)
+                        model.SetLink(variant, slot, ModelMaterialLinks.Auto);
+                    else if (picked == 1)
+                        model.SetLink(variant, slot, ModelMaterialLinks.Keep);
+                    else if (picked - 2 < written.Count)
+                        model.SetLink(variant, slot, picked - 2);
+                    else
+                    {
+                        var (other, material) = sharable[picked - 2 - written.Count];
+                        model.SetSharedLink(variant, slot, other.Key, material.Id);
+                    }
                     _session.MarkDirty();
                 }
-                Gui.Tooltip(resolved >= 0
-                    ? $"The build writes {written[resolved]} into this mesh part."
-                    : "This mesh part keeps the name the file was made with.");
+                Lu.Tooltip(sharedChoice >= 0
+                    ? $"Copies {sharable[sharedChoice].Material.Name} from {sharable[sharedChoice].Item.Subject.DisplayName} for " +
+                      "this item, sharing its textures and settings."
+                    : sharedGone
+                    ? "Its material belongs to an item no longer in the modpack, so the original name is kept."
+                    : resolved >= 0
+                    ? $"This mesh part will use {written[resolved]}."
+                    : "This mesh part keeps the file's original material name.");
 
                 ImGui.PopID();
             }
@@ -383,13 +474,17 @@ internal sealed class ModelInspector
         ImGui.PopID();
 
         var plan = ModelMaterialLinks.Plan(facts.Materials, stored, written);
-        int changes = ModelMaterialLinks.CountChanges(facts.Materials, plan);
+        int changes = ModelMaterialLinks.CountChanges(facts.Materials, plan) + sharedParts;
         ImGui.TextColored(changes > 0 ? Theme.Muted : Theme.Faint,
             changes > 0
-                ? $"{changes} of {facts.Materials.Count} mesh part(s) repointed on build"
-                : "the file is copied with its own material names");
-        Gui.Tooltip("The file on disk is never modified \u2014 the copy written into the mod is.");
+                ? $"{changes} of {facts.Materials.Count} mesh(es) reassigned on build"
+                : "The file is copied with its own material names");
+        Lu.Tooltip("Your original file is never changed; only the copy in the mod is updated.");
     }
+
+    /// <summary>Another item's material as the wiring lists it: the name its copy for <paramref name="item"/> starts from, and that item.</summary>
+    private static string SharedName(PortItem item, (PortItem Item, MaterialSetup Material) shared)
+        => $"{MaterialCopy.RetargetName(shared.Material.Name, shared.Item.Subject, item.Subject)}  ({shared.Item.Subject.DisplayName})";
 
     /// <summary>A material reference as the rows show it: no leading slash, no extension.</summary>
     private static string Short(string reference)
@@ -401,41 +496,39 @@ internal sealed class ModelInspector
     /// <summary>Dummy mode: the model is generated when the mod is built, from the configured materials.</summary>
     private void DrawDummySource(PortItem item, RaceModelEntry model)
     {
-        Gui.Label("Generated");
+        Lu.Label("Generated");
         if (item.Materials.Count == 0)
         {
-            ImGui.TextColored(Theme.Bad, "add a material first \u2014 each one becomes a mesh part");
+            ImGui.TextColored(Theme.Bad, "add a material first; each becomes a mesh part");
         }
         else
         {
             ImGui.TextColored(Theme.Muted, $"vanilla skeleton, {item.Materials.Count} empty mesh part(s)");
-            Gui.Tooltip(string.Join("\n", item.Materials.Select((mat, i) => $"part {i + 1}: {mat.Name}.mtrl")));
+            Lu.Tooltip(string.Join("\n", item.Materials.Select((mat, i) => $"part {i + 1}: {mat.Name}.mtrl")));
         }
 
         // For hair, the bones come from whichever vanilla hair the mod's skeleton entry points at,
         // so the generated model already fits the skeleton the game will load.
         var (basePath, fromHair) = _session.DummyBase(item, model.RaceGender);
-        Gui.Label("Skeleton");
+        Lu.Label("Skeleton");
         if (fromHair != null)
         {
             ImGui.TextColored(Theme.Accent, $"from hair {fromHair}");
-            Gui.Tooltip($"This race's skeleton entry points at the skeleton hair {fromHair} uses, so the generated model is built " +
-                       $"on that hair's bones.\n\n{basePath}");
+            Lu.Tooltip($"This race's skeleton entry uses hair {fromHair}, so the generated model uses that hair's bones.\n\n{basePath}");
         }
         else
         {
             ImGui.TextColored(Theme.Muted, "this model's own");
-            Gui.Tooltip(basePath);
+            Lu.Tooltip(basePath);
         }
 
         ImGui.Spacing();
-        Gui.HintWrapped("The build writes this model itself, so there is no file to keep in sync: change the materials and the "
-                     + "next build follows. Export a copy to model it in Blender via InstantEdit, then switch this race to File.");
+        Lu.HintWrapped("This model is generated on build. Export a copy to model it in Blender, then switch this race to File.");
         ImGui.Spacing();
-        using (Gui.Disabled(item.Materials.Count == 0))
+        using (Lu.Disabled(item.Materials.Count == 0))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.FileExport, "Export a copy",
-                    item.Materials.Count == 0 ? "Add a material first." : "Writes the generated model to a temp folder and copies its path."))
+            if (Lu.IconTextButton(FontAwesomeIcon.FileExport, "Export a copy",
+                    item.Materials.Count == 0 ? "Add a material first." : "Saves the generated model to a temporary folder and copies its path."))
                 _session.ExportDummyModel(item, model);
         }
     }
@@ -448,28 +541,27 @@ internal sealed class ModelInspector
     private void DrawModelVariants(PortItem item, RaceModelEntry model, FileDropRule drop)
     {
         if (model.VariantPaths.Count == 0)
-            Gui.Hint("(no files yet — add or drop at least two: each becomes an option)");
+            Lu.Hint("No files yet. Add or drop at least two; each becomes an option.");
         else
             PackPlaceUi.VariantGroupRow(_session, "##modelvariantgroup", _session.VariantGroupOf(model), g => _session.SetVariantGroup(model, g));
 
         int remove = -1;
+        var names = PortSession.VariantNames(model.VariantPaths);
         for (int i = 0; i < model.VariantPaths.Count; i++)
         {
             var path = model.VariantPaths[i];
             ImGui.PushID(i);
-            if (Gui.IconButton(FontAwesomeIcon.Trash, "Remove", "Remove this file", danger: true))
+            if (Lu.IconButton("Remove", FontAwesomeIcon.Trash, "Remove this file", danger: true))
                 remove = i;
             ImGui.SameLine();
             ImGui.PushStyleColor(ImGuiCol.Text, File.Exists(path) ? Theme.Muted : Theme.Bad);
-            bool open = ImGui.TreeNodeEx($"{Path.GetFileName(path)}##variant", ImGuiTreeNodeFlags.SpanAvailWidth);
+            bool open = ImGui.TreeNodeEx($"{names[i]}##variant", ImGuiTreeNodeFlags.SpanAvailWidth);
             ImGui.PopStyleColor();
-            Gui.Tooltip($"{path}\n\nOpen to choose which materials this variant's mesh parts use.");
+            Lu.Tooltip($"{path}\n\nOpen to choose which materials this variant's mesh parts use.");
 
             if (open)
             {
-                int index = i;
-                DrawMaterialWiring(item, model, path, model.VariantLinks(index),
-                    (slot, value) => ModelMaterialLinks.Store(model.EditVariantLinks(index), slot, value), "variant");
+                DrawMaterialWiring(item, model, path, i, "variant");
                 ImGui.TreePop();
             }
             ImGui.PopID();
@@ -482,13 +574,14 @@ internal sealed class ModelInspector
 
         ImGui.Spacing();
         var startFrom = model.VariantPaths.Count > 0 ? model.VariantPaths[^1] : model.SourcePath;
-        Gui.PickMultipleFiles("AddModelVariants", "Add file(s)", "Model files{.mdl}", picked =>
+        LocalWidgets.PickMultipleFiles("AddModelVariants", "Add files", "Model files{.mdl}", picked =>
         {
             model.VariantPaths.AddRange(picked.Where(p => !model.VariantPaths.Contains(p, StringComparer.OrdinalIgnoreCase)));
             model.IsVanillaDummy = false;
             _session.MarkDirty();
+            _tree.FitNewModel(item, picked);
         }, startFrom);
-        Gui.Tooltip("Or drop .mdl files / a folder of them on this button — dropping replaces the list.");
+        Lu.Tooltip("You can also drop .mdl files or a folder onto this button.");
         if (FileDrop.Target(drop.Reject, out var dropped))
             drop.OnDrop(dropped);
     }
@@ -501,27 +594,50 @@ internal sealed class ModelInspector
     {
         var subject = item.Subject;
         var mat = item.Materials[index];
-        Gui.SectionHeader(string.IsNullOrWhiteSpace(mat.Name) ? "(unnamed material)" : mat.Name,
-            $"Mesh slot {index + 1} of {subject.DisplayName}.");
+        Lu.SectionHeader(string.IsNullOrWhiteSpace(mat.Name) ? "(unnamed material)" : mat.Name);
+        Lu.Tooltip($"Mesh slot {index + 1} of {subject.DisplayName}.");
 
         string name = mat.Name;
-        if (Gui.LabeledInput("Name", "##MatName", ref name, 128, subject.DefaultMaterialName(index + 1, _session.NamingRace(item)),
-                "The .mtrl name — also the prefix of every texture name in this material."))
+        if (Lu.LabeledInput("Name", "##MatName", ref name, 128, subject.DefaultMaterialName(index + 1, _session.NamingRace(item)),
+                "The .mtrl name. It also prefixes the material's texture names."))
         {
             mat.Name = name;
             _session.MarkDirty();
         }
 
         int shaderIdx = (int)mat.ShaderType;
-        if (Gui.LabeledCombo("Shader", "##MatShader", ref shaderIdx, ShaderInfo.Labels,
+        if (Lu.LabeledCombo("Shader", "##MatShader", ref shaderIdx, ShaderInfo.Labels,
                 $"Shader pack: {ShaderInfo.ShaderPackName(mat.ShaderType)}"))
         {
             mat.ShaderType = (ShaderType)shaderIdx;
+            DyeableSetup.FollowShader(mat);
             _session.MarkDirty();
         }
 
+        if (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.Translucent)
+        {
+            Lu.Label("Translucent", "Blends see-through parts by opacity instead of cutting them off at 50%.");
+            bool translucent = mat.Translucent;
+            if (ImGui.Checkbox("##MatTranslucent", ref translucent))
+            {
+                mat.Translucent = translucent;
+                _session.MarkDirty();
+            }
+        }
+
+        if (GameNormal.ReadsBlueAsOpacity(mat.ShaderType) || mat.ShowBackfaces)
+        {
+            Lu.Label("Backfaces", "Draws faces seen from behind.");
+            bool backfaces = mat.ShowBackfaces;
+            if (ImGui.Checkbox("##MatBackfaces", ref backfaces))
+            {
+                mat.ShowBackfaces = backfaces;
+                _session.MarkDirty();
+            }
+        }
+
         // Where the .mtrl will come from, so a shader with no template is obvious now, not at build time.
-        Gui.Label("Template");
+        Lu.Label("Template");
         var resolved = _host.MaterialTemplates.Resolve(item, mat);
         if (resolved == null)
         {
@@ -534,11 +650,13 @@ internal sealed class ModelInspector
             ImGui.PopStyleColor();
 
             // What building does to the template, so a shader key change or a dropped texture is visible now.
-            var plan = MaterialPatcher.Plan(resolved.Template, mat.Textures.Select(t => t.Type), resolved.IsPreset);
+            // A dyeable diffuse is never written, so it adds no diffuse and no Compatibility switch.
+            var dyeable = DyeableSetup.DiffuseOf(mat);
+            var plan = MaterialPatcher.Plan(resolved.Template, mat.Textures.Where(t => t != dyeable).Select(t => t.Type), resolved.IsPreset);
             var changes = plan.Describe();
             if (changes.Length > 0)
             {
-                Gui.Label("On build", "What the build changes on the template for this material's textures.");
+                Lu.Label("On build", "How the template is updated for this material's textures on build.");
                 ImGui.PushStyleColor(ImGuiCol.Text, plan.NotWired.Any() ? Theme.Warn : Theme.Muted);
                 ImGui.TextWrapped(changes);
                 ImGui.PopStyleColor();
@@ -546,9 +664,9 @@ internal sealed class ModelInspector
         }
 
         PackPlaceUi.Row(_session, "##materialplace", mat.Option, $"With the item ({_session.Label(_session.PlaceOf(item))})", p => _session.SetPlace(mat, p),
-            "Where its .mtrl files go in the mod — and its textures, unless one of them is put elsewhere.");
+            "Where its .mtrl files and textures go in the mod.");
 
-        Gui.Label("Mesh slot", "The model's material slots are the materials in tree order. Reorder with the buttons below.");
+        Lu.Label("Mesh slot", "Material slots follow the tree order. Reorder with the buttons below.");
         ImGui.TextUnformatted($"{index + 1}");
 
         ImGui.Spacing();
@@ -556,8 +674,9 @@ internal sealed class ModelInspector
         if (races.Count == 1)
         {
             var raceName = subject.MaterialNameFor(mat.Name, races[0]);
-            Gui.LabeledValue("Written as", subject.MaterialGamePath(raceName, races[0]), "The .mtrl this material produces.");
-            Gui.LabeledValue("In the model", $"/{MaterialNaming.SanitizeFileName(raceName)}.mtrl",
+            var writtenAs = mat.ModPaths.TryGetValue(races[0]?.RaceCode ?? string.Empty, out var own) ? own : subject.MaterialGamePath(raceName, races[0]);
+            Lu.LabeledValue("Written as", writtenAs, "The .mtrl this material produces.");
+            Lu.LabeledValue("In the model", $"/{MaterialNaming.SanitizeFileName(raceName)}.mtrl",
                 "The material path to set on this mesh part in Blender / TexTools.");
         }
         else
@@ -565,8 +684,8 @@ internal sealed class ModelInspector
             // Hair ported to several races, or gear with models of both genders: one copy each,
             // and every model references the one its own race resolves to.
             ImGui.TextColored(Theme.Muted, item.Subject is GearSubject
-                ? "Written once per gender — each model references the one for its own:"
-                : "Written once per race — each race's model references its own name:");
+                ? "Written once per gender; each model uses its own:"
+                : "Written once per race; each race's model uses its own name:");
             if (ImGui.BeginTable("##PerRace", 2, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingStretchProp))
             {
                 foreach (var race in races)
@@ -576,7 +695,8 @@ internal sealed class ModelInspector
                     ImGui.TextColored(Theme.Muted, race?.DisplayName ?? "");
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted($"/{MaterialNaming.SanitizeFileName(raceName)}.mtrl");
-                    if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{subject.MaterialGamePath(raceName, race)}\n\nClick to copy.");
+                    var path = mat.ModPaths.TryGetValue(race?.RaceCode ?? string.Empty, out var own) ? own : subject.MaterialGamePath(raceName, race);
+                    if (ImGui.IsItemHovered()) ImGui.SetTooltip($"{path}\n\nClick to copy.");
                     if (ImGui.IsItemClicked()) ImGui.SetClipboardText($"/{MaterialNaming.SanitizeFileName(raceName)}.mtrl");
                 }
                 ImGui.EndTable();
@@ -584,36 +704,36 @@ internal sealed class ModelInspector
         }
 
         ImGui.Spacing();
-        Gui.Label("Preset");
+        Lu.Label("Preset");
         float applyW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Redo, "Apply");
         ImGui.SetNextItemWidth(-(applyW + ImGui.GetStyle().ItemSpacing.X));
-        ComboWheel.Combo("##ApplyPreset", ref _presetIndex, MaterialPresets.Names);
+        Lu.Combo("##ApplyPreset", ref _presetIndex, MaterialPresets.Names);
         ImGui.SameLine();
-        if (Gui.IconTextButton(FontAwesomeIcon.Redo, "Apply", "Replaces this material's shader and texture slots with the preset's."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Redo, "Apply", "Replaces this material's shader and texture slots with the preset's."))
             _tree.AskPreset(item, index, _presetIndex);
 
         ImGui.Spacing();
         ImGui.Spacing();
-        using (Gui.Disabled(index == 0))
-            if (Gui.IconButton(FontAwesomeIcon.ArrowUp, "up", "Move up — one mesh slot earlier"))
+        using (Lu.Disabled(index == 0))
+            if (Lu.IconButton("up", FontAwesomeIcon.ArrowUp, "Move up — one mesh slot earlier"))
                 _session.MoveMaterial(item, index, -1);
         ImGui.SameLine();
-        using (Gui.Disabled(index >= item.Materials.Count - 1))
-            if (Gui.IconButton(FontAwesomeIcon.ArrowDown, "down", "Move down — one mesh slot later"))
+        using (Lu.Disabled(index >= item.Materials.Count - 1))
+            if (Lu.IconButton("down", FontAwesomeIcon.ArrowDown, "Move down — one mesh slot later"))
                 _session.MoveMaterial(item, index, +1);
         ImGui.SameLine();
-        if (Gui.IconTextButton(FontAwesomeIcon.Copy, "Copy", "Copy this material, to paste it onto this or another model."))
+        if (Lu.IconTextButton(FontAwesomeIcon.Copy, "Copy", "Copy this material to paste onto this or another model."))
             _session.CopyMaterial(item, index);
         ImGui.SameLine();
-        using (Gui.Disabled(_session.CopiedMaterial == null))
+        using (Lu.Disabled(_session.CopiedMaterial == null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Paste, "Paste below",
+            if (Lu.IconTextButton(FontAwesomeIcon.Paste, "Paste below",
                     _session.CopiedMaterial is { } c ? $"Paste \"{c.Name}\" as the next mesh slot." : "Copy a material first."))
                 _tree.RequestPaste(item, index);
         }
         ImGui.SameLine();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove"))
+        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove"))
             _tree.AskRemoveMaterial(item, index);
         ImGui.PopStyleColor();
     }
@@ -626,9 +746,11 @@ internal sealed class ModelInspector
     {
         var mat = item.Materials[materialIndex];
         var tex = mat.Textures[index];
-        Gui.SectionHeader($"{TextureTypeInfo.DisplayName(tex.Type)} · {mat.Name}");
+        Lu.SectionHeader($"{TextureTypeInfo.DisplayName(tex.Type)} · {mat.Name}");
 
-        if (_textures.DrawFull(item.Subject, mat, tex, _host.Configuration.ShowThumbnails))
+        // Dyeable reads the item's models under the material races the build writes.
+        if (_textures.DrawFull(mat, tex, _host.Configuration.ShowThumbnails, item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)),
+                dyeable: () => DyeableSetup.SourceFor(item, materialIndex, race => _host.GameData.MaterialRaceFor(item.Subject, race))))
             _session.MarkDirty();
 
         // A shared slot writes no file of its own, so it goes nowhere.
@@ -647,7 +769,7 @@ internal sealed class ModelInspector
         ImGui.Spacing();
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        if (Gui.IconTextButton(FontAwesomeIcon.Trash, "Remove texture slot"))
+        if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove texture slot"))
             _session.RemoveTexture(item, materialIndex, index);
         ImGui.PopStyleColor();
     }

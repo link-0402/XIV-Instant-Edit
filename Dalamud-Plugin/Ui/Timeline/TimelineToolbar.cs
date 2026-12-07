@@ -2,172 +2,202 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
+using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui.Timeline;
 
-/// <summary> The row above the lanes: undo, redo, add, snapping, fit, the Bones window, load, the length and the playhead, then short messages. </summary>
+/// <summary>
+/// The action bar above the lanes, on one row: undo, redo, the play bar and on the right Scale events, Curves, the free camera
+/// and the Bones window. Also the status line's notes. Live, Preview and the time are in the header; layers are added from the lanes.
+/// </summary>
 internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers pickers, TimelineLoader loader, LivePosePanel livePose,
-    TimelineTexts texts, SaveFooter saveFooter, Window bonesWindow, BlenderMotionPanel blenderMotion)
+    TimelineTexts texts, SaveFooter saveFooter, Window bonesWindow, BlenderMotionPanel blenderMotion, PlayBar playBar, FreeCamera freeCamera,
+    CurveView curves)
 {
-    private const string AddMenu = "##timeline-add-menu";
-    private const string ControlsHelp =
-        "Drag an event to move it. Drag its edges to resize it.\n" +
-        "Drag the grip at the end of the ruler to change the length.\n" +
-        "Click or drag the ruler to move the playhead.\n" +
-        "Wheel scrolls. Ctrl+wheel zooms. Shift+wheel scrolls the lanes.\n" +
-        "Hold Alt while dragging to place freely.\n" +
-        "C cuts the motion at the playhead. Q and W remove the part before or after it.\n" +
-        "Drag a part's edges on the clip row to trim it.\n" +
-        "Right-click for more. Double-click a lane to add to it.";
+    /// <summary>The reason an item waits while the timeline reads, saves or builds.</summary>
+    public const string Busy = "Wait for the timeline to finish.";
 
-    private bool lengthActive;
-    private float lengthEdit;
-    private int readoutFrame = -1;
-    private string readout = string.Empty;
+    // The right end's width last frame and which switches were in it, to right-align it; 0 before it was drawn.
+    private float rightWidth;
+    private bool rightBones, rightScale;
+    // The right end is on a line of its own, the bar leaving no room for it.
+    private bool rightBelow;
 
+    /// <summary> The free camera's tooltip: its keys and its speed now, in metres a second. </summary>
+    internal static string FreeCameraTip(float speed) =>
+        $"Fly the camera with WASD, E and Q.\nDrag to look, scroll to change speed ({speed:0.#} m/s), and hold Shift to move faster.";
+
+    /// <summary>
+    /// Draws the bar for <paramref name="current"/>, the editor on screen: a prop's view's undoes and redoes on the clip's
+    /// history and has no Scale events. Curves, Free camera and Bones keep to
+    /// the right and move to a line of their own when the bar leaves no room for them.
+    /// </summary>
     public void Draw(TimelineEditor current)
     {
-        var readOnly = session.ReadOnly;
-        var history = current.History;
-        if (Widgets.IconButton("##timeline-undo", FontAwesomeIcon.Undo, "Undo the last change (Ctrl+Z)", !readOnly && history.CanUndo))
-            current.Undo();
-        ImGui.SameLine(0, Theme.Scaled(2));
-        if (Widgets.IconButton("##timeline-redo", FontAwesomeIcon.Redo, "Redo the change (Ctrl+Y)", !readOnly && history.CanRedo))
-            current.Redo();
-
+        TimelineUi.DrawUndoRedo("##timeline", current, session.ReadOnly);
         ImGui.SameLine(0, Theme.Scaled(12));
-        if (Widgets.IconButton("##timeline-add", FontAwesomeIcon.Plus, "Add an expression, lip sync, sound, effect or prop at the playhead, a bone layer, or your LivePose adjustments", !readOnly))
-            ImGui.OpenPopup(AddMenu);
-        DrawAddMenu(current);
-        ImGui.SameLine(0, Theme.Scaled(2));
-        if (TimelineUi.Toggle("##timeline-snap", FontAwesomeIcon.Magnet, current.Snap,
-                current.Snap ? "Snapping is on. Drags stick to starts, ends and the playhead. Hold Alt to place freely." : "Snapping is off."))
-            current.Snap = !current.Snap;
-        ImGui.SameLine(0, Theme.Scaled(2));
-        if (TimelineUi.Toggle("##timeline-scale", FontAwesomeIcon.ArrowsAltH, current.ScaleEvents,
-                current.ScaleEvents ? "Scale events with length is on. A new length moves and stretches the events too." : "Scale events with length is off. A new length keeps the events where they are."))
+        playBar.Draw("##timeline-play");
+        DrawRight(current);
+    }
+
+    /// <summary>
+    /// The status line's notes of a prop's view <paramref name="view"/>: an edit of the prop's layers its editor refused or noted.
+    /// The clip's own notes come from <see cref="Notes"/>, with the clip's editor.
+    /// </summary>
+    public static IEnumerable<StatusNote> ViewNotes(TimelineEditor view)
+    {
+        if (view.LastError is { } error)
+            yield return new StatusNote("prop-edit-error", StatusKind.Error, error);
+        if (view.LastNotice is { } notice)
+            yield return new StatusNote("prop-edit-notice", StatusKind.Notice, notice);
+    }
+
+    /// <summary>
+    /// The bar's right end: Scale events when the clip's length can change, Curves and Bones when the document takes bone layers
+    /// (an expression's own timeline has no bones to pose; its face does), and Free camera. On the bar's right, or on a line of
+    /// its own when the bar is full.
+    /// </summary>
+    private void DrawRight(TimelineEditor current)
+    {
+        var bones = current.Document.Layered;
+        var scale = !current.KeepsLength && current.Document.Face == null;
+        var spacing = ImGui.GetStyle().ItemSpacing.X;
+        var width = rightWidth > 0 && rightBones == bones && rightScale == scale ? rightWidth
+            : ButtonWidth("Free camera") + (bones ? 2 * spacing + ButtonWidth("Curves") + ButtonWidth("Bones") : 0) +
+              (scale ? spacing + ButtonWidth(ScaleEventsLabel) : 0);
+        var after = ImGui.GetItemRectMax().X - ImGui.GetWindowPos().X + Theme.Scaled(12);
+        var right = ImGui.GetContentRegionMax().X - width;
+        // Some room to spare before it comes back up, so the bar doesn't jump back and forth at one width.
+        rightBelow = rightBelow ? right < after + Theme.Scaled(24) : right < after;
+        if (!rightBelow)
+            ImGui.SameLine(right);
+        else
+            ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), right));
+        var start = ImGui.GetCursorScreenPos().X;
+        if (scale)
+        {
+            DrawScaleEvents(current);
+            ImGui.SameLine();
+        }
+        if (bones)
+        {
+            DrawCurves();
+            ImGui.SameLine();
+        }
+        DrawFreeCamera();
+        if (bones)
+        {
+            ImGui.SameLine();
+            DrawBonesButton(current);
+        }
+        rightWidth = ImGui.GetItemRectMax().X - start;
+        rightBones = bones;
+        rightScale = scale;
+    }
+
+    private static float ButtonWidth(string label) => ImGui.CalcTextSize(label).X + ImGui.GetStyle().FramePadding.X * 2;
+
+    private const string ScaleEventsLabel = "Scale events";
+
+    /// <summary> Scale events with length, a toggle filled while a new length moves and stretches the events. </summary>
+    private static void DrawScaleEvents(TimelineEditor current)
+    {
+        bool clicked;
+        var on = current.ScaleEvents;
+        using (ImRaii.PushId("##timeline-scale-events"))
+            clicked = Lu.ToggleButton(ScaleEventsLabel, ref on);
+        TimelineUi.Tip(TimelineUi.ScaleEventsTip(current.ScaleEvents));
+        if (clicked)
             current.ScaleEvents = !current.ScaleEvents;
-        ImGui.SameLine(0, Theme.Scaled(2));
-        if (Widgets.IconButton("##timeline-fit", FontAwesomeIcon.Expand, "Show the whole timeline (F)"))
-            current.Fit();
-        // An expression's face takes no bone layers, so it has no bones to pose.
-        if (!current.Document.Expression)
-        {
-            ImGui.SameLine(0, Theme.Scaled(2));
-            if (TimelineUi.Toggle("##timeline-bones", FontAwesomeIcon.Child, bonesWindow.IsOpen, bonesWindow.IsOpen
-                    ? "Close the Bones window."
-                    : "Open the Bones window: pick bones on a body map and pose them in the selected bone layer."))
-                TimelineUi.Toggle(bonesWindow);
-            ImGui.SameLine(0, Theme.Scaled(2));
-            blenderMotion.DrawButton(current);
-        }
-        ImGui.SameLine(0, Theme.Scaled(2));
-        loader.DrawButton();
-
-        ImGui.SameLine(0, Theme.Scaled(12));
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, "Length");
-        ImGui.SameLine(0, Theme.Gap);
-        ImGui.SetNextItemWidth(Theme.Scaled(72));
-        // While typing, the field shows what was typed; Enter or leaving it applies the length once.
-        var seconds = lengthActive ? lengthEdit : current.Document.Length / (float)TimelineDocument.Fps;
-        using (ImRaii.Disabled(readOnly || current.FixedLength))
-        {
-            if (ImGui.InputFloat("##timeline-length", ref seconds, 0, 0, "%.2f"))
-                lengthEdit = seconds;
-            if (ImGui.IsItemActivated())
-                lengthEdit = seconds;
-            lengthActive = ImGui.IsItemActive();
-            if (ImGui.IsItemDeactivatedAfterEdit() && float.IsFinite(lengthEdit))
-                current.SetLength(TimelineWindowViews.Frames(lengthEdit));
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(current.FixedLength
-                ? "An expression's timeline keeps its length."
-                : "Stretches the motion to this length. Press Enter to apply it. Trim it on the clip row.");
-        ImGui.SameLine(0, Theme.Scaled(3));
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, "s");
-
-        ImGui.SameLine(0, Theme.Scaled(16));
-        if (current.Playhead != readoutFrame)
-        {
-            readoutFrame = current.Playhead;
-            readout = "Playhead " + TimelineWindowViews.FrameText(readoutFrame);
-        }
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Label, readout);
-        ImGui.SameLine(0, Theme.Gap);
-        Widgets.HelpTip(ControlsHelp);
     }
 
-    private void DrawAddMenu(TimelineEditor current)
+    /// <summary> Curves, a toggle filled while the curve strip shows under the lanes. </summary>
+    private void DrawCurves()
     {
-        using var popup = ImRaii.Popup(AddMenu);
-        if (!popup.Success)
-            return;
-        foreach (var kind in TimelineWindowViews.AddKinds)
-            if (ImGui.MenuItem(TimelineWindowViews.AddKindName(kind)))
-                pickers.Request(kind, current.Playhead, null);
-        // An expression's face takes no bone layers.
-        if (current.Document.Expression)
-            return;
-        ImGui.Separator();
-        foreach (var kind in TimelineWindowViews.LayerKinds)
-        {
-            if (ImGui.MenuItem($"{MotionEdits.KindName(kind)} layer"))
-                current.AddLayer(kind, 0, Math.Max(TimelineDocument.MinLength, current.Document.Length));
-            if (ImGui.IsItemHovered())
-                ImGui.SetTooltip(TimelineWindowViews.LayerKindHint(kind) + " Covers the whole clip; drag its ends to narrow it.");
-        }
-        if (session.Source == null)
-            return;
-        ImGui.Separator();
-        livePose.DrawItems(session.Source);
+        bool clicked;
+        var on = curves.Shown;
+        using (ImRaii.PushId("##timeline-curves"))
+            clicked = Lu.ToggleButton("Curves", ref on);
+        TimelineUi.Tip(curves.Shown ? "Hide the curves." : "Show the selected bone's rotation and position curves below the lanes.");
+        if (clicked)
+            curves.Shown = !curves.Shown;
     }
 
-    /// <summary> One line each for an import running or done, an edit the editor refused and a header length the motion disagrees with. </summary>
-    public void DrawMessages(TimelineEditor current)
+    /// <summary> Free camera, a toggle filled while it flies, also from /ie cam. </summary>
+    private void DrawFreeCamera()
     {
-        if (texts.HeaderNote != null)
-            TimelineUi.Note(null, Theme.Muted, texts.HeaderNote);
-        pickers.DrawImportStatus();
+        var blocked = freeCamera.On ? null : freeCamera.Blocked;
+        bool clicked;
+        var on = freeCamera.On;
+        using (ImRaii.PushId("##timeline-free-camera"))
+            clicked = Lu.ToggleButton("Free camera", ref on, enabled: blocked == null);
+        TimelineUi.Tip(blocked ?? FreeCameraTip(freeCamera.Speed));
+        if (clicked && blocked == null)
+        {
+            freeCamera.Toggle();
+            // The keys fly it at once: the game gets the keyboard, not this window and its shortcuts.
+            if (freeCamera.On)
+                ImGuiP.FocusWindow(default(ImGuiWindowPtr));
+        }
+    }
+
+    /// <summary> Bones, a toggle filled while the Bones window is open. </summary>
+    private void DrawBonesButton(TimelineEditor current)
+    {
+        bool clicked;
+        var on = bonesWindow.IsOpen;
+        using (ImRaii.PushId("##timeline-bones"))
+            clicked = Lu.ToggleButton("Bones", ref on);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(TimelineUi.BonesWindowTip(bonesWindow.IsOpen, current.Document.Face != null));
+        if (clicked)
+            TimelineUi.Toggle(bonesWindow);
+    }
+
+    /// <summary>
+    /// The status line's notes from the editor and the panels: an edit the editor refused or noted, a header length the
+    /// motion disagrees with, an import, the loader, effects that stop, Blender, saved
+    /// layers and the .livepose note. Each kind keeps the order the status line shows it in.
+    /// </summary>
+    public IEnumerable<StatusNote> Notes(TimelineEditor current)
+    {
+        var notes = new List<StatusNote>();
         if (current.LastError is { } error)
-            TimelineUi.Note(null, Theme.Warning, error);
+            notes.Add(new StatusNote("edit-error", StatusKind.Error, error));
+        if (current.LastNotice is { } notice)
+            notes.Add(new StatusNote("edit-notice", StatusKind.Notice, notice));
         if (current.LastRemoval is { } removal && TimelineWindowViews.RemovalStatus(removal) is { } removed)
-            TimelineUi.Note(null, Theme.Muted, removed);
-        loader.DrawStatus();
-        livePose.DrawNote();
-        DrawEffectProblems(current);
-        blenderMotion.DrawStatus(current);
-        saveFooter.DrawSavedLayers();
+            notes.Add(new StatusNote("removal", StatusKind.Notice, removed));
+        if (texts.HeaderNote != null)
+            notes.Add(new StatusNote("header", StatusKind.Notice, texts.HeaderNote));
+        notes.AddRange(pickers.Notes());
+        notes.AddRange(loader.Notes());
+        if (EffectProblems(current) is { } effects)
+            notes.Add(effects);
+        notes.AddRange(blenderMotion.Notes(current));
+        notes.AddRange(saveFooter.Notes());
+        notes.AddRange(livePose.Notes());
+        return notes;
     }
 
-    /// <summary> Effects that stop although the animation goes on, and the button that keeps them going. </summary>
-    private void DrawEffectProblems(TimelineEditor current)
+    /// <summary> Effects that stop although the animation goes on, with the button that keeps them going; null when none do. </summary>
+    private StatusNote? EffectProblems(TimelineEditor current)
     {
         if (texts.EffectWarning is not { } warning || texts.EffectProblems.IsEmpty)
-            return;
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Warning, "⚠ " + warning);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip(string.Join("\n", texts.EffectProblems.Select(p => p.Text)));
-        ImGui.SameLine(0, Theme.Gap);
-        using (ImRaii.Disabled(session.ReadOnly))
-        {
-            if (ImGui.SmallButton(texts.EffectEvents == 1 ? "Keep it looping" : "Keep them looping"))
+            return null;
+        return new StatusNote("effects", StatusKind.Warning, "⚠ " + warning, texts.EffectEvents == 1 ? "Keep it looping" : "Keep them looping", () =>
             {
                 // The copies are packaged like imports; the edit's own undo puts the original effects back.
                 foreach (var copy in texts.EffectCopies)
                     session.Imports[copy.GamePath] = copy;
                 current.Commit(TimelineEffectCheck.Fix(current.Document, texts.EffectProblems));
-            }
-        }
-        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(texts.EffectCopies.IsEmpty
-                ? "Sets Loop/wait to -1, which loops an effect until the animation ends. Save to keep the change."
-                : "Sets Loop/wait to -1 and uses copies of the effects that keep going: no kill of their own, sounds that loop. " +
-                  "Save to keep the change.");
+            },
+            string.Join("\n", texts.EffectProblems.Select(p => p.Text)),
+            texts.EffectCopies.IsEmpty
+                ? "Sets Loop/wait to -1 so effects loop until the animation ends. Save to keep the change."
+                : "Sets Loop/wait to -1 and uses copies of the effects that don't stop early, with looping sounds. " +
+                  "Save to keep the change.",
+            !session.ReadOnly);
     }
 }

@@ -17,12 +17,44 @@ internal static class TimelineUi
         FontAwesomeIcon.Running, FontAwesomeIcon.Smile, FontAwesomeIcon.CommentDots, FontAwesomeIcon.VolumeUp,
         FontAwesomeIcon.Magic, FontAwesomeIcon.Toolbox, FontAwesomeIcon.EllipsisH,
     ];
-    // Offset, amplitude and pose layers.
-    public static readonly FontAwesomeIcon[] LayerIcons = [FontAwesomeIcon.Bone, FontAwesomeIcon.WaveSquare, FontAwesomeIcon.StreetView, FontAwesomeIcon.ArrowsAltH];
+    // Offset, amplitude, pose, symmetry, pin, fix, idle, swing, smooth motion, noise, look-at, link, repeat, balance, copy motion, expression mix,
+    // penetration and mouth shapes layers, by kind number; the removed kinds 13 and 15 (MotionLayerKinds.Removed) keep their slots, which nothing shows.
+    public static readonly FontAwesomeIcon[] LayerIcons =
+    [
+        FontAwesomeIcon.Bone, FontAwesomeIcon.WaveSquare, FontAwesomeIcon.StreetView, FontAwesomeIcon.ArrowsAltH, FontAwesomeIcon.Thumbtack, FontAwesomeIcon.Wrench,
+        FontAwesomeIcon.Wind, FontAwesomeIcon.Sync, FontAwesomeIcon.Feather, FontAwesomeIcon.Random, FontAwesomeIcon.Eye, FontAwesomeIcon.Handshake,
+        FontAwesomeIcon.Redo, FontAwesomeIcon.Water, FontAwesomeIcon.BalanceScale, FontAwesomeIcon.Water, FontAwesomeIcon.Clone, FontAwesomeIcon.Smile,
+        FontAwesomeIcon.Bullseye, FontAwesomeIcon.Surprise,
+    ];
 
     public static FontAwesomeIcon LaneIcon(TimelineLane lane) => LaneIcons[Math.Min((int)lane, LaneIcons.Length - 1)];
 
     public static FontAwesomeIcon LayerIcon(MotionLayerKind kind) => LayerIcons[Math.Min((int)kind, LayerIcons.Length - 1)];
+
+    /// <summary>A balance layer's Allowed Drift presets, least first.</summary>
+    public static readonly PinSensitivity[] Drifts = [PinSensitivity.Strict, PinSensitivity.Normal, PinSensitivity.Loose];
+
+    /// <summary>An Allowed Drift preset's name: Small holds the least, Large the most.</summary>
+    public static string Drift(PinSensitivity drift) => drift switch
+    {
+        PinSensitivity.Strict => "Small",
+        PinSensitivity.Loose => "Large",
+        _ => "Normal",
+    };
+
+    /// <summary>
+    /// A planted pin's Hold Down presets, the firmest first. The names run opposite to the presets': Strict holds the bone the most,
+    /// so it is the widest preset, <see cref="PinSensitivity.Loose"/>.
+    /// </summary>
+    public static readonly PinSensitivity[] HoldDowns = [PinSensitivity.Loose, PinSensitivity.Normal, PinSensitivity.Strict];
+
+    /// <summary>A Hold Down preset's name (see <see cref="HoldDowns"/>).</summary>
+    public static string HoldDown(PinSensitivity preset) => preset switch
+    {
+        PinSensitivity.Loose => "Strict",
+        PinSensitivity.Strict => "Loose",
+        _ => "Normal",
+    };
 
     public static uint U32(Vector4 colour) => ImGui.GetColorU32(colour);
 
@@ -52,7 +84,7 @@ internal static class TimelineUi
         var dismissed = false;
         if (dismissId != null)
         {
-            dismissed = Widgets.GhostIconButton(dismissId, FontAwesomeIcon.Times, "Dismiss");
+            dismissed = Lu.GhostIconButton(dismissId, FontAwesomeIcon.Times, "Dismiss");
             ImGui.SameLine(0, Theme.Gap);
         }
         ImGui.AlignTextToFramePadding();
@@ -61,13 +93,30 @@ internal static class TimelineUi
         return dismissed;
     }
 
-    /// <summary> An icon button that stays filled while its setting is on. </summary>
-    public static bool Toggle(string id, FontAwesomeIcon icon, bool on, string tooltip)
+    /// <summary>
+    /// Undo and Redo for <paramref name="current"/>'s history, on one line. <paramref name="id"/> starts both ids, so the
+    /// Timeline and the Bones window each draw their own; both are disabled while <paramref name="readOnly"/>.
+    /// </summary>
+    public static void DrawUndoRedo(string id, TimelineEditor current, bool readOnly)
     {
-        using var colour = ImRaii.PushColor(ImGuiCol.Button, Theme.Selection, on)
-            .Push(ImGuiCol.ButtonHovered, Theme.WithAlpha(Theme.Selection, .85f), on);
-        return Widgets.IconButton(id, icon, tooltip);
+        var history = current.History;
+        if (Lu.IconButton(id + "-undo", FontAwesomeIcon.Undo, "Undo (Ctrl+Z)", !readOnly && history.CanUndo))
+            current.Undo();
+        ImGui.SameLine(0, Theme.Scaled(2));
+        if (Lu.IconButton(id + "-redo", FontAwesomeIcon.Redo, "Redo (Ctrl+Y)", !readOnly && history.CanRedo))
+            current.Redo();
     }
+
+    /// <summary> The Bones window switch's tooltip, on the action bar's Bones and the View menu's Bones window. </summary>
+    public static string BonesWindowTip(bool open, bool face) =>
+        open ? "Close the Bones window."
+        : face ? "Open the Bones window to pick and pose face bones in the selected bone layer."
+        : "Open the Bones window to pick bones on a body map and pose them in the selected bone layer.";
+
+    /// <summary> Scale events with length's tooltip, on the action bar and in the length popup. </summary>
+    public static string ScaleEventsTip(bool on) => on
+        ? "Scale events with length is on. Changing the length also moves and stretches events."
+        : "Scale events with length is off. Changing the length leaves events where they are.";
 
     /// <summary> Opens <paramref name="window"/> in front, or closes it. </summary>
     public static void Toggle(Window window)
@@ -90,6 +139,9 @@ internal static class TimelineUi
 
     public static TimelineEvent With(TimelineEvent ev, TimelineField field, double value) => With(ev, field.Name, value);
 
+    /// <summary> The event with <paramref name="field"/> set; an Async VFX's Keep looping clears its Stops at (<see cref="TimelineEffectCheck.WithLoop"/>). </summary>
     public static TimelineEvent With(TimelineEvent ev, string field, double value) =>
-        ev with { Values = (ev.Values ?? ImmutableDictionary<string, double>.Empty).SetItem(field, value) };
+        ev.Magic == "C173" && field == TimelineEffectCheck.LoopField
+            ? TimelineEffectCheck.WithLoop(ev, value)
+            : ev with { Values = (ev.Values ?? ImmutableDictionary<string, double>.Empty).SetItem(field, value) };
 }

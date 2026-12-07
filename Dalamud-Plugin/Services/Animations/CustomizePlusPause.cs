@@ -59,7 +59,7 @@ internal sealed class CustomizePlusPause
             var (breaking, _) = apiVersion.InvokeFunc();
             if (breaking != ApiVersion)
             {
-                problem = $"Customize+ could not be paused (unsupported IPC version {breaking})";
+                problem = $"Customize+ could not be paused (unsupported version {breaking})";
                 return null;
             }
             var (found, profile) = activeProfile.InvokeFunc(objectIndex);

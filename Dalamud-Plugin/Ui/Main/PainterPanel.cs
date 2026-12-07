@@ -116,7 +116,7 @@ internal sealed class PainterPanel
 
     public static (string Value, string Detail, Vector4 Colour) Dot(PainterConnectionState state, string painterPluginVersion) => state switch
     {
-        PainterConnectionState.Online => ("Online", "Substance Painter's XIV Instant Edit plugin is reachable.", Theme.Online),
+        PainterConnectionState.Online => ("Online", "The XIV Instant Edit plugin in Substance Painter is ready.", Theme.Online),
         PainterConnectionState.VersionMismatch => ("Mismatch", PainterStatus.MismatchMessage(painterPluginVersion, ComponentVersions.PainterPluginMinimum), Theme.Mismatch),
         _ => ("Offline", "Start Substance Painter with the XIV Instant Edit plugin enabled to paint textures.", Theme.Offline),
     };
@@ -190,9 +190,9 @@ internal sealed class PainterPanel
         if (draft is null)
         {
             if (_painterDraftError.Length > 0)
-                Widgets.Banner("##painter-error", FeedbackSeverity.Error, _painterDraftError);
+                Lu.Banner("##painter-error", LinkUi.Severity.Error, _painterDraftError);
             else
-                Widgets.HintWrapped(_painterLoadingText);
+                Lu.HintWrapped(_painterLoadingText);
             ImGui.Spacing();
             if (ImGui.Button("Close"))
                 ImGui.CloseCurrentPopup();
@@ -202,12 +202,10 @@ internal sealed class PainterPanel
 
         var skin = draft.Request.Scope == PainterScope.Skin;
         ImGui.TextColored(Theme.Text, draft.Title);
-        Widgets.HintWrapped(skin
-            ? "Painter gets your character's bare skin, whatever it wears: the torso, hands, legs and feet of your smallclothes on the skin material " +
-              "they share, with the current textures as its bottom layer, so paint can cross the wrists, waist and ankles. Tick the head to paint " +
-              "across the neck too. Press Send to game in Painter's XIV Instant Edit panel to apply the ticked textures; each goes through a texture session with a backup."
-            : "Painter gets the mesh and one texture set per material, with the current textures as its bottom layer. " +
-              "Press Send to game in Painter's XIV Instant Edit panel to apply the ticked textures; each goes through a texture session with a backup.");
+        Lu.HintWrapped(skin
+            ? "Opens your character's bare skin as one project so you can paint across body parts. " +
+              "Tick the head to include the neck. Use Send to game in Painter to apply ticked textures."
+            : "Opens the mesh with one texture set per material. Use Send to game in Painter to apply ticked textures.");
         ImGui.Spacing();
 
         using (var list = ImRaii.Child("##painter-list", new Vector2(Theme.Scaled(720), Theme.Scaled(380)), true))
@@ -218,7 +216,7 @@ internal sealed class PainterPanel
                     DrawPainterSet(set, draft.InProject(set));
                 if (skin)
                 {
-                    Widgets.SectionHeader("Parts", "your smallclothes and your face");
+                    Lu.SectionHeader("Parts", "your smallclothes and your face");
                     using (ImRaii.Disabled())
                     {
                         var always = true;
@@ -233,16 +231,16 @@ internal sealed class PainterPanel
                 }
                 else if (draft.Siblings.Count > 0)
                 {
-                    Widgets.SectionHeader("Models sharing these materials", "their areas can be painted in the same texture set");
+                    Lu.SectionHeader("Models sharing these materials", "their areas can be painted in the same texture set");
                     foreach (var sibling in draft.Siblings)
                         DrawPainterSibling(sibling);
                     ImGui.Spacing();
                 }
                 if (draft.Warnings.Count > 0)
                 {
-                    Widgets.SectionHeader("Notes");
+                    Lu.SectionHeader("Notes");
                     foreach (var warning in draft.Warnings.Take(8))
-                        Widgets.HintWrapped(warning);
+                        Lu.HintWrapped(warning);
                 }
             }
         }
@@ -256,19 +254,19 @@ internal sealed class PainterPanel
             var name = draft.NewModName;
             ImGui.SetNextItemWidth(Theme.Scaled(320));
             if (ImGui.InputTextWithHint("##painter-mod-name", "Mod name", ref name, 120))
-                draft.NewModName = name;
-            Widgets.HelpTip("The first send that changes a vanilla texture creates this mod and enables it in the actor's collection. Later vanilla textures from this project join it.");
+                draft.NewModName = Services.PathRules.PlainDashes(name);
+            Lu.HelpTip("The first vanilla texture you send creates this mod in the actor's collection. Later ones are added to it.");
         }
 
         ImGui.Spacing();
         var state = State;
         var (value, detail, colour) = Dot(state, PainterPluginVersion);
         ImGui.AlignTextToFramePadding();
-        Widgets.StatusDot("Painter", colour, value, detail);
+        Lu.StatusDot("Painter", colour, value, detail);
         if (state == PainterConnectionState.Offline)
         {
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.HintWrapped("Painter starts automatically when sending, if its executable is found.");
+            Lu.HintWrapped("Painter starts automatically when sending, if its executable is found.");
         }
 
         ImGui.Spacing();
@@ -293,15 +291,15 @@ internal sealed class PainterPanel
     /// <param name="inProject">Whether a ticked model draws the set; its textures can't be ticked otherwise.</param>
     private static void DrawPainterSet(PainterDraftSet set, bool inProject)
     {
-        Widgets.SectionHeader(set.Label, set.ShaderPackage);
+        Lu.SectionHeader(set.Label, set.ShaderPackage);
         if (set.Textures.Count == 0)
         {
-            Widgets.HintWrapped(set.Problem.Length > 0 ? set.Problem : "No textures could be read for this material.");
+            Lu.HintWrapped(set.Problem.Length > 0 ? set.Problem : "No textures could be read for this material.");
             ImGui.Spacing();
             return;
         }
         if (!inProject)
-            Widgets.HintWrapped("Tick its model below to paint it too.");
+            Lu.HintWrapped("Tick its model below to paint it too.");
         using var outside = ImRaii.Disabled(!inProject);
         foreach (var texture in set.Textures)
         {
@@ -311,7 +309,7 @@ internal sealed class PainterPanel
                 if (ImGui.Checkbox("##send", ref selected))
                     texture.Selected = selected;
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.Badge(texture.Role, RoleColour(texture.Texture.Usage));
+            Lu.Badge(texture.Role, RoleColour(texture.Texture.Usage));
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(texture.Editable ? Theme.Text : Theme.Muted, Path.GetFileName(texture.Texture.GamePath));
             if (ImGui.IsItemHovered())
@@ -405,13 +403,13 @@ internal sealed class PainterPanel
             return;
         if (painter.StoreError.Length > 0)
         {
-            Widgets.Banner("##painter-store-error", FeedbackSeverity.Error, painter.StoreError);
+            Lu.Banner("##painter-store-error", LinkUi.Severity.Error, painter.StoreError);
             ImGui.Spacing();
         }
         var jobs = painter.Jobs.OrderByDescending(job => job.LastSent ?? job.Created).ToList();
         if (jobs.Count == 0)
             return;
-        Widgets.SectionHeader("Substance Painter projects", jobs.Count == 1 ? "1 project" : $"{jobs.Count} projects");
+        Lu.SectionHeader("Substance Painter projects", jobs.Count == 1 ? "1 project" : $"{jobs.Count} projects");
         var busy = Busy.IsBusy;
         var sessions = _textures.Sessions.ToDictionary(session => session.Id);
         foreach (var job in jobs)
@@ -423,15 +421,15 @@ internal sealed class PainterPanel
                 PainterJobState.Failed => ("Needs attention", Theme.Conflict),
                 _ => ("Opening", Theme.Info),
             };
-            Widgets.Badge(label, colour);
+            Lu.Badge(label, colour);
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(Theme.Text, job.DisplayName);
             ImGui.SameLine(0, Theme.Gap);
             ImGui.TextColored(Theme.Muted, job.Targets.Count == 1 ? "1 texture" : $"{job.Targets.Count} textures");
             if (job.Message.Length > 0)
-                Widgets.HintWrapped(job.Message + (job.LastSent is { } sent ? $" · last send {sent.ToLocalTime():g}" : ""));
+                Lu.HintWrapped(job.Message + (job.LastSent is { } sent ? $" · last sent {sent.ToLocalTime():g}" : ""));
             if (job.ProjectPath.Length > 0)
-                Widgets.HintWrapped("Project: " + job.ProjectPath);
+                Lu.HintWrapped("Project: " + job.ProjectPath);
             if (PainterBlockedTextures(job, sessions) is { Length: > 0 } blocked)
             {
                 using var wrap = ImRaii.TextWrapPos(0f);
@@ -443,8 +441,8 @@ internal sealed class PainterPanel
                     ReopenPainterJob(job);
                 if (ImGui.IsItemHovered())
                     ImGui.SetTooltip(job.ProjectPath.Length > 0
-                        ? "Opens the saved project in Painter (start Painter from here, or open the file in Painter yourself)."
-                        : "Creates the project in Painter again from the files this project started with.");
+                        ? "Opens the saved project in Painter."
+                        : "Recreates the project in Painter from its original files.");
             }
             ImGui.SameLine();
             if (ImGui.Button("Discard"))
@@ -467,8 +465,8 @@ internal sealed class PainterPanel
                 : $"{conflicts} textures can't be sent until their sessions below are reconnected.");
         if (missing > 0)
             lines.Add(missing == 1
-                ? "1 texture's session was discarded, so Painter can't send it anymore."
-                : $"{missing} textures' sessions were discarded, so Painter can't send them anymore.");
+                ? "1 texture's session was discarded, so Painter can no longer send it."
+                : $"{missing} textures' sessions were discarded, so Painter can no longer send them.");
         return string.Join(" ", lines);
     }
 
@@ -520,9 +518,8 @@ internal sealed class PainterPanel
         ImGui.SetNextWindowSizeConstraints(Theme.Scaled(440, 0), Theme.Scaled(640, 400));
         if (!ImGui.BeginPopupModal(PainterDiscardDialog, ImGuiWindowFlags.AlwaysAutoResize))
             return;
-        Widgets.SectionHeader("Discard this Painter project?");
-        Widgets.HintWrapped("Instant Edit forgets the project: Painter can no longer send its textures, and the texture sessions it opened and its cached files are removed. " +
-                            "The saved Painter file, the mods and their backups stay.");
+        Lu.SectionHeader("Discard this Painter project?");
+        Lu.HintWrapped("Forgets the project so Painter can no longer send its textures. Your saved Painter file and mods are kept.");
         ImGui.Spacing();
         if (ImGui.Button("Discard project") && _discardPainterJob is { } id && _painter is { } painter)
         {

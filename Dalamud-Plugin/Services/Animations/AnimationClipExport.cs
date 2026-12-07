@@ -3,6 +3,7 @@ using System.Diagnostics;
 using Dalamud.Plugin.Services;
 using FFXIVClientStructs.Havok.Animation.Animation;
 using FFXIVClientStructs.Havok.Animation.Rig;
+using FFXIVClientStructs.Havok.Common.Base.Math.QsTransform;
 using InstantEdit.Models;
 
 namespace InstantEdit.Services.Animations;
@@ -48,6 +49,7 @@ internal static class AnimationClipExport
         private readonly double[] times;
         private AnimationNative.Document? document, skeletonDocument;
         private AnimationNative.Sampler? sampler;
+        private AnimationBrokenTracks? brokenTracks;
 
         public Session(byte[] papBytes, byte[] sklb, AnimationClip clip, SkeletonCandidate source)
         {
@@ -59,16 +61,24 @@ internal static class AnimationClipExport
                 document = new AnimationNative.Document(pap.Havok);
                 skeletonDocument = new AnimationNative.Document(AnimationPap.SkeletonHavok(sklb));
                 if (clip.BindingIndex < 0 || clip.BindingIndex >= document.Container->Bindings.Length)
-                    throw new InvalidDataException("The animation file no longer has the captured clip.");
+                    throw new InvalidDataException("The animation file no longer contains the captured clip.");
                 description = AnimationSkeleton.SelectSource(skeletonDocument.Container, source.Skeleton.Fingerprint, source.Source.LeadingBones);
                 var binding = document.Container->Bindings[clip.BindingIndex].ptr;
                 if (clip.BindingFingerprint.Length > 0 && AnimationNative.Fingerprint(binding) != clip.BindingFingerprint)
                     throw new InvalidDataException("The animation changed since it was captured. Play the animation again.");
                 sampler = new AnimationNative.Sampler(AnimationSkeleton.Materialize(description, arena), binding);
+                brokenTracks = new AnimationBrokenTracks(description.Bones.Length);
                 var animation = binding->Animation.ptr;
+                if (animation == null)
+                    throw new InvalidDataException("The animation file no longer contains the captured clip.");
                 var duration = animation->Duration;
                 // A pose-only clip has no length: one frame describes it.
                 var count = duration > 0 ? AnimationPoseRules.SampleCount(duration, AnimationNative.SourceFrameCount(animation)) : 1;
+                // The samples are held twice (as sampled, then copied into the take) and a take over this size is refused,
+                // so say so now instead of after sampling a clip of minutes.
+                var needed = (long)count * description.Bones.Length * AnimationTake.Stride * sizeof(float);
+                if (needed > AnimationTakeFormat.MaximumBytes)
+                    throw new InvalidDataException($"This animation needs {needed / (1024 * 1024)} MiB, which is more than Blender accepts. Pick a shorter animation.");
                 times = Enumerable.Range(0, count)
                     .Select(i => count == 1 ? 0d : i == count - 1 ? duration : (double)duration * i / (count - 1)).ToArray();
             }
@@ -86,6 +96,7 @@ internal static class AnimationClipExport
             {
                 token.ThrowIfCancellationRequested();
                 sampler!.Sample((float)times[frames.Count]);
+                brokenTracks!.Fill(new Span<hkQsTransformf>(sampler.Transforms, bones), new(sampler.Skeleton->ReferencePose.Data, bones));
                 var frame = new float[bones * AnimationTake.Stride];
                 for (var i = 0; i < bones; i++)
                 {
@@ -94,6 +105,8 @@ internal static class AnimationClipExport
                 }
                 frames.Add(frame);
             } while (frames.Count < times.Length && watch.ElapsedMilliseconds < 3);
+            if (frames.Count == times.Length)
+                brokenTracks!.Check();
             return frames.Count == times.Length;
         }
 

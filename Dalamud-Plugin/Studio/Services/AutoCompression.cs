@@ -26,14 +26,18 @@ internal sealed record AutoCompressionResult(byte[] Tex, TextureCompression Form
 internal static class AutoCompression
 {
     /// <summary>How a material of <paramref name="shader"/> reads a slot's texture: from its template material when there is one.</summary>
-    public static IReadOnlyList<TextureUse> UsesFor(TextureType type, ShaderType shader, MtrlInfo? material)
+    /// <param name="translucent">The material is written Translucent whatever its template says (see <see cref="MaterialSetup.Translucent"/>).</param>
+    public static IReadOnlyList<TextureUse> UsesFor(TextureType type, ShaderType shader, MtrlInfo? material, bool translucent = false)
     {
         var package = material is { ShaderPackageName.Length: > 0 } ? material.ShaderPackageName : ShaderInfo.ShaderPackName(shader);
         if (material is not { ShaderDataParsed: true })
             return TextureUse.Unknown(RoleOf(type), package);
-        var (threshold, translucent) = Transparency(material);
-        return new[] { new TextureUse { Role = RoleOf(type), ShaderPackage = package, AlphaThreshold = threshold, Translucent = translucent } };
+        var (threshold, flagged) = Transparency(material);
+        return new[] { new TextureUse { Role = RoleOf(type), ShaderPackage = package, AlphaThreshold = threshold, Translucent = flagged || translucent } };
     }
+
+    /// <summary>A material's alpha cutoff (g_AlphaThreshold), 0 when it has none or isn't read.</summary>
+    public static float AlphaThreshold(MtrlInfo? material) => material is { ShaderDataParsed: true } ? Transparency(material).Threshold : 0f;
 
     /// <summary>
     /// How an image replacing the texture at <paramref name="gamePath"/> is read, when its materials
@@ -102,8 +106,8 @@ internal static class AutoCompression
     /// <summary>Why a texture Penumbra could not compress stayed uncompressed.</summary>
     private static string NotCompressibleReason(TexInfo info)
         => Math.Max(info.Width, info.Height) > TextureFiles.MaxDimension
-            ? $"it is larger than {TextureFiles.MaxDimension} pixels"
-            : "it is too small or an odd size to compress";
+            ? $"larger than {TextureFiles.MaxDimension} pixels"
+            : "too small or an odd size to compress";
 
     /// <summary>
     /// Why a cached Auto texture of this header stayed uncompressed: what the first encode said, as
@@ -111,7 +115,7 @@ internal static class AutoCompression
     /// </summary>
     public static string KeptReason(ReadOnlySpan<byte> head)
         => TextureCost.Read(head) is not { } info || FormatOf(head) != TextureCompression.None ? string.Empty
-            : CompressionCapture.Compressible(info) ? "compressing it would change how it looks"
+            : CompressionCapture.Compressible(info) ? "compression would change how it looks"
             : NotCompressibleReason(info);
 
     /// <summary>The format a .tex was written in, from its header: what a cached Auto texture came out as.</summary>

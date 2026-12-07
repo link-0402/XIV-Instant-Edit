@@ -21,8 +21,8 @@ public static class TextureConverter
     private const int TexHeaderSize = 80;
     private const int MaxMipCount   = 13;
 
-    /// <summary>The widest or tallest texture the game can make (and that fits the .tex header).</summary>
-    public const int MaxSide = 16384;
+    /// <summary>The widest or tallest texture Instant Edit writes.</summary>
+    public const int MaxSide = InstantEdit.Services.TextureFiles.MaxDimension;
 
     // TexFile.Attribute (bit flags; the texture-type dimension lives at bit 22-24)
     private const uint TextureType2D = 0x00800000;
@@ -93,7 +93,7 @@ public static class TextureConverter
                     return ConvertDdsToBlocks(info, compression, out texData, out error, progress);
 
                 default:
-                    error = $"Unsupported file type '{ext}' (use png, jpeg or dds).";
+                    error = $"Unsupported file type '{ext}' (use PNG, JPEG or DDS).";
                     return false;
             }
         }
@@ -217,7 +217,7 @@ public static class TextureConverter
     /// <summary>Why the game can't have a texture of this size, or null when it can.</summary>
     internal static string? SizeProblem(long width, long height)
         => width < 1 || height < 1 ? "The image has no pixels."
-         : width > MaxSide || height > MaxSide ? $"The image is {width}x{height}; the game takes textures up to {MaxSide}x{MaxSide}. Make it smaller first."
+         : width > MaxSide || height > MaxSide ? $"The image is {width}x{height}. The maximum is {MaxSide}x{MaxSide}; resize it first."
          : null;
 
     private static byte[] ImageToBgra(Image<Rgba32> image)
@@ -255,7 +255,7 @@ public static class TextureConverter
         }
         catch (Exception ex)
         {
-            error = $"BC7 compression failed: {ex.Message}";
+            error = $"Texture compression failed: {ex.Message}";
             return null;
         }
     }
@@ -272,7 +272,7 @@ public static class TextureConverter
         {
             if (info.FormatCode == FormatBC6H)
             {
-                error = "A BC6H (HDR) .dds can't be changed to another format here. Save it as a PNG first.";
+                error = "A BC6H (HDR) .dds file cannot be converted to another format here. Save it as a PNG first.";
                 return false;
             }
             var format = ToBcEncoderFormat(info.FormatCode);
@@ -426,6 +426,7 @@ public static class TextureConverter
         uint format;
         int  bytesPerBlock;
         bool swapRgba = false;
+        bool opaque = false;   // 32-bit pixels with an unused fourth byte: the texture is read with alpha 255
 
         if (hasDx10)
         {
@@ -439,7 +440,8 @@ public static class TextureConverter
                 case 95: case 96: format = FormatBC6H; bytesPerBlock = 16; break;
                 case 98: case 99: format = FormatBC7; bytesPerBlock = 16; break;
                 case 28: case 29: format = FormatB8G8R8A8; bytesPerBlock = 4; swapRgba = true; break;
-                case 87: case 88: format = FormatB8G8R8A8; bytesPerBlock = 4; break;
+                case 87: format = FormatB8G8R8A8; bytesPerBlock = 4; break;
+                case 88: format = FormatB8G8R8A8; bytesPerBlock = 4; opaque = true; break;   // B8G8R8X8
                 default:
                     error = $"Unsupported DDS format (DXGI 0x{dxgiFormat:X}).";
                     return false;
@@ -463,6 +465,9 @@ public static class TextureConverter
             bytesPerBlock = 4;
             // DDPF_RGB with red in the low byte means the file is RGBA, not BGRA.
             swapRgba = rMask == 0x000000FF;
+            // X8R8G8B8 and its kin have no alpha mask: the fourth byte is whatever the writer left there,
+            // often zero, which the game would read as a fully transparent texture.
+            opaque = aMask == 0;
         }
         else
         {
@@ -498,6 +503,11 @@ public static class TextureConverter
             {
                 for (int p = 0; p + 4 <= block.Length; p += 4)
                     (block[p], block[p + 2]) = (block[p + 2], block[p]);
+            }
+            if (opaque)
+            {
+                for (int p = 3; p < block.Length; p += 4)
+                    block[p] = 255;
             }
 
             mipData[i] = block;

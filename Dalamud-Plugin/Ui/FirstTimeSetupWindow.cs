@@ -6,18 +6,20 @@ using Dalamud.Interface.Windowing;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using InstantEdit.Services;
+using InstantEdit.Services.Setup;
 
 namespace InstantEdit.Ui;
 
 /// <summary>Guided setup for the shared cache and the external tools used by XIV Instant Edit.</summary>
-public sealed class FirstTimeSetupWindow : Window
+public sealed class FirstTimeSetupWindow : LinkUi.ToolWindow
 {
     private const int WelcomeStep = 0;
     private const int CacheStep = 1;
     private const int BlenderStep = 2;
-    private const int TextureStep = 3;
-    private const int PainterStep = 4;
-    private static readonly string[] StepNames = ["Welcome", "Cache", "Blender", "Textures", "Painter"];
+    private const int MagicFitStep = 3;
+    private const int TextureStep = 4;
+    private const int PainterStep = 5;
+    private static readonly string[] StepNames = ["Welcome", "Cache", "Blender", "Magic Fit", "Textures", "Painter"];
 
     private sealed record PluginCheck(string Name, bool Required, bool Ready, string State, string Purpose);
 
@@ -28,9 +30,17 @@ public sealed class FirstTimeSetupWindow : Window
     private readonly IDalamudPluginInterface _pi;
     private readonly IPluginLog _log;
     private readonly ToolSetupViews _tools;
+    private readonly Action _openCacheFolder;
     private readonly FileDialogManager _fileDialog = new();
     private int _step;
     private string _cacheDirectory = string.Empty;
+    // Why the cache folder is refused (CacheFolderRules.Problem), checked only when the folder changes.
+    private string? _cacheProblem;
+    private bool _cacheEdited;
+    private IReadOnlyList<string> _tempRoots = [];
+    // Penumbra's mod folder, read on the framework thread once per opening until Penumbra answers.
+    private readonly ModDirectoryPoll _modDirectory;
+    private const string WaitingForPenumbra = "Waiting for Penumbra.";
     private string _textureEditorPath = string.Empty;
     private string _error = string.Empty;
     private IReadOnlyList<PluginCheck> _plugins = [];
@@ -43,8 +53,10 @@ public sealed class FirstTimeSetupWindow : Window
         Action openMainWindow,
         IDalamudPluginInterface pi,
         ToolSetupViews tools,
-        IPluginLog log)
-        : base("XIV Instant Edit Setup##FirstTimeSetup")
+        IPluginLog log,
+        Func<Task<string?>> readModDirectory,
+        Action openCacheFolder)
+        : base("XIV Instant Edit Setup##FirstTimeSetup", ImGuiWindowFlags.NoCollapse)
     {
         _config = config;
         _saveConfig = saveConfig;
@@ -53,8 +65,9 @@ public sealed class FirstTimeSetupWindow : Window
         _pi = pi;
         _tools = tools;
         _log = log;
+        _modDirectory = new ModDirectoryPoll(readModDirectory);
+        _openCacheFolder = openCacheFolder;
 
-        Flags = ImGuiWindowFlags.NoCollapse;
         Size = new Vector2(640, 560);
         SizeCondition = ImGuiCond.FirstUseEver;
         SizeConstraints = new WindowSizeConstraints
@@ -66,7 +79,11 @@ public sealed class FirstTimeSetupWindow : Window
 
     public void Open()
     {
-        _cacheDirectory = _config.TextureCacheDirectory;
+        _tempRoots = CacheFolderRules.TempRoots();
+        _cacheEdited = false;
+        _modDirectory.Restart();
+        // The suggestion without Penumbra's folder until it arrives (ApplyModDirectory).
+        SetCacheDirectory(CacheFolderRules.SetupPrefill(_config.TextureCacheDirectory, _config.PendingCacheDirectory, null, LocalAppData, _tempRoots));
         _textureEditorPath = _config.TextureEditorPath;
         _step = WelcomeStep;
         _error = string.Empty;
@@ -75,8 +92,27 @@ public sealed class FirstTimeSetupWindow : Window
         IsOpen = true;
     }
 
-    public override void Draw()
+    private static string LocalAppData => Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+
+    /// <summary>Once Penumbra's folder is known: the suggestion uses it unless the folder was changed, and the folder is checked against it.</summary>
+    private void ApplyModDirectory()
+        => SetCacheDirectory(_cacheEdited ? _cacheDirectory
+            : CacheFolderRules.SetupPrefill(_config.TextureCacheDirectory, _config.PendingCacheDirectory, _modDirectory.Directory, LocalAppData, _tempRoots));
+
+    /// <summary>Sets the cache folder and checks it: only when it changes, since the check reads the disk.</summary>
+    private void SetCacheDirectory(string path)
     {
+        _cacheDirectory = path.Trim().Trim('"');
+        _cacheProblem = CacheFolderRules.Problem(_cacheDirectory, _tempRoots, _modDirectory.Directory);
+    }
+
+    /// <summary>Why the cache step can't be left: Penumbra's folder isn't known yet, or the folder's problem.</summary>
+    private string? CacheRefusal => !_modDirectory.Known ? WaitingForPenumbra : _cacheProblem;
+
+    protected override void DrawContent()
+    {
+        if (_modDirectory.Poll(DateTime.UtcNow))
+            ApplyModDirectory();
         ImGui.TextColored(Theme.Accent, "XIV INSTANT EDIT");
         ImGui.TextColored(Theme.Muted, "First-time setup");
         ImGui.Spacing();
@@ -87,7 +123,7 @@ public sealed class FirstTimeSetupWindow : Window
 
         // The footer stays put; long steps scroll above it.
         var footer = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y * 3 +
-                     (_error.Length > 0 ? Widgets.BannerHeight(_error) + ImGui.GetStyle().ItemSpacing.Y : 0);
+                     (_error.Length > 0 ? Lu.BannerHeight(_error, LinkUi.Severity.Error) +ImGui.GetStyle().ItemSpacing.Y : 0);
         using (var body = ImRaii.Child("##setup-step", new Vector2(0, -footer)))
         {
             if (body.Success)
@@ -97,6 +133,7 @@ public sealed class FirstTimeSetupWindow : Window
                     case WelcomeStep: DrawWelcomeStep(); break;
                     case CacheStep: DrawCacheStep(); break;
                     case BlenderStep: DrawBlenderStep(); break;
+                    case MagicFitStep: DrawMagicFitStep(); break;
                     case TextureStep: DrawTextureStep(); break;
                     default: DrawPainterStep(); break;
                 }
@@ -104,7 +141,7 @@ public sealed class FirstTimeSetupWindow : Window
         }
 
         if (_error.Length > 0)
-            Widgets.Banner("##setup-error", FeedbackSeverity.Error, _error);
+            Lu.Banner("##setup-error", LinkUi.Severity.Error, _error);
         ImGui.Separator();
         ImGui.Spacing();
         DrawFooter();
@@ -134,30 +171,28 @@ public sealed class FirstTimeSetupWindow : Window
     {
         DrawHeading(
             "Welcome to XIV Instant Edit",
-            "Instant Edit sends the models, textures and animations you see in game to your editing software, and puts your " +
-            "changes straight back into Penumbra mods. No manual importing, exporting or file juggling.");
+            "Instant Edit sends the models, textures and animations you see in game to your editing " +
+            "software and puts your changes straight back into Penumbra mods.");
 
         ImGui.BulletText("Models: edit what your character wears, or any game model, in Blender and export it back in one click.");
         ImGui.BulletText("Textures: edit them in any image editor that saves TGA files, or paint them on the model in Substance Painter.");
-        ImGui.BulletText("Animations: bake LivePose adjustments into them, repair their skeletons, or send them to Blender.");
+        ImGui.BulletText("Animations: edit them in the Timeline, repair their skeletons, or send them to Blender.");
         ImGui.BulletText("Game Files: browse the game's own models and export their files.");
         ImGui.Spacing();
 
-        Widgets.SectionHeader("Plugins");
+        Lu.SectionHeader("Plugins");
         foreach (var plugin in PluginChecks())
         {
             var colour = plugin.Ready ? Theme.Online : plugin.Required ? Theme.Offline : Theme.Inactive;
-            Widgets.StatusDot(plugin.Name, colour, plugin.State);
+            Lu.StatusDot(plugin.Name, colour, plugin.State);
             ImGui.SameLine(0, Theme.Gap);
-            Widgets.Hint((plugin.Required ? "Required. " : "Optional. ") + plugin.Purpose);
+            Lu.Hint((plugin.Required ? "Required. " : "Optional. ") + plugin.Purpose);
         }
         ImGui.Spacing();
-        Widgets.HintWrapped("The next steps choose a cache folder, then find Blender, your image editor and Substance Painter on this PC " +
-                            "and install Instant Edit's add-on, save scripts and plugin into them. Everything but the cache can be skipped " +
-                            "and set up later in Settings.");
+        Lu.HintWrapped("Next, choose a cache folder and set up Blender, Magic Fit, your image editor and Substance Painter. Everything but the cache can be skipped.");
     }
 
-    /// <summary> Penumbra, Glamourer and LivePose, looked up at most every two seconds. </summary>
+    /// <summary> Penumbra and Glamourer, looked up at most every two seconds. </summary>
     private IReadOnlyList<PluginCheck> PluginChecks()
     {
         if (DateTime.UtcNow - _pluginsChecked < TimeSpan.FromSeconds(2))
@@ -173,15 +208,11 @@ public sealed class FirstTimeSetupWindow : Window
         {
             _log.Debug($"Could not list installed plugins: {error.Message}");
         }
-        bool livePose;
-        try { livePose = _pi.GetIpcSubscriber<(int, int)>("LivePose.ApiVersion").HasFunction; }
-        catch (Exception error) { _log.Debug(error.Message); livePose = false; }
 
         _plugins =
         [
             Check("Penumbra", true, "Reads modded files and writes your edits back into mods."),
             Check("Glamourer", false, "Refreshes On Screen when your appearance changes."),
-            new PluginCheck("LivePose", false, livePose, livePose ? "available" : "not found", "Required to bake pose offsets into animations."),
         ];
         return _plugins;
 
@@ -195,33 +226,48 @@ public sealed class FirstTimeSetupWindow : Window
     {
         DrawHeading(
             "Choose a cache location",
-            "The plugin and the Blender add-on exchange model files here, and texture edits keep their working files here. " +
-            "A managed XIV Instant Edit folder is created inside the folder you choose.");
+            "Model and texture working files are kept here. An XIV Instant Edit folder is created inside it.");
 
-        ImGui.Text("Cache base directory");
+        ImGui.Text("Cache base folder");
         ImGui.SetNextItemWidth(-1);
-        if (ImGui.InputTextWithHint("##setup-cache-directory", "For example: D:\\XIV\\InstantEdit", ref _cacheDirectory, 4096))
-            _cacheDirectory = _cacheDirectory.Trim().Trim('"');
+        var cacheDirectory = _cacheDirectory;
+        if (ImGui.InputTextWithHint("##setup-cache-directory", "For example: D:\\XIV\\InstantEdit", ref cacheDirectory, 4096))
+        {
+            _cacheEdited = true;
+            SetCacheDirectory(cacheDirectory);
+        }
+        if (_cacheProblem is not null)
+        {
+            using var wrap = ImRaii.TextWrapPos(0f);
+            ImGui.TextColored(Theme.Error, _cacheProblem);
+        }
+        if (!_modDirectory.Known)
+            Lu.HintWrapped(WaitingForPenumbra);
 
         if (ImGui.Button("Browse"))
         {
             _fileDialog.OpenFolderDialog(
-                "Choose cache base directory",
+                "Choose cache base folder",
                 (success, path) =>
                 {
-                    if (success)
-                        _cacheDirectory = path;
+                    if (!success)
+                        return;
+                    _cacheEdited = true;
+                    SetCacheDirectory(path);
                 },
                 ExistingDirectoryOrCurrent(_cacheDirectory),
                 true);
         }
         ImGui.SameLine();
         if (ImGui.Button("Use the default"))
-            _cacheDirectory = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        {
+            _cacheEdited = true;
+            SetCacheDirectory(LocalAppData);
+        }
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Your local app data folder, on the Windows drive.");
         ImGui.SameLine();
-        Widgets.Hint("The base directory may already contain other files.");
+        Lu.Hint("The base folder may already contain other files.");
         ImGui.Spacing();
         var managedCachePath = ManagedCachePathFor(_cacheDirectory);
         if (managedCachePath is not null)
@@ -230,25 +276,30 @@ public sealed class FirstTimeSetupWindow : Window
             ImGui.TextWrapped(managedCachePath);
             ImGui.Spacing();
         }
-        Widgets.HintWrapped("Pick a drive with a few GB free: model exports, texture sessions and the skeleton library live here. " +
-                            "Setup checks that the folder can be written to before it finishes.");
+        Lu.HintWrapped("Pick a drive with a few GB free.");
     }
 
     private void DrawBlenderStep()
     {
         DrawHeading(
             "Set up Blender for model editing",
-            "Models are edited in Blender 4.5 or newer with the XIV Instant Edit add-on. Install it from GitHub below, so Blender " +
-            "keeps it up to date. You can skip this if you only edit textures or animations.");
+            "Needs Blender 4.5 or newer with the XIV Instant Edit add-on. Skip this if you only edit textures or animations.");
         _tools.DrawBlender();
+    }
+
+    private void DrawMagicFitStep()
+    {
+        DrawHeading(
+            "Add Magic Fit to Blender (optional)",
+            $"Weight transfer, body fit and resizing in Blender. Needs Blender {BlenderSetup.MagicFitMinimumVersion} or newer.");
+        _tools.DrawMagicFit();
     }
 
     private void DrawTextureStep()
     {
         DrawHeading(
             "Choose a texture editor (optional)",
-            "Textures open as TGA files in the editor you choose here. Save them in place as a flattened 32-bit TGA, and the game " +
-            "updates right away. Leave this empty if you only edit models.");
+            "Textures open as TGA files in this editor. Save them in place and the game updates. Leave empty if you only edit models.");
         _tools.DrawTextureEditors(_textureEditorPath, path => _textureEditorPath = path);
     }
 
@@ -256,8 +307,7 @@ public sealed class FirstTimeSetupWindow : Window
     {
         DrawHeading(
             "Paint in Substance Painter (optional)",
-            "With Adobe Substance 3D Painter 10.0.1 or newer, On Screen models open in Painter with the current texture configuration " +
-            "and Painter's Send to game button saves the painted textures back to the game.");
+            "Needs Substance 3D Painter 10.0.1 or newer. Paint On Screen models and send the textures back to the game.");
         _tools.DrawPainter(advanced: false);
     }
 
@@ -282,11 +332,9 @@ public sealed class FirstTimeSetupWindow : Window
             if (ImGui.Button("Finish", new Vector2(Theme.Scaled(92), 0)))
                 Finish();
         }
-        else if (ImGui.Button(_step is BlenderStep or TextureStep ? "Next (or skip)" : "Next", new Vector2(Theme.Scaled(_step is BlenderStep or TextureStep ? 120 : 72), 0)))
+        else if (ImGui.Button(_step is BlenderStep or MagicFitStep or TextureStep ? "Next (or skip)" : "Next", new Vector2(Theme.Scaled(_step is BlenderStep or MagicFitStep or TextureStep ? 120 : 72), 0)))
         {
-            _error = _step == CacheStep && _cacheDirectory.Trim().Trim('"').Length == 0
-                ? "Choose a cache base directory before continuing."
-                : string.Empty;
+            _error = _step == CacheStep ? CacheRefusal ?? string.Empty : string.Empty;
             if (_error.Length == 0)
                 _step++;
         }
@@ -295,11 +343,10 @@ public sealed class FirstTimeSetupWindow : Window
     private void Finish()
     {
         _error = string.Empty;
-        var cacheDirectory = _cacheDirectory.Trim().Trim('"');
-        if (cacheDirectory.Length == 0)
+        if (CacheRefusal is { } refusal)
         {
             _step = CacheStep;
-            _error = "Choose a cache base directory before finishing setup.";
+            _error = refusal;
             return;
         }
 
@@ -314,7 +361,7 @@ public sealed class FirstTimeSetupWindow : Window
         string normalizedCacheDirectory;
         try
         {
-            normalizedCacheDirectory = Path.GetFullPath(cacheDirectory);
+            normalizedCacheDirectory = Path.GetFullPath(_cacheDirectory);
             _ = TextureFiles.EnsureCacheRoot(normalizedCacheDirectory);
         }
         catch (Exception error)
@@ -325,7 +372,14 @@ public sealed class FirstTimeSetupWindow : Window
             return;
         }
 
-        _config.TextureCacheDirectory = normalizedCacheDirectory;
+        // A cache that holds no files yet (a fresh install) is used at once; one that does moves when Instant Edit next starts.
+        var choice = CacheFolderRules.Choose(_config.TextureCacheDirectory, normalizedCacheDirectory, _config.CacheFolderConfirmed,
+            _config.PreviousCacheDirectories, useAtOnce: !_config.CacheFolderConfirmed && !CacheFolderRules.HoldsFiles(_config.TextureCacheDirectory));
+        var usedAtOnce = !string.Equals(choice.CacheDirectory, _config.TextureCacheDirectory, StringComparison.OrdinalIgnoreCase);
+        _config.TextureCacheDirectory = choice.CacheDirectory;
+        _config.PendingCacheDirectory = choice.Pending;
+        _config.CacheFolderConfirmed = choice.Confirmed;
+        _config.PreviousCacheDirectories = [.. choice.Previous];
         _config.TextureEditorPath = editorPath;
         _config.FirstTimeSetupCompleted = true;
         _saveConfig();
@@ -333,9 +387,12 @@ public sealed class FirstTimeSetupWindow : Window
         catch (Exception error) { _log.Debug(error.Message); }
         IsOpen = false;
         _openMainWindow();
+        // The Cache folder window says to reload: to finish the move, or for what opened at start to use the new folder.
+        if (choice.Pending.Length > 0 || usedAtOnce)
+            _openCacheFolder();
     }
 
-    private static string ExistingDirectoryOrCurrent(string path)
+    internal static string ExistingDirectoryOrCurrent(string path)
     {
         try
         {

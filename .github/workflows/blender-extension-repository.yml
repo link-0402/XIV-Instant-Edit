@@ -90,7 +90,9 @@ jobs:
       - name: Run worker regressions
         run: python3 Blender-Addon/testing/worker_regression.py
 
+  # Pages publishes from the public repository only; a fork or the private dev repository runs the tests alone.
   build:
+    if: github.repository == 'link-0402/XIV-Instant-Edit'
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -124,6 +126,7 @@ jobs:
 
   deploy:
     needs: [build, test]
+    if: github.repository == 'link-0402/XIV-Instant-Edit'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

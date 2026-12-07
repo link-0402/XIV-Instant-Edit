@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading;
+using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
@@ -11,8 +13,9 @@ using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
+using InstantEdit.Studio.Services.Stash;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
+using LocalWidgets = InstantEdit.Ui.LocalWidgets;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -28,13 +31,13 @@ internal sealed class ResourceActions
     private const string AddPopupId          = "Add files to the mod##StudioAddFiles";
     private const string RemovePopupId       = "Remove from the mod?##StudioRemoveFile";
     private const string NewMaterialPopupId  = "New material##StudioNewMaterial";
-    private const string RemoveItemPopupId   = "Take it back out?##StudioRemoveItem";
+    private const string RemoveItemPopupId   = "Remove item?##StudioRemoveItem";
     private const string NewGroupPopupId     = "New group##StudioNewGroup";
     private const string NewOptionPopupId    = "New option##StudioNewOption";
     private const string RenamePopupId       = "Rename##StudioRename";
-    private const string RemoveOptionPopupId = "Remove the option?##StudioRemoveOption";
-    private const string RemoveGroupPopupId  = "Remove the group?##StudioRemoveGroup";
-    private const string ClearPopupId        = "Throw away this material?##StudioClearMaterial";
+    private const string RemoveOptionPopupId = "Remove option?##StudioRemoveOption";
+    private const string RemoveGroupPopupId  = "Remove group?##StudioRemoveGroup";
+    private const string ClearPopupId        = "Discard material?##StudioClearMaterial";
 
     private readonly StudioHost _host;
     private readonly ModSession _session;
@@ -46,6 +49,9 @@ internal sealed class ResourceActions
     {
         public required string Source;
         public string GamePath = string.Empty;
+
+        /// <summary>The path guessed from where the file was dropped, and the one last filled in for it: a row still holding that may be filled again.</summary>
+        public string Guess = string.Empty, Auto = string.Empty;
         public OptionRef Option;
         public string OptionName = string.Empty;
     }
@@ -60,6 +66,14 @@ internal sealed class ResourceActions
     private string _sharedPath = string.Empty;
     private ResourceRoot? _addContext;
     private bool _openAdd;
+
+    /// <summary>Where the files went when their paths were last filled in from the group's pattern, and the looks being read for it.</summary>
+    private int? _patternKey;
+    private Task<List<(PendingAdd Row, string Path)>>? _looks;
+    private CancellationTokenSource? _looksCancel;
+
+    /// <summary>The most textures (new ones, and paths of a group) whose looks are read for one drop.</summary>
+    private const int MaxLooks = 16;
 
     /// <summary>A group being made, or an option being added to one.</summary>
     private string _newName = string.Empty;
@@ -89,7 +103,7 @@ internal sealed class ResourceActions
     /// <summary>Set when a dialog's change of meta.json could not be written; the dialog stays open and says so.</summary>
     private bool _writeFailed;
 
-    /// <summary>A material being made, and the model slot it is for (if any).</summary>
+    /// <summary>A material being made, and the model meshes it is for (if any).</summary>
     private sealed class PendingMaterial
     {
         public string Folder = string.Empty;
@@ -99,8 +113,10 @@ internal sealed class ResourceActions
         public int Start;          // the copy first (when there is one), then each preset
         public string ModelPath = string.Empty;
         public OptionRef ModelOption;
-        public int Slot = -1;
-        public bool Assign = true;
+
+        /// <summary>Which meshes of the model load it once made, with the material each has now.</summary>
+        public bool[] Meshes = Array.Empty<bool>();
+        public string[] MeshMaterials = Array.Empty<string>();
     }
 
     private PendingMaterial? _material;
@@ -130,13 +146,16 @@ internal sealed class ResourceActions
     {
         if (!ResourceKinds.Accepts(node.GamePath, source))
         {
-            _session.Notify($"{Path.GetFileName(source)} cannot stand in for {node.FileName}.", Severity.Warning);
+            _session.Notify($"{Path.GetFileName(source)} can't replace {node.FileName}.", Severity.Warning);
             return;
         }
 
         // A game file the mod only references (or a missing one) is provided through the default files
         // — or the option of the item added from the game it belongs to.
         var option = _session.OptionFor(node);
+        if (_session.ReplaceFile(node.GamePath, option, source, vanilla: node.Origin == OriginKind.Vanilla))
+            return;
+
         bool adds = node.Origin is OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared
                  || node.Origin == OriginKind.Added && node.Replacement?.IsNew == true;
         _session.SetReplacement(node.GamePath, option, source, adds);
@@ -145,11 +164,12 @@ internal sealed class ResourceActions
             _session.Focus(Target.ForResource(string.Empty, PathNormalizer.GamePath(node.GamePath), option.Serialize()));
     }
 
-    /// <summary>One file dropped on a tile replaces it; several become options at its game path, one each.</summary>
+    /// <summary>One file dropped on a tile replaces it; several become options at its game path, one each. Neither on a shared blank texture.</summary>
     public FileDropRule DropRuleFor(ResourceNode node)
-        => new(p => p.Files.Count > 1 && p.Folders.Count == 0
+        => new(p => ModFileReplace.Block(node.GamePath, node.Origin == OriginKind.Vanilla) is { Length: > 0 } blocked ? blocked
+                : p.Files.Count > 1 && p.Folders.Count == 0
                 ? p.Files.All(f => ResourceKinds.Accepts(node.GamePath, f)) ? null
-                  : $"Each file must be able to stand in for {node.FileName} — drop {string.Join(" / ", ResourceKinds.AcceptedSources(node.GamePath))} files."
+                  : $"Each file must be able to replace {node.FileName}. Drop {string.Join(" / ", ResourceKinds.AcceptedSources(node.GamePath))} files."
                 : FileDrop.RejectForResource(p, node.GamePath),
             p =>
             {
@@ -161,17 +181,13 @@ internal sealed class ResourceActions
 
     public void BrowseReplacement(ResourceNode node)
     {
-        var start = StartFolder(node.Replacement?.SourcePath ?? node.DiskPath);
         void Done(bool ok, List<string> paths)
         {
             if (ok && paths.Count > 0)
                 Replace(node, paths[0]);
         }
 
-        if (start != null)
-            Gui.Dialogs.OpenFileDialog($"Replace {node.FileName}", ResourceKinds.DialogFilter(node.GamePath), Done, 1, start, false);
-        else
-            Gui.Dialogs.OpenFileDialog($"Replace {node.FileName}", ResourceKinds.DialogFilter(node.GamePath), Done, 1);
+        LocalWidgets.Dialogs.OpenFileDialog($"Replace {node.FileName}", ResourceKinds.DialogFilter(node.GamePath), Done, 1);
     }
 
     /// <summary>
@@ -193,7 +209,7 @@ internal sealed class ResourceActions
     private void Clear(string gamePath, OptionRef option, string fileName, bool added)
     {
         if (_session.ClearReplacement(gamePath, option))
-            _session.Notify(added ? $"{fileName} is taken back out of the mod." : $"{fileName}: back to the mod's own file.", Severity.Info);
+            _session.Notify(added ? $"Removed {fileName} from the mod." : $"Reverted {fileName} to the mod's file.", Severity.Info);
     }
 
     /// <summary>Asks before taking a file out of its option.</summary>
@@ -211,32 +227,65 @@ internal sealed class ResourceActions
     // ─────────────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Starts making a new material for a model: in the folder its slot's material lives in (or the
+    /// Starts making a new material for a model: in the folder its mesh's material lives in (or the
     /// model set's), named like that material with the next free letter, from a preset or as a copy
-    /// of it — and, for a slot, loaded by that slot once made.
+    /// of it — and, for a mesh (or a model with only one), loaded by that mesh once made.
     /// </summary>
-    public void BeginNewMaterial(ResourceNode model, int slot)
+    public void BeginNewMaterial(ResourceNode model, int mesh)
     {
         if (_session.Project == null)
             return;
 
-        var current = slot >= 0 ? model.EffectiveMaterial(slot) : model.MaterialSlots.FirstOrDefault(n => n.Length > 0) ?? string.Empty;
+        var current = mesh >= 0 ? model.EffectiveMaterial(mesh) : model.MaterialSlots.FirstOrDefault(n => n.Length > 0) ?? string.Empty;
         var resolved = ResolvedMaterial(model, current);
-        var folder = resolved != null
-            ? Path.GetDirectoryName(resolved.GamePath)?.Replace('\\', '/') ?? string.Empty
-            : ResourceNaming.MaterialFolder(Path.GetFileName(current)) ?? ResourceNaming.FallbackMaterialFolder(model.GamePath);
+        int meshes = model.MeshSlots.Count;
+        Start(model, resolved, current, m => m == mesh || meshes == 1);
+    }
+
+    /// <summary>
+    /// Starts making a new material as a copy of <paramref name="material"/>, beside it — for the
+    /// model that uses it, whose meshes on it now are ticked to load the new one.
+    /// </summary>
+    public void BeginNewMaterialFrom(ResourceNode material)
+    {
+        if (_session.Project == null || material.Kind != ResourceKind.Material)
+            return;
+        var model = _session.Graph.ParentsOf(material).FirstOrDefault(n => n.Kind == ResourceKind.Model);
+        if (model == null)
+        {
+            var folder = Path.GetDirectoryName(material.GamePath)?.Replace('\\', '/') ?? string.Empty;
+            _material = new PendingMaterial
+            {
+                Folder = folder,
+                Name   = NextName(folder, Path.GetFileNameWithoutExtension(material.GamePath), material),
+                Option = _session.OptionFor(material),
+                CopyOf = material.GamePath,
+            };
+            _openMaterial = true;
+            return;
+        }
+        Start(model, material, material.FileName, m =>
+            string.Equals(Path.GetFileName(model.EffectiveMaterial(m)), material.FileName, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private void Start(ResourceNode model, ResourceNode? copyOf, string like, Func<int, bool> ticked)
+    {
+        var folder = copyOf != null
+            ? Path.GetDirectoryName(copyOf.GamePath)?.Replace('\\', '/') ?? string.Empty
+            : ResourceNaming.MaterialFolder(Path.GetFileName(like)) ?? ResourceNaming.FallbackMaterialFolder(model.GamePath);
 
         var option = _session.OptionFor(model);
+        int meshes = model.MeshSlots.Count;
         _material = new PendingMaterial
         {
-            Folder      = folder,
-            Name        = NextName(folder, Path.GetFileNameWithoutExtension(current), model),
-            Option      = option,
-            CopyOf      = resolved?.GamePath,
-            ModelPath   = model.GamePath,
-            ModelOption = option,
-            Slot        = slot,
-            Assign      = slot >= 0,
+            Folder        = folder,
+            Name          = NextName(folder, Path.GetFileNameWithoutExtension(like), model),
+            Option        = option,
+            CopyOf        = copyOf?.GamePath,
+            ModelPath     = model.GamePath,
+            ModelOption   = option,
+            Meshes        = Enumerable.Range(0, meshes).Select(ticked).ToArray(),
+            MeshMaterials = Enumerable.Range(0, meshes).Select(model.EffectiveMaterial).ToArray(),
         };
         _openMaterial = true;
     }
@@ -349,14 +398,21 @@ internal sealed class ResourceActions
         _newGroupMulti = false;
         _samePath     = false;
         _sharedPath   = string.Empty;
+        _patternKey   = null;
+        StopLooks();
         foreach (var file in files.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            var guess = GuessGamePath(file, context);
             _adds.Add(new PendingAdd
             {
                 Source     = file,
-                GamePath   = GuessGamePath(file, context),
+                GamePath   = guess,
+                Guess      = guess,
+                Auto       = guess,
                 Option     = context?.Option ?? OptionRef.Default,
                 OptionName = Path.GetFileNameWithoutExtension(file),
             });
+        }
         if (_adds.Count == 0)
             _session.Notify("Nothing to add — drop files, not folders.", Severity.Warning);
         return _adds.Count > 0;
@@ -364,22 +420,109 @@ internal sealed class ResourceActions
 
     /// <summary>
     /// When most of a group's options carry a file at the same game path that every file being added
-    /// can stand in for (a texture switched between looks), the new options go there too.
+    /// can stand in for (a texture switched between looks), the new options go there too. Files named as
+    /// different textures (a mask and a normal) share no path.
     /// </summary>
     private void SuggestSharedPath(PenumbraModMeta meta, ModGroupView group)
     {
-        var counts = group.FileSets
-            .SelectMany(o => meta.FilesOf(o.Ref).Select(f => PathNormalizer.GamePath(f.GamePath)).Distinct())
-            .GroupBy(p => p)
-            .Select(g => (Path: g.Key, Count: g.Count()))
-            .Where(p => _adds.All(a => ResourceKinds.Accepts(p.Path, a.Source)))
-            .OrderByDescending(p => p.Count)
-            .ToList();
-        if (counts.Count > 0 && counts[0].Count * 2 >= group.FileSets.Count)
+        var shared = AddPathPattern.Of(meta, group).FirstOrDefault(p => _adds.All(a => AddPathPattern.Fits(a.Source, p)));
+        if (shared != null && shared.Options * 2 >= group.FileSets.Count)
         {
             _samePath   = true;
-            _sharedPath = counts[0].Path;
+            _sharedPath = shared.GamePath;
         }
+    }
+
+    /// <summary>The group whose options show where a row's file goes: the one its option is in, or the one its new option joins.</summary>
+    private ModGroupView? PatternGroup(PenumbraModMeta meta, PendingAdd add)
+    {
+        if (_addMode == AddMode.OwnOptions)
+            return _addGroup != null ? meta.FindGroupView(_addGroup) : null;
+        var option = _addMode == AddMode.Together ? _addOption : add.Option;
+        return option.IsDefault ? null : meta.FindGroupView(option.Group);
+    }
+
+    /// <summary>What the pattern's paths depend on: where the files go.</summary>
+    private int PatternKey()
+    {
+        var key = new HashCode();
+        key.Add(_addMode);
+        key.Add(_adds.Count);
+        key.Add(_addMode == AddMode.Together ? _addOption : default);
+        key.Add(_addMode == AddMode.OwnOptions ? _addGroup : null);
+        if (_addMode == AddMode.PerFile)
+            foreach (var add in _adds)
+                key.Add(add.Option);
+        return key.ToHashCode();
+    }
+
+    /// <summary>
+    /// Fills the rows nobody typed into with the game paths the group they go into already uses (see
+    /// <see cref="AddPathPattern"/>): by the files' names at once, and for textures the names leave open by
+    /// their look, read in the background. A row the pattern says nothing for goes back to its first guess.
+    /// </summary>
+    private void FillFromPattern(PenumbraModMeta meta, string modFolder)
+    {
+        StopLooks();
+        bool distinct = _addMode != AddMode.OwnOptions;
+        var open = new List<(List<PendingAdd> Rows, List<string> Sources, List<PatternPath> Paths, int[] Picked)>();
+        foreach (var place in _adds.Where(a => a.GamePath == a.Auto)
+                     .GroupBy(a => (Group: PatternGroup(meta, a)?.Id, Option: _addMode == AddMode.PerFile ? a.Option : default)))
+        {
+            var rows = place.ToList();
+            var sources = rows.Select(a => a.Source).ToList();
+            var paths = place.Key.Group != null && meta.FindGroupView(place.Key.Group) is { } group ? AddPathPattern.Of(meta, group) : new List<PatternPath>();
+            var picked = AddPathPattern.ByName(sources, paths, distinct);
+            for (int i = 0; i < rows.Count; i++)
+                rows[i].GamePath = rows[i].Auto = picked[i] >= 0 ? paths[picked[i]].GamePath : rows[i].Guess;
+
+            int textures = Enumerable.Range(0, rows.Count).Count(i => picked[i] < 0 && AddPathPattern.IsTexture(sources[i]));
+            if (textures is > 0 and <= MaxLooks && paths.Count(p => AddPathPattern.IsTexture(p.GamePath)) is > 0 and <= MaxLooks)
+                open.Add((rows, sources, paths, picked));
+        }
+        if (open.Count == 0)
+            return;
+
+        var cancel = _looksCancel = new CancellationTokenSource();
+        var token = cancel.Token;
+        _looks = Task.Run(() =>
+        {
+            var filled = new List<(PendingAdd Row, string Path)>();
+            foreach (var (rows, sources, paths, picked) in open)
+            {
+                var looks = sources.Select((s, i) => picked[i] < 0 && AddPathPattern.IsTexture(s) ? TextureLook.Of(s, token) : null).ToList();
+                if (looks.All(l => l == null))
+                    continue;
+                var byLook = AddPathPattern.ByLook(picked, sources, paths, distinct, looks, AddPathPattern.LooksOf(paths, modFolder, token));
+                for (int i = 0; i < rows.Count; i++)
+                    if (picked[i] < 0 && byLook[i] >= 0)
+                        filled.Add((rows[i], paths[byLook[i]].GamePath));
+            }
+            return filled;
+        }, token);
+    }
+
+    /// <summary>Puts the paths the looks gave into their rows, those still untouched, once they are read.</summary>
+    private void TakeLooks()
+    {
+        if (_looks is not { IsCompleted: true } looks)
+            return;
+        _looks = null;
+        if (looks.Status != TaskStatus.RanToCompletion)
+        {
+            _ = looks.Exception;   // a look that could not be read fills nothing
+            return;
+        }
+        foreach (var (row, path) in looks.Result)
+            if (row.GamePath == row.Auto && _adds.Contains(row))
+                row.GamePath = row.Auto = path;
+    }
+
+    private void StopLooks()
+    {
+        _looksCancel?.Cancel();
+        _looksCancel = null;
+        _looks = null;
     }
 
     public void BrowseAdd(ResourceRoot? context, OptionRef? option = null)
@@ -389,7 +532,7 @@ internal sealed class ResourceActions
             if (ok && paths.Count > 0)
                 BeginAdd(paths, context, option);
         }
-        Gui.Dialogs.OpenFileDialog("Add files to the mod", ".*", Done, 64);
+        LocalWidgets.Dialogs.OpenFileDialog("Add files to the mod", ".*", Done, 64);
     }
 
     public void BrowseAddToGroup(string groupId)
@@ -399,7 +542,7 @@ internal sealed class ResourceActions
             if (ok && paths.Count > 0)
                 BeginAddToGroup(paths, groupId);
         }
-        Gui.Dialogs.OpenFileDialog("Add files, one option each", ".*", Done, 256);
+        LocalWidgets.Dialogs.OpenFileDialog("Add files as separate options", ".*", Done, 256);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -509,23 +652,23 @@ internal sealed class ResourceActions
         return slash > 0 ? $"{sample[..slash]}/{name}" : name;
     }
 
-    private const string BadSegments = "A game path can't have \".\" or \"..\" folders, or : * ? \" < > | in it.";
+    private const string BadSegments = "Game paths can't contain \".\" or \"..\" folders, or : * ? \" < > |.";
 
     private static string? PathProblem(string gamePath, string source)
     {
         var path = PathNormalizer.GamePath(gamePath);
         if (path.Length == 0)
-            return "Where in the game should this go? Type its game path.";
+            return "Enter a game path.";
         if (!PathNormalizer.LooksLikeGamePath(path))
-            return "That does not look like a game path (folder/name.ext, forward slashes).";
+            return "Not a valid game path (use folder/name.ext with forward slashes).";
         if (!PathNormalizer.HasStorableSegments(path))
             return BadSegments;
         if (!ResourceKinds.Accepts(path, source))
         {
             var accepted = ResourceKinds.AcceptedSources(path);
             return accepted.Count == 0
-                ? "Nothing can be added at that kind of path."
-                : $"A {Path.GetExtension(source)} file cannot become a {Path.GetExtension(path)} — use {string.Join(" / ", accepted)}.";
+                ? "Files can't be added at that type of path."
+                : $"{Path.GetExtension(source)} files can't be used for {Path.GetExtension(path)}. Use {string.Join(" / ", accepted)}.";
         }
         return null;
     }
@@ -587,7 +730,7 @@ internal sealed class ResourceActions
     private void DrawWriteFailure()
     {
         if (_writeFailed)
-            ImGui.TextColored(Theme.Bad, "meta.json could not be written, so nothing changed. Try again.");
+            ImGui.TextColored(Theme.Bad, "Could not save meta.json, so nothing changed. Try again.");
     }
 
     private void DrawClearPopup()
@@ -601,11 +744,11 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Throw away the material set up here for {clear.FileName}?");
-        ImGui.TextColored(Theme.Muted, "Its shader and every texture slot's image go. This can't be undone.");
+        ImGui.TextUnformatted($"Discard the material set up for {clear.FileName}?");
+        ImGui.TextColored(Theme.Muted, "Its shader and all texture slot images will be removed. This can't be undone.");
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        bool confirmed = ImGui.Button("Throw it away", new Vector2(Theme.S(130), 0));
+        bool confirmed = ImGui.Button("Discard", new Vector2(Theme.S(130), 0));
         ImGui.PopStyleColor();
         if (confirmed)
         {
@@ -626,6 +769,7 @@ internal sealed class ResourceActions
 
     private void DrawNewGroupPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(NewGroupPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
         if (_session.Project is not { } project)
@@ -635,37 +779,37 @@ internal sealed class ResourceActions
             return;
         }
 
-        Gui.HintWrapped("A group of options the player picks between in Penumbra. Drop files on it afterwards to make an option of each.");
+        Lu.HintWrapped("Creates a Penumbra option group. Drop files onto it afterwards to turn each into an option.");
         ImGui.Spacing();
-        Gui.Label("Name");
+        Lu.Label("Name");
         ImGui.SetNextItemWidth(Theme.S(320));
         if (ImGui.IsWindowAppearing())
             ImGui.SetKeyboardFocusHere();
-        bool enter = ImGui.InputTextWithHint("##groupname", "Colour, Style, Texture Slot A", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue);
+        bool enter = ImGui.InputText("##groupname", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue);
         DrawGroupTypeChoice(ref _newMulti);
 
         var name = _newName.Trim();
-        string? problem = name.Length == 0 ? "Give it a name."
+        string? problem = name.Length == 0 ? "Enter a name."
                         : project.Meta.Groups.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) ? "The mod already has a group with that name."
                         : null;
         if (problem != null)
         {
-            Gui.Label(string.Empty);
+            Lu.Label(string.Empty);
             ImGui.TextColored(Theme.Warn, problem);
         }
 
         DrawWriteFailure();
         ImGui.Spacing();
-        using (Gui.Disabled(problem != null))
+        using (Lu.Disabled(problem != null))
         {
-            if ((Gui.PrimaryButton(FontAwesomeIcon.FolderPlus, "Make it", Theme.S(140)) || enter) && problem == null)
+            if ((Lu.PrimaryButton("Create", FontAwesomeIcon.FolderPlus, width: Theme.S(140)) || enter) && problem == null)
             {
                 string? id = null;
                 if (Wrote(() => id = _session.AddGroup(name, _newMulti ? ModGroupType.Multi : ModGroupType.Single)))
                 {
                     if (id != null)
                     {
-                        _session.Notify($"{name} is in the mod now — drop files on it to make its options.", Severity.Info);
+                        _session.Notify($"Created group {name}. Drop files onto it to add options.", Severity.Info);
                         _session.FocusGroup(id);
                     }
                     ImGui.CloseCurrentPopup();
@@ -681,18 +825,19 @@ internal sealed class ResourceActions
     /// <summary>Pick one (Single) or pick any (Multi), as two radio buttons after a label.</summary>
     private static void DrawGroupTypeChoice(ref bool multi)
     {
-        Gui.Label("Players pick", "Penumbra's group types: Single (exactly one option at a time) or Multi (any number, at most 32 options).");
-        if (ImGui.RadioButton("one option##single", !multi))
+        Lu.Label("Selection type", "Single: one option at a time. Multi: any number, up to 32 options.");
+        if (ImGui.RadioButton("single##single", !multi))
             multi = false;
-        Gui.Tooltip(ResourceStyle.GroupTypeHelp(ModGroupType.Single));
+        Lu.Tooltip(ResourceStyle.GroupTypeHelp(ModGroupType.Single));
         ImGui.SameLine();
-        if (ImGui.RadioButton("any number##multi", multi))
+        if (ImGui.RadioButton("multiple##multi", multi))
             multi = true;
-        Gui.Tooltip(ResourceStyle.GroupTypeHelp(ModGroupType.Multi));
+        Lu.Tooltip(ResourceStyle.GroupTypeHelp(ModGroupType.Multi));
     }
 
     private void DrawNewOptionPopup()
     {
+        Lu.CenterNextPopup();
         if (!ImGui.BeginPopupModal(NewOptionPopupId, ImGuiWindowFlags.AlwaysAutoResize))
             return;
         if (_session.Project?.Meta.FindGroupView(_newOptionGroup) is not { } group)
@@ -702,30 +847,30 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"A new option of {group.Name}");
-        ImGui.TextColored(Theme.Muted, "Empty to begin with: drop files on it to fill it.");
+        ImGui.TextUnformatted($"New option in {group.Name}");
+        ImGui.TextColored(Theme.Muted, "Starts empty. Drop files onto it to add them.");
         ImGui.Spacing();
-        Gui.Label("Name");
+        Lu.Label("Name");
         ImGui.SetNextItemWidth(Theme.S(320));
         if (ImGui.IsWindowAppearing())
             ImGui.SetKeyboardFocusHere();
         bool enter = ImGui.InputTextWithHint("##optionname", "Red, Short, Matte", ref _newName, 128, ImGuiInputTextFlags.EnterReturnsTrue);
 
         var name = _newName.Trim();
-        string? problem = name.Length == 0 ? "Give it a name."
+        string? problem = name.Length == 0 ? "Enter a name."
                         : group.Options.Any(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)) ? $"{group.Name} already has an option with that name."
                         : PenumbraModMeta.WhyNoNewOption(group);
         if (problem != null)
         {
-            Gui.Label(string.Empty);
+            Lu.Label(string.Empty);
             ImGui.TextColored(Theme.Warn, problem);
         }
 
         DrawWriteFailure();
         ImGui.Spacing();
-        using (Gui.Disabled(problem != null))
+        using (Lu.Disabled(problem != null))
         {
-            if ((Gui.PrimaryButton(FontAwesomeIcon.Plus, "Add it", Theme.S(140)) || enter) && problem == null)
+            if ((Lu.PrimaryButton("Add", FontAwesomeIcon.Plus, width: Theme.S(140)) || enter) && problem == null)
             {
                 List<OptionRef>? made = null;
                 if (Wrote(() => made = _session.MakeOptions(group.Id, null, new[] { name })))
@@ -755,7 +900,7 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted(_renameOption is { } renaming ? $"Rename {meta.OptionLabel(renaming)}" : $"Rename the group {group.Name}");
+        ImGui.TextUnformatted(_renameOption is { } renaming ? $"Rename {meta.OptionLabel(renaming)}" : $"Rename group {group.Name}");
         ImGui.Spacing();
         ImGui.SetNextItemWidth(Theme.S(360));
         if (ImGui.IsWindowAppearing())
@@ -763,20 +908,20 @@ internal sealed class ResourceActions
         bool enter = ImGui.InputText("##rename", ref _renameText, 128, ImGuiInputTextFlags.EnterReturnsTrue | ImGuiInputTextFlags.AutoSelectAll);
 
         var name = _renameText.Trim();
-        string? problem = name.Length == 0 ? "Give it a name."
+        string? problem = name.Length == 0 ? "Enter a name."
                         : _renameOption is { } option
                             ? group.Options.Any(x => x.Ref != option && string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)) ? $"{group.Name} already has an option with that name." : null
                             : meta.Groups.Any(g => g.Id != group.Id && string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)) ? "The mod already has a group with that name." : null;
         if (problem != null)
             ImGui.TextColored(Theme.Warn, problem);
         else if (_renameOption == null)
-            ImGui.TextColored(Theme.Faint, "Collections remember what is picked in a group by its name: after a rename it may need picking again.");
+            ImGui.TextColored(Theme.Faint, "Collections store selections by group name, so renaming may reset them.");
 
         DrawWriteFailure();
         ImGui.Spacing();
-        using (Gui.Disabled(problem != null))
+        using (Lu.Disabled(problem != null))
         {
-            if ((Gui.PrimaryButton(FontAwesomeIcon.Check, "Rename", Theme.S(120)) || enter) && problem == null)
+            if ((Lu.PrimaryButton("Rename", FontAwesomeIcon.Check, width: Theme.S(120)) || enter) && problem == null)
             {
                 var renamed = _renameOption;
                 if (Wrote(() =>
@@ -807,7 +952,7 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Take {project.Meta.OptionLabel(option)} out of the mod?");
+        ImGui.TextUnformatted($"Remove {project.Meta.OptionLabel(option)} from the mod?");
         int files = project.Meta.FilesOf(option).Count();
         int yours = project.Sidecar.Replacements.Count(r => OptionRef.Parse(r.Option) == option);
         DrawRemoveDetails(files, yours);
@@ -832,7 +977,7 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Take the group {group.Name} and its {group.Options.Count} option(s) out of the mod?");
+        ImGui.TextUnformatted($"Remove group {group.Name} and its {group.Options.Count} option(s) from the mod?");
         var sets = group.FileSets.Select(o => o.Ref).ToHashSet();
         int files = sets.Sum(o => project.Meta.FilesOf(o).Count());
         int yours = project.Sidecar.Replacements.Count(r => sets.Contains(OptionRef.Parse(r.Option)));
@@ -848,12 +993,12 @@ internal sealed class ResourceActions
 
     private void DrawRemoveDetails(int files, int yours)
     {
-        ImGui.TextColored(Theme.Muted, files == 0 ? "It carries no files." : $"It carries {files} file(s); they stop being used.");
+        ImGui.TextColored(Theme.Muted, files == 0 ? "Has no files." : $"Its {files} file(s) will no longer be used.");
         if (yours > 0)
-            ImGui.TextColored(Theme.Muted, $"The {yours} file(s) of your own set up for it here go too.");
-        ImGui.TextColored(Theme.Muted, "This edits the mod's meta.json now (a copy of the original is kept the first time).");
+            ImGui.TextColored(Theme.Muted, $"Your {yours} file(s) set up for it will also be removed.");
+        ImGui.TextColored(Theme.Muted, "Updates meta.json immediately. The original is backed up on the first edit.");
         if (files > 0)
-            ImGui.Checkbox("Also delete its files from the mod folder (those nothing else uses)", ref _removeOptionFiles);
+            ImGui.Checkbox("Also delete its unused files from the mod folder", ref _removeOptionFiles);
         DrawWriteFailure();
         ImGui.Spacing();
     }
@@ -861,9 +1006,15 @@ internal sealed class ResourceActions
     /// <summary>A red Remove button and Cancel; true when Remove was clicked (Cancel closes the popup itself).</summary>
     private bool ConfirmRemove()
     {
+        // A move worked out by the options' places: none goes until it is in.
+        bool moving = _session.IsMoving;
+        bool confirmed;
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        bool confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0));
+        using (Lu.Disabled(moving))
+            confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0)) && !moving;
         ImGui.PopStyleColor();
+        if (moving)
+            Lu.Tooltip(ModEditor.MovingReason);
         ImGui.SameLine();
         if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
         {
@@ -888,13 +1039,13 @@ internal sealed class ResourceActions
             return;
         }
 
-        Gui.HintWrapped("A material of the mod's own, written into the mod as you set it up. A model's slot only loads it once pointed at it.");
+        Lu.HintWrapped("Creates a new material in the mod. Assign it to a model slot to use it.");
         ImGui.Spacing();
 
-        Gui.Label("Name", "The file name, without .mtrl. For gear and character features the game finds a material by its name, so keep the part that names the item (mt_c0201e6114_a).");
+        Lu.Label("Name", "File name without .mtrl. Keep the item name prefix (mt_c0201e6114_a) so the game can find gear and feature materials.");
         ImGui.SetNextItemWidth(Theme.S(360));
         ImGui.InputText("##mtrlname", ref m.Name, 128);
-        Gui.Label("Folder", "Where it goes in the game: the material folder of the model's set, in the variant the item uses.");
+        Lu.Label("Folder", "Game path to the model set's material folder for this item variant.");
         ImGui.SetNextItemWidth(Theme.S(360));
         ImGui.InputText("##mtrlfolder", ref m.Folder, 256);
 
@@ -902,56 +1053,73 @@ internal sealed class ResourceActions
         if (name.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
             name = name[..^5];
         var path = PathNormalizer.GamePath($"{m.Folder.Trim().TrimEnd('/')}/{name}.mtrl");
-        string? problem = name.Length == 0 ? "Give it a name."
-                        : !PathNormalizer.LooksLikeGamePath(path) ? "That folder does not look like a game path (forward slashes, no drive)."
+        string? problem = name.Length == 0 ? "Enter a name."
+                        : !PathNormalizer.LooksLikeGamePath(path) ? "Not a valid game path (use forward slashes and no drive letter)."
                         : !PathNormalizer.HasStorableSegments(path) ? BadSegments
-                        : TakenByMod(path) ? "The mod already has a material there — edit that one instead, or pick another name."
+                        : TakenByMod(path) ? "The mod already has a material there. Edit it or pick another name."
                         : InGame(path) ? "The game already has a material with that name. Pick another name."
                         : null;
-        Gui.Label(string.Empty);
+        Lu.Label(string.Empty);
         ImGui.TextColored(problem != null ? Theme.Warn : Theme.Faint, problem ?? path);
 
         ImGui.Spacing();
-        Gui.Label("Start from", "A copy keeps the other material's shader, colour table and textures until you swap them; a preset starts clean.");
+        Lu.Label("Start from", "A copy keeps the original's shader, colour table and textures. A preset starts clean.");
         var starts = new List<string>();
         if (m.CopyOf != null)
-            starts.Add($"A copy of {Path.GetFileName(m.CopyOf)}");
+            starts.Add($"Copy of {Path.GetFileName(m.CopyOf)}");
         starts.AddRange(MaterialPresets.Names.Select(n => $"Preset: {n}"));
         m.Start = Math.Clamp(m.Start, 0, starts.Count - 1);
         ImGui.SetNextItemWidth(Theme.S(360));
-        ComboWheel.Combo("##mtrlstart", ref m.Start, starts.ToArray());
+        Lu.Combo("##mtrlstart", ref m.Start, starts.ToArray());
 
-        Gui.Label("Into", "Which part of the mod carries it: its default files, or one option of a group.");
+        Lu.Label("Destination", "Where to add it in the mod: default files or a group option.");
         DrawOptionCombo("##mtrloption", project.Meta, ref m.Option);
 
-        if (m.Slot >= 0)
+        if (m.Meshes.Length > 0)
         {
-            Gui.Label(string.Empty);
-            ImGui.Checkbox($"Use it for slot {m.Slot + 1} of {Path.GetFileName(m.ModelPath)}", ref m.Assign);
+            Lu.Label("Assign to", $"Meshes on {Path.GetFileName(m.ModelPath)} that will use this material. Meshes sharing a material can be split.");
+            ImGui.BeginGroup();
+            for (int i = 0; i < m.Meshes.Length; i++)
+            {
+                var now = Path.GetFileNameWithoutExtension(m.MeshMaterials[i]);
+                ImGui.Checkbox($"Mesh {i}##usefor{i}", ref m.Meshes[i]);
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Faint, now.Length > 0 ? $"currently {now}" : "no material");
+            }
+            ImGui.EndGroup();
         }
 
         ImGui.Spacing();
-        using (Gui.Disabled(problem != null))
+        using (Lu.Disabled(problem != null))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.Plus, "Make it", Theme.S(140)))
+            if (Lu.PrimaryButton("Create", FontAwesomeIcon.Plus, width: Theme.S(140)))
             {
                 bool copy = m.CopyOf != null && m.Start == 0;
                 var preset = copy ? null : MaterialPresets.All[Math.Clamp(m.Start - (m.CopyOf != null ? 1 : 0), 0, MaterialPresets.All.Count - 1)];
                 if (_session.NewMaterial(path, m.Option, preset, copy ? m.CopyOf : null) != null)
                 {
-                    bool assigned = false;
-                    if (m.Assign && m.Slot >= 0 && _session.Graph.Find(m.ModelPath, m.ModelOption) is { } model)
+                    var assigned = new List<int>();
+                    if (m.Meshes.Any(t => t) && _session.Graph.Find(m.ModelPath, m.ModelOption) is { } model)
                     {
-                        // Named the way the slot names its material now: by file name, or by full path.
-                        var reference = model.EffectiveMaterial(m.Slot).TrimStart('/').Contains('/') ? path : $"/{name}.mtrl";
-                        _session.ReassignMaterial(model, m.Slot, reference);
-                        assigned = true;
+                        for (int i = 0; i < m.Meshes.Length; i++)
+                        {
+                            if (!m.Meshes[i])
+                                continue;
+                            // Named the way the mesh names its material now: by file name, or by full path.
+                            var reference = m.MeshMaterials[i].TrimStart('/').Contains('/') ? path : $"/{name}.mtrl";
+                            _session.ReassignMaterial(model, i, reference);
+                            assigned.Add(i);
+                        }
                     }
-                    _session.Notify($"{name}.mtrl is in the mod now{(assigned ? $", loaded by slot {m.Slot + 1}" : string.Empty)} — set up its textures.", Severity.Info);
+                    var loadedBy = assigned.Count == 0 ? string.Empty
+                                 : assigned.Count == 1 ? $", assigned to mesh {assigned[0]}"
+                                 : $", assigned to meshes {string.Join(", ", assigned)}";
+                    _session.Notify($"Added {name}.mtrl to the mod{loadedBy}. Set up its textures.", Severity.Info);
                     _session.Focus(Target.ForResource(string.Empty, path, m.Option.Serialize()));
+                    _material = null;
+                    ImGui.CloseCurrentPopup();
                 }
-                _material = null;
-                ImGui.CloseCurrentPopup();
+                // Not made: the dialog stays open with what was typed; the session said why.
             }
         }
         ImGui.SameLine();
@@ -975,23 +1143,23 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Take {item.Name} back out of the mod?");
+        ImGui.TextUnformatted($"Remove {item.Name} from the mod?");
         var files = _session.FilesAddedFor(item);
         if (files.Count > 0)
         {
-            ImGui.Checkbox($"Also take out the {files.Count} file(s) added for it", ref _removeItemFiles);
-            Gui.Tooltip(string.Join("\n", files.Take(30).Select(r => r.GamePath)));
+            ImGui.Checkbox($"Also remove the {files.Count} file(s) added for it", ref _removeItemFiles);
+            Lu.Tooltip(string.Join("\n", files.Take(30).Select(r => r.GamePath)));
             if (!_removeItemFiles)
-                ImGui.TextColored(Theme.Muted, "They stay in the mod; only the game's own files stop being listed.");
+                ImGui.TextColored(Theme.Muted, "Your files stay in the mod; only the game files are removed from the list.");
         }
         else
         {
-            ImGui.TextColored(Theme.Muted, "Its game files stop being listed. Nothing in the mod changes.");
+            ImGui.TextColored(Theme.Muted, "Its game files will be removed from the list. Nothing in the mod changes.");
         }
 
         ImGui.Spacing();
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        bool confirmed = ImGui.Button("Take it out", new Vector2(Theme.S(120), 0));
+        bool confirmed = ImGui.Button("Remove", new Vector2(Theme.S(120), 0));
         ImGui.PopStyleColor();
         if (confirmed)
         {
@@ -1022,31 +1190,37 @@ internal sealed class ResourceActions
             return;
         }
         var meta = project.Meta;
+        if (PatternKey() is var key && key != _patternKey)
+        {
+            _patternKey = key;
+            FillFromPattern(meta, project.FolderPath);
+        }
+        TakeLooks();
 
-        Gui.HintWrapped("Say where in the game each file goes, and which part of the mod carries it. Images are converted to the game's texture format; every other file is copied in as it is.");
+        Lu.HintWrapped("Set each file's game path and where it goes in the mod.");
         ImGui.Spacing();
 
         // ── Where they go in the mod ─────────────────────────────────────────
-        Gui.Label("Put them in", "Which part of the mod carries the files: one place for all of them, a new option of a group for each, or a place per file.");
-        if (ImGui.RadioButton("one place##together", _addMode == AddMode.Together))
+        Lu.Label("Add to", "Where the files go: one destination for all, a new option each, or a destination per file.");
+        if (ImGui.RadioButton("One destination##together", _addMode == AddMode.Together))
             _addMode = AddMode.Together;
         ImGui.SameLine();
-        if (ImGui.RadioButton("a new option each##own", _addMode == AddMode.OwnOptions))
+        if (ImGui.RadioButton("New option each##own", _addMode == AddMode.OwnOptions))
         {
             _addMode = AddMode.OwnOptions;
             if (_addGroup != null && meta.FindGroupView(_addGroup) is { } current && !_samePath)
                 SuggestSharedPath(meta, current);
         }
-        Gui.Tooltip("Each file becomes an option of its own in a group, named after the file — the way a mod switches between looks.");
+        Lu.Tooltip("Each file becomes an option in a group, named after the file.");
         ImGui.SameLine();
-        if (ImGui.RadioButton("a place per file##perfile", _addMode == AddMode.PerFile))
+        if (ImGui.RadioButton("Choose per file##perfile", _addMode == AddMode.PerFile))
             _addMode = AddMode.PerFile;
 
         ModGroupView? group = null;
         switch (_addMode)
         {
             case AddMode.Together:
-                Gui.Label("Into", "Its default files (always on), or one option of a group.");
+                Lu.Label("Destination", "Default files (always on) or a group option.");
                 DrawOptionCombo("##addoption", meta, ref _addOption);
                 break;
 
@@ -1057,17 +1231,17 @@ internal sealed class ResourceActions
 
         // ── Where they go in the game ────────────────────────────────────────
         ImGui.Spacing();
-        Gui.Label("Game path", "Where in the game the files go. Options switching between looks all put their file at the same game path.");
-        ImGui.Checkbox("the same for every file", ref _samePath);
+        Lu.Label("Game path", "Game path for the added files.");
+        ImGui.Checkbox("Same for every file", ref _samePath);
         if (_samePath)
         {
-            Gui.Label(string.Empty);
+            Lu.Label(string.Empty);
             if (_sharedPath.Length == 0 && _adds.Count > 0)
                 _sharedPath = _adds[0].GamePath;
             ImGui.SetNextItemWidth(Theme.S(460));
             ImGui.InputTextWithHint("##sharedpath", "chara/common/texture/name.tex", ref _sharedPath, 512);
             ImGui.SameLine();
-            DrawPathSuggestions(meta, group);
+            DrawPathSuggestions(meta, PatternGroup(meta, _adds[0]), ref _sharedPath, null);
         }
 
         // ── The files ────────────────────────────────────────────────────────
@@ -1090,7 +1264,7 @@ internal sealed class ResourceActions
             if (_addMode == AddMode.OwnOptions)
                 ImGui.TableSetupColumn("Option", ImGuiTableColumnFlags.WidthStretch, _samePath ? 1f : 0.6f);
             else if (_addMode == AddMode.PerFile)
-                ImGui.TableSetupColumn("Into", ImGuiTableColumnFlags.WidthStretch, _samePath ? 1f : 0.6f);
+                ImGui.TableSetupColumn("Destination", ImGuiTableColumnFlags.WidthStretch, _samePath ? 1f : 0.6f);
             ImGui.TableSetupColumn("##x", ImGuiTableColumnFlags.WidthFixed, ImGui.GetFrameHeight());
             ImGui.TableHeadersRow();
 
@@ -1102,19 +1276,21 @@ internal sealed class ResourceActions
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
                 ImGui.TextUnformatted(ResourceStyle.Fit(Path.GetFileName(add.Source), Theme.S(196)));
-                Gui.Tooltip(add.Source);
+                Lu.Tooltip(add.Source);
 
                 if (!_samePath)
                 {
                     ImGui.TableNextColumn();
-                    ImGui.SetNextItemWidth(-1);
+                    ImGui.SetNextItemWidth(-(ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X));
                     ImGui.InputTextWithHint("##path", "chara/equipment/e0000/texture/name.tex", ref add.GamePath, 512);
+                    ImGui.SameLine();
+                    DrawPathSuggestions(meta, PatternGroup(meta, add), ref add.GamePath, add);
                 }
                 if (_addMode == AddMode.OwnOptions)
                 {
                     ImGui.TableNextColumn();
                     ImGui.SetNextItemWidth(-1);
-                    ImGui.InputTextWithHint("##optname", "option name", ref add.OptionName, 128);
+                    ImGui.InputTextWithHint("##optname", "Option name", ref add.OptionName, 128);
                 }
                 else if (_addMode == AddMode.PerFile)
                 {
@@ -1123,7 +1299,7 @@ internal sealed class ResourceActions
                 }
 
                 ImGui.TableSetColumnIndex(columns - 1);
-                if (Gui.IconButton(FontAwesomeIcon.Times, "drop", "Leave this file out"))
+                if (Lu.IconButton("drop", FontAwesomeIcon.Times, "Remove from list"))
                     remove = i;
 
                 // What is wrong (or worth knowing) about the row, on a line of its own under it.
@@ -1146,10 +1322,10 @@ internal sealed class ResourceActions
 
         ImGui.Spacing();
         bool allGood = problems.Count == 0 && general == null && _adds.Count > 0;
-        using (Gui.Disabled(!allGood))
+        using (Lu.Disabled(!allGood))
         {
             var label = _addMode == AddMode.OwnOptions ? $"Add {_adds.Count} option(s)" : $"Add {_adds.Count} file(s)";
-            if (Gui.PrimaryButton(FontAwesomeIcon.Plus, label, Theme.S(170)) && allGood)
+            if (Lu.PrimaryButton(label, FontAwesomeIcon.Plus, width: Theme.S(170)) && allGood)
             {
                 bool done = false;
                 if (Wrote(() => done = Commit(meta, group)) && done)
@@ -1175,16 +1351,16 @@ internal sealed class ResourceActions
         if (group == null)
             _addGroup = null;
 
-        Gui.Label("Group", "The group the new options go into. Players pick between its options in Penumbra.");
+        Lu.Label("Group", "The group for the new options.");
         ImGui.SetNextItemWidth(Theme.S(320));
-        if (ImGui.BeginCombo("##addgroup", group != null ? $"{group.Name}  ({group.Options.Count} options)" : "A new group"))
+        if (ImGui.BeginCombo("##addgroup", group != null ? $"{group.Name}  ({group.Options.Count} options)" : "New group"))
         {
-            if (ImGui.Selectable("A new group", group == null))
+            if (ImGui.Selectable("New group", group == null))
                 _addGroup = null;
             foreach (var g in meta.Groups)
             {
                 var why = PenumbraModMeta.WhyNoNewOption(g);
-                using (Gui.Disabled(why != null))
+                using (Lu.Disabled(why != null))
                 {
                     if (ImGui.Selectable($"{g.Name}  ({g.Options.Count} options, {ResourceStyle.GroupTypeLabel(g.Type)})##{g.Id}", g == group) && why == null)
                     {
@@ -1192,15 +1368,16 @@ internal sealed class ResourceActions
                         SuggestSharedPath(meta, g);
                     }
                 }
-                Gui.Tooltip(why);
+                if (why != null)
+                    Lu.Tooltip(why);
             }
             ImGui.EndCombo();
         }
-        else if (ComboWheel.Steps() is var steps and not 0)
+        else if (LinkUi.ComboWheel.Steps() is var steps and not 0)
         {
             // "A new group" (null), then the groups that can take new options.
             ModGroupView?[] choices = [null, .. meta.Groups.Where(g => PenumbraModMeta.WhyNoNewOption(g) == null)];
-            if (ComboWheel.Pick(choices, g => g?.Id == group?.Id, steps) is var picked && picked?.Id != group?.Id)
+            if (LinkUi.ComboWheel.Pick(choices, g => g?.Id == group?.Id, steps) is var picked && picked?.Id != group?.Id)
             {
                 _addGroup = picked?.Id;
                 if (picked != null)
@@ -1210,49 +1387,68 @@ internal sealed class ResourceActions
 
         if (group == null)
         {
-            Gui.Label("Its name");
+            Lu.Label("Group name");
             ImGui.SetNextItemWidth(Theme.S(320));
             ImGui.InputTextWithHint("##addgroupname", "Colour, Style, Texture Slot A", ref _newGroupName, 128);
             DrawGroupTypeChoice(ref _newGroupMulti);
         }
         else
         {
-            Gui.Label(string.Empty);
-            ImGui.TextColored(Theme.Faint, $"{ResourceStyle.GroupTypeHelp(group.Type)} Each file becomes one more option of it.");
+            Lu.Label(string.Empty);
+            ImGui.TextColored(Theme.Faint, $"{ResourceStyle.GroupTypeHelp(group.Type)} Each file becomes a new option in this group.");
         }
         return group;
     }
 
-    /// <summary>A small menu of game paths that fit: those the group's options use, else those of the entry the files were dropped on.</summary>
-    private void DrawPathSuggestions(PenumbraModMeta meta, ModGroupView? group)
+    /// <summary>
+    /// A small menu beside a path field of the game paths that fit <paramref name="only"/> (every file, without
+    /// one); Ctrl and the wheel over its button step through them.
+    /// </summary>
+    private void DrawPathSuggestions(PenumbraModMeta meta, ModGroupView? group, ref string path, PendingAdd? only)
     {
-        if (Gui.IconButton(FontAwesomeIcon.CaretDown, "pathsuggest", "Game paths the mod already uses here"))
+        bool open = Lu.IconButton("pathsuggest", FontAwesomeIcon.CaretDown, "Game paths already used here");
+        int steps = LinkUi.ComboWheel.Steps();
+        if (open)
             ImGui.OpenPopup("##pathsuggestions");
-        if (!ImGui.BeginPopup("##pathsuggestions"))
+        bool shown = ImGui.BeginPopup("##pathsuggestions");
+        if (!shown && steps == 0)
             return;
 
-        IEnumerable<string> paths = group != null
-            ? group.FileSets.SelectMany(o => meta.FilesOf(o.Ref)).Select(f => PathNormalizer.GamePath(f.GamePath))
-            : _addContext != null ? ContextPaths(_addContext) : Enumerable.Empty<string>();
-        var counted = paths.GroupBy(p => p)
-            .Where(g => _adds.All(a => ResourceKinds.Accepts(g.Key, a.Source)))
-            .OrderByDescending(g => g.Count())
-            .ThenBy(g => g.Key, StringComparer.Ordinal)
-            .Take(40)
-            .ToList();
-        if (counted.Count == 0)
-            ImGui.TextColored(Theme.Muted, "Nothing here the files could go to.");
-        foreach (var path in counted)
+        var current = PathNormalizer.GamePath(path);
+        var paths = PathSuggestions(meta, group, only);
+        if (steps != 0 && paths.Count > 0)
+            path = LinkUi.ComboWheel.Pick(paths, p => p.Path == current, steps).Path;
+        if (!shown)
+            return;
+
+        if (paths.Count == 0)
+            ImGui.TextColored(Theme.Muted, "No matching game paths found.");
+        foreach (var (suggested, options) in paths)
         {
-            if (ImGui.Selectable(path.Key))
-                _sharedPath = path.Key;
-            if (path.Count() > 1)
+            if (ImGui.Selectable(suggested, suggested == current))
+                path = suggested;
+            if (options > 1)
             {
                 ImGui.SameLine();
-                ImGui.TextColored(Theme.Faint, $"{path.Count()} options");
+                ImGui.TextColored(Theme.Faint, $"{options} options");
             }
         }
         ImGui.EndPopup();
+    }
+
+    /// <summary>The game paths a file could go to, the most used first: those the group's options use, else those of the entry the files were dropped on.</summary>
+    private List<(string Path, int Options)> PathSuggestions(PenumbraModMeta meta, ModGroupView? group, PendingAdd? only)
+    {
+        var paths = group != null
+            ? AddPathPattern.Of(meta, group).Select(p => (Path: p.GamePath, p.Options))
+            : (_addContext != null ? ContextPaths(_addContext) : Enumerable.Empty<string>())
+                .GroupBy(p => p)
+                .Select(g => (Path: g.Key, Options: g.Count()))
+                .OrderByDescending(p => p.Options)
+                .ThenBy(p => p.Path, StringComparer.Ordinal);
+        return paths.Where(p => only != null ? ResourceKinds.Accepts(p.Path, only.Source) : _adds.All(a => ResourceKinds.Accepts(p.Path, a.Source)))
+                    .Take(40)
+                    .ToList();
     }
 
     /// <summary>The game paths of the mod's own files listed under an entry.</summary>
@@ -1291,11 +1487,11 @@ internal sealed class ResourceActions
             {
                 var name = add.OptionName.Trim();
                 if (name.Length == 0)
-                    problems[i] = "Give the option a name.";
+                    problems[i] = "Enter an option name.";
                 else if (group != null && group.Options.Any(o => string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)))
                     problems[i] = $"{group.Name} already has an option called {name}.";
                 else if (names.TryGetValue(name, out var other))
-                    problems[i] = $"{Path.GetFileName(_adds[other].Source)} gets an option of that name too.";
+                    problems[i] = $"{Path.GetFileName(_adds[other].Source)} already uses that option name.";
                 else
                     names[name] = i;
                 continue;
@@ -1303,12 +1499,12 @@ internal sealed class ResourceActions
 
             var option = _addMode == AddMode.Together ? _addOption : add.Option;
             if (places.TryGetValue((option, path), out var first))
-                problems[i] = $"{Path.GetFileName(_adds[first].Source)} goes to the same place — one option has one file per game path.";
+                problems[i] = $"{Path.GetFileName(_adds[first].Source)} uses the same game path. An option can only hold one file per game path.";
             else
             {
                 places[(option, path)] = i;
                 if (meta.TryGetFile(option, path, out _))
-                    notes[i] = $"{meta.OptionLabel(option)} already has this file — it is replaced.";
+                    notes[i] = $"{meta.OptionLabel(option)} already has this file; it will be replaced.";
             }
         }
     }
@@ -1317,9 +1513,9 @@ internal sealed class ResourceActions
     private string? GeneralProblem(PenumbraModMeta meta, ModGroupView? group)
     {
         if (_addMode == AddMode.Together && !meta.OptionExists(_addOption))
-            return "The option picked is no longer in the mod.";
+            return "The selected option is no longer in the mod.";
         if (_addMode == AddMode.PerFile && _adds.FirstOrDefault(a => !meta.OptionExists(a.Option)) is { } gone)
-            return $"The option picked for {Path.GetFileName(gone.Source)} is no longer in the mod.";
+            return $"The selected option for {Path.GetFileName(gone.Source)} is no longer in the mod.";
         if (_addMode != AddMode.OwnOptions)
             return null;
 
@@ -1327,11 +1523,11 @@ internal sealed class ResourceActions
         {
             var name = _newGroupName.Trim();
             if (name.Length == 0)
-                return "Give the new group a name.";
+                return "Enter a name for the new group.";
             if (meta.Groups.Any(g => string.Equals(g.Name, name, StringComparison.OrdinalIgnoreCase)))
-                return "The mod already has a group with that name — pick it above instead.";
+                return "The mod already has a group with that name. Select it above.";
             if (_newGroupMulti && _adds.Count > PenumbraModMeta.MaxOptions(ModGroupType.Multi))
-                return $"A group that lets players pick any number can have at most {PenumbraModMeta.MaxOptions(ModGroupType.Multi)} options.";
+                return $"A multi-select group can have at most {PenumbraModMeta.MaxOptions(ModGroupType.Multi)} options.";
             return null;
         }
         if (group.Options.Count + _adds.Count > PenumbraModMeta.MaxOptions(group.Type))
@@ -1352,7 +1548,7 @@ internal sealed class ResourceActions
             for (int i = 0; i < _adds.Count; i++)
                 _session.SetReplacement(PathOf(_adds[i]), made[i], _adds[i].Source, isNew: true);
             var groupName = group?.Name ?? _newGroupName.Trim();
-            _session.Notify($"{made.Count} new option(s) in {groupName}, one per file.", Severity.Info);
+            _session.Notify($"Added {made.Count} option(s) to {groupName}, one per file.", Severity.Info);
             _session.FocusGroup(made[0].Group);
             return true;
         }
@@ -1390,10 +1586,10 @@ internal sealed class ResourceActions
             }
             ImGui.EndCombo();
         }
-        else if (ComboWheel.Steps() is var steps and not 0 && meta.FileCarriers().ToList() is { Count: > 0 } carriers)
+        else if (LinkUi.ComboWheel.Steps() is var steps and not 0 && meta.FileCarriers().ToList() is { Count: > 0 } carriers)
         {
             var current = option;
-            var picked = ComboWheel.Pick(carriers, carrier => carrier == current, steps);
+            var picked = LinkUi.ComboWheel.Pick(carriers, carrier => carrier == current, steps);
             changed = picked != current;
             option = picked;
         }
@@ -1414,16 +1610,16 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Take {Path.GetFileName(remove.GamePath)} out of {project.Meta.OptionLabel(remove.Option)}?");
+        ImGui.TextUnformatted($"Remove {Path.GetFileName(remove.GamePath)} from {project.Meta.OptionLabel(remove.Option)}?");
         ImGui.TextColored(Theme.Muted, remove.GamePath);
         ImGui.Spacing();
-        ImGui.TextColored(Theme.Muted, "This edits the mod's meta.json now (a copy of the original is kept the first time).");
+        ImGui.TextColored(Theme.Muted, "Updates meta.json immediately. The original is backed up on the first edit.");
         // Another entry may use the same file, or an entry repointed here goes back to it later.
         bool shared = project.RelKeysInUse(remove.Option, remove.GamePath).Contains(PathNormalizer.RelKey(remove.RelPath));
-        using (Gui.Disabled(shared))
+        using (Lu.Disabled(shared))
             ImGui.Checkbox("Also delete the file from the mod folder", ref _removeDeletes);
         if (shared)
-            Gui.Tooltip("Something else in the mod still uses this file, so it stays.");
+            Lu.Tooltip("Another entry still uses this file, so it won't be deleted.");
         DrawWriteFailure();
 
         ImGui.Spacing();
@@ -1445,21 +1641,5 @@ internal sealed class ResourceActions
             ImGui.CloseCurrentPopup();
         }
         ImGui.EndPopup();
-    }
-
-    private static string? StartFolder(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-            return null;
-        try
-        {
-            if (Directory.Exists(path)) return path;
-            var dir = Path.GetDirectoryName(path);
-            return dir != null && Directory.Exists(dir) ? dir : null;
-        }
-        catch (ArgumentException)
-        {
-            return null;
-        }
     }
 }

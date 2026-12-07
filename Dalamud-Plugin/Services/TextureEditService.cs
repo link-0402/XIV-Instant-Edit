@@ -2,8 +2,11 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.PenumbraMods;
+using InstantEdit.Services.TextureCompression;
+using InstantEdit.Studio.Services;
 using Penumbra.Api.Enums;
 
 namespace InstantEdit.Services;
@@ -32,6 +35,8 @@ public sealed class TextureEditService : IDisposable
         /// <summary>When saves started waiting for Penumbra to list the mod again (tick count), or 0.</summary>
         public long UnlistedSince;
         public volatile bool Enabled = !session.Paused;
+        /// <summary>1 while the in-game Texture Editor owns the session; in memory only.</summary>
+        public int Claimed;
         public long VariantGeneration;
         /// <summary>Save tracking per variant TGA name; only touched while holding the queue gate.</summary>
         public readonly Dictionary<string, VariantState> Variants = new(StringComparer.OrdinalIgnoreCase);
@@ -70,11 +75,14 @@ public sealed class TextureEditService : IDisposable
     private static readonly HashSet<string> ReservedTgaNames = new(StringComparer.OrdinalIgnoreCase) { "snapshot.tga", "texture.tga" };
     /// <summary>Scratch folder for variant conversions, kept out of the watched top level.</summary>
     private const string VariantWorkFolder = "variant-work";
+    /// <summary>Scratch folder for a save's compression check, removed once the save is encoded.</summary>
+    private const string CompressionWorkFolder = "compression-work";
 
     private readonly ITextureEditBackend _backend;
     private readonly Configuration _config;
     private readonly ModelBackupStore _backups;
     private readonly Action<Exception, string> _log;
+    private readonly HistoryLog? _history;
     private readonly string _catalog;
     private readonly ConcurrentDictionary<Guid, Runtime> _sessions = new();
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -109,9 +117,9 @@ public sealed class TextureEditService : IDisposable
     internal Task Completion => _worker;
 
     internal TextureEditService(ITextureEditBackend backend, Configuration config, string configDirectory,
-        ModelBackupStore backups, Action<Exception, string> log, bool watch = true, TimeSpan? cacheCleanupInterval = null)
+        ModelBackupStore backups, Action<Exception, string> log, bool watch = true, TimeSpan? cacheCleanupInterval = null, HistoryLog? history = null)
     {
-        _backend = backend; _config = config; _backups = backups; _log = log;
+        _backend = backend; _config = config; _backups = backups; _log = log; _history = history;
         _watch = watch;
         _cacheCleanupInterval = cacheCleanupInterval ?? CacheCleanupInterval;
         if (_cacheCleanupInterval <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(cacheCleanupInterval));
@@ -122,7 +130,7 @@ public sealed class TextureEditService : IDisposable
             if (File.Exists(_catalog))
             {
                 var restored = JsonSerializer.Deserialize<TextureEditSession[]>(TextureFiles.Read(_catalog))
-                    ?? throw new IOException("Invalid texture session catalog.");
+                    ?? throw new IOException("Invalid texture session list.");
                 foreach (var restoredSession in restored)
                 {
                     // Sessions written before resolved vanilla paths were
@@ -138,13 +146,14 @@ public sealed class TextureEditService : IDisposable
                         throw new IOException("Invalid texture variant.");
                     if (s.Id == Guid.Empty || !ModPaths.IsSafeGameResourcePath(s.GamePath, ".tex") ||
                         !ModPaths.IsSafeGameResourcePath(s.RelativePath, ".tex") ||
-                        (s.NeedsMod && !ModPaths.IsSafeGameResourcePath(s.ResolvedGamePath, ".tex")))
+                        (s.NeedsMod && !ModPaths.IsSafeGameResourcePath(s.ResolvedGamePath, ".tex")) ||
+                        (s.PendingCopy is { } copy && !TextureCopies.IsSafe(copy)))
                         throw new IOException("Invalid texture session identity.");
                     TextureFiles.EnsureLocalPath(s.Directory);
                     MigrateLegacyWorkingFile(s);
                     TextureFiles.EnsureLocalPath(s.TargetFile);
                     _ = TextureFiles.OutputType(s.Format);
-                    // Sessions from before optional recompression always saved in their captured format.
+                    // Sessions from before uncompressed saves always saved in their captured format.
                     if (s.SavedFormat == 0) s.SavedFormat = s.Format;
                     if (!TextureFiles.IsSessionFormat(s.SavedFormat, s)) throw new IOException("Invalid texture session format.");
                     // Sessions carry on as they were across plugin reloads and game restarts. One left
@@ -168,7 +177,7 @@ public sealed class TextureEditService : IDisposable
         }
         catch (Exception error)
         {
-            StartupError = "Texture sessions could not be loaded; the catalog has been retained. " + error.Message;
+            StartupError = "Couldn't load texture sessions. The existing list was kept. " + error.Message;
             _log(error, StartupError);
             _sessions.Clear();
         }
@@ -230,7 +239,7 @@ public sealed class TextureEditService : IDisposable
             foreach (var runtime in _sessions.Values.ToArray())
             {
                 var session = runtime.Session;
-                if (runtime.Enabled || !session.Paused || !IsStaleSession(session, cutoff)) continue;
+                if (runtime.Enabled || !session.Paused || Volatile.Read(ref runtime.Claimed) == 1 || !IsStaleSession(session, cutoff)) continue;
                 // A Painter project can send to this texture again whenever it is reopened.
                 if (KeepSession?.Invoke(session.Id) == true) continue;
                 runtime.Dispose();
@@ -256,10 +265,13 @@ public sealed class TextureEditService : IDisposable
         try
         {
             EnsureReady();
-            var blocked = SharedTextures.EditBlock(request.GamePath, string.IsNullOrEmpty(request.ModDirectory));
+            // A copy only changes the one material, so even a shared texture such as white.tex can be copied.
+            var blocked = request.Copy is null ? SharedTextures.EditBlock(request.GamePath, string.IsNullOrEmpty(request.ModDirectory)) : "";
             if (blocked.Length > 0) throw new IOException(blocked);
-            if (launchEditor) ValidateEditor();
             var existing = _sessions.Values.FirstOrDefault(r => IsReusableFor(r.Session, request));
+            // The Texture Editor's own open passes launchEditor false, as the Painter job does.
+            if (launchEditor && existing is not null && Volatile.Read(ref existing.Claimed) == 1) throw new InvalidOperationException(ClaimedMessage);
+            if (launchEditor) ValidateEditor();
             if (existing is not null)
             {
                 if (launchEditor) Launch(EditorFileFor(existing.Session, request));
@@ -294,7 +306,7 @@ public sealed class TextureEditService : IDisposable
                 session.PixelHash = TextureFiles.PixelHash(TextureFiles.Read(pixels));
                 session.WorkingHash = TextureFiles.Hash(tga);
                 session.Paused = false;
-                session.Status = "Watching for saves";
+                session.Status = session.PendingCopy is null ? "Watching for saves" : "Watching; the first save makes the copy";
                 runtime.Enabled = true;
                 ArmWatcher(runtime);
                 Persist();
@@ -314,12 +326,50 @@ public sealed class TextureEditService : IDisposable
     }
 
     /// <summary>
+    /// Copies a texture that another mod provides (a library such as a MatCap pack) into the mod of the material
+    /// in <see cref="TextureEditRequest.Copy"/>, unchanged, and points the material at the copy, so that mod no
+    /// longer needs the other one. No session or editor opens. Returns the refresh's status.
+    /// </summary>
+    public async Task<string> DuplicateIntoModAsync(TextureEditRequest request)
+    {
+        if (request.Copy is null) throw new ArgumentException("A duplicate needs the material it is made for.", nameof(request));
+        await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
+        try
+        {
+            EnsureReady();
+            var source = await _backend.CaptureAsync(request, _life.Token).ConfigureAwait(false);
+            _life.Token.ThrowIfCancellationRequested();
+            // Written with its mip offsets normalized, as a restored original is.
+            var tex = TextureFiles.NormalizeMipOffsets(source.Bytes);
+            var commit = await _backend.CommitAsync(source.Session, tex, () => !_life.IsCancellationRequested, _life.Token).ConfigureAwait(false);
+            RecordCopy(source.Session, commit);
+            _life.Token.ThrowIfCancellationRequested();
+            return await _backend.RefreshAsync([new TextureRefresh(source.Session, null)], _life.Token).ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
     /// A session that finished opening and has no source conflict continues when its texture is opened again.
     /// A vanilla session belongs to its destination mod, so it only continues within the same Painter project.
     /// </summary>
     internal static bool IsReusableFor(TextureEditSession session, TextureEditRequest request)
         => !session.Conflict && session.PixelHash.Length > 0 &&
-           (string.IsNullOrEmpty(request.ModDirectory)
+           (request.Copy is { } copy
+               // A copy not saved yet continues when the same texture is copied for the same material again.
+               ? session.PendingCopy is { } pending && SameCopy(session, pending, request, copy)
+               : session.PendingCopy is null && IsReusableEdit(session, request));
+
+    private static bool SameCopy(TextureEditSession session, TextureCopyPlan pending, TextureEditRequest request, TextureCopyMaterial copy)
+        => string.Equals(pending.SourceGamePath, request.GamePath, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(pending.SourceFile, string.IsNullOrEmpty(request.ModDirectory) ? PathRules.NormalizeGamePath(request.ActualPath) : request.ActualPath,
+               StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(session.ModDirectory, copy.ModDirectory, StringComparison.OrdinalIgnoreCase) &&
+           string.Equals(pending.MaterialRelativePath, copy.RelativePath, StringComparison.OrdinalIgnoreCase) &&
+           session.ObjectIndex == request.ObjectIndex && session.ActorAddress == request.ActorAddress;
+
+    private static bool IsReusableEdit(TextureEditSession session, TextureEditRequest request)
+        => (string.IsNullOrEmpty(request.ModDirectory)
                ? session.NewModName.Length > 0 && session.JobId == request.JobId && session.GamePath == request.GamePath && session.CollectionId.HasValue &&
                  session.ObjectIndex == request.ObjectIndex && session.ActorAddress == request.ActorAddress
                : string.Equals(session.TargetFile, request.ActualPath, StringComparison.OrdinalIgnoreCase) ||
@@ -345,9 +395,150 @@ public sealed class TextureEditService : IDisposable
 
     public TextureEditSession? FindReusable(TextureEditRequest request) => Sessions.FirstOrDefault(s => IsReusableFor(s, request));
 
+    public const string ClaimedMessage = "Close the Texture Editor first";
+
+    /// <summary>
+    /// The in-game Texture Editor owns a session while it is open: the watcher skips it and session actions
+    /// refuse. Kept in memory only, apart from <see cref="TextureEditSession.Paused"/>. False if already claimed or unknown.
+    /// </summary>
+    public bool Claim(Guid id) => _sessions.TryGetValue(id, out var runtime) && Interlocked.CompareExchange(ref runtime.Claimed, 1, 0) == 0;
+
+    public void Release(Guid id)
+    {
+        if (!_sessions.TryGetValue(id, out var runtime) || Interlocked.Exchange(ref runtime.Claimed, 0) == 0) return;
+        // A TGA written by something else while claimed is read again.
+        runtime.Changed();
+        runtime.VariantChanged();
+    }
+
+    public bool IsClaimed(Guid id) => _sessions.TryGetValue(id, out var runtime) && Volatile.Read(ref runtime.Claimed) == 1;
+
+    private void EnsureUnclaimed(Guid id)
+    {
+        if (IsClaimed(id)) throw new InvalidOperationException(ClaimedMessage);
+    }
+
+    /// <summary>The TGA <see cref="EditorFileFor"/> opens for the request, and its variant's name (null for the working image).</summary>
+    public (string File, string? Variant) EditorTarget(Guid id, TextureEditRequest request)
+    {
+        var s = Get(id).Session;
+        var file = EditorFileFor(s, request);
+        return (file, string.Equals(file, s.WorkingFile, StringComparison.OrdinalIgnoreCase) ? null : Path.GetFileNameWithoutExtension(file));
+    }
+
+    /// <summary>
+    /// Saves the Texture Editor's image: it goes over the working TGA (or <paramref name="variant"/>'s) and through the
+    /// usual save, with its backup, encode, commit and version. Works while claimed.
+    /// </summary>
+    internal async Task SaveFromEditorAsync(Guid id, RgbaImage image, string? variant)
+    {
+        var tga = TgaImage.WriteBgra32(image);
+        var hash = TextureFiles.Hash(tga);
+        await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
+        try
+        {
+            EnsureReady();
+            var runtime = Get(id);
+            var s = runtime.Session;
+            if (s.Conflict) throw new IOException(s.Status);
+            if (variant is not null && !IsVariantFileName(s, variant + ".tga")) throw new IOException($"\"{variant}\" isn't a variant of this texture.");
+            var file = variant is null ? s.WorkingFile : Path.Combine(s.Directory, variant + ".tga");
+            TextureFiles.EnsureLocalPath(file);
+            ResumeIfPaused(runtime);
+            // A save that doesn't go through puts this back, so the watcher never commits an image the editor may discard.
+            var previous = File.Exists(file) ? TextureFiles.Read(file) : null;
+            File.WriteAllBytes(file, tga);
+            var saved = false;
+            try
+            {
+                try
+                {
+                    if (variant is null)
+                    {
+                        runtime.RetryAt = 0;
+                        await ApplySaveAsync(runtime, force: true).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        runtime.StateFor(variant).RetryAt = 0;
+                        await ApplyVariantSaveAsync(runtime, variant, force: true).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    ReportSaveFailure(runtime, error, variant);
+                    throw;
+                }
+                // The save paths return quietly when a save was superseded; the editor must not think it saved.
+                var committed = variant is null ? s.WorkingHash : FindVariant(s, variant)?.WorkingHash;
+                if (committed != hash) throw new IOException("The texture wasn't saved. Try again.");
+                saved = true;
+            }
+            finally
+            {
+                if (!saved) PutBackEditorFile(runtime, file, previous, hash, variant);
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// After a failed editor save: the TGA gets back what it held, unless the commit landed and only the refresh
+    /// failed, and the failure is forgotten, so the watcher doesn't try the image again once the editor lets go.
+    /// Callers hold the queue gate.
+    /// </summary>
+    private void PutBackEditorFile(Runtime runtime, string file, byte[]? previous, string hash, string? variant)
+    {
+        var s = runtime.Session;
+        var committed = variant is null ? s.WorkingHash : FindVariant(s, variant)?.WorkingHash;
+        var putBack = false;
+        if (committed != hash)
+        {
+            try
+            {
+                if (previous is null) File.Delete(file);
+                else File.WriteAllBytes(file, previous);
+                putBack = previous is not null;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _log(error, "The Texture Editor's unsaved image couldn't be taken out of the working TGA.");
+            }
+        }
+        if (variant is null)
+        {
+            runtime.ObservedGeneration = -1;
+            runtime.ObservedLength = -1;
+            runtime.ObservedWrite = 0;
+            runtime.Succeeded();
+            // After a Restore, a TGA back to the image it kept is still that image, not a save of it.
+            if (s.RestoredWorkingWrite is not null && File.Exists(file) && TextureFiles.Hash(TextureFiles.Read(file)) == s.WorkingHash)
+            {
+                s.RestoredWorkingWrite = new FileInfo(file).LastWriteTimeUtc.Ticks;
+                Persist();
+            }
+            // The working TGA holds what the game has again, so nothing is left to save; with Failures cleared the
+            // re-read after the editor lets go wouldn't say so. A pause or conflict keeps its own message.
+            if (putBack && !s.Paused && TextureFiles.Hash(previous!) == s.WorkingHash)
+            {
+                s.Status = "Watching for saves";
+                Publish();
+            }
+        }
+        else
+        {
+            var state = runtime.StateFor(variant);
+            state.ObservedGeneration = -1;
+            state.ObservedLength = -1;
+            state.ObservedWrite = 0;
+            VariantSucceeded(runtime, state);
+        }
+    }
+
     /// <summary>Opening the working image means editing continues, so a paused session resumes.</summary>
     public async Task OpenEditorAsync(Guid id)
     {
+        EnsureUnclaimed(id);
         Launch(Get(id).Session.WorkingFile);
         await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
         try
@@ -367,20 +558,20 @@ public sealed class TextureEditService : IDisposable
     private void ValidateEditor()
     {
         if (!TryValidateEditorPath(_config.TextureEditorPath, out _))
-            throw new IOException("Set the texture editor executable in XIV Instant Edit Settings first.");
+            throw new IOException("Set the texture editor in Settings first.");
     }
 
     internal static bool TryValidateEditorPath(string path, out string error)
     {
         if (!Path.IsPathFullyQualified(path))
         {
-            error = "Choose a full path to the texture editor executable.";
+            error = "Choose the texture editor's full path.";
             return false;
         }
 
         if (!File.Exists(path))
         {
-            error = "The selected texture editor executable does not exist.";
+            error = "The selected texture editor file doesn't exist.";
             return false;
         }
 
@@ -418,8 +609,8 @@ public sealed class TextureEditService : IDisposable
     private void ApplyPaused(Runtime runtime, bool paused)
     {
         var s = runtime.Session;
-        if (!paused && s.Conflict) throw new IOException("This session has a source conflict. Its TGA is retained; reopen the texture from the browser.");
-        if (!paused && s.PixelHash.Length == 0) throw new IOException("This session did not finish opening. Discard it and reopen the texture.");
+        if (!paused && s.Conflict) throw new IOException("Something else changed the texture. Your TGA is kept. Reopen the texture from the browser.");
+        if (!paused && s.PixelHash.Length == 0) throw new IOException("This session didn't finish opening. Discard it and open the texture again.");
         TextureFiles.EnsureLocalPath(s.Directory);
         s.Paused = paused;
         runtime.Succeeded();
@@ -480,6 +671,7 @@ public sealed class TextureEditService : IDisposable
                 if (rebase.VariantHashes.TryGetValue(variant.Name, out var hash))
                     variant.LastCommittedHash = hash;
             runtime.Variants.Clear();
+            s.ExternalBaseline = true;
             s.Conflict = false;
             ApplyPaused(runtime, false);
             // A save that the conflict stopped goes through now.
@@ -489,17 +681,79 @@ public sealed class TextureEditService : IDisposable
         finally { _gate.Release(); }
     }
 
-    public async Task RestoreAsync(Guid id)
+    /// <summary> How many earlier saves Restore offers besides the captured original. </summary>
+    public const int KeptVersions = 4;
+
+    /// <summary>
+    /// Takes a commit's backup as the session's latest earlier version. Call it before LastSaved moves on,
+    /// since the backup holds what that save wrote. The file before the session's first save is the
+    /// captured original, which Restore always offers, so it isn't listed again.
+    /// </summary>
+    private static void RecordBackup(TextureEditSession s, string backup)
     {
+        s.LastBackup = backup;
+        var external = s.ExternalBaseline;
+        s.ExternalBaseline = false;
+        if (backup.Length == 0 || (s.LastSaved is null && !external))
+            return;
+        s.Versions = [new TextureVersion { Backup = backup, Saved = external ? null : s.LastSaved, Replaced = DateTimeOffset.UtcNow },
+            ..s.Versions.Take(KeptVersions - 1)];
+    }
+
+    /// <summary>
+    /// Adds a save to the history: to the session's row when the commit replaced the mod's file (and backed it up),
+    /// and the material's entry when it made the copy. <paramref name="beforeHash"/> is the hash the commit expected.
+    /// </summary>
+    private void RecordSave(TextureEditSession s, TextureCommit commit, string beforeHash, bool replaced = false)
+    {
+        if (commit.Backup.Length > 0)
+            AddHistory(history => history.Upsert(HistorySource.TextureSession, s.Id.ToString("N"), existing =>
+                HistoryEntries.TextureSave(existing, s, commit, beforeHash, replaced, DateTimeOffset.UtcNow, BackupOf(s.ModDirectory, s.RelativePath))));
+        RecordCopy(s, commit);
+    }
+
+    private void RecordCopy(TextureEditSession s, TextureCommit commit)
+    {
+        if (commit.CopyBackup.Length > 0)
+            AddHistory(history =>
+            {
+                if (HistoryEntries.TextureCopy(s, commit, DateTimeOffset.UtcNow, BackupOf(s.ModDirectory, commit.CopyMaterialRelativePath)) is { } entry)
+                    history.Add(entry);
+            });
+    }
+
+    /// <summary>A history entry that can't be made is logged: the save it records already went through.</summary>
+    private void AddHistory(Action<HistoryLog> add)
+    {
+        if (_history is null) return;
+        try { add(_history); }
+        catch (Exception error) { _log(error, "A texture save couldn't be added to the save history."); }
+    }
+
+    private Func<string, (string TargetId, string Name)> BackupOf(string modDirectory, string relativePath)
+        => backup => (_backups.Describe(modDirectory, relativePath).Id, Path.GetFileName(backup));
+
+    /// <summary> Restores the texture as it was before the last save (the captured original before any), then pauses. </summary>
+    public Task RestoreAsync(Guid id) => RestoreAsync(id, s => s.LastBackup);
+
+    /// <summary> Restores one of the session's <see cref="TextureEditSession.Versions"/>, or the captured original for null, then pauses. </summary>
+    public Task RestoreVersionAsync(Guid id, TextureVersion? version) => RestoreAsync(id, _ => version?.Backup ?? "");
+
+    /// <summary> Commits a managed backup of the destination, or the captured original when <paramref name="backup"/> gives none. </summary>
+    private async Task RestoreAsync(Guid id, Func<TextureEditSession, string> backup)
+    {
+        EnsureUnclaimed(id);
         await SetPausedAsync(id, true).ConfigureAwait(false);
         await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
         try
         {
             var s = Get(id).Session;
-            if (s.NeedsMod || s.Conflict) throw new IOException("There is no safe destination to restore.");
+            if (s.NeedsMod || s.Conflict) throw new IOException("There is no safe file to restore to.");
+            if (s.PendingCopy is not null) throw new IOException("Nothing was saved yet, so the original is still in place.");
             var target = _backups.Describe(s.ModDirectory, s.RelativePath);
-            var source = string.IsNullOrEmpty(s.LastBackup) ? Path.Combine(s.Directory, "original.tex")
-                : _backups.Resolve(target.Id, Path.GetFileName(s.LastBackup));
+            var chosen = backup(s);
+            var source = string.IsNullOrEmpty(chosen) ? Path.Combine(s.Directory, "original.tex")
+                : _backups.Resolve(target.Id, Path.GetFileName(chosen));
             // Earlier saves may have been resized or stored uncompressed, so the backup's size can differ.
             // A backup of the captured file is restored with its mip offsets normalized.
             var (original, h) = TextureFiles.ReadOriginal(TextureFiles.Read(source));
@@ -507,14 +761,15 @@ public sealed class TextureEditService : IDisposable
             _life.Token.ThrowIfCancellationRequested();
             var result = await _backend.CommitAsync(s, original, () => !_life.IsCancellationRequested, _life.Token).ConfigureAwait(false);
             s.LastCommittedHash = result.Hash;
-            s.LastBackup = result.Backup;
+            RecordBackup(s, result.Backup);
             s.LastSaved = DateTimeOffset.UtcNow;
             s.SavedFormat = h.Format;
             s.Width = h.Width;
             s.Height = h.Height;
             RaiseFileChanged(s.TargetFile);
-            // Intentionally keep the artist's working image and pixel baseline unchanged.
-            s.Status = "Backup restored. Session paused; working TGA retained.";
+            // Intentionally keep the artist's working image and pixel baseline unchanged; the mark makes that image a change again.
+            s.RestoredWorkingWrite = new FileInfo(s.WorkingFile).LastWriteTimeUtc.Ticks;
+            s.Status = (string.IsNullOrEmpty(chosen) ? "Original restored." : "Backup restored.") + " Session paused; working TGA kept.";
             Persist();
             var refresh = await RefreshOneAsync(s, s.OriginalOptionId).ConfigureAwait(false);
             if (refresh.Contains("attention", StringComparison.Ordinal)) s.Status += " " + refresh;
@@ -532,6 +787,7 @@ public sealed class TextureEditService : IDisposable
 
     public async Task DiscardAsync(Guid id)
     {
+        EnsureUnclaimed(id);
         var runtime = Get(id);
         var wasEnabled = runtime.Enabled;
         runtime.Enabled = false;
@@ -542,7 +798,7 @@ public sealed class TextureEditService : IDisposable
             runtime.Dispose();
             var s = runtime.Session;
             var expected = Path.GetFullPath(Path.Combine(s.CacheRoot, "texture-edits", id.ToString("N")));
-            if (!string.Equals(expected, Path.GetFullPath(s.Directory), StringComparison.OrdinalIgnoreCase)) throw new IOException("Invalid working directory.");
+            if (!string.Equals(expected, Path.GetFullPath(s.Directory), StringComparison.OrdinalIgnoreCase)) throw new IOException("Invalid working folder.");
             TextureFiles.ValidateCache(s.CacheRoot);
             TextureFiles.EnsureLocalPath(expected);
             if (Directory.Exists(expected))
@@ -574,6 +830,8 @@ public sealed class TextureEditService : IDisposable
         // Stop in-flight conversions before waiting for the queue.
         foreach (var (runtime, _) in runtimes)
         {
+            // The Texture Editor's session is kept, and keeps working.
+            if (Volatile.Read(ref runtime.Claimed) == 1) continue;
             runtime.Enabled = false;
             runtime.Changed();
         }
@@ -586,6 +844,14 @@ public sealed class TextureEditService : IDisposable
             {
                 var s = runtime.Session;
                 if (!_sessions.ContainsKey(s.Id)) continue;
+                if (Volatile.Read(ref runtime.Claimed) == 1)
+                {
+                    // Claimed after the pass above, which may have stopped it.
+                    runtime.Enabled = wasEnabled;
+                    runtime.Changed();
+                    kept.Add($"{Path.GetFileName(s.GamePath)}: {ClaimedMessage}");
+                    continue;
+                }
                 runtime.Dispose();
                 try
                 {
@@ -624,6 +890,9 @@ public sealed class TextureEditService : IDisposable
                 Path.GetFileName(session.WorkingFile), "texture.tga",
                 Path.Combine(VariantWorkFolder, "snapshot.tga"), Path.Combine(VariantWorkFolder, "pixels.tex"),
                 Path.Combine(VariantWorkFolder, "converted.tex"),
+                // A save removes these once it is encoded; one that stopped halfway can leave them.
+                Path.Combine(CompressionWorkFolder, "saved.tex"), Path.Combine(CompressionWorkFolder, "original.tex"),
+                Path.Combine(CompressionWorkFolder, "compressed.tex"), Path.Combine(CompressionWorkFolder, "check.tex"),
                 // A drop removes these once it is converted; one that stopped halfway can leave them.
                 Path.Combine(DropWorkFolder, "dropped.dds"), Path.Combine(DropWorkFolder, "dropped.tex"),
                 Path.Combine(DropWorkFolder, "dropped.tga"), Path.Combine(DropWorkFolder, "restored.tex"),
@@ -673,7 +942,7 @@ public sealed class TextureEditService : IDisposable
     {
         var expected = Path.GetFullPath(Path.Combine(session.CacheRoot, "texture-edits", session.Id.ToString("N")));
         if (!string.Equals(expected, Path.GetFullPath(session.Directory), StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Invalid working directory.");
+            throw new IOException("Invalid working folder.");
         TextureFiles.ValidateCache(session.CacheRoot);
         TextureFiles.EnsureLocalPath(expected);
         if (!Directory.Exists(expected)) return true;
@@ -697,6 +966,8 @@ public sealed class TextureEditService : IDisposable
             };
             void Changed(string? name)
             {
+                // The Texture Editor's own save would otherwise supersede itself.
+                if (Volatile.Read(ref runtime.Claimed) == 1) return;
                 if (string.Equals(name, Path.GetFileName(runtime.Session.WorkingFile), StringComparison.OrdinalIgnoreCase)) runtime.Changed();
                 else if (IsVariantFileName(runtime.Session, name)) runtime.VariantChanged();
             }
@@ -744,7 +1015,7 @@ public sealed class TextureEditService : IDisposable
         {
             foreach (var runtime in _sessions.Values)
             {
-                if (!runtime.Enabled) continue;
+                if (!runtime.Enabled || Volatile.Read(ref runtime.Claimed) == 1) continue;
                 var now = Environment.TickCount64;
                 if (!force && (now - Interlocked.Read(ref runtime.ChangedAt) < 750 || now - runtime.LastScan < 2000)) continue;
                 runtime.LastScan = now;
@@ -829,7 +1100,7 @@ public sealed class TextureEditService : IDisposable
         {
             runtime.Enabled = false;
             s.Paused = true;
-            s.Status += " Session storage failed: " + storageError.Message;
+            s.Status += " Couldn't save session data: " + storageError.Message;
             Publish();
         }
     }
@@ -915,8 +1186,7 @@ public sealed class TextureEditService : IDisposable
         if (string.Equals(name, TextureModBackend.OriginalTextureOptionName, StringComparison.OrdinalIgnoreCase))
             throw new IOException($"\"{name}\" is reserved for the edited texture. Rename the TGA.");
         var (width, height) = TextureFiles.ValidateTga(tga);
-        var format = TextureFiles.SaveFormat(s, _config.RecompressTextures);
-        TextureFiles.ValidateEncodable(format, width, height);
+        TextureFiles.ValidateSaveSize(width, height);
         await Task.Delay(150, _life.Token).ConfigureAwait(false);
         bool Current() => runtime.Enabled && !_life.IsCancellationRequested &&
             generation == Interlocked.Read(ref runtime.VariantGeneration) && TextureFiles.Hash(TextureFiles.Read(file)) == hash;
@@ -928,7 +1198,6 @@ public sealed class TextureEditService : IDisposable
         Directory.CreateDirectory(work);
         var snapshot = Path.Combine(work, "snapshot.tga");
         var pixels = Path.Combine(work, "pixels.tex");
-        var output = Path.Combine(work, "converted.tex");
         File.WriteAllBytes(snapshot, tga);
         await _backend.ConvertAsync(snapshot, pixels, TextureType.RgbaTex, false).ConfigureAwait(false);
         _life.Token.ThrowIfCancellationRequested();
@@ -936,7 +1205,7 @@ public sealed class TextureEditService : IDisposable
         var pixelHeader = TextureFiles.ReadTex(rawPixels);
         if (pixelHeader.Width != width || pixelHeader.Height != height) throw new IOException("Decoded dimensions do not match the variant image.");
         var pixelHash = TextureFiles.PixelHash(rawPixels);
-        if (existing is not null && pixelHash == existing.PixelHash && format == existing.SavedFormat)
+        if (existing is not null && pixelHash == existing.PixelHash)
         {
             if (!Current()) return;
             existing.WorkingHash = hash;
@@ -947,15 +1216,17 @@ public sealed class TextureEditService : IDisposable
         }
         // Nothing is encoded for a save that can't go through now.
         await _backend.CheckAsync(s, _life.Token).ConfigureAwait(false);
-        await _backend.ConvertAsync(snapshot, output, TextureFiles.OutputType(format), s.MipMaps).ConfigureAwait(false);
-        _life.Token.ThrowIfCancellationRequested();
+        var (converted, format, kept) = await EncodeSaveAsync(s, snapshot, width, height).ConfigureAwait(false);
         if (!Current()) return;
-        var converted = TextureFiles.Read(output);
-        TextureFiles.ValidateOutput(converted, format, width, height, s.MipMaps);
         if (s.NeedsMod) await CreateModFromOriginalAsync(s, Current).ConfigureAwait(false);
 
         var variant = existing ?? new TextureVariant { Name = name };
+        var variantBefore = variant.LastCommittedHash;
         var result = await _backend.CommitVariantAsync(s, variant, converted, Current, _life.Token).ConfigureAwait(false);
+        // Only an overwrite of the variant's own file has a backup to undo to.
+        if (result.Backup.Length > 0)
+            AddHistory(history => history.Add(HistoryEntries.TextureVariantSave(s, result, name, variantBefore, DateTimeOffset.UtcNow,
+                BackupOf(s.ModDirectory, result.RelativePath))));
         if (existing is null) s.Variants.Add(variant);
         variant.RelativePath = result.RelativePath;
         variant.OptionId = result.OptionId;
@@ -974,8 +1245,8 @@ public sealed class TextureEditService : IDisposable
         if (!PersistCommit(runtime)) return;
         _life.Token.ThrowIfCancellationRequested();
         var refresh = await RefreshOneAsync(s, variant.OptionId).ConfigureAwait(false);
-        variant.Status = refresh;
-        s.Status = $"Variant \"{name}\": {refresh}";
+        variant.Status = refresh + Uncompressed(kept);
+        s.Status = $"Variant \"{name}\": {refresh}" + Uncompressed(kept);
         Persist();
     }
 
@@ -986,9 +1257,11 @@ public sealed class TextureEditService : IDisposable
     private async Task CreateModFromOriginalAsync(TextureEditSession s, Func<bool> current)
     {
         var (original, header) = TextureFiles.ReadOriginal(TextureFiles.Read(Path.Combine(s.Directory, "original.tex")));
+        var before = s.LastCommittedHash;
         var result = await _backend.CommitAsync(s, original, current, _life.Token).ConfigureAwait(false);
         s.LastCommittedHash = result.Hash;
-        s.LastBackup = result.Backup;
+        RecordBackup(s, result.Backup);
+        RecordSave(s, result, before);
         s.SavedFormat = header.Format;
         s.Width = header.Width;
         s.Height = header.Height;
@@ -1020,7 +1293,7 @@ public sealed class TextureEditService : IDisposable
         {
             runtime.Enabled = false;
             runtime.Session.Paused = true;
-            runtime.Session.Status = "Texture saved, but session storage failed. Paused: " + error.Message;
+            runtime.Session.Status = "Texture saved, but session data couldn't be saved. Paused: " + error.Message;
             _log(error, runtime.Session.Status);
             Publish();
             return false;
@@ -1044,7 +1317,9 @@ public sealed class TextureEditService : IDisposable
         runtime.ObservedWrite = info.LastWriteTimeUtc.Ticks;
         runtime.ObservedGeneration = generation;
         var hash = TextureFiles.Hash(tga);
-        if (hash == s.WorkingHash)
+        // After a Restore the game has an earlier file: the working TGA saved again is a change, even unedited.
+        var resaved = s.RestoredWorkingWrite is { } restored && info.LastWriteTimeUtc.Ticks != restored;
+        if (hash == s.WorkingHash && !resaved)
         {
             // Back to what the game has: nothing is left to save.
             if (runtime.Failures > 0)
@@ -1064,8 +1339,7 @@ public sealed class TextureEditService : IDisposable
         }
         if (Environment.TickCount64 < runtime.RetryAt) return;
         var (width, height) = TextureFiles.ValidateTga(tga);
-        var format = TextureFiles.SaveFormat(s, _config.RecompressTextures);
-        TextureFiles.ValidateEncodable(format, width, height);
+        TextureFiles.ValidateSaveSize(width, height);
         await Task.Delay(150, _life.Token).ConfigureAwait(false);
         bool Current() => runtime.Enabled && !_life.IsCancellationRequested && generation == Interlocked.Read(ref runtime.Generation) &&
             TextureFiles.Hash(TextureFiles.Read(s.WorkingFile)) == hash;
@@ -1074,7 +1348,6 @@ public sealed class TextureEditService : IDisposable
         Publish();
         var snapshot = Path.Combine(s.Directory, "snapshot.tga");
         var pixels = Path.Combine(s.Directory, "pixels.tex");
-        var output = Path.Combine(s.Directory, "converted.tex");
         TextureFiles.EnsureLocalPath(snapshot);
         File.WriteAllBytes(snapshot, tga);
         await _backend.ConvertAsync(snapshot, pixels, TextureType.RgbaTex, false).ConfigureAwait(false);
@@ -1083,8 +1356,7 @@ public sealed class TextureEditService : IDisposable
         var pixelHeader = TextureFiles.ReadTex(rawPixels);
         if (pixelHeader.Width != width || pixelHeader.Height != height) throw new IOException("Decoded dimensions do not match the working image.");
         var pixelHash = TextureFiles.PixelHash(rawPixels);
-        // A recompression setting change is applied by the next save even when its pixels are unchanged.
-        if (pixelHash == s.PixelHash && format == s.SavedFormat)
+        if (pixelHash == s.PixelHash && s.RestoredWorkingWrite is null)
         {
             if (!Current()) return;
             s.WorkingHash = hash;
@@ -1095,15 +1367,15 @@ public sealed class TextureEditService : IDisposable
         }
         // Nothing is encoded for a save that can't go through now.
         await _backend.CheckAsync(s, _life.Token).ConfigureAwait(false);
-        await _backend.ConvertAsync(snapshot, output, TextureFiles.OutputType(format), s.MipMaps).ConfigureAwait(false);
-        _life.Token.ThrowIfCancellationRequested();
+        var (converted, format, kept) = await EncodeSaveAsync(s, snapshot, width, height).ConfigureAwait(false);
         if (!Current()) return;
-        var converted = TextureFiles.Read(output);
-        TextureFiles.ValidateOutput(converted, format, width, height, s.MipMaps);
+        var before = s.LastCommittedHash;
         var result = await _backend.CommitAsync(s, converted, Current, _life.Token).ConfigureAwait(false);
         s.LastCommittedHash = result.Hash;
-        s.LastBackup = result.Backup;
+        RecordBackup(s, result.Backup);
+        RecordSave(s, result, before);
         s.PixelHash = pixelHash;
+        s.RestoredWorkingWrite = null;
         s.WorkingHash = hash;
         s.SavedFormat = format;
         s.Width = width;
@@ -1115,9 +1387,48 @@ public sealed class TextureEditService : IDisposable
         if (!PersistCommit(runtime)) return;
         _life.Token.ThrowIfCancellationRequested();
         // With variants, the edited texture shows only while the group's Original option is selected.
-        s.Status = await RefreshOneAsync(s, s.OriginalOptionId).ConfigureAwait(false);
+        s.Status = await RefreshOneAsync(s, s.OriginalOptionId).ConfigureAwait(false) + Uncompressed(kept);
         Persist();
     }
+
+    /// <summary>
+    /// Encodes a saved image. A texture captured block-compressed gets its format again when the
+    /// compression check Optimize textures uses (<see cref="VerifiedEncode"/>) finds the encode keeps
+    /// how it looks; otherwise it is saved uncompressed. Saves are a multiple of 4 on each side
+    /// (<see cref="TextureFiles.SizeProblem"/>), so they are whole 4 × 4 blocks.
+    /// Returns the TEX, its format, and why a compressed texture stayed uncompressed (empty otherwise).
+    /// </summary>
+    private async Task<(byte[] Tex, uint Format, string Kept)> EncodeSaveAsync(TextureEditSession s, string image, int width, int height)
+    {
+        var work = Path.Combine(s.Directory, CompressionWorkFolder);
+        TextureFiles.EnsureLocalPath(work);
+        Directory.CreateDirectory(work);
+        try
+        {
+            var savedPath = Path.Combine(work, "saved.tex");
+            await _backend.ConvertAsync(image, savedPath, TextureType.RgbaTex, s.MipMaps).ConfigureAwait(false);
+            _life.Token.ThrowIfCancellationRequested();
+            var plain = TextureFiles.Read(savedPath);
+            TextureFiles.ValidateOutput(plain, TextureFiles.Uncompressed, width, height, s.MipMaps);
+            if (!TextureFiles.IsBlockCompressed(s.Format))
+                return (plain, TextureFiles.Uncompressed, string.Empty);
+            var info = TextureCost.Read(plain) ?? throw new InvalidDataException("Penumbra wrote a texture this plugin can't read.");
+            var uses = AutoCompression.UsesFor(s.GamePath, s.RelativePath);
+            var result = await VerifiedEncode.RunAsync(new VerifiedEncodeRequest(plain, info, uses, s.Format, null, AllowSingleColor: false),
+                (input, output, type, mipMaps) => _backend.ConvertAsync(input, output, type, mipMaps), work, _life.Token).ConfigureAwait(false);
+            return result.Outcome == VerifiedEncodeOutcome.Encoded
+                ? (result.Encoded!, s.Format, string.Empty)
+                : (plain, TextureFiles.Uncompressed, result.Check?.Problem ?? "it can't be compressed");
+        }
+        finally
+        {
+            try { Directory.Delete(work, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* cache cleanup skips a session that keeps it */ }
+        }
+    }
+
+    /// <summary>The status note for a save the compression check kept uncompressed.</summary>
+    private static string Uncompressed(string kept) => kept.Length == 0 ? string.Empty : $" (saved uncompressed: {kept})";
 
     private Task<string> RefreshOneAsync(TextureEditSession session, Guid? showOption)
         => _backend.RefreshAsync([new TextureRefresh(session, showOption)], _life.Token);
@@ -1143,6 +1454,11 @@ public sealed class TextureEditService : IDisposable
                     continue;
                 }
                 var s = runtime.Session;
+                if (Volatile.Read(ref runtime.Claimed) == 1)
+                {
+                    results.Add(new ExternalTextureResult(save.SessionId, ExternalTextureOutcome.Failed, ClaimedMessage));
+                    continue;
+                }
                 // Its status already says why, and the session card can reconnect it.
                 if (s.Conflict)
                 {
@@ -1162,7 +1478,7 @@ public sealed class TextureEditService : IDisposable
                 catch (Exception error) when (error is not OperationCanceledException || !_life.IsCancellationRequested)
                 {
                     if (error is not OperationCanceledException)
-                        ReportSaveFailure(runtime, error, external: save.DroppedFile is null ? "Painter texture" : "Dropped image");
+                        ReportSaveFailure(runtime, error, external: save.DroppedFile is null ? "Substance Painter texture" : "Dropped image");
                     results.Add(new ExternalTextureResult(save.SessionId, ExternalTextureOutcome.Failed,
                         error is OperationCanceledException ? "The save was interrupted." : error.Message));
                 }
@@ -1191,13 +1507,11 @@ public sealed class TextureEditService : IDisposable
         var s = runtime.Session;
         EnsureWritable(s);
         var (width, height) = TextureFiles.ValidateTga(tga);
-        var format = TextureFiles.SaveFormat(s, _config.RecompressTextures);
-        TextureFiles.ValidateEncodable(format, width, height);
+        TextureFiles.ValidateSaveSize(width, height);
         bool Current() => runtime.Enabled && !_life.IsCancellationRequested;
         var hash = TextureFiles.Hash(tga);
         var snapshot = Path.Combine(s.Directory, "snapshot.tga");
         var pixels = Path.Combine(s.Directory, "pixels.tex");
-        var output = Path.Combine(s.Directory, "converted.tex");
         TextureFiles.EnsureLocalPath(snapshot);
         File.WriteAllBytes(snapshot, tga);
         await _backend.ConvertAsync(snapshot, pixels, TextureType.RgbaTex, false).ConfigureAwait(false);
@@ -1206,32 +1520,44 @@ public sealed class TextureEditService : IDisposable
         var pixelHeader = TextureFiles.ReadTex(rawPixels);
         if (pixelHeader.Width != width || pixelHeader.Height != height) throw new IOException("Decoded dimensions do not match the exported image.");
         var pixelHash = TextureFiles.PixelHash(rawPixels);
-        if (pixelHash == s.PixelHash && format == s.SavedFormat)
+        var holdsLastSave = HoldsLastSave(s);
+        if (pixelHash == s.PixelHash && holdsLastSave && s.RestoredWorkingWrite is null)
         {
             var mirrored = MirrorWorkingFile(runtime, tga, hash);
-            s.Status = (dropped is null ? "Painter texture unchanged" : $"{dropped} is the same as the texture") +
+            s.Status = (dropped is null ? "Substance Painter texture unchanged" : $"{dropped} matches the current texture") +
                 (mirrored ? "" : KeptWorkingImage);
             Persist();
             return ExternalTextureOutcome.Unchanged;
         }
+        // A drop replaces whatever the file holds now (a restored backup, say); the commit backs that up first.
+        // A Painter export still stops at the conflict check, as watched saves do. Only the commit takes that file
+        // for the last save: a drop that fails before it leaves the session's own.
+        var expected = dropped is not null && !holdsLastSave ? TextureFiles.Hash(TextureFiles.Read(s.TargetFile)) : s.LastCommittedHash;
         // Nothing is encoded for a texture that can't be applied now.
         await _backend.CheckAsync(s, _life.Token).ConfigureAwait(false);
-        s.Status = dropped is null ? "Converting Painter texture" : $"Converting {dropped}";
+        s.Status = dropped is null ? "Converting Substance Painter texture" : $"Converting {dropped}";
         Publish();
-        await _backend.ConvertAsync(snapshot, output, TextureFiles.OutputType(format), s.MipMaps).ConfigureAwait(false);
-        _life.Token.ThrowIfCancellationRequested();
+        var (converted, format, kept) = await EncodeSaveAsync(s, snapshot, width, height).ConfigureAwait(false);
         if (!Current()) throw new OperationCanceledException("The session was paused.");
-        var converted = TextureFiles.Read(output);
-        TextureFiles.ValidateOutput(converted, format, width, height, s.MipMaps);
-        var result = await _backend.CommitAsync(s, converted, Current, _life.Token).ConfigureAwait(false);
+        var held = s.LastCommittedHash;
+        s.LastCommittedHash = expected;
+        TextureCommit result;
+        try { result = await _backend.CommitAsync(s, converted, Current, _life.Token).ConfigureAwait(false); }
+        catch
+        {
+            s.LastCommittedHash = held;
+            throw;
+        }
         s.LastCommittedHash = result.Hash;
-        s.LastBackup = result.Backup;
+        RecordBackup(s, result.Backup);
+        RecordSave(s, result, expected, dropped is not null);
         s.PixelHash = pixelHash;
+        s.RestoredWorkingWrite = null;
         s.SavedFormat = format;
         s.Width = width;
         s.Height = height;
         s.LastSaved = DateTimeOffset.UtcNow;
-        s.Status = dropped is null ? "Saved from Substance Painter" : $"Replaced with {dropped}";
+        s.Status = (dropped is null ? "Saved from Substance Painter" : $"Replaced with {dropped}") + Uncompressed(kept);
         if (dropped is not null)
             s.Replacement = new TextureReplacement { File = dropped, Backup = result.Backup, Hash = result.Hash, At = DateTimeOffset.UtcNow };
         RaiseFileChanged(s.TargetFile);
@@ -1239,6 +1565,11 @@ public sealed class TextureEditService : IDisposable
         if (!PersistCommit(runtime)) throw new IOException(s.Status);
         return ExternalTextureOutcome.Applied;
     }
+
+    /// <summary> Whether the mod's file still holds the session's last save; a backup restore or another program may have changed it. </summary>
+    private static bool HoldsLastSave(TextureEditSession s)
+        => s.NeedsMod || s.PendingCopy is not null || !File.Exists(s.TargetFile) ||
+           TextureFiles.Hash(TextureFiles.Read(s.TargetFile)) == s.LastCommittedHash;
 
     /// <summary>Scratch folder for dropped images and undone drops, kept out of the watched top level.</summary>
     private const string DropWorkFolder = "drop-work";
@@ -1256,26 +1587,75 @@ public sealed class TextureEditService : IDisposable
     /// <paramref name="read"/> giving its bytes: another texture copied onto this one, read from its mod or the
     /// game's data. <paramref name="name"/> is the image's file name, whose extension says how to decode it.
     /// </summary>
-    internal async Task<ExternalTextureResult> ReplaceAsync(TextureEditRequest request, string name, Func<CancellationToken, Task<byte[]>> read)
+    internal Task<ExternalTextureResult> ReplaceAsync(TextureEditRequest request, string name, Func<CancellationToken, Task<byte[]>> read)
+        => ReplaceWithImageAsync(request, name, session => ReadImageAsync(session, name, read));
+
+    /// <summary>
+    /// Puts the texture, read with <paramref name="read"/> as <see cref="ReplaceAsync(TextureEditRequest, string, Func{CancellationToken, Task{byte[]}})"/>
+    /// does, back in place at <paramref name="width"/> × <paramref name="height"/>. Index maps are resized
+    /// without blending, so every pixel keeps a colour row the material has.
+    /// </summary>
+    internal Task<ExternalTextureResult> ResizeAsync(TextureEditRequest request, string name, Func<CancellationToken, Task<byte[]>> read,
+        int width, int height, bool index)
+        => ReplaceWithImageAsync(request, $"a {width} × {height} version",
+            async session => Resized(await ReadImageAsync(session, name, read).ConfigureAwait(false), width, height, index));
+
+    /// <summary>
+    /// Puts the image <paramref name="image"/> gives in place of a texture, as an image dropped on it is.
+    /// <paramref name="label"/> names it in the statuses ("Replaced with a white dummy") and for Undo.
+    /// </summary>
+    internal async Task<ExternalTextureResult> ReplaceWithImageAsync(TextureEditRequest request, string label, Func<TextureEditSession, Task<RgbaImage>> image)
     {
         var id = await StartAsync(request, launchEditor: false).ConfigureAwait(false);
         var session = Sessions.First(s => s.Id == id);
         // The drop would land on the texture under the variant, where nobody sees it.
         if (VariantShowing(session, request) is { } variant)
-            throw new IOException($"Your character shows this texture's variant \"{variant.Name}\". " +
-                $"Select \"{TextureModBackend.OriginalTextureOptionName}\" in its Penumbra group to replace the texture itself.");
+            throw new IOException($"Your character is showing variant \"{variant.Name}\". " +
+                "Select the texture's own option in Penumbra to replace it.");
+        var tga = TgaImage.WriteBgra32(await image(session).ConfigureAwait(false));
+        var results = await ApplyExternalAsync([new ExternalTextureSave(id, tga, label)], _life.Token).ConfigureAwait(false);
+        return results.Single();
+    }
+
+    /// <summary> The pixels of the image <paramref name="read"/> gives; <paramref name="name"/> is its file name. </summary>
+    private async Task<RgbaImage> ReadImageAsync(TextureEditSession session, string name, Func<CancellationToken, Task<byte[]>> read)
+    {
         CheckImageName(name);
         var bytes = await read(_life.Token).ConfigureAwait(false);
         if (bytes.Length is <= 0 or > TextureFiles.MaxBytes) throw new IOException($"{name} is empty or too large.");
-        var tga = await ReadImageAsTgaAsync(session, name, bytes).ConfigureAwait(false);
-        var results = await ApplyExternalAsync([new ExternalTextureSave(id, tga, name)], _life.Token).ConfigureAwait(false);
-        return results.Single();
+        return await ReadImageAsync(session, name, bytes).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The image at the new size. Colour stays unpremultiplied, so pixels whose alpha is 0 keep theirs: the
+    /// game reads alpha as another channel. Shrinking averages each block (sides are powers of two), growing
+    /// is bicubic, and an index map takes the nearest pixel.
+    /// </summary>
+    private static RgbaImage Resized(RgbaImage image, int width, int height, bool index)
+    {
+        if (image.Width == width && image.Height == height)
+            return image;
+        using var pixels = SixLabors.ImageSharp.Image.LoadPixelData<SixLabors.ImageSharp.PixelFormats.Rgba32>(image.Pixels, image.Width, image.Height);
+        var sampler = index ? SixLabors.ImageSharp.Processing.KnownResamplers.NearestNeighbor
+            : width <= image.Width && height <= image.Height ? SixLabors.ImageSharp.Processing.KnownResamplers.Box
+            : SixLabors.ImageSharp.Processing.KnownResamplers.Bicubic;
+        SixLabors.ImageSharp.Processing.ProcessingExtensions.Mutate(pixels, x => SixLabors.ImageSharp.Processing.ResizeExtensions.Resize(x,
+            new SixLabors.ImageSharp.Processing.ResizeOptions
+            {
+                Size = new SixLabors.ImageSharp.Size(width, height),
+                Mode = SixLabors.ImageSharp.Processing.ResizeMode.Stretch,
+                Sampler = sampler,
+                PremultiplyAlpha = false,
+            }));
+        var result = new RgbaImage(width, height);
+        pixels.CopyPixelDataTo(result.Pixels);
+        return result;
     }
 
     private static void CheckImageName(string name)
     {
         if (Path.GetExtension(name).ToLowerInvariant() is not (".png" or ".jpg" or ".jpeg" or ".tga" or ".dds" or ".tex"))
-            throw new IOException($"{name} is not a png, jpeg, tga, dds or .tex image.");
+            throw new IOException($"{name} is not a PNG, JPEG, TGA, DDS or .tex image.");
     }
 
     private static async Task<byte[]> ReadImageFileAsync(string image, CancellationToken token)
@@ -1289,10 +1669,10 @@ public sealed class TextureEditService : IDisposable
     }
 
     /// <summary>
-    /// The image as the 32-bit TGA saves take. PNG, JPEG and TGA are decoded here; DDS and TEX go
-    /// through the converter, which reads the game's formats (a TEX with its mip offsets normalized first).
+    /// The image's pixels. PNG, JPEG and TGA are decoded here; DDS and TEX go through the converter,
+    /// which reads the game's formats (a TEX with its mip offsets normalized first).
     /// </summary>
-    private async Task<byte[]> ReadImageAsTgaAsync(TextureEditSession s, string name, byte[] bytes)
+    private async Task<RgbaImage> ReadImageAsync(TextureEditSession s, string name, byte[] bytes)
     {
         var extension = Path.GetExtension(name).ToLowerInvariant();
         RgbaImage pixels;
@@ -1317,7 +1697,7 @@ public sealed class TextureEditService : IDisposable
             pixels = new RgbaImage(decoded.Width, decoded.Height);
             decoded.CopyPixelDataTo(pixels.Pixels);
         }
-        return TgaImage.WriteBgra32(pixels);
+        return pixels;
     }
 
     /// <summary>Removes a drop's scratch files once they're used, so automatic cleanup can remove the session again.</summary>
@@ -1352,6 +1732,7 @@ public sealed class TextureEditService : IDisposable
     /// </summary>
     public async Task UndoReplaceAsync(Guid id)
     {
+        EnsureUnclaimed(id);
         await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
         try
         {
@@ -1359,7 +1740,7 @@ public sealed class TextureEditService : IDisposable
             var runtime = Get(id);
             var s = runtime.Session;
             if (!CanUndoReplace(s) || s.Replacement is not { } drop)
-                throw new IOException("The texture changed after the image was dropped on it, so there is nothing to undo.");
+                throw new IOException("The texture changed after it was replaced, so there is nothing to undo.");
             var source = drop.Backup.Length == 0 ? Path.Combine(s.Directory, "original.tex")
                 : _backups.Resolve(_backups.Describe(s.ModDirectory, s.RelativePath).Id, Path.GetFileName(drop.Backup));
             // A backup of the captured file is written back with its mip offsets normalized, as a restore does.
@@ -1367,13 +1748,13 @@ public sealed class TextureEditService : IDisposable
             if (!TextureFiles.IsSessionFormat(header.Format, s)) throw new IOException("The backup does not match this session.");
             var result = await _backend.CommitAsync(s, original, () => !_life.IsCancellationRequested, _life.Token).ConfigureAwait(false);
             s.LastCommittedHash = result.Hash;
-            s.LastBackup = result.Backup;
+            RecordBackup(s, result.Backup);
             s.SavedFormat = header.Format;
             s.Width = header.Width;
             s.Height = header.Height;
             s.LastSaved = DateTimeOffset.UtcNow;
             s.Replacement = null;
-            s.Status = $"Undid the drop of {drop.File}";
+            s.Status = $"Undid replacement with {drop.File}";
             RaiseFileChanged(s.TargetFile);
             var work = Path.Combine(s.Directory, DropWorkFolder);
             TextureFiles.EnsureLocalPath(work);
@@ -1419,9 +1800,11 @@ public sealed class TextureEditService : IDisposable
                 TextureFiles.Hash(TextureFiles.NormalizeMipOffsets(TextureFiles.Read(s.TargetFile))) == TextureFiles.Hash(original)))
             return ExternalTextureOutcome.Unchanged;
         var header = TextureFiles.ReadTex(original);
+        var before = s.LastCommittedHash;
         var result = await _backend.CommitAsync(s, original, () => runtime.Enabled && !_life.IsCancellationRequested, _life.Token).ConfigureAwait(false);
         s.LastCommittedHash = result.Hash;
-        s.LastBackup = result.Backup;
+        RecordBackup(s, result.Backup);
+        RecordSave(s, result, before);
         s.SavedFormat = header.Format;
         s.Width = header.Width;
         s.Height = header.Height;
@@ -1447,6 +1830,7 @@ public sealed class TextureEditService : IDisposable
         await _backend.ConvertAsync(snapshot, pixels, TextureType.RgbaTex, false).ConfigureAwait(false);
         var tga = TextureFiles.Read(snapshot);
         s.PixelHash = TextureFiles.PixelHash(TextureFiles.Read(pixels));
+        s.RestoredWorkingWrite = null;
         return MirrorWorkingFile(runtime, tga, TextureFiles.Hash(tga));
     }
 
@@ -1486,7 +1870,7 @@ public sealed class TextureEditService : IDisposable
         return true;
     }
 
-    private Runtime Get(Guid id) => _sessions.TryGetValue(id, out var runtime) ? runtime : throw new IOException("Texture session no longer exists.");
+    private Runtime Get(Guid id) => _sessions.TryGetValue(id, out var runtime) ? runtime : throw new IOException("The texture session no longer exists.");
     private static void MigrateLegacyWorkingFile(TextureEditSession session)
     {
         var legacy = Path.Combine(session.Directory, "texture.tga");

@@ -91,7 +91,7 @@ internal sealed class SkinMaterial
     public static SkinMaterial Read(byte[] bytes)
     {
         if (bytes.Length < 16)
-            throw new InvalidDataException("The material is truncated.");
+            throw new InvalidDataException("The material file is incomplete.");
         int dataSetSize = U16(bytes, 6), stringSize = U16(bytes, 8), shaderName = U16(bytes, 10);
         int textureCount = bytes[12], uvCount = bytes[13], colorSetCount = bytes[14], additional = bytes[15];
         var strings = 16 + 4 * (textureCount + uvCount + colorSetCount);
@@ -119,7 +119,7 @@ internal sealed class SkinMaterial
         var cursor = shaderHeader + 12;
         var values = cursor + keyCount * 8 + constantCount * 8 + samplerCount * 12;
         if (valueSize % 4 != 0 || values + valueSize > bytes.Length)
-            throw new InvalidDataException("The material's shader section is truncated.");
+            throw new InvalidDataException("The material's shader section is incomplete.");
         var keys = new Dictionary<uint, uint>();
         for (var i = 0; i < keyCount; i++, cursor += 8)
             keys[U32(bytes, cursor)] = U32(bytes, cursor + 4);
@@ -197,7 +197,7 @@ internal sealed class SkinMaterial
             else constants.Add(entry);
         }
         if (values.Count > ushort.MaxValue || constants.Count > 256)
-            throw new InvalidDataException("The material's constants would exceed the format's limits.");
+            throw new InvalidDataException("The material has too many shader constants for the file format.");
 
         int keyCount = U16(_bytes, _shaderHeader + 2), oldConstants = U16(_bytes, _shaderHeader + 4), samplerCount = U16(_bytes, _shaderHeader + 6);
         var keysStart = _shaderHeader + 12;

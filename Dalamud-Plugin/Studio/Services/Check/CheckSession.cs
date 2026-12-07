@@ -38,7 +38,31 @@ internal sealed class CheckSession
     public bool UseCollection { get; set; }
 
     /// <summary>A check or an operation is under way.</summary>
-    public bool Busy => _run is not null || _operation is not null;
+    public bool Busy => _run is not null || _operation is not null || _held;
+
+    // A restore from the save history writes into the mod: held like an operation, so nothing else changes it meanwhile.
+    private bool _held;
+
+    /// <summary>Holds the mod for a change made from outside (a save history undo), like an operation; false when one is under way. Render thread.</summary>
+    public bool Hold(string label)
+    {
+        if (_operation is not null || _held)
+            return false;
+        _held = true;
+        OperationLabel = label;
+        return true;
+    }
+
+    /// <summary>Ends <see cref="Hold"/>: lists made before it are out of date, and a new check is asked for. Render thread.</summary>
+    public void Release()
+    {
+        if (!_held)
+            return;
+        _held = false;
+        OperationLabel = null;
+        OperationsDone++;
+        _checkRequested = true;
+    }
 
     /// <summary>What the operation under way is ("Applying fixes"), or null.</summary>
     public string? OperationLabel { get; private set; }
@@ -57,7 +81,7 @@ internal sealed class CheckSession
         Error = null;
         _cancel = new CancellationTokenSource();
         var token = _cancel.Token;
-        Volatile.Write(ref _progress, new CheckProgress("Starting the check", 0, 5));
+        Volatile.Write(ref _progress, new CheckProgress("Starting check", 0, 5));
         _run = Task.Run(async () =>
         {
             var collection = capture is null ? null : await capture().ConfigureAwait(false);
@@ -115,7 +139,7 @@ internal sealed class CheckSession
             }
             else
             {
-                Error = run.IsCanceled ? "The check was cancelled." : $"The check failed: {run.Exception?.GetBaseException().Message}";
+                Error = run.IsCanceled ? "Check cancelled." : $"Check failed: {run.Exception?.GetBaseException().Message}";
             }
         }
 
@@ -128,15 +152,24 @@ internal sealed class CheckSession
             Volatile.Write(ref _progress, null);
             LastOperation = operation.IsCompletedSuccessfully
                 ? operation.Result
-                : (false, operation.IsCanceled ? "Cancelled." : $"It failed: {operation.Exception?.GetBaseException().Message}");
+                : (false, operation.IsCanceled ? "Cancelled." : $"Operation failed: {operation.Exception?.GetBaseException().Message}");
             if (_checkAfter)
                 _checkRequested = true;
         }
     }
 
-    /// <summary>True once after an operation that asked for a new check finished.</summary>
+    /// <summary>Asks for a new check after a change made outside an operation here (an undo from the history), as a finished operation does.</summary>
+    public void RequestCheck()
+    {
+        OperationsDone++;
+        _checkRequested = true;
+    }
+
+    /// <summary>True once after an operation that asked for a new check finished; kept while a check or an operation is under way.</summary>
     public bool TakeCheckRequest()
     {
+        if (Busy)
+            return false;
         var requested = _checkRequested;
         _checkRequested = false;
         return requested;

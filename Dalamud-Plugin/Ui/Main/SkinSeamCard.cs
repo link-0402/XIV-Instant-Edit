@@ -20,9 +20,7 @@ internal sealed class SkinSeamCard
         _onScreen = onScreen;
         _dialog = dialog;
         Card = new QuickAction("skin-seams", FontAwesomeIcon.UserCheck, "Fix skin seams",
-            "Automatically fix skin seams between model parts, such as on the neck, wrists, ankles and belly. The neck fix is safe, but use the other options carefully. " +
-            "Builds a preview mod from the fixed files. Open the check window again to put the contents of the preview mod into the original mods. " +
-            "It can also match one skin part's tone to another, such as a face mod's ears to the face.",
+            "Fix visible skin seams where character parts meet, such as the neck.",
             DrawNeckSeamAction);
     }
 
@@ -32,14 +30,14 @@ internal sealed class SkinSeamCard
     {
         if (_dialog.Service is null)
         {
-            Widgets.Hint("Unavailable: the skin seam tools did not start.");
+            Lu.Hint("Unavailable: the skin seam tools did not start.");
             return;
         }
         if (NeckSeamCharacter() is not { } character)
         {
-            Widgets.HintWrapped(_onScreen.IsRefreshing
+            Lu.HintWrapped(_onScreen.IsRefreshing
                 ? "Looking for your character"
-                : "Your character has no face or body models loaded. Refresh the list once your character is drawn.");
+                : "Your character has no face or body models loaded. Refresh the list once your character appears.");
             return;
         }
 
@@ -49,7 +47,9 @@ internal sealed class SkinSeamCard
                 _dialog.Open(character);
         }
         if (_dialog.Service.PreviewFor(character.Name) is not null)
-            Widgets.HintWrapped("A preview mod is active. Open the check to apply it to your mods or discard it.");
+            Lu.HintWrapped("A preview mod is active. Open Check and fix to apply or discard it.");
+        if (_dialog.Service.Store.SaveError is { Length: > 0 } saveError)
+            ImGui.TextColored(Theme.Error, saveError);
     }
 
     /// <summary> Your character when it has a face or body part model, looked up again only when the snapshot changes. </summary>

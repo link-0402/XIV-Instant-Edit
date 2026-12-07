@@ -84,7 +84,7 @@ internal static class TextureCrop
         var bits = TextureCost.BitsPerPixel(info.Format) ?? throw new NotSupportedException($"Unknown texture format 0x{info.Format:X4}.");
         var blocks = TextureCost.IsBlockCompressed(info.Format);
         if (window.ShiftU > MaxShift(info.Width, blocks) || window.ShiftV > MaxShift(info.Height, blocks))
-            throw new InvalidDataException("The window doesn't divide the texture evenly.");
+            throw new InvalidDataException("The crop window doesn't divide the texture evenly.");
         int width = info.Width >> window.ShiftU, height = info.Height >> window.ShiftV;
         int left = window.TileU * width, top = window.TileV * height;
 
@@ -113,7 +113,7 @@ internal static class TextureCrop
             levels.Add(level);
         }
         if (levels.Count == 0)
-            throw new InvalidDataException("The window doesn't land on the texture's blocks.");
+            throw new InvalidDataException("The crop window doesn't align with the texture's blocks.");
 
         var result = new byte[TextureCost.HeaderSize + levels.Sum(level => level.Length)];
         tex.AsSpan(0, TextureCost.HeaderSize).CopyTo(result);

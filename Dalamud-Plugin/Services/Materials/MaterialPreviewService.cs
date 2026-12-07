@@ -142,7 +142,7 @@ internal sealed class MaterialPreviewService : IMaterialPreview, IDisposable
             var root = Path.Combine(Path.GetFullPath(cacheRoot()), CacheFolder);
             var modRoot = await previewMods.PreviewModRootAsync().ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(modRoot) && (PathRules.IsPathWithin(root, modRoot) || PathRules.IsPathWithin(modRoot, root)))
-                throw new IOException("The cache folder is inside Penumbra's mod folder. Choose another cache folder in Settings.");
+                throw new IOException("The cache folder is inside Penumbra's mod folder. Choose another one in Settings.");
             TextureFiles.EnsureLocalPath(root);
 
             string? oldSession;
@@ -170,7 +170,7 @@ internal sealed class MaterialPreviewService : IMaterialPreview, IDisposable
             {
                 var removed = await RemoveAsync(oldRecord).ConfigureAwait(false);
                 if (!removed.Gone)
-                    throw new IOException(removed.Error ?? "Penumbra could not remove the last preview.");
+                    throw new IOException(removed.Error ?? "Penumbra could not remove the previous preview.");
             }
             var current = new MaterialPreviewRecord
             {
@@ -182,7 +182,7 @@ internal sealed class MaterialPreviewService : IMaterialPreview, IDisposable
 
             try
             {
-                var added = await framework.RunOnFrameworkThread(() => penumbra.AddTemporaryModOnFramework(tag, collection.Id, redirects, Priority))
+                var added = await framework.RunOnFrameworkThread(() => penumbra.AddTemporaryModOnFramework(tag, collection.Id, redirects, string.Empty, Priority))
                     .ConfigureAwait(false);
                 if (added != PenumbraApiEc.Success)
                     throw new IOException($"Penumbra could not add the preview ({added}).");
@@ -259,7 +259,7 @@ internal sealed class MaterialPreviewService : IMaterialPreview, IDisposable
             if (gamePaths.Select((path, i) => PathRules.SamePhysicalPath(resolved[i], redirects[path])).All(same => same))
                 return;
             if (attempt >= VerifyAttempts)
-                throw new IOException("Penumbra did not use the preview. Check that mods are enabled.");
+                throw new IOException("Penumbra did not apply the preview. Check that mods are enabled.");
             await Task.Delay(VerifyDelay, life.Token).ConfigureAwait(false);
         }
     }

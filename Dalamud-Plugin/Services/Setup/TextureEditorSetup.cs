@@ -52,9 +52,9 @@ internal static class TextureEditorSetup
         return kind switch
         {
             TextureEditorKind.Gimp when parsed is { } gimp && gimp < GimpMinimum =>
-                "Too old for the save script: it needs GIMP 2.10 or newer, and older GIMPs keep scripts elsewhere.",
+                "Too old: the save script needs GIMP 2.10 or newer.",
             TextureEditorKind.Krita when parsed is { } krita && krita < KritaMinimum =>
-                "Too old for the save plugin: it needs Krita 5 or newer.",
+                "Too old: the save plugin needs Krita 5 or newer.",
             _ => "",
         };
     }
@@ -331,8 +331,7 @@ internal static class TextureEditorSetup
             {
                 await CopyAsAdministratorAsync(editor.ScriptFolder, files, cancellationToken).ConfigureAwait(false);
             }
-            return $"Installed to {editor.ScriptFolder}. Restart Photoshop; the scripts are under File > Scripts. " +
-                   "Edit > Keyboard Shortcuts can give SaveFlattenedTGA a shortcut.";
+            return $"Installed to {editor.ScriptFolder}. Restart Photoshop to find the scripts under File > Scripts.";
         }
 
         WriteFiles(editor.ScriptFolder, files);
@@ -342,11 +341,9 @@ internal static class TextureEditorSetup
             var current = File.Exists(config) ? await File.ReadAllTextAsync(config, cancellationToken).ConfigureAwait(false) : "";
             if (!KritaPluginEnabled(current))
                 await File.WriteAllTextAsync(config, EnableKritaPlugin(current), new UTF8Encoding(false), cancellationToken).ConfigureAwait(false);
-            return $"Installed to {editor.ScriptFolder} and enabled. Restart Krita; the commands are under Tools > Scripts. " +
-                   "Settings > Configure Krita > Keyboard Shortcuts can give them shortcuts.";
+            return $"Installed to {editor.ScriptFolder} and enabled. Restart Krita to find the commands under Tools > Scripts.";
         }
-        return $"Installed to {editor.ScriptFolder}. Restart GIMP; the commands are under File > Export. " +
-               "Edit > Keyboard Shortcuts can give them shortcuts.";
+        return $"Installed to {editor.ScriptFolder}. Restart GIMP to find the commands under File > Export.";
     }
 
     private static void WriteFiles(string folder, IReadOnlyList<(string Resource, string RelativePath)> files)
@@ -381,14 +378,14 @@ internal static class TextureEditorSetup
             }
             catch (Win32Exception error) when (error.NativeErrorCode == 1223)
             {
-                throw new UnauthorizedAccessException("Windows' administrator prompt was cancelled, so nothing was copied.");
+                throw new UnauthorizedAccessException("The Windows administrator prompt was cancelled, so nothing was copied.");
             }
             catch (Win32Exception error)
             {
-                throw new IOException("The copy could not be started: " + error.Message);
+                throw new IOException("Could not start copying: " + error.Message);
             }
             if (process is null)
-                throw new IOException("The copy could not be started.");
+                throw new IOException("Could not start copying.");
             using (process)
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -401,7 +398,7 @@ internal static class TextureEditorSetup
             foreach (var (resource, relative) in files)
                 if (!File.Exists(Path.Combine(folder, relative)) ||
                     !Shipped(resource).AsSpan().SequenceEqual(File.ReadAllBytes(Path.Combine(folder, relative))))
-                    throw new IOException($"{relative} did not arrive in {folder}.");
+                    throw new IOException($"{relative} was not copied to {folder}.");
         }
         finally
         {

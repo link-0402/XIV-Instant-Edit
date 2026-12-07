@@ -66,10 +66,21 @@ internal sealed partial class ModBackupStore
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private readonly Lock _lock = new();
+    private static readonly Lock CopyLock = new();
     private readonly string _journalPath;
     private BackupJournal _journal = new();
 
-    public ModBackupStore(string configDirectory) => _journalPath = Path.Combine(configDirectory, JournalName);
+    // The cache folder that keeps the copies didn't open: the journal is read, never changed.
+    private readonly bool _readOnly;
+
+    public ModBackupStore(string configDirectory, bool readOnly = false)
+    {
+        _journalPath = Path.Combine(configDirectory, JournalName);
+        _readOnly = readOnly;
+    }
+
+    /// <summary>The cache folder didn't open: operations and restores are refused.</summary>
+    public bool ReadOnly => _readOnly;
 
     /// <summary>Why the journal couldn't be read, or empty. The unreadable file is set aside, not overwritten.</summary>
     public string LoadError { get; private set; } = string.Empty;
@@ -93,8 +104,7 @@ internal sealed partial class ModBackupStore
                 var aside = $"{_journalPath}.unreadable-{DateTime.UtcNow.ToString("yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture)}";
                 try { File.Move(_journalPath, aside); }
                 catch (Exception moveError) when (moveError is IOException or UnauthorizedAccessException) { aside = _journalPath; }
-                LoadError = $"The list of mod backups couldn't be read ({e.Message}); it was kept as {Path.GetFileName(aside)}. "
-                          + "The backups are still in the cache folder's mod-backups folder.";
+                LoadError = $"Could not read the mod backup list ({e.Message}); it was saved as {Path.GetFileName(aside)}. Your backups are still in the cache.";
                 _journal = new BackupJournal();
             }
         }
@@ -115,7 +125,13 @@ internal sealed partial class ModBackupStore
 
     /// <summary>Starts an operation on a mod. Nothing is recorded until <see cref="BackupOperation.Commit"/>.</summary>
     public BackupOperation Begin(string modFolder, Guid modId, string label, string cacheRoot)
-        => new(this, new BackupEntry { ModFolder = Key(modFolder), ModId = modId, At = DateTime.UtcNow, Label = label }, modFolder, cacheRoot);
+        => _readOnly ? throw new IOException(InstantEdit.Services.CacheFolderRules.UnavailableMessage) : new(this, new BackupEntry { ModFolder = Key(modFolder), ModId = modId, At = DateTime.UtcNow, Label = label }, modFolder, cacheRoot);
+
+    /// <summary>Every operation the journal keeps, as it is now.</summary>
+    public IReadOnlyList<BackupEntry> All
+    {
+        get { lock (_lock) return _journal.Entries.ToArray(); }
+    }
 
     /// <summary>
     /// A mod's operations, newest first. With <paramref name="modId"/>, also those made under a folder
@@ -137,9 +153,13 @@ internal sealed partial class ModBackupStore
     /// Puts back every file of an operation that still holds what the operation left: rewritten files
     /// get their old contents, deleted ones come back, moved ones go back where they were. Files
     /// changed since are skipped and named. Penumbra reads the mod again when anything was put back.
+    /// With <paramref name="overwriteChanged"/> (the save history's undo) a file changed since is put back too, and one already back as
+    /// it was counts as put back. <see cref="Restored"/> is raised for the Mod Browser's own restore only, not <paramref name="fromHistory"/>.
     /// </summary>
-    public RestoreResult Restore(Guid entryId, string modFolder, string cacheRoot, IModReloader penumbra)
+    public RestoreResult Restore(Guid entryId, string modFolder, string cacheRoot, IModReloader penumbra, bool overwriteChanged = false, bool fromHistory = false)
     {
+        if (_readOnly)
+            throw new IOException(InstantEdit.Services.CacheFolderRules.UnavailableMessage);
         BackupEntry? entry;
         lock (_lock)
             entry = _journal.Entries.FirstOrDefault(e => e.Id == entryId);
@@ -148,16 +168,26 @@ internal sealed partial class ModBackupStore
 
         var restored = 0;
         var skipped = new List<string>();
-        foreach (var file in entry.Files)
+        // meta.json first: a file the operation created is only deleted once meta.json no longer points at it.
+        HashSet<string>? referenced = null;
+        foreach (var file in entry.Files.OrderBy(f => string.Equals(f.RelPath, Project.PenumbraModMeta.FileName, StringComparison.OrdinalIgnoreCase) ? 0 : 1))
         {
             try
             {
                 var path = ModPaths.Resolve(modFolder, file.RelPath);
                 var moved = file.MovedTo is { } to ? ModPaths.Resolve(modFolder, to) : null;
                 var current = moved is null ? HashOf(path) : HashOf(moved);
-                var asLeft = string.Equals(current, file.ShaAfter, StringComparison.OrdinalIgnoreCase)
+                if (overwriteChanged && (moved is null
+                        ? string.Equals(current, file.ShaBefore, StringComparison.OrdinalIgnoreCase)
+                        : !File.Exists(moved) && string.Equals(HashOf(path), file.ShaBefore, StringComparison.OrdinalIgnoreCase)))
+                {
+                    restored++;
+                    continue;
+                }
+                var asLeft = overwriteChanged
+                          || string.Equals(current, file.ShaAfter, StringComparison.OrdinalIgnoreCase)
                           || file.Pending && string.Equals(current, file.ShaBefore, StringComparison.OrdinalIgnoreCase);
-                if (!asLeft || moved is not null && File.Exists(path))
+                if (!asLeft || !overwriteChanged && moved is not null && File.Exists(path))
                 {
                     skipped.Add(file.RelPath);
                     continue;
@@ -177,7 +207,14 @@ internal sealed partial class ModBackupStore
                 }
                 else if (File.Exists(path))
                 {
-                    File.Delete(path);   // the operation created it
+                    // The operation created it; one meta.json still points at (it changed since) stays.
+                    referenced ??= ReferencedBy(modFolder);
+                    if (referenced.Contains(Project.PathNormalizer.RelKey(file.RelPath)))
+                    {
+                        skipped.Add(file.RelPath);
+                        continue;
+                    }
+                    File.Delete(path);
                 }
                 if (moved is not null && File.Exists(moved))
                     File.Delete(moved);
@@ -197,8 +234,26 @@ internal sealed partial class ModBackupStore
                 Save();
             }
             penumbra.Reload(Path.GetFileName(modFolder.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
+            if (!fromHistory)
+                Restored?.Invoke(entry);
         }
         return new RestoreResult(restored, skipped);
+    }
+
+    /// <summary>Raised after the Mod Browser's own restore put back any file of an operation (as it sets RestoredAt), outside the lock.</summary>
+    public event Action<BackupEntry>? Restored;
+
+    /// <summary>The files the mod's meta.json points at now, as comparison keys; none when it can't be read.</summary>
+    private static HashSet<string> ReferencedBy(string modFolder)
+    {
+        try
+        {
+            return Project.PenumbraModMeta.Load(modFolder).ReferencedRelKeys();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Newtonsoft.Json.JsonException or InvalidDataException)
+        {
+            return new HashSet<string>(StringComparer.Ordinal);
+        }
     }
 
     /// <summary>
@@ -211,7 +266,7 @@ internal sealed partial class ModBackupStore
         var keep = retention ?? Retention;
         lock (_lock)
         {
-            if (LoadError.Length > 0)
+            if (LoadError.Length > 0 || _readOnly)
                 return;
             var removed = _journal.Entries.RemoveAll(entry => now - entry.At > keep);
             if (removed > 0)
@@ -237,6 +292,9 @@ internal sealed partial class ModBackupStore
         }
     }
 
+    /// <summary>Raised once an operation is saved in the journal, outside its lock.</summary>
+    public event Action<BackupEntry>? Recorded;
+
     internal void Record(BackupEntry entry)
     {
         lock (_lock)
@@ -244,6 +302,7 @@ internal sealed partial class ModBackupStore
             _journal.Entries.Add(entry);
             Save();
         }
+        Recorded?.Invoke(entry);
     }
 
     private void Save()
@@ -261,15 +320,19 @@ internal sealed partial class ModBackupStore
         var folder = Path.Combine(cacheRoot, FolderName);
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, sha);
-        if (File.Exists(path) && new FileInfo(path).Length == content.LongLength)
+        // Operations on two mods can store the same contents at once, and Windows refuses a move over a file being replaced.
+        lock (CopyLock)
         {
-            File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+            if (File.Exists(path) && new FileInfo(path).Length == content.LongLength)
+            {
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                return sha;
+            }
+            var temp = path + ".tmp";
+            File.WriteAllBytes(temp, content);
+            File.Move(temp, path, overwrite: true);
             return sha;
         }
-        var temp = path + ".tmp";
-        File.WriteAllBytes(temp, content);
-        File.Move(temp, path, overwrite: true);
-        return sha;
     }
 
     internal static string? HashOf(string path)
@@ -323,6 +386,16 @@ internal sealed class BackupOperation : IDisposable
             }
         }
         _entry.Files.Add(new BackupFile { RelPath = normalized, ShaBefore = sha });
+    }
+
+    /// <summary>Where the copy <see cref="Keep"/> took of a file is; throws when it took none (the file wasn't there).</summary>
+    public string KeptPath(string relPath)
+    {
+        var normalized = relPath.Replace('\\', '/');
+        var file = _entry.Files.FirstOrDefault(f => string.Equals(f.RelPath, normalized, StringComparison.OrdinalIgnoreCase));
+        return file?.ShaBefore is { } sha
+            ? Path.Combine(_cacheRoot, ModBackupStore.FolderName, sha)
+            : throw new InvalidOperationException($"No backup found for {Path.GetFileName(normalized)}.");
     }
 
     /// <summary>

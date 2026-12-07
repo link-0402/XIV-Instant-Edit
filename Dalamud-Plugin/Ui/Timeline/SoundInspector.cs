@@ -1,7 +1,5 @@
 using System.Collections.Immutable;
-using System.Globalization;
 using Dalamud.Bindings.ImGui;
-using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
@@ -22,28 +20,19 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
 
     // A Sound file control's changes until no control is active make one undo step.
     private bool soundEditing;
-    // The sound playing in game for a listen button, why the last one couldn't, and the event they are for.
-    private Task? listening;
-    private string? listenError;
-    private string? listenEvent;
+    // The Sound file section's controls and listens, shared with the Sound library window; its listens belong to an event.
+    private readonly SoundFilePanel filePanel = new(soundPlayer);
+    private TimelineHost? fileHost;
 
     /// <summary> Drops a listen's error and the play still running, which belong to the clip before. </summary>
-    public void Forget() => ForgetListen(null);
-
-    /// <summary> Drops the last listen's error and the play still running, which belong to another event or clip. </summary>
-    private void ForgetListen(string? eventKey)
-    {
-        listenEvent = eventKey;
-        listenError = null;
-        listening = null;
-    }
+    public void Forget() => filePanel.Forget();
 
     /// <summary>
     /// A sound event's options, as rows of the properties table: how it plays, which alternative,
     /// whether it fades with distance, stops with the animation and where it comes from, and the
-    /// sound entry for a file with several.
+    /// sound entry for a file with several, and its lips (<see cref="LipSyncLinks"/>), which <paramref name="addLips"/> lets it get.
     /// </summary>
-    public void DrawEvent(TimelineEditor current, TimelineEvent ev, bool editable)
+    public void DrawEvent(TimelineEditor current, TimelineEvent ev, bool editable, bool addLips)
     {
         var values = ev.Values ?? ImmutableDictionary<string, double>.Empty;
         var key = TimelineSoundKey.Of(ev);
@@ -54,7 +43,7 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
         var loop = values.GetValueOrDefault(LoopField, 1);
         using (ImRaii.Disabled(!editable))
         {
-            ImGui.SetNextItemWidth(Theme.Scaled(170));
+            ImGui.SetNextItemWidth(Math.Min(Theme.Scaled(170), ImGui.GetContentRegionAvail().X));
             using var combo = ImRaii.Combo("##sound-plays", TimelineWindowViews.PlaysText(loop));
             if (combo.Success)
             {
@@ -62,20 +51,20 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
                     if (ImGui.Selectable(TimelineWindowViews.PlaysText(option), option == loop) && option != loop)
                         current.Replace(TimelineUi.With(ev, LoopField, option));
             }
-            else if (ComboWheel.Scroll([1.0, -1.0], loop, out var picked))
+            else if (LinkUi.ComboWheel.Scroll([1.0, -1.0], loop, out var picked))
                 current.Replace(TimelineUi.With(ev, LoopField, picked));
         }
-        TimelineUi.Tip("Once plays the sound once. Keep looping keeps it going while the animation loops.");
+        TimelineUi.Tip("Once plays the sound once. Keep looping repeats it while the animation loops.");
         DrawSoundCutChoice(current, ev, editable);
         if (loop == -1 && shown is { Model: not null } && !TimelineWindowViews.FileLoops(shown.Bytes, sound))
         {
-            Widgets.HintWrapped("The file has no loop points, so it plays once.");
+            Lu.HintWrapped("The file has no loop points, so it plays once.");
             using (ImRaii.Disabled(!editable || SoundFiles.EditOf(shown) == null))
             {
                 if (ImGui.SmallButton("Add loop points") && SoundFiles.EditOf(shown) is { } edit)
                     current.SetSound(key!.Value, edit with { Loop = true });
             }
-            TimelineUi.Tip("Marks the sound to loop and loops each of its audio files from start to end.");
+            TimelineUi.Tip("Sets the sound and each of its audio files to loop from start to end.");
         }
 
         // A pin is always shown, so one left on a single sound (or a gone one) can be cleared.
@@ -85,7 +74,7 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
             TimelineUi.Fact("Which sound");
             using (ImRaii.Disabled(!editable))
             {
-                ImGui.SetNextItemWidth(Theme.Scaled(170));
+                ImGui.SetNextItemWidth(Math.Min(Theme.Scaled(170), ImGui.GetContentRegionAvail().X));
                 using var combo = ImRaii.Combo("##sound-which", TimelineWindowViews.WhichText(ev.Pin, shown.Ids));
                 if (combo.Success)
                 {
@@ -95,23 +84,24 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
                         if (ImGui.Selectable(TimelineWindowViews.WhichText(shown.Ids[i], shown.Ids), ev.Pin == shown.Ids[i]) && ev.Pin != shown.Ids[i])
                             current.Replace(ev with { Pin = shown.Ids[i] });
                 }
-                else if (ComboWheel.Scroll([null, .. shown.Ids], ev.Pin, out var pin))
+                else if (LinkUi.ComboWheel.Scroll([null, .. shown.Ids], ev.Pin, out var pin))
                     current.Replace(ev with { Pin = pin });
             }
-            TimelineUi.Tip("Random plays one of the file's sounds by its chance. Only plays the same one every time, from a copy of the file.");
+            TimelineUi.Tip("Random picks one of the sounds by its chance. Only pins one sound and plays a copy of it.");
+            if (LipSyncLinks.LipsFor(current.Document, ev.Key) != null && LipSyncRows.MatchesFirstOnly(model, sound, ev.Pin != null))
+                Lu.HintWrapped("Lip sync matches the first sound. Pin a sound to match it instead.");
         }
 
         var flags = (long)values.GetValueOrDefault(PositionField);
         TimelineUi.Fact("Distance");
-        Flag(current, ev, editable, "Fades with distance", flags, FadesBit, "Off, it plays at the same volume everywhere.");
-        Widgets.HintWrapped(TimelineWindowViews.RangeHint(shown?.Model?.MaxRange(sound), shown?.Model?.MinRange(sound)));
+        Flag(current, ev, editable, "Fades with distance", flags, FadesBit, "When off, the sound plays at the same volume everywhere.");
+        Lu.HintWrapped(TimelineWindowViews.RangeHint(shown?.Model?.MaxRange(sound), shown?.Model?.MinRange(sound)));
 
         TimelineUi.Fact("Ends");
-        Flag(current, ev, editable, "Stops with the animation", flags, StopsBit, "Off, it plays to its end.");
-        Widgets.HintWrapped("Cut off when the emote ends.");
+        Flag(current, ev, editable, "Stops with the animation", flags, StopsBit, "When off, the sound plays to the end.");
 
         TimelineUi.Fact("Comes from");
-        Flag(current, ev, editable, "Bind point", flags, BindBit, "A point on the character, such as a hand, by its number.");
+        Flag(current, ev, editable, "Bind point", flags, BindBit, "Plays from a numbered point on the character, such as a hand.");
         if ((flags & BindBit) != 0)
         {
             ImGui.SameLine(0, Theme.Gap);
@@ -123,8 +113,6 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
                 TimelineUi.TrackField(current, changed, changed ? TimelineUi.With(ev, BindField, Math.Clamp(bind, 0, byte.MaxValue)) : null);
             }
         }
-        else
-            Widgets.HintWrapped("The character's position.");
 
         if (shown?.Model is { Sounds.Count: > 1 } several)
         {
@@ -140,8 +128,44 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
                     ? TimelineUi.With(picked != sound ? ev with { Pin = null } : ev, TimelineSoundKey.SoundIndexField, picked)
                     : null);
             }
-            TimelineUi.Tip($"The file has {several.Sounds.Count} sounds. This event plays the one with this number, from 0.");
+            TimelineUi.Tip($"This file has {several.Sounds.Count} sounds. Choose which one to play (starting from 0).");
         }
+
+        TimelineUi.Fact("Lip sync");
+        var lips = LipSyncLinks.LipsFor(current.Document, ev.Key);
+        var state = LipSyncRows.State(lips != null, shown != null, shown?.Model, sound, LipSyncSource.Alternative(shown?.Ids ?? [], ev.Pin));
+        if (lips != null)
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Muted, "Follows this sound.");
+            ImGui.SameLine(0, Theme.Gap);
+            if (ImGui.SmallButton("Go to lip sync"))
+            {
+                current.Select(lips.Key);
+                current.Reveal(lips.Start);
+            }
+            return;
+        }
+        using (ImRaii.Disabled(!addLips || state == LipSyncRowState.Unreadable))
+        {
+            if (ImGui.SmallButton("Add lip sync"))
+                current.AddLipSync(ev.Key);
+        }
+        TimelineUi.Tip(state == LipSyncRowState.Unreadable ? "This sound's format can't be read." : "Moves the mouth with this sound.");
+    }
+
+    /// <summary> End at playhead: cuts the sound off where the playhead is, when it can be cut and the playhead is inside what it plays. </summary>
+    public void DrawEndAtPlayhead(TimelineEditor current, TimelineEvent ev, bool editable)
+    {
+        var cut = editable ? soundFiles.SoundCutOf(ev) : null;
+        var edit = cut != null ? SoundCutEdits.EndAtPlayhead(cut, ev, current.Playhead) : null;
+        using (ImRaii.Disabled(edit == null))
+        {
+            if (ImGui.Button("End at playhead") && cut != null && edit != null)
+                current.SetSound(cut.Key, edit);
+        }
+        TimelineUi.Tip(edit != null ? "Cuts the sound off at the playhead."
+            : cut == null ? "This sound can't be cut." : "Move the playhead inside the sound first.");
     }
 
     /// <summary> One bit of the position flags as a checkbox. </summary>
@@ -186,9 +210,7 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
     /// </summary>
     public void DrawFile(TimelineEditor current, TimelineEvent ev, bool editable)
     {
-        if (listenEvent != ev.Key)
-            ForgetListen(ev.Key);
-        PollListen();
+        filePanel.Track(ev.Key);
         if (session.Source is not { } loaded || TimelineSoundKey.Of(ev) is not { } key || !key.Path.EndsWith(".scd", StringComparison.OrdinalIgnoreCase) ||
             !AnimationDependencies.SafeGamePath(key.Path))
             return;
@@ -196,322 +218,70 @@ internal sealed class SoundInspector(TimelineSession session, SoundFiles soundFi
         if (!ImGui.CollapsingHeader("Sound file##sound-file", ImGuiTreeNodeFlags.DefaultOpen))
             return;
         var read = soundFiles.SoundFor(key.Path, loaded);
-        var shown = soundFiles.ShownSound(current.Document, key, loaded);
-        if (shown == null)
-        {
-            if (read.Error != null)
-                Widgets.HintWrapped("The sound file could not be read. " + read.Error);
-            else
-            {
-                Widgets.Spinner();
-                ImGui.SameLine(0, Theme.Gap);
-                ImGui.AlignTextToFramePadding();
-                ImGui.TextColored(Theme.Muted, "Reading the sound");
-            }
-            return;
-        }
-        if (shown.Model is not { } model || SoundFiles.EditOf(shown) is not { } edit)
-        {
-            Widgets.HintWrapped("The sound file could not be read. " + shown.Error);
-            return;
-        }
-        var target = model.Sounds[key.Sound];
-        var random = target.Type == ScdSound.GroupRandom;
-        var oneShot = target.Type == ScdSound.Normal && target.Entries.Count == 1;
-        var changes = editable && (random || target.Type == ScdSound.Normal);
-        var problem = soundPlayer == null ? "Listening isn't available." : soundPlayer.Problem;
-
-        var seconds = target.Entries.Select(e => e.Audio >= 0 && e.Audio < model.Audio.Count ? model.Audio[e.Audio].Seconds : 0).DefaultIfEmpty(0).ToArray();
-        var origin = read.Imported ? "imported" : read.Resource?.ModDirectory != null ? "the mod's own" : "vanilla";
-        ListenButton("##sound-listen-all", shown.Error == null ? "Listen in game to the whole sound, with your changes." : shown.Error, problem,
-            shown.Error == null, () => TimelineListen.Whole(shown.Bytes, key.Sound));
-        ImGui.SameLine(0, Theme.Gap);
-        ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, TimelineWindowViews.SoundSummary(target.Type, target.Entries.Count, seconds.Min(), seconds.Max(), origin));
-        Widgets.HintWrapped(origin == "the mod's own" ? "Saving in place changes the mod's file. A new mod gets a copy." : "Changes go into a copy of the file.");
-        if (shown.Error != null)
-            Wrapped(Theme.Error, shown.Error);
-        if (listenError != null)
-            Wrapped(Theme.Error, listenError);
-
-        using (var settings = ImRaii.Table("##sound-file-volume", 2, ImGuiTableFlags.SizingFixedFit))
-        {
-            if (settings.Success)
-            {
-                ImGui.TableSetupColumn("##sound-name", ImGuiTableColumnFlags.WidthFixed);
-                ImGui.TableSetupColumn("##sound-value", ImGuiTableColumnFlags.WidthStretch);
-                TimelineUi.Fact("Volume");
-                var volume = (edit.Volume ?? target.Volume) * 100;
-                using (ImRaii.Disabled(!editable))
-                {
-                    ImGui.SetNextItemWidth(-1);
-                    if (ImGui.SliderFloat("##sound-volume", ref volume, 0, ScdEdits.MaxFileVolume * 100, "%.0f%%", ImGuiSliderFlags.AlwaysClamp))
-                        SetSoundEdit(current, key, edit with { Volume = MathF.Round(volume) / 100 });
-                }
-                TimelineUi.Tip("The whole sound's volume. Ctrl+click to type.");
-                if (volume > 100.5f)
-                    Widgets.HintWrapped("Above 100% may clip.");
-            }
-        }
-
-        DrawAlternatives(current, key, shown, model, edit, changes, random, problem);
-
-        if (random && !edit.Custom)
-        {
-            var sum = shown.Ids.Sum(id => edit.Alternatives.FirstOrDefault(a => a.Id == id)?.Share ?? 0);
-            Wrapped(sum > 100 ? Theme.Error : Theme.Muted, TimelineWindowViews.ChanceFooter(sum));
-        }
-        else if (random)
-            Widgets.HintWrapped("These chances follow the file's own rule. Even chances rewrites them.");
-        if (changes)
-        {
-            using (ImRaii.Disabled(!random && !oneShot || target.Entries.Count >= byte.MaxValue))
-            {
-                if (ImGui.Button("Add sound"))
-                    pickers.OpenSoundImport(new TimelineSoundTarget(key, null));
-            }
-            TimelineUi.Tip(oneShot ? "Turns this into a random set." : "Adds a .wav, .ogg or .scd file as another sound.");
-            if (random)
-            {
-                ImGui.SameLine();
-                if (ImGui.Button("Even chances"))
-                {
-                    var even = TimelineWindowViews.EvenShares(shown.Ids.Length);
-                    SetSoundEdit(current, key, edit with
-                    {
-                        Custom = false,
-                        Alternatives = [.. edit.Alternatives.Select(a => a with { Share = shown.Ids.IndexOf(a.Id) is >= 0 and var at ? even[at] : 0 })],
-                    });
-                }
-                TimelineUi.Tip("Gives every sound the same chance.");
-            }
-            ImGui.SameLine();
-            if (ImGui.Button("Match lengths"))
-                SetSoundEdit(current, key, edit with
-                {
-                    Alternatives = [.. edit.Alternatives.Select(a => shown.Ids.IndexOf(a.Id) is >= 0 and var at
-                        ? a with { WaitMs = ScdEdits.AudioMilliseconds(model, target.Entries[at].Audio) } : a)],
-                });
-            TimelineUi.Tip("Lets every sound's track run as long as its audio.");
-        }
-        DrawSoundMore(current, key, model, target, edit, editable);
+        fileHost ??= new TimelineHost(soundFiles, pickers, SetSoundEdit);
+        fileHost.Set(current, key, read, soundFiles.ShownSound(current.Document, key, loaded), editable);
+        filePanel.Draw(fileHost, key, ev.Key);
     }
 
-    /// <summary> The alternatives table: listen, number, length, chance (or raw limits), volume, an ends-early mark and a row menu. </summary>
-    private void DrawAlternatives(TimelineEditor current, TimelineSoundKey key, SoundFiles.SoundShown shown, ScdModel model, TimelineSoundEdit edit,
-        bool changes, bool random, string? problem)
+    /// <summary>
+    /// The Sound file section's host: the sound as the document's edit leaves it, its changes through the editor's undo (one step
+    /// while a control is held), and sounds added through the pickers.
+    /// </summary>
+    private sealed class TimelineHost(SoundFiles soundFiles, TimelinePickers pickers, Action<TimelineEditor, TimelineSoundKey, TimelineSoundEdit> setEdit)
+        : ISoundFileHost
     {
-        var target = model.Sounds[key.Sound];
-        var columns = edit.Custom && random ? 8 : 7;
-        using var table = ImRaii.Table("##sound-alternatives", columns, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.RowBg);
-        if (!table.Success)
-            return;
-        ImGui.TableSetupColumn("##listen", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableSetupColumn("#", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableSetupColumn("Length", ImGuiTableColumnFlags.WidthFixed);
-        if (edit.Custom && random)
+        private TimelineEditor current = null!;
+        private TimelineSoundKey key;
+        private SoundFiles.SoundRead read = null!;
+
+        public void Set(TimelineEditor editor, TimelineSoundKey sound, SoundFiles.SoundRead file, SoundFiles.SoundShown? shown, bool editable)
         {
-            ImGui.TableSetupColumn("Limit", ImGuiTableColumnFlags.WidthFixed);
-            ImGui.TableSetupColumn("Order", ImGuiTableColumnFlags.WidthFixed);
+            current = editor;
+            key = sound;
+            read = file;
+            Shown = shown;
+            Editable = editable;
         }
-        else
-            ImGui.TableSetupColumn("Chance", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableSetupColumn("Volume", ImGuiTableColumnFlags.WidthStretch);
-        ImGui.TableSetupColumn("##ends", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableSetupColumn("##menu", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableHeadersRow();
-        for (var i = 0; i < shown.Ids.Length && i < target.Entries.Count; i++)
-        {
-            using var id = ImRaii.PushId(i);
-            var entry = target.Entries[i];
-            var alternative = edit.Alternatives.FirstOrDefault(a => a.Id == shown.Ids[i]);
-            var row = i;
-            ImGui.TableNextRow();
-            ImGui.TableNextColumn();
-            ListenButton("##listen", "Listen in game to this sound alone.", problem, true, () => TimelineListen.Row(shown.Bytes, key.Sound, row));
-            ImGui.TableNextColumn();
-            ImGui.AlignTextToFramePadding();
-            ImGui.TextUnformatted((i + 1).ToString(CultureInfo.InvariantCulture));
-            ImGui.TableNextColumn();
-            var audioMs = ScdEdits.AudioMilliseconds(model, entry.Audio);
-            ImGui.TextUnformatted(string.Create(CultureInfo.InvariantCulture, $"{audioMs / 1000.0:0.00} s"));
-            if (edit.Custom && random)
-            {
-                ImGui.TableNextColumn();
-                var limit = (int)(alternative?.Limit ?? entry.Limit);
-                using (ImRaii.Disabled(!changes || alternative == null))
-                {
-                    ImGui.SetNextItemWidth(Theme.Scaled(55));
-                    if (ImGui.InputInt("##limit", ref limit, 0, 0) && alternative != null)
-                        SetSoundEdit(current, key, Changed(edit, alternative with { Limit = (short)Math.Clamp(limit, short.MinValue, short.MaxValue) }));
-                }
-                ImGui.TableNextColumn();
-                var order = (int)(alternative?.Order ?? entry.Order);
-                using (ImRaii.Disabled(!changes || alternative == null))
-                {
-                    ImGui.SetNextItemWidth(Theme.Scaled(45));
-                    if (ImGui.InputInt("##order", ref order, 0, 0) && alternative != null)
-                        SetSoundEdit(current, key, Changed(edit, alternative with { Order = (short)Math.Clamp(order, short.MinValue, short.MaxValue) }));
-                }
-            }
-            else
-            {
-                ImGui.TableNextColumn();
-                if (random)
-                {
-                    var share = alternative?.Share ?? 0;
-                    using (ImRaii.Disabled(!changes || alternative == null))
-                    {
-                        ImGui.SetNextItemWidth(Theme.Scaled(70));
-                        if (ImGui.InputInt("##chance", ref share, 0, 0, default, ImGuiInputTextFlags.CharsDecimal) && alternative != null)
-                            SetSoundEdit(current, key, Changed(edit, alternative with { Share = Math.Clamp(share, 0, 100) }));
-                    }
-                    TimelineUi.Tip("How often this sound plays, in percent.");
-                }
-                else
-                    ImGui.TextColored(Theme.Muted, "Always");
-            }
-            ImGui.TableNextColumn();
-            var volume = (int)MathF.Round(ScdEdits.TrackVolume(model, entry.Track) * 100);
-            using (ImRaii.Disabled(!changes || alternative == null || entry.Track < 0))
-            {
-                ImGui.SetNextItemWidth(-1);
-                if (ImGui.SliderInt("##volume", ref volume, 0, 100, "%d%%", ImGuiSliderFlags.AlwaysClamp) && alternative != null)
-                    SetSoundEdit(current, key, Changed(edit, alternative with { Volume = volume / 100f }));
-            }
-            TimelineUi.Tip("This sound's own volume. Ctrl+click to type.");
-            ImGui.TableNextColumn();
-            var wait = ScdEdits.Wait(model, entry.Track);
-            if (wait > 0 && wait < audioMs)
-            {
-                ImGui.AlignTextToFramePadding();
-                Widgets.Icon(FontAwesomeIcon.ExclamationTriangle, Theme.Warning);
-                TimelineUi.Tip(TimelineWindowViews.EndsEarlyTip(wait, audioMs));
-            }
-            ImGui.TableNextColumn();
-            if (!changes || alternative == null)
-                continue;
-            if (Widgets.GhostIconButton("##row-menu", FontAwesomeIcon.EllipsisV, "More for this sound"))
-                ImGui.OpenPopup("##sound-row");
-            using var popup = ImRaii.Popup("##sound-row");
-            if (!popup.Success)
-                continue;
-            if (ImGui.MenuItem("Replace with audio file"))
-                pickers.OpenSoundImport(new TimelineSoundTarget(key, alternative.Id));
-            if (ImGui.MenuItem("Match length", "", false, entry.Track >= 0))
-                SetSoundEdit(current, key, Changed(edit, alternative with { WaitMs = audioMs }));
-            // SetSound unpins the events that always played it, in the same undo step.
-            if (ImGui.MenuItem("Remove", "", false, random && shown.Ids.Length > 1))
-                SetSoundEdit(current, key, edit with { Alternatives = [.. edit.Alternatives.Where(a => a.Id != alternative.Id)] });
-        }
+
+        public SoundFiles.SoundShown? Shown { get; private set; }
+        public string? ReadError => read.Error;
+        public ScdModel OriginalModel => soundFiles.OriginalModel(key.Path, Shown!.Original);
+        public bool Editable { get; private set; }
+        public string Origin => read.Imported ? "imported" : read.Resource?.ModDirectory != null ? "the mod's own" : "vanilla";
+        public string? Hint => Origin == "the mod's own" ? "Saving in place changes the mod's file. A new mod gets a copy." : "Changes go into a copy of the file.";
+        public bool LinksAvailable => pickers.LinksAvailable;
+        public void SetEdit(TimelineSoundEdit edit) => setEdit(current, key, edit);
+        public void AddSound(string? replaceId) => pickers.OpenSoundImport(new TimelineSoundTarget(key, replaceId));
+        public void AddFromLink(string? replaceId) => pickers.OpenSoundLink(new TimelineSoundTarget(key, replaceId));
     }
 
-    /// <summary> More: the hearing range of a Point layout, the channel and the loop switch, for any sound. </summary>
-    private void DrawSoundMore(TimelineEditor current, TimelineSoundKey key, ScdModel model, ScdModelSound target, TimelineSoundEdit edit, bool editable)
-    {
-        if (!ImGui.CollapsingHeader("More##sound-more"))
-            return;
-        using var table = ImRaii.Table("##sound-more", 2, ImGuiTableFlags.SizingFixedFit);
-        if (!table.Success)
-            return;
-        ImGui.TableSetupColumn("##more-name", ImGuiTableColumnFlags.WidthFixed);
-        ImGui.TableSetupColumn("##more-value", ImGuiTableColumnFlags.WidthStretch);
-        using var disabled = ImRaii.Disabled(!editable);
-        if (model.MaxRange(key.Sound) is { } near && model.MinRange(key.Sound) is { } far)
-        {
-            TimelineUi.Fact("Full volume within");
-            ImGui.SetNextItemWidth(Theme.Scaled(110));
-            if (ImGui.InputFloat("##sound-near", ref near, 0, 0, "%.1f") && float.IsFinite(near))
-                SetSoundEdit(current, key, edit with { FullWithin = Math.Clamp(near, .1f, Math.Max(.1f, far)), SilentPast = far });
-            TimelineUi.Tip("How far from the camera the sound stays at full volume.");
-            TimelineUi.Fact("Silent past");
-            ImGui.SetNextItemWidth(Theme.Scaled(110));
-            if (ImGui.InputFloat("##sound-far", ref far, 0, 0, "%.1f") && float.IsFinite(far))
-                SetSoundEdit(current, key, edit with { FullWithin = near, SilentPast = Math.Max(far, near) });
-            TimelineUi.Tip("How far from the camera the sound fades out completely.");
-        }
-        TimelineUi.Fact("Channel");
-        var bus = edit.Bus ?? target.Bus;
-        ImGui.SetNextItemWidth(Theme.Scaled(170));
-        using (var combo = ImRaii.Combo("##sound-channel", TimelineWindowViews.ChannelName(bus)))
-        {
-            var options = TimelineWindowViews.KnownChannels.Contains(bus) ? TimelineWindowViews.KnownChannels : [bus, .. TimelineWindowViews.KnownChannels];
-            if (combo.Success)
-            {
-                foreach (var option in options)
-                    if (ImGui.Selectable(TimelineWindowViews.ChannelName(option), option == bus) && option != bus)
-                        SetSoundEdit(current, key, edit with { Bus = option });
-            }
-            else if (ComboWheel.Scroll(options, bus, out var picked))
-                SetSoundEdit(current, key, edit with { Bus = picked });
-        }
-        TimelineUi.Tip("Which of the game's volume sliders the sound follows.");
-        TimelineUi.Fact("Loop");
-        var loops = edit.Loop ?? (target.Attributes & ScdSound.LoopAttribute) != 0;
-        using (ImRaii.Disabled(target.Type == ScdSound.Empty))
-        {
-            if (ImGui.Checkbox("##sound-loop", ref loops))
-                SetSoundEdit(current, key, edit with { Loop = loops });
-        }
-        TimelineUi.Tip("Marks the sound to loop. Turning it on also loops each audio file from start to end.");
-    }
-
-    /// <summary> <paramref name="edit"/> with <paramref name="alternative"/> in place of the one with its id. </summary>
-    private static TimelineSoundEdit Changed(TimelineSoundEdit edit, TimelineSoundAlternative alternative) =>
-        edit with { Alternatives = [.. edit.Alternatives.Select(a => a.Id == alternative.Id ? alternative : a)] };
-
-    /// <summary> A listen button: plays <paramref name="bytes"/>' sound 0 in game; disabled with the reason when it can't. </summary>
-    private void ListenButton(string id, string tooltip, string? problem, bool allowed, Func<byte[]> bytes)
-    {
-        var busy = listening is { IsCompleted: false };
-        if (Widgets.IconButton(id, FontAwesomeIcon.VolumeUp, problem ?? tooltip, problem == null && allowed && !busy) && soundPlayer is { } player)
-        {
-            listenError = null;
-            try { listening = player.PlayAsync(bytes(), CancellationToken.None); }
-            catch (Exception e) when (e is InvalidDataException or InvalidOperationException or ArgumentException)
-            {
-                listenError = e.Message;
-            }
-        }
-    }
-
-    private void PollListen()
-    {
-        if (listening is not { IsCompleted: true } task)
-            return;
-        listening = null;
-        if (task.IsFaulted)
-            listenError = "The sound could not be played. " + TimelineSession.ErrorText(task.Exception);
-    }
-
-    private static void Wrapped(System.Numerics.Vector4 colour, string text)
-    {
-        using var wrap = ImRaii.TextWrapPos(0);
-        ImGui.TextColored(colour, text);
-    }
-
-    /// <summary>In a sound's panel, when it plays across a cut: cut its audio with the motion, or leave it whole.</summary>
+    /// <summary>
+    /// In a sound's panel, when it plays across a cut: cut its audio with the motion, or leave it whole. Across a repeat: play
+    /// its audio again there, or let it play on. The same choice covers both.
+    /// </summary>
     private void DrawSoundCutChoice(TimelineEditor current, TimelineEvent ev, bool editable)
     {
         var doc = current.Document;
         if (!soundFiles.CrossesCut(doc, ev, true))
             return;
-        TimelineUi.Fact("Across a cut");
+        var repeat = soundFiles.CrossesRepeat(doc, ev, true);
+        TimelineUi.Fact(repeat ? TimelineWindowViews.AcrossRepeat : "Across a cut");
         bool? choice = doc.SoundCuts.TryGetValue(ev.Key, out var cut) ? cut : null;
-        var choices = TimelineWindowViews.SoundCutChoices;
+        var choices = repeat ? TimelineWindowViews.SoundRepeatChoices : TimelineWindowViews.SoundCutChoices;
         using (ImRaii.Disabled(!editable))
         {
             if (ImGui.RadioButton(choices[0], choice == true))
                 current.SetSoundCut(ev.Key, true);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-                ImGui.SetTooltip("Saving cuts the same stretch out of the sound, so it stays in step with the motion.");
+                ImGui.SetTooltip(repeat ? "Repeats the same section of audio on save so it stays in sync with the motion."
+                    : "Cuts the same section of audio on save so it stays in sync with the motion.");
             ImGui.SameLine(0, Theme.Gap);
             if (ImGui.RadioButton(choices[1], choice == false))
                 current.SetSoundCut(ev.Key, false);
         }
         if (choice == false)
-            Widgets.HintWrapped(TimelineWindowViews.LeaveWholeNote);
+            Lu.HintWrapped(repeat ? TimelineWindowViews.PlayOnNote : TimelineWindowViews.LeaveWholeNote);
         else if (choice == null)
-            ImGui.TextColored(Theme.Warning, TimelineWindowViews.CrossesCutTip);
+            ImGui.TextColored(Theme.Warning, repeat ? TimelineWindowViews.CrossesRepeatTip : TimelineWindowViews.CrossesCutTip);
     }
 }

@@ -1,4 +1,4 @@
-"""Vertex Data tools, hidden vertex removal, export requirements, Pose tools, shortcuts and the listener retry."""
+"""Vertex data on export, hidden vertex removal, export requirements, Pose tools, shortcuts and the listener retry."""
 
 import importlib
 import json
@@ -109,53 +109,21 @@ def export(objects, folder, name: str):
     return model, streams, str(target) + ".mdl"
 
 
-def check_vertex_data_tools() -> None:
+def check_vertex_data_removed() -> None:
+    import importlib.util
+    require(not hasattr(bpy.types, "XIVIE_PT_vertex_data_popover") and not hasattr(bpy.types, "XIVIE_OT_vertex_data")
+            and importlib.util.find_spec(f"{PACKAGE}.mesh.vertex_data") is None,
+            "the Vertex Data popover and its operator are gone; exports fix vertex data instead")
+
+
+def check_flow_export() -> None:
     with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-vertex-") as folder:
         armature = rig()
         obj = part("0.0 Vertex Part", armature)
-        vc1 = colour_layer(obj, "vc0", (0.2, 0.3, 0.4, 0.6))
-        vc2 = colour_layer(obj, "vc1", (0.5, 0.1, 0.1, 0.8))
-        flow = colour_layer(obj, "xiv_flow", (1.0, 0.5, 1.0, 1.0))
-        select_only(obj)
-
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_UV2") == {"CANCELLED"},
-                "Clear UV2 leaves a mesh without UV2 alone")
-        require(bpy.ops.xiv_ie.vertex_data(action="COPY_UV1_TO_UV2") == {"FINISHED"}
-                and [layer.name for layer in obj.data.uv_layers] == ["uv0", "uv1"],
-                "Copy UV1 to UV2 adds uv1 to a mesh that had only UV1")
-        require(np.allclose(layer_values(obj.data.uv_layers["uv0"], "vector"),
-                            layer_values(obj.data.uv_layers["uv1"], "vector")),
-                "UV2 holds a copy of UV1")
-        _model, streams, _path = export([obj], folder, "copied")
-        uv = streams[0][1]["uv0"]
-        require(uv.shape[1] == 4 and np.allclose(uv[:, 2:4], uv[:, 0:2]),
-                "the exported model's UV2 equals its UV1")
-
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_UV2") == {"FINISHED"}, "Clear UV2 runs on UV2")
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_COLOR1") == {"FINISHED"}, "Clear Vertex Color 1 runs")
-        require(np.allclose(layer_values(vc1)[:, :3], 1.0) and np.allclose(layer_values(vc1)[:, 3], 0.6),
-                "clearing vertex color 1 whitens it and keeps its alpha")
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_COLOR2") == {"FINISHED"}, "Clear Vertex Color 2 runs")
-        require(np.allclose(layer_values(vc2)[:, :3], 0.0) and np.allclose(layer_values(vc2)[:, 3], 0.8),
-                "clearing vertex color 2 blackens it and keeps its alpha")
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_FLOW") == {"FINISHED"}
-                and np.allclose(layer_values(flow)[:, :2], 0.5),
-                "clearing flow data centres the flow colour")
+        colour_layer(obj, "xiv_flow", (0.5, 0.5, 1.0, 1.0))
         _model, streams, cleared_path = export([obj], folder, "cleared")
-        tex = streams[0][1]
-        require(np.allclose(tex["uv0"][:, 2:4], 0.0), "the exported UV2 is zero")
-        require(np.all(tex["colour0"].view(np.uint8)[:, :3] == 255)
-                and np.all(tex["colour0"].view(np.uint8)[:, 3] == round(0.6 * 255)),
-                "the exported vertex color 1 is white with its alpha")
-        require(np.all(tex["colour1"].view(np.uint8)[:, :3] == 0)
-                and np.all(tex["colour1"].view(np.uint8)[:, 3] == round(0.8 * 255)),
-                "the exported vertex color 2 is black with its alpha")
-        require(np.all(tex["flow"].view(np.uint8) == np.array((127, 127, 127, 255), np.uint8)),
-                "cleared flow exports as the zero vector vanilla models use")
-
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_ALPHA1") == {"FINISHED"}
-                and np.allclose(layer_values(vc1)[:, 3], 1.0),
-                "Clear Vertex Alpha 1 makes vertex color 1 opaque")
+        require(np.all(streams[0][1]["flow"].view(np.uint8) == np.array((127, 127, 127, 255), np.uint8)),
+                "centred flow exports as the zero vector vanilla models use")
 
         imported = module("io.model.importer").ModelImport.from_file(
             cleared_path, "Flow Roundtrip", select_objects=False)
@@ -187,30 +155,11 @@ def check_vertex_data_tools() -> None:
 
         legacy = part("0.0 Legacy", armature, uv_names=("UVMap",))
         byte_colour = colour_layer(legacy, "vc0", (0.25, 0.5, 0.75, 0.5), data_type="BYTE_COLOR")
-        select_only(legacy)
-        require(bpy.ops.xiv_ie.vertex_data(action="COPY_UV1_TO_UV2") == {"FINISHED"}
-                and [layer.name for layer in legacy.data.uv_layers] == ["uv0", "uv1"],
-                "Copy UV1 to UV2 numbers an unnumbered UV1 so the two maps are not ambiguous")
         _model, streams, _path = export([legacy], folder, "legacy")
-        tex = streams[0][1]
-        require(tex["uv0"].shape[1] == 4 and np.allclose(tex["uv0"][:, 2:4], tex["uv0"][:, 0:2]),
-                "the legacy mesh exports its copied UV2")
-        require(np.all(np.abs(tex["colour0"].view(np.uint8)[:, 3].astype(int) - 128) <= 1),
+        require(np.all(np.abs(streams[0][1]["colour0"].view(np.uint8)[:, 3].astype(int) - 128) <= 1),
                 "a byte color's alpha exports unchanged instead of gamma-converted")
         require(np.allclose(layer_values(byte_colour, "color_srgb")[:, 3], 0.5, atol=0.01),
                 "exporting leaves the byte color itself alone")
-
-        bare = part("0.0 Bare", armature)
-        select_only(bare)
-        require(bpy.ops.xiv_ie.vertex_data(action="CLEAR_COLOR2") == {"CANCELLED"}
-                and not bare.data.color_attributes,
-                "clearing a channel a mesh does not have changes nothing")
-        bpy.ops.object.mode_set(mode="EDIT")
-        try:
-            require(not bpy.ops.xiv_ie.vertex_data.poll(), "the vertex data tools wait for Object Mode")
-        finally:
-            bpy.ops.object.mode_set(mode="OBJECT")
-
 
 def material(name: str, *, culled: bool = True, alpha: float = 1.0):
     result = bpy.data.materials.new(name)
@@ -395,7 +344,7 @@ def check_remove_hidden_vertices() -> None:
             shell = mesh_object("0.0 Shell", box((0, 0, 0), 1.0), surface=gear)
             inner = mesh_object("0.1 Inner", box((0, 0, 0), 0.3), surface=opaque)
             require(remove_hidden(inner, hidden_by="SELF") == {"FINISHED"} and len(inner.data.vertices) == 8,
-                    "Only Itself ignores the other meshes")
+                    "Self Only ignores the other meshes")
             require(remove_hidden(inner, hidden_by="VISIBLE") == {"FINISHED"} and len(inner.data.vertices) == 0,
                     "Visible Meshes removes a mesh another mesh encloses")
             shell.hide_set(True)
@@ -624,6 +573,19 @@ def check_export_requirements() -> None:
         require(export_module.check_weights([unweighted, partial, stray, mixed, follower])
                 == ["0.0 No Weights", "0.2 Stray Group"],
                 "the quick weight check names meshes without any bone group")
+        loose = part("1.0 No Armature", None, groups={"j_kosi": ((0, 1, 2), 1.0)})
+        loose_partial = part("1.1 No Armature Partial", None, groups={"j_kosi": ((0, 1), 1.0)})
+        require(export_module.check_armatures([loose, loose_partial, mixed]) == ["1.0 No Armature"]
+                and export_module.check_weights([loose, loose_partial]) == ["1.1 No Armature Partial"],
+                "a fully weighted mesh without an armature is named for the armature, not its weights")
+        hollow = bpy.data.objects.new("1.2 Empty", bpy.data.meshes.new("1.2 Empty"))
+        bpy.context.scene.collection.objects.link(hollow)
+        hollow.vertex_groups.new(name="j_kosi")
+        require(export_module.check_armatures([hollow]) == [] and export_module.check_weights([hollow]) == [],
+                "an empty mesh with groups is named only as empty, not for its armature or weights")
+        bpy.data.objects.remove(hollow)
+        for obj in (loose, loose_partial):
+            bpy.data.objects.remove(obj)
         for obj, expected in ((unweighted, "0.0 No Weights (all)"), (partial, "0.1 Partial (1 of 3)"),
                               (stray, "0.2 Stray Group (all)")):
             try:
@@ -683,10 +645,23 @@ def check_export_requirements() -> None:
                 message = str(error)
             else:
                 message = ""
-            require("Not Triangulated: 0.0 Quad" in message and not (Path(folder) / "quad.fbx").exists(),
+            require("Not triangulated: 0.0 Quad" in message and not (Path(folder) / "quad.fbx").exists(),
                     "Simple Export refuses untriangulated meshes in every format")
+            require(all(m.type != "TRIANGULATE" for m in quad.modifiers), "Auto Triangulate is off by default")
+            settings.auto_triangulate = True
+            require(export_module.triangulation_refusals([quad]) == [], "Auto Triangulate clears the readiness error")
+            bpy.ops.xiv_ie.simple_export()
+            modifier = quad.modifiers[-1]
+            require(modifier.type == "TRIANGULATE" and modifier.quad_method == "FIXED"
+                    and modifier.ngon_method == "BEAUTY" and modifier.min_vertices == 4
+                    and modifier.keep_custom_normals and (Path(folder) / "quad.fbx").exists(),
+                    "Auto Triangulate adds the modifier on export and the export goes through")
+            bpy.ops.xiv_ie.simple_export()
+            require(len([m for m in quad.modifiers if m.type == "TRIANGULATE"]) == 1,
+                    "Auto Triangulate adds no second modifier")
         finally:
             settings.model_format = "MDL"
+            settings.auto_triangulate = False
 
 
 def check_pose_tools() -> None:
@@ -801,16 +776,28 @@ def check_ui_icons() -> None:
     source = (Path(__file__).resolve().parents[1] / "ui.py").read_text(encoding="utf-8")
     icons = set(re.findall(r'icon="([A-Z0-9_]+)"', source))
     icons |= set(re.findall(r'"([A-Z][A-Z0-9_]+)" if ', source)) | set(re.findall(r' else "([A-Z][A-Z0-9_]+)"', source))
-    icons |= {icon for _title, icon, _text, _actions in ui._VERTEX_DATA_SECTIONS}
     icons |= set(ui._SEVERITY_ICONS.values())
     known = set(bpy.types.UILayout.bl_rna.functions["prop"].parameters["icon"].enum_items.keys())
     unknown = sorted(icons - known)
     require(not unknown, f"every sidebar icon exists in Blender {bpy.app.version_string} (unknown: {unknown})")
 
 
+def check_lod_offsets() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-lods-") as folder:
+        armature = rig()
+        parts = [part(f"0.0 Lod Part{suffix}", armature) for suffix in ("", " LOD1", " LOD2")]
+        bpy.context.scene.xiv_ie_settings.use_lods = True
+        model, _streams, _path = export(parts, folder, "lods")
+        offsets = [(model.lods[i].vertex_data_offset, model.header.vert_offset[i]) for i in range(model.header.lod_count)]
+        require(model.header.lod_count == 3 and offsets[2][1] > 0 and all(lod == header for lod, header in offsets),
+                f"every LOD's own vertex offset matches the file header's ({offsets})")
+
+
 def run() -> None:
     with addon_session(PACKAGE):
-        check_vertex_data_tools()
+        check_lod_offsets()
+        check_vertex_data_removed()
+        check_flow_export()
         check_remove_hidden_vertices()
         check_export_requirements()
         check_pose_tools()

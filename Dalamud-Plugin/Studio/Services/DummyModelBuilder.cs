@@ -212,6 +212,24 @@ public static class DummyModelBuilder
     }
 
     /// <summary>
+    /// Whether a .mdl has the shape <see cref="Build"/> writes: a vertex declaration per mesh, one LOD,
+    /// and no vertex or index data at all, the file ending where its model data does.
+    /// </summary>
+    public static bool IsDummy(byte[] model)
+    {
+        if (model.Length < FileHeaderSize)
+            return false;
+        uint stack = BitConverter.ToUInt32(model, 4);
+        uint runtime = BitConverter.ToUInt32(model, 8);
+        if (stack == 0 || BitConverter.ToUInt16(model, 12) == 0 || model[64] != 1)
+            return false;
+        for (int offset = 40; offset < 64; offset += 4)   // VertexBufferSize x3, IndexBufferSize x3
+            if (BitConverter.ToUInt32(model, offset) != 0)
+                return false;
+        return (long)FileHeaderSize + stack + runtime == model.Length;
+    }
+
+    /// <summary>
     /// Computes the model-data block length up front, so Lod offsets can point past it.
     /// <paramref name="blockStart"/> is the file offset the block begins at, which the alignment
     /// padding before the bounding boxes depends on.

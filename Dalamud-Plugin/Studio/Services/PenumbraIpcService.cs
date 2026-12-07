@@ -25,11 +25,10 @@ public sealed class PenumbraIpcService : IDisposable
     private readonly ICallGateSubscriber<string, string, (int, string, bool, bool)>      _getModPath;
     private readonly ICallGateSubscriber<Dictionary<Guid, string>>                       _getCollections;
     private readonly ICallGateSubscriber<string, int>                                    _addMod;
-    private readonly ICallGateSubscriber<string, string, int>                            _reloadMod;
+    private readonly InstantEdit.Services.PenumbraMods.PenumbraGroupShrinkAccess        _groupShrink;
     private readonly ICallGateSubscriber<string, int>                                    _installMod;
     private readonly ICallGateSubscriber<string, string, int>                            _deleteMod;
     private readonly ICallGateSubscriber<string, string, Dictionary<string, object?>>    _getChangedItems;
-    private readonly ICallGateSubscriber<int, object>                                    _redrawAll;
     private readonly ICallGateSubscriber<string, string, int, bool, Task>                _convertTexture;
     private readonly ICallGateSubscriber<byte, (Guid, string)?>                          _getCollection;
     private readonly ICallGateSubscriber<int, (bool, bool, (Guid, string))>              _getCollectionForObject;
@@ -72,11 +71,10 @@ public sealed class PenumbraIpcService : IDisposable
         _getModPath      = pi.GetIpcSubscriber<string, string, (int, string, bool, bool)>("Penumbra.GetModPath.V5");
         _getCollections  = pi.GetIpcSubscriber<Dictionary<Guid, string>>         ("Penumbra.GetCollections.V5");
         _addMod          = pi.GetIpcSubscriber<string, int>                      ("Penumbra.AddMod.V5");
-        _reloadMod       = pi.GetIpcSubscriber<string, string, int>              ("Penumbra.ReloadMod.V5");
+        _groupShrink     = new InstantEdit.Services.PenumbraMods.PenumbraGroupShrinkAccess(pi);
         _installMod      = pi.GetIpcSubscriber<string, int>                      ("Penumbra.InstallMod.V5");
         _deleteMod       = pi.GetIpcSubscriber<string, string, int>              ("Penumbra.DeleteMod.V5");
         _getChangedItems = pi.GetIpcSubscriber<string, string, Dictionary<string, object?>>("Penumbra.GetChangedItems.V5");
-        _redrawAll       = pi.GetIpcSubscriber<int, object>                      ("Penumbra.RedrawAll.V5");
         _convertTexture  = pi.GetIpcSubscriber<string, string, int, bool, Task>  ("Penumbra.ConvertTextureFile");
         _getCollection   = pi.GetIpcSubscriber<byte, (Guid, string)?>            ("Penumbra.GetCollection");
         _getCollectionForObject = pi.GetIpcSubscriber<int, (bool, bool, (Guid, string))>("Penumbra.GetCollectionForObject.V5");
@@ -210,11 +208,35 @@ public sealed class PenumbraIpcService : IDisposable
     /// <summary>
     /// Asks Penumbra to read a mod it already knows from disk again — files, options and meta —
     /// after this plugin wrote into it. <see cref="PenumbraApiEc.ModMissing"/> means Penumbra does not
-    /// know the folder yet; <see cref="AddMod"/> registers it then.
+    /// know the folder yet; <see cref="AddMod"/> registers it then. Runs on the framework thread, since a
+    /// reload that drops a group sets the collections' settings aside around it (<see cref="InstantEdit.Services.PenumbraMods.GroupShrinkReload"/>).
     /// </summary>
-    public PenumbraApiEc ReloadMod(string modDirectory, string modName = "")
+    public PenumbraApiEc ReloadMod(string modDirectory)
     {
-        try   { return (PenumbraApiEc)_reloadMod.InvokeFunc(modDirectory, modName); }
+        if (!StudioServices.Framework.IsInFrameworkUpdateThread)
+            return StudioServices.Framework.RunOnFrameworkThread(() => ReloadMod(modDirectory)).GetAwaiter().GetResult();
+        try
+        {
+            return (PenumbraApiEc)InstantEdit.Services.PenumbraMods.GroupShrinkReload.Run(_groupShrink, modDirectory,
+                message => _log.Warning("[Studio] " + message), message => _log.Error("[Studio] " + message));
+        }
+        catch (Exception ex) { _log.Warning(ex, "[Studio] ReloadMod failed"); return PenumbraApiEc.UnknownError; }
+    }
+
+    /// <summary>
+    /// <see cref="ReloadMod"/> after the mod's groups or options changed order: every collection's own
+    /// picks are put back by name afterwards (Penumbra keeps them by position, see
+    /// <see cref="InstantEdit.Services.PenumbraMods.GroupShrinkReload.RunKeepingPicks"/>).
+    /// </summary>
+    public PenumbraApiEc ReloadModKeepingPicks(string modDirectory)
+    {
+        if (!StudioServices.Framework.IsInFrameworkUpdateThread)
+            return StudioServices.Framework.RunOnFrameworkThread(() => ReloadModKeepingPicks(modDirectory)).GetAwaiter().GetResult();
+        try
+        {
+            return (PenumbraApiEc)InstantEdit.Services.PenumbraMods.GroupShrinkReload.RunKeepingPicks(_groupShrink, modDirectory,
+                message => _log.Warning("[Studio] " + message), message => _log.Error("[Studio] " + message));
+        }
         catch (Exception ex) { _log.Warning(ex, "[Studio] ReloadMod failed"); return PenumbraApiEc.UnknownError; }
     }
 
@@ -310,15 +332,23 @@ public sealed class PenumbraIpcService : IDisposable
         }
     }
 
-    /// <summary>Redraws every actor, so changed files show without re-equipping anything.</summary>
-    public void RedrawAll()
-    {
-        try   { _redrawAll.InvokeAction(0); }   // RedrawType.Redraw
-        catch (Exception ex) { _log.Debug(ex, "[Studio] RedrawAll failed"); }
-    }
-
     private Penumbra.Api.IpcSubscribers.GetAllModSettings? _getAllModSettings;
+    private Penumbra.Api.IpcSubscribers.GetChangedItemsForCollection? _getCollectionItems;
     private Penumbra.Api.IpcSubscribers.GetChangedItemAdapterList? _getChangedItemList;
+
+    /// <summary>
+    /// The names of the items a collection changes: what its enabled mods' active options change.
+    /// Null when Penumbra cannot say. May be called off the framework thread.
+    /// </summary>
+    public IReadOnlyCollection<string>? GetChangedItemsForCollection(Guid collection)
+    {
+        try
+        {
+            _getCollectionItems ??= new Penumbra.Api.IpcSubscribers.GetChangedItemsForCollection(_pi);
+            return _getCollectionItems.Invoke(collection)?.Keys.ToArray();
+        }
+        catch (Exception ex) { _log.Debug(ex, "[Studio] GetChangedItemsForCollection failed"); return null; }
+    }
     private Penumbra.Api.IpcSubscribers.OpenMainWindow? _openMainWindow;
 
     /// <summary>
@@ -402,7 +432,7 @@ public sealed class PenumbraIpcService : IDisposable
         catch (Exception ex)
         {
             _log.Debug(ex, "[Studio] OpenMainWindow failed");
-            return "Penumbra's main window could not be opened.";
+            return "Could not open Penumbra's main window.";
         }
     }
 

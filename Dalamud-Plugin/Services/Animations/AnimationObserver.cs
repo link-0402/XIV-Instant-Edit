@@ -25,12 +25,13 @@ internal sealed class AnimationObserver : IDisposable
     private readonly PenumbraIpc penumbra;
     private readonly AnimationNative native;
     private readonly AnimationResources resources;
-    private readonly LivePoseAdapter poses;
     private readonly AnimationCatalog catalog;
     private readonly AnimationSkeletonIndex skeletons;
     private readonly IPluginLog log;
     private readonly ConcurrentDictionary<string, (DateTime At, SkeletonResolution Result)> resolutions = [];
     private readonly ConcurrentDictionary<string, string> manualChoices = [];
+    // The choices and matches above by choice key, with the choices saves carry to the files they wrote.
+    private readonly SkeletonChoices choices;
     private readonly ConcurrentDictionary<string, string> operationErrors = [];
     // Timelines outside the emotes, idles and movement that the loader played: heard from then on.
     private readonly ConcurrentDictionary<ushort, byte> heard = [];
@@ -70,18 +71,51 @@ internal sealed class AnimationObserver : IDisposable
     private ulong actor;
     private int generation;
     private ImmutableArray<AnimationCapture> history = [];
+    // The other actors' lists, kept while the listener follows this one (framework thread only).
+    private readonly CaptureHistories histories = new();
+    /// <summary>The recent clips of the actor followed now.</summary>
     public ImmutableArray<AnimationCapture> History => history;
+    /// <summary>
+    /// The recent clips of the actor at <paramref name="objectIndex"/>: the followed one's as they come, another's as they were
+    /// when the listener last followed it. Framework thread.
+    /// </summary>
+    public ImmutableArray<AnimationCapture> HistoryAt(ushort objectIndex)
+    {
+        var followed = history;
+        return !followed.IsEmpty && followed[0].ActorIndex == objectIndex ? followed : histories.At(objectIndex);
+    }
     public ulong Actor => actor;
-    public string Status { get; private set; } = "Waiting for the local player";
-    public event Action? CharacterChanged;
+    public string Status { get; private set; } = "Waiting for your character";
+    /// <summary>The startup to loop fades measured while listening (<see cref="LoopFadeWatch"/>).</summary>
+    public LoopFades LoopFades { get; }
+    private readonly LoopFadeWatch fadeWatch;
 
     public AnimationObserver(IFramework framework, IObjectTable objects, IClientState clientState, ITargetManager targets, PenumbraIpc penumbra,
-        AnimationNative native, AnimationResources resources, LivePoseAdapter poses, AnimationCatalog catalog, AnimationSkeletonIndex skeletons, IPluginLog log)
+        AnimationNative native, AnimationResources resources, AnimationCatalog catalog, AnimationSkeletonIndex skeletons, IPluginLog log,
+        LoopFades loopFades)
     {
         this.framework = framework; this.objects = objects; this.clientState = clientState; this.targets = targets; this.penumbra = penumbra;
-        this.native = native; this.resources = resources; this.poses = poses; this.catalog = catalog;
+        this.native = native; this.resources = resources; this.catalog = catalog;
         this.skeletons = skeletons;
         this.log = log;
+        choices = new SkeletonChoices(resolutions, manualChoices, ChoiceKey);
+        LoopFades = loopFades;
+        loopFades.KeyOf = id => catalog.FindAny(id)?.Key;
+        fadeWatch = new LoopFadeWatch(loopFades, StartsInto);
+    }
+
+    /// <summary>
+    /// Whether <paramref name="startup"/> leads into <paramref name="loop"/>: a heard capture pairs them, the Emote sheet's
+    /// family does, or their keys are one name's "_start" and "_loop" (idle and pose siblings the sheet doesn't pair).
+    /// </summary>
+    private bool StartsInto(ushort startup, ushort loop)
+    {
+        if (history.Any(capture => capture.Startup?.Timeline == startup && capture.Clip.Timeline == loop))
+            return true;
+        if (catalog.FindAny(loop) is not { } looped)
+            return false;
+        return looped.Startups.Contains(startup) || catalog.FindAny(startup) is { Key: var key } &&
+               key.EndsWith("_start", StringComparison.Ordinal) && looped.Key == key[..^"_start".Length] + "_loop";
     }
     public void Start()
     {
@@ -123,7 +157,7 @@ internal sealed class AnimationObserver : IDisposable
             return cached.Paths;
         // Cleared before asking, so a change while Penumbra answers asks again next time.
         resourcePathsStale = false;
-        var paths = await penumbra.GetResourcePathsAsync(index) ?? throw new IOException("Penumbra's player resource snapshot is unavailable.");
+        var paths = await penumbra.GetResourcePathsAsync(index) ?? throw new IOException("Penumbra's loaded files for your character are unavailable.");
         var since = Math.Max(keySince, Volatile.Read(ref resourcesChangedAt));
         // An observation of a character followed before isn't kept for the one followed now.
         if (asked == Volatile.Read(ref generation))
@@ -152,7 +186,7 @@ internal sealed class AnimationObserver : IDisposable
         durations.Clear();
         generation++;
         MarkNotPlaying();
-        Status = "Open Instant Edit to observe player animations.";
+        Status = "Open Instant Edit to detect player animations.";
     }
     /// <summary>
     /// The character to follow: in GPose the GPose actor (the GPose target, else the posed copy of
@@ -170,20 +204,27 @@ internal sealed class AnimationObserver : IDisposable
         var listeningToken = listening;
         if (!listeningEnabled || listeningToken is null || listeningToken.IsCancellationRequested) return;
         RuntimeChangeStamp? stamp;
-        try { stamp = AnimationRuntime.CaptureChangeStamp(Subject()); }
+        var subject = Subject();
+        try { stamp = AnimationRuntime.CaptureChangeStamp(subject); }
         catch (Exception e) { log.Debug(e, "Could not capture the animation change stamp."); return; }
+        try { fadeWatch.Update(subject, (float)framework.UpdateDelta.TotalSeconds); }
+        catch (Exception e) { log.Debug(e, "Could not measure a loop fade."); }
         followingGPose = stamp?.ObjectIndex >= 200;
         var current = stamp?.ActorId ?? 0;
         if (current != actor)
         {
             observation?.Cancel();
-            actor = current; generation++; history = []; CharacterChanged?.Invoke();
-            resolutions.Clear(); manualChoices.Clear(); operationErrors.Clear();
-            runtimeCache.Clear(); resourceCache.Clear(); parsedPaps.Clear(); motionCache.Clear(); durations.Clear();
+            // The actor left keeps its clips (no longer heard playing); the one followed now gets its own back. Skeleton
+            // choices, matches and errors are keyed by actor, parsed files by content: they stay. Pointers and the
+            // character's loaded paths don't.
+            if (actor != 0)
+                histories.Set(actor, history.Select(c => c with { Playing = false }).ToImmutableArray());
+            actor = current; generation++; history = histories.Of(current);
+            runtimeCache.Clear(); resourceCache.Clear();
             resourceCollection = Guid.Empty; resourceMapKey = null; resourcePaths = null;
             Volatile.Write(ref resourcesChangedAt, Environment.TickCount64);
         }
-        if (current == 0) { Status = "Log in to observe player emotes, idles, and movement."; return; }
+        if (current == 0) { Status = "Log in to detect emotes, idles and movement."; return; }
         var changed = !lastStamp.HasValue || stamp is null || !lastStamp.Value.SameAs(stamp.Value);
         var key = stamp is { } loaded ? HashCode.Combine(loaded.TimelineFingerprint, loaded.PartialCount, loaded.SkeletonFingerprint) : 0;
         if (key != resourceKey)
@@ -218,41 +259,25 @@ internal sealed class AnimationObserver : IDisposable
         {
             // Timed inside the visit: from a worker, the wait for the next frame isn't framework time.
             var frameworkMillis = 0.0;
-            var pair = await framework.RunOnFrameworkThread(() =>
+            var observed = await framework.RunOnFrameworkThread(() =>
             {
                 var frameworkStarted = Stopwatch.GetTimestamp();
                 token.ThrowIfCancellationRequested();
-                var subject = Subject();
-                var runtime = AnimationRuntime.Capture(subject, runtimeCache);
+                var runtime = AnimationRuntime.Capture(Subject(), runtimeCache);
                 // Another character than the one this observation began with: the next update starts over.
                 if (runtime != null && runtime.ActorId != actor) runtime = null;
-                string? error = null;
-                PoseSnapshot pose;
-                try
-                {
-                    // LivePose keeps its offsets on your own character; GPose actors have none of them.
-                    if (subject == null || subject.ObjectIndex != objects.LocalPlayer?.ObjectIndex)
-                        throw new InvalidOperationException("LivePose adjustments are read from your own character outside GPose.");
-                    pose = poses.Capture();
-                    if (runtime != null && !pose.Global && (runtime.Timelines[0] != pose.MainTimeline || runtime.Timelines[1] != pose.UpperTimeline || runtime.Timelines[2] != pose.FaceTimeline))
-                        throw new InvalidOperationException("Waiting for LivePose to capture the current timeline transition.");
-                }
-                catch (Exception e)
-                {
-                    error = e.Message;
-                    pose = new(0, 0, 0, false, [], DateTime.UtcNow, "");
-                }
                 frameworkMillis = Stopwatch.GetElapsedTime(frameworkStarted).TotalMilliseconds;
-                return (Runtime: runtime, Pose: pose, PoseError: error);
+                return runtime;
             });
+            var capturedUtc = DateTime.UtcNow;
             if (frameworkMillis >= 2)
                 log.Debug($"Animation observation framework capture took {frameworkMillis:F2} ms.");
             token.ThrowIfCancellationRequested();
-            if (pair.Runtime is not { } runtime) { MarkNotPlaying(); Status = "Waiting for an eligible player animation."; return; }
+            if (observed is not { } runtime) { await NotPlayingAsync(expectedGeneration, "Waiting for a supported player animation."); return; }
             var active = runtime.Timelines.Distinct().Select(id => catalog.Find(id) ?? (heard.ContainsKey(id) ? catalog.FindAny(id) : null))
                 .OfType<AnimationCatalog.Timeline>().ToArray();
-            if (active.Length == 0) { MarkNotPlaying(); Status = "No eligible emote, idle, or movement is playing."; return; }
-            var collection = await penumbra.GetCollectionTargetAsync(runtime.ObjectIndex) ?? throw new IOException("The player collection is unavailable.");
+            if (active.Length == 0) { await NotPlayingAsync(expectedGeneration, "No supported emote, idle or movement is playing."); return; }
+            var collection = await penumbra.GetCollectionTargetAsync(runtime.ObjectIndex) ?? throw new IOException("Your character's collection is unavailable.");
             token.ThrowIfCancellationRequested();
             var paths = await ResourcePathsAsync(runtime.ObjectIndex, collection.Id, resourcesKey, resourcesKeySince);
             token.ThrowIfCancellationRequested();
@@ -285,7 +310,7 @@ internal sealed class AnimationObserver : IDisposable
                 while (pendingPaths.TryDequeue(out var path))
                 {
                     if (!visited.Add(path)) continue;
-                    if (visited.Count > 128) throw new InvalidDataException("The active timeline graph exceeds the observation limit.");
+                    if (visited.Count > 128) throw new InvalidDataException("Too many linked timelines are active to inspect.");
                     (AnimationResource Resource, byte[] Bytes) source;
                     try { source = await resources.ReadAsync(collection.Id, path, token, resourceCache); }
                     catch (FileNotFoundException) when (visited.Count == 1) { break; }
@@ -426,7 +451,8 @@ internal sealed class AnimationObserver : IDisposable
                             durations[startupSource.Resource.Hash] = startupDurations;
                         }
                         startup = new AnimationClip(item.Path, entries[0].Name, entries[0].Binding, clip.Partial,
-                            item.Timeline?.Id ?? timeline.Id, clip.SkeletonPath, clip.SkeletonFingerprint, binding.Skeleton,
+                            // A sibling startup plays its own start row; the loop's id would make Play and Live play the loop.
+                            item.Timeline?.Id ?? catalog.FindStartup(item.Path)?.Id ?? timeline.Id, clip.SkeletonPath, clip.SkeletonFingerprint, binding.Skeleton,
                             new(SkeletonResolutionState.Searching, []), startupPrints.GetValueOrDefault(entries[0].Binding, ""),
                             $"{collection.Id}:{startupSource.Resource.Hash}:{startupSource.Resource.ResolvedPath}:{startupIdentity.MappingFingerprint}:{startupIdentity.CanonicalModel}",
                             SourceIdentity: startupIdentity,
@@ -439,16 +465,20 @@ internal sealed class AnimationObserver : IDisposable
                     catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException) { }
                 }
                 var idString = $"{runtime.ActorId}:{timeline.Id}:{clip.GamePath}:{clip.BindingIndex}:{clip.Partial}";
+                // The face packs the clip's timeline and its startup's load, which Edit face opens their face events from.
+                var facePacks = new[] { timeline.Id, startup?.Timeline ?? timeline.Id }.Distinct()
+                    .SelectMany(id => timelineReferences.GetValueOrDefault(id)?.FacePacks ?? []).Distinct(StringComparer.Ordinal).ToImmutableArray();
                 captures.Add(new AnimationCapture(idString, runtime.ActorId, runtime.Address, collection.Id, collection.Name,
-                    timeline.Name, clip, startup, family.ToImmutableArray(), sources.Distinct().ToImmutableArray(), pair.Pose,
-                    pair.Pose.CapturedUtc, true, LoadedResourcePaths: gamePaths.ToImmutableArray(),
-                    PoseUnavailableReason: pair.PoseError, ResourceAliases: resourceAliases,
+                    timeline.Name, clip, startup, family.ToImmutableArray(), sources.Distinct().ToImmutableArray(),
+                    capturedUtc, true, LoadedResourcePaths: gamePaths.ToImmutableArray(), ResourceAliases: resourceAliases,
                     ExpressionTimeline: timeline.IsExpression ? timelineReferences.GetValueOrDefault(timeline.Id)?.Root : null,
-                    ActorIndex: runtime.ObjectIndex));
+                    ActorIndex: runtime.ObjectIndex, FacePacks: facePacks));
             }
             // Publish identified clips before any native source-skeleton search.
             await PublishAsync(captures, expectedGeneration, token);
-            if (matching.IsCompleted) matching = MatchAsync(captures.ToArray(), expectedGeneration, token);
+            // The match outlives this observation, whose token is disposed (and so unlinked) at the next one: it stops
+            // at Dispose through the lifetime, and at Stop or a new character at its generation check.
+            if (matching.IsCompleted) matching = MatchAsync(captures.ToArray(), expectedGeneration, lifetime.Token);
             token.ThrowIfCancellationRequested();
             await framework.RunOnFrameworkThread(() =>
             {
@@ -464,7 +494,7 @@ internal sealed class AnimationObserver : IDisposable
         catch (Exception e)
         {
             if (token.IsCancellationRequested || expectedGeneration != generation) return;
-            MarkNotPlaying(); Status = e.InnerException?.Message ?? e.Message;
+            await NotPlayingAsync(expectedGeneration, e.InnerException?.Message ?? e.Message);
         }
         finally
         {
@@ -487,11 +517,11 @@ internal sealed class AnimationObserver : IDisposable
                 {
                     if (expectedGeneration != generation || expectedRevision != skeletons.Revision) return;
                     // A skeleton chosen under Source while this match ran wins over what it found before: the
-                    // choice is in the kept matches, which this match's own result went into too.
-                    AnimationClip Latest(AnimationClip clip) =>
-                        resolutions.TryGetValue(ChoiceKey(clip), out var latest) ? clip with { Resolution = latest.Result } : clip;
-                    history = history.Select(c => c.Id == capture.Id && ChoiceKey(c.Clip) == ChoiceKey(capture.Clip)
-                        ? c with { Clip = Latest(resolved), Startup = startup == null ? null : Latest(startup) } : c).ToImmutableArray();
+                    // choice is in the kept matches, which this match's own result went into too, and is put back
+                    // on that result when it was written after the choice.
+                    history = history.Select(c => c.Id == capture.Id && ChoiceKey(c.ActorId, c.Clip) == ChoiceKey(capture.ActorId, capture.Clip)
+                        ? c with { Clip = choices.Latest(capture.ActorId, resolved), Startup = startup == null ? null : choices.Latest(capture.ActorId, startup) }
+                        : c).ToImmutableArray();
                 });
             }
         }
@@ -506,9 +536,9 @@ internal sealed class AnimationObserver : IDisposable
                 foreach (var capture in captures)
                 {
                     var result = new SkeletonResolution(SkeletonResolutionState.Incompatible, [], Reason: e.GetBaseException().Message);
-                    resolutions[ChoiceKey(capture.Clip)] = (DateTime.UtcNow, result);
+                    resolutions[ChoiceKey(capture.ActorId, capture.Clip)] = (DateTime.UtcNow, result);
                 }
-                history = history.Select(c => resolutions.TryGetValue(ChoiceKey(c.Clip), out var result)
+                history = history.Select(c => resolutions.TryGetValue(ChoiceKey(c.ActorId, c.Clip), out var result)
                     ? c with { Clip = c.Clip with { Resolution = result.Result } } : c).ToImmutableArray();
             });
         }
@@ -517,12 +547,15 @@ internal sealed class AnimationObserver : IDisposable
     {
         token.ThrowIfCancellationRequested();
         if (expectedGeneration != generation) return;
-        AnimationClip Cached(AnimationClip clip) => clip with
+        // A saved file's capture takes the choice its save carries into the kept matches first.
+        if (choices.Carrying) choices.Hear(captures);
+        AnimationClip Cached(ulong owner, AnimationClip clip) => clip with
         {
-            Resolution = resolutions.TryGetValue(ChoiceKey(clip), out var cached) ? cached.Result : clip.Resolution,
-            LastOperationError = operationErrors.GetValueOrDefault(ChoiceKey(clip)),
+            Resolution = choices.Kept(owner, clip) ?? clip.Resolution,
+            LastOperationError = operationErrors.GetValueOrDefault(ChoiceKey(owner, clip)),
         };
-        var current = captures.DistinctBy(c => c.Id).Select(c => c with { Clip = Cached(c.Clip), Startup = c.Startup == null ? null : Cached(c.Startup) }).ToArray();
+        var current = captures.DistinctBy(c => c.Id)
+            .Select(c => c with { Clip = Cached(c.ActorId, c.Clip), Startup = c.Startup == null ? null : Cached(c.ActorId, c.Startup) }).ToArray();
         history = MergeHistory(current, history);
         Status = $"{Listening} · {current.Length} playing · {history.Length} recent";
     });
@@ -532,10 +565,64 @@ internal sealed class AnimationObserver : IDisposable
         var ids = current.Select(c => c.Id).ToHashSet();
         return current.Concat(previous.Where(c => !ids.Contains(c.Id)).Select(c => c with { Playing = false })).Take(50).ToImmutableArray();
     }
-    private string ChoiceKey(AnimationClip clip) => $"{actor}:{clip.SourceContext}:{clip.GamePath}:{clip.BindingIndex}:{clip.BindingFingerprint}:{clip.SkeletonFingerprint}:{clip.SourceIdentity?.MappingFingerprint}:{clip.SourceIdentity?.CanonicalModel}:{skeletons.Revision}";
+    // A clip's choices, matches and errors are its actor's (AnimationCapture.ActorId): a match reads that character's loaded files.
+    private string ChoiceKey(ulong actorId, AnimationClip clip) => $"{actorId}:{clip.SourceContext}:{clip.GamePath}:{clip.BindingIndex}:{clip.BindingFingerprint}:{clip.SkeletonFingerprint}:{clip.SourceIdentity?.MappingFingerprint}:{clip.SourceIdentity?.CanonicalModel}:{skeletons.Revision}";
+    // Keyed on the actor whose clips hold the clip (Owner), for XIV Bridge's probes, which hold the clip alone.
+    private string ChoiceKey(AnimationClip clip) => ChoiceKey(Owner(clip), clip);
+
+    // The actor whose recent clips hold clip, among the followed one's and the others' (OwnerOf). Framework thread.
+    private ulong Owner(AnimationClip clip) => OwnerOf(clip, actor, history, OtherClips());
+
+    // The other actors' recent clips, read only when the followed one's don't hold the clip. Map gives each list back unchanged.
+    private IEnumerable<AnimationCapture> OtherClips()
+    {
+        var lists = new List<ImmutableArray<AnimationCapture>>();
+        histories.Map(list => { lists.Add(list); return list; });
+        foreach (var list in lists)
+            foreach (var capture in list)
+                yield return capture;
+    }
+
+    /// <summary>
+    /// The actor whose recent clips hold <paramref name="clip"/> under its own key: <paramref name="followed"/> when its
+    /// <paramref name="history"/> does, else the one other actor among <paramref name="others"/> that does. The followed one when none
+    /// or several do: the clip alone doesn't tell two characters apart that play one file from one collection on one skeleton, nor
+    /// names its actor once the listener heard its file again under another key.
+    /// </summary>
+    internal static ulong OwnerOf(AnimationClip clip, ulong followed, ImmutableArray<AnimationCapture> history, IEnumerable<AnimationCapture> others)
+    {
+        if (history.Any(capture => Holds(capture, clip)))
+            return followed;
+        var owners = others.Where(capture => capture.ActorId != followed && Holds(capture, clip)).Select(capture => capture.ActorId).Distinct().Take(2).ToArray();
+        return owners.Length == 1 ? owners[0] : followed;
+    }
+
+    // Whether capture's clip or startup is clip under its own key, but the actor and skeleton revision.
+    private static bool Holds(AnimationCapture capture, AnimationClip clip)
+    {
+        bool Same(AnimationClip held) => held.SourceContext == clip.SourceContext && held.GamePath == clip.GamePath &&
+            held.BindingIndex == clip.BindingIndex && held.BindingFingerprint == clip.BindingFingerprint && held.SkeletonFingerprint == clip.SkeletonFingerprint &&
+            held.SourceIdentity?.MappingFingerprint == clip.SourceIdentity?.MappingFingerprint &&
+            held.SourceIdentity?.CanonicalModel == clip.SourceIdentity?.CanonicalModel;
+        return Same(capture.Clip) || capture.Startup is { } startup && Same(startup);
+    }
+
+    /// <summary>
+    /// <paramref name="history"/>, the followed actor's clips, and every other actor's in <paramref name="histories"/>, through
+    /// <paramref name="patch"/> (a choice or a carry, <see cref="SkeletonChoices"/>), which changes only its own actor's clips: a
+    /// partner's workspace chooses on the partner's list. The followed list first, as a carry is given once. Framework thread.
+    /// </summary>
+    internal static ImmutableArray<AnimationCapture> PatchLists(ImmutableArray<AnimationCapture> history, CaptureHistories histories,
+        Func<ImmutableArray<AnimationCapture>, ImmutableArray<AnimationCapture>> patch)
+    {
+        var patched = patch(history);
+        histories.Map(patch);
+        return patched;
+    }
+
     private async Task<AnimationClip> ResolveClip(AnimationCapture capture, AnimationClip clip, CancellationToken token)
     {
-        var key = ChoiceKey(clip);
+        var key = ChoiceKey(capture.ActorId, clip);
         if (resolutions.TryGetValue(key, out var cached) && DateTime.UtcNow - cached.At < TimeSpan.FromSeconds(30)) return clip with { Resolution = cached.Result };
         SkeletonResolution result;
         try
@@ -544,7 +631,7 @@ internal sealed class AnimationObserver : IDisposable
             var pathMap = capture.ResourceAliases.ToDictionary(pair => pair.Key,
                 pair => pair.Value.ToHashSet(StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase);
             result = await skeletons.ResolveAsync(capture.CollectionId, clip, source.Bytes, capture.LoadedResourcePaths,
-                pathMap, manualChoices.GetValueOrDefault(key), token);
+                pathMap, choices.ChoiceFor(key), token);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception e)
@@ -552,11 +639,7 @@ internal sealed class AnimationObserver : IDisposable
             log.Warning(e, $"Skeleton matching failed for {clip.GamePath}, binding {clip.BindingIndex}.");
             result = new(SkeletonResolutionState.Incompatible, [], Reason: e.GetBaseException().Message);
         }
-        if (resolutions.Count >= 128) resolutions.Clear();
-        if (manualChoices.TryGetValue(key, out var latestChoice) && result.Candidates.FirstOrDefault(c => AnimationSkeletonIndex.SelectionId(c) == latestChoice) is { } selected)
-            result = result with { State = SkeletonResolutionState.Matched, Selected = selected, Reason = null };
-        resolutions[key] = (DateTime.UtcNow, result);
-        return clip with { Resolution = result };
+        return clip with { Resolution = choices.Resolved(key, result) };
     }
     private AnimationPap GetPap((AnimationResource Resource, byte[] Bytes) source)
     {
@@ -570,7 +653,7 @@ internal sealed class AnimationObserver : IDisposable
     /// <summary>Matches every animation to a source skeleton again, for example after the skeleton library was rebuilt.</summary>
     public void RefreshSkeletonMatches()
     {
-        resolutions.Clear(); manualChoices.Clear(); operationErrors.Clear();
+        choices.Clear(); operationErrors.Clear();
         lastStamp = null; nextFallback = DateTime.MinValue; resourceCache.Clear(); motionCache.Clear(); parsedPaps.Clear(); durations.Clear();
         // Recent animations are not observed again; send them back through matching.
         history = history.Select(c => c with
@@ -590,6 +673,8 @@ internal sealed class AnimationObserver : IDisposable
     public void UpdateSources(string captureId, ImmutableArray<AnimationResource> updatedResources)
     {
         history = ApplyUpdatedSources(history, captureId, updatedResources);
+        // A job outlives a target switch: the actor it saved for may be one the listener follows no longer.
+        histories.Map(list => ApplyUpdatedSources(list, captureId, updatedResources));
         // Timelines are kept with the file they were read from, which a save in place just replaced.
         motionCache.Clear();
     }
@@ -619,32 +704,60 @@ internal sealed class AnimationObserver : IDisposable
         if (catalog.Find(timeline) == null && catalog.FindAny(timeline) != null)
             heard[timeline] = 0;
     }
+    /// <summary>
+    /// The last edit of <paramref name="clip"/> failed with <paramref name="error"/>, or null when one starts. The edit names the clip
+    /// alone: every actor whose recent clips hold it gets it, and the followed one, as every list did while keys named the followed actor.
+    /// </summary>
     public void ReportOperationError(AnimationClip clip, string? error)
     {
-        var key = ChoiceKey(clip);
-        if (error == null) operationErrors.TryRemove(key, out _); else operationErrors[key] = error;
-        history = history.Select(c => ChoiceKey(c.Clip) == key ? c with { Clip = c.Clip with { LastOperationError = error } } : c).ToImmutableArray();
+        var keys = history.Concat(OtherClips()).Where(capture => Holds(capture, clip)).Select(capture => capture.ActorId).Append(actor)
+            .Select(owner => ChoiceKey(owner, clip)).ToHashSet(StringComparer.Ordinal);
+        foreach (var key in keys)
+            if (error == null) operationErrors.TryRemove(key, out _); else operationErrors[key] = error;
+        ImmutableArray<AnimationCapture> Marked(ImmutableArray<AnimationCapture> list) =>
+            list.Select(c => keys.Contains(ChoiceKey(c.ActorId, c.Clip)) ? c with { Clip = c.Clip with { LastOperationError = error } } : c).ToImmutableArray();
+        history = Marked(history);
+        histories.Map(Marked);
     }
-    /// <summary>The latest skeleton match for this clip from this file, or null when none is kept.</summary>
-    public SkeletonResolution? LatestResolution(AnimationClip clip)
-        => resolutions.TryGetValue(ChoiceKey(clip), out var cached) ? cached.Result : null;
-    public AnimationClip ChooseSkeleton(AnimationClip clip, SkeletonCandidate candidate)
+    /// <summary>The latest skeleton match for this clip from this file, or null when none is kept; on the actor whose clips hold it (<see cref="OwnerOf"/>).</summary>
+    public SkeletonResolution? LatestResolution(AnimationClip clip) => LatestResolution(Owner(clip), clip);
+    /// <summary>The latest skeleton match for <paramref name="clip"/>, heard on <paramref name="actorId"/>, from this file, or null when none is kept.</summary>
+    public SkeletonResolution? LatestResolution(ulong actorId, AnimationClip clip) => choices.Kept(actorId, clip);
+    /// <summary>Makes <paramref name="candidate"/> the skeleton chosen for <paramref name="clip"/>, on the actor whose clips hold it (<see cref="OwnerOf"/>).</summary>
+    public AnimationClip ChooseSkeleton(AnimationClip clip, SkeletonCandidate candidate) => ChooseSkeleton(Owner(clip), clip, candidate);
+    /// <summary>
+    /// Makes <paramref name="candidate"/> the skeleton chosen for <paramref name="clip"/>, heard on <paramref name="actorId"/>, in that
+    /// actor's recent clips. Framework thread.
+    /// </summary>
+    public AnimationClip ChooseSkeleton(ulong actorId, AnimationClip clip, SkeletonCandidate candidate)
     {
-        if (clip.Resolution == null || !clip.Resolution.Candidates.Contains(candidate)) throw new InvalidOperationException("Skeleton candidate changed. Refresh the capture.");
+        if (clip.Resolution == null || !clip.Resolution.Candidates.Contains(candidate)) throw new InvalidOperationException("The available skeletons changed. Refresh the capture.");
         if (clip.Resolution.State == SkeletonResolutionState.Incompatible)
-            throw new InvalidOperationException("A compatible source reference pose is required before retargeting.");
-        var key = ChoiceKey(clip); manualChoices[key] = AnimationSkeletonIndex.SelectionId(candidate);
-        operationErrors.TryRemove(key, out _);
-        var resolution = clip.Resolution with { State = SkeletonResolutionState.Matched, Selected = candidate, Reason = null };
-        resolutions[key] = (DateTime.UtcNow, resolution);
-        history = history.Select(c => c with
-        {
-            Clip = ChoiceKey(c.Clip) == key ? c.Clip with { Resolution = resolution, LastOperationError = null } : c.Clip,
-            Startup = c.Startup != null && ChoiceKey(c.Startup) == key ? c.Startup with { Resolution = resolution } : c.Startup,
-        }).ToImmutableArray();
-        return clip with { Resolution = resolution, LastOperationError = null };
+            throw new InvalidOperationException("Choose a compatible source skeleton before retargeting.");
+        operationErrors.TryRemove(ChoiceKey(actorId, clip), out _);
+        var (patch, chosen) = choices.Choose(actorId, clip, candidate);
+        history = PatchLists(history, histories, patch);
+        return chosen;
     }
+    /// <summary>
+    /// A save of <paramref name="clip"/>, <paramref name="capture"/>'s loop or startup, wrote the file whose hash is
+    /// <paramref name="savedHash"/>: the skeleton chosen on the clip holds on that file once the listener hears it
+    /// (<see cref="SkeletonChoices.Register"/>). Framework thread.
+    /// </summary>
+    public void CarryChoice(AnimationCapture capture, AnimationClip clip, string savedHash) =>
+        history = PatchLists(history, histories, choices.Register(capture.ActorId, capture.Id, capture.CollectionId, clip, savedHash));
+    /// <summary>The skeleton chosen under the key of <paramref name="clip"/> on <paramref name="actorId"/>, by selection id; null when none is. Framework thread.</summary>
+    public string? ChoiceFor(ulong actorId, AnimationClip clip) => choices.ChoiceFor(ChoiceKey(actorId, clip));
     private void MarkNotPlaying() => history = history.Select(c => c with { Playing = false }).ToImmutableArray();
+    // An observation that found nothing to publish, on the framework thread, where a choice's or a carry's patch of the list is made, or
+    // it could drop one made meanwhile; not when the listener has moved on to another character since it began. An edit's launch hands
+    // its ReportOperationError there too, from whatever thread launched it.
+    private Task NotPlayingAsync(int expectedGeneration, string status) => framework.RunOnFrameworkThread(() =>
+    {
+        if (expectedGeneration != generation) return;
+        MarkNotPlaying();
+        Status = status;
+    });
     public void Dispose()
     {
         Stop();

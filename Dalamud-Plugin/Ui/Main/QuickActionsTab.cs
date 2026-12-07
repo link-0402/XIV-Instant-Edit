@@ -55,7 +55,7 @@ internal sealed class QuickActionsTab
         }
         DrawQuickActionGroup(oneTime);
         if (automatic.Count + oneTime.Count == 0)
-            Widgets.HintWrapped("You removed every card. Add them back with the + button above.");
+            Lu.HintWrapped("You removed every card. Add them back with the + button above.");
     }
 
     private void DrawQuickActionGroup(List<QuickAction> group)
@@ -101,8 +101,8 @@ internal sealed class QuickActionsTab
         var button = ImGui.GetFrameHeight();
         ImGui.SetCursorPosX(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - button - Theme.Scaled(10)));
         var hidden = _quickActions.Count(action => !QuickActionShown(action.Key));
-        if (Widgets.IconButton("##quick-add-button", FontAwesomeIcon.Plus,
-                hidden == 0 ? "Every Quick Actions card is on the tab. Remove one with its trash button." : "Add a removed card back",
+        if (Lu.IconButton("##quick-add-button", FontAwesomeIcon.Plus,
+                hidden == 0 ? "All Quick Actions cards are already shown. Remove one with its bin button." : "Add a removed card back",
                 hidden > 0))
             ImGui.OpenPopup(AddQuickActionPopup);
 
@@ -159,7 +159,7 @@ internal sealed class QuickActionsTab
         ImGui.TableSetColumnIndex(0);
         if (on)
             ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(Theme.SuccessBg));
-        Widgets.Icon(action.Icon, on ? Theme.Success : Theme.Accent);
+        Lu.Icon(action.Icon, on ? Theme.Success : Theme.Accent);
         ImGui.SameLine(0, Theme.Gap);
         ImGui.TextColored(Theme.Text, action.Title);
         var button = ImGui.GetFrameHeight();
@@ -168,21 +168,21 @@ internal sealed class QuickActionsTab
         var kind = action.Automatic ? "automatic" : "one-time";
         using (ImRaii.Disabled(index == 0))
         {
-            if (Widgets.GhostIconButton("##quick-up", FontAwesomeIcon.ChevronUp, $"Move up among the {kind} cards", new Vector2(button)))
+            if (Lu.GhostIconButton("##quick-up", FontAwesomeIcon.ChevronUp, $"Move up among the {kind} cards", size: new Vector2(button)))
                 MoveQuickAction(action, group[index - 1]);
         }
         ImGui.SameLine(0, 0);
         using (ImRaii.Disabled(index == group.Count - 1))
         {
-            if (Widgets.GhostIconButton("##quick-down", FontAwesomeIcon.ChevronDown, $"Move down among the {kind} cards", new Vector2(button)))
+            if (Lu.GhostIconButton("##quick-down", FontAwesomeIcon.ChevronDown, $"Move down among the {kind} cards", size: new Vector2(button)))
                 MoveQuickAction(action, group[index + 1]);
         }
         ImGui.SameLine(0, 0);
-        if (Widgets.GhostIconButton("##quick-remove", FontAwesomeIcon.Trash,
-                "Remove this card from Quick Actions. This also turns off what it does automatically. Add it back with the + button at the top.",
-                new Vector2(button)))
+        if (Lu.GhostIconButton("##quick-remove", FontAwesomeIcon.Trash,
+                "Removes this card and turns off what it does. Add it back with the + button.",
+                size: new Vector2(button)))
             SetQuickActionShown(action, false);
-        Widgets.HintWrapped(action.Description);
+        Lu.HintWrapped(action.Description);
         ImGui.Spacing();
         action.Body();
     }

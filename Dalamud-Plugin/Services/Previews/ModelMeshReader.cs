@@ -12,6 +12,9 @@ public sealed record ModelMesh(IReadOnlyList<ModelMeshPart> Meshes, IReadOnlyLis
 
     /// <summary> The model's bone names, which <see cref="ModelSkin.Bones"/> index, when read with skin weights; empty otherwise. </summary>
     public IReadOnlyList<string> Bones { get; init; } = [];
+
+    /// <summary> The mesh table index of LOD 0's first mesh: <see cref="ModelMeshPart.MeshIndex"/> minus this is the mesh's place in LOD 0. </summary>
+    public int Lod0MeshIndex { get; init; }
 }
 
 /// <summary> One mesh: its vertices and the triangles of each submesh, indexed into those vertices. </summary>
@@ -45,8 +48,8 @@ public sealed record ModelShape(string Name, IReadOnlyList<ModelShapeMesh> Meshe
 public sealed record ModelShapeMesh(int MeshIndex, int[] Indices, int[] Vertices);
 
 /// <summary>
-/// Reads the full LOD-0 mesh of a Dawntrail (V6) model, without the decimation the thumbnail reader
-/// applies. Ported from the add-on's xivpy parser (file.py, mesh.py, headers.py, vertex.py): material
+/// Reads the full LOD-0 mesh of a Dawntrail (V6) model, with normals, UVs and submeshes the thumbnail
+/// reader skips. Ported from the add-on's xivpy parser (file.py, mesh.py, headers.py, vertex.py): material
 /// and attribute names come from their offset tables, and UVs keep the game's top-left origin.
 /// </summary>
 public static class ModelMeshReader
@@ -83,6 +86,13 @@ public static class ModelMeshReader
 
     private readonly record struct Element(byte Stream, byte Offset, byte Type);
 
+    /// <summary>
+    /// The most vertices all the LOD-0 meshes of one model may decode to. A mesh holds 65535 at most and a
+    /// file may declare 256 meshes that all read the same vertex stream, so the file's size alone does not
+    /// bound what is decoded; the game's own models have a few hundred thousand at the very most.
+    /// </summary>
+    private const long MaxModelVertices = 2_000_000;
+
     /// <param name="shapes">Also read the shapes and their LOD-0 index replacements.</param>
     /// <param name="skin">Also read each vertex's bones and weights, and the model's bone names.</param>
     public static ModelMesh Read(byte[] bytes, bool shapes = false, bool skin = false)
@@ -91,7 +101,7 @@ public static class ModelMeshReader
         var version = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
         if (version != ModelInfo.V6)
             throw new NotSupportedException(version == ModelInfo.V5
-                ? "Painter export needs a Dawntrail (V6) model."
+                ? "Substance Painter export needs a Dawntrail (V6) model."
                 : $"Unsupported MDL version 0x{version:X8}.");
 
         var declarationCount = U16(bytes, 12);
@@ -104,7 +114,7 @@ public static class ModelMeshReader
         if (vertexBufferSize > MaxVertexBufferBytes)
             throw new NotSupportedException("The LOD-0 vertex buffer is larger than the game allows.");
         if (declarationCount > 256)
-            throw new InvalidDataException("The model declares too many vertex layouts.");
+            throw new InvalidDataException("The model has too many vertex layouts.");
         Require((long)vertexOffset + vertexBufferSize <= bytes.Length, "vertex buffer");
         Require((long)indexOffset + indexBufferSize <= bytes.Length, "index buffer");
 
@@ -172,6 +182,11 @@ public static class ModelMeshReader
 
         var parts = new List<ModelMeshPart>();
         var meshStarts = new Dictionary<uint, (int Mesh, uint IndexCount, int VertexCount)>();
+        // The submeshes of a model split its index buffer, so together they read about as many indices as it
+        // holds. Ranges may overlap in a corrupt or hostile file (65535 submeshes of one mesh, each over the
+        // whole buffer), which would copy the buffer that many times; twice what it holds is already generous.
+        long totalVertices = 0, emittedIndices = 0;
+        var indexBudget = 2L * indexTotal + 65536;
         for (var m = lod0MeshIndex; m < lod0MeshIndex + lod0MeshCount; m++)
         {
             var mesh = meshTable + m * MeshSize;
@@ -183,10 +198,13 @@ public static class ModelMeshReader
             var startIndex = U32(bytes, mesh + 16);
             if (vertexCount == 0 || indexCount < 3)
                 continue;
+            totalVertices += vertexCount;
+            if (totalVertices > MaxModelVertices)
+                throw new InvalidDataException("The model has too many vertices.");
             if (materialIndex >= materials.Count)
                 throw new InvalidDataException("A mesh uses a material outside the material table.");
             if (m >= declarationCount || positions[m] is not { } position)
-                throw new NotSupportedException("A mesh has no position stream.");
+                throw new NotSupportedException("A mesh has no position data.");
             meshStarts.TryAdd(startIndex, (m, indexCount, vertexCount));
 
             var meshPositions = new Vector3[vertexCount];
@@ -221,12 +239,15 @@ public static class ModelMeshReader
                     continue;
                 if (start + count > indexTotal)
                     throw new InvalidDataException("A submesh reads past the index buffer.");
+                emittedIndices += count - count % 3;
+                if (emittedIndices > indexBudget)
+                    throw new InvalidDataException("The submeshes reference the index buffer too many times.");
                 var triangleIndices = new int[count - count % 3];
                 for (var i = 0; i < triangleIndices.Length; i++)
                 {
                     int vertex = U16(bytes, (int)(indexOffset + (start + i) * 2));
                     if (vertex >= vertexCount)
-                        throw new InvalidDataException("An index points outside its mesh.");
+                        throw new InvalidDataException("A vertex index points outside its mesh.");
                     triangleIndices[i] = vertex;
                 }
                 submeshes.Add(new ModelSubmesh(index, triangleIndices, mask) { MeshIndexStart = (int)(start - startIndex) });
@@ -246,6 +267,7 @@ public static class ModelMeshReader
         {
             Shapes = shapes ? ReadShapes(bytes, meshHeader, materialTable + materialCount * 4, stringBlock, (int)stringSize, meshStarts) : [],
             Bones = bones,
+            Lod0MeshIndex = lod0MeshIndex,
         };
     }
 
@@ -272,7 +294,7 @@ public static class ModelMeshReader
             tables[t] = new int[count];
             for (var i = 0; i < count; i++)
                 if ((tables[t][i] = U16(bytes, start + i * 2)) >= boneCount)
-                    throw new InvalidDataException("A bone table names a bone outside the bone list.");
+                    throw new InvalidDataException("A bone table references a bone outside the bone list.");
         }
         return (names, tables);
     }
@@ -389,7 +411,7 @@ public static class ModelMeshReader
             _ => throw new NotSupportedException($"Unsupported vertex element type {element.Type}."),
         };
         if (element.Stream > 2)
-            throw new InvalidDataException("A vertex element names an invalid stream.");
+            throw new InvalidDataException("A vertex element references an invalid stream.");
         var streamOffset = U32(bytes, mesh + 20 + element.Stream * 4);
         int stride = bytes[mesh + 32 + element.Stream];
         if (stride < size || element.Offset + size > stride)

@@ -121,7 +121,7 @@ def load(manifest_path: str) -> JobManifest:
         with open(manifest_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except OSError as error:
-        raise ManifestError(f"The job file could not be read: {error}") from error
+        raise ManifestError(f"Could not read the job file: {error}") from error
     except ValueError as error:
         raise ManifestError(f"The job file is not valid JSON: {error}") from error
     return parse(data, os.path.dirname(os.path.abspath(manifest_path)))

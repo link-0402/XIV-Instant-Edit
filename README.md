@@ -11,15 +11,15 @@ Penumbra mods.
 
 ## Features
 
-- **Models in Blender**: send any model on your character (or minions, mounts, summons) to Blender with one click, then export it back in place, into another mod option, a new mod or automatically creating a mashup of several mods. Imports automatically generate a compatible skeleton.\
+- **Models in Blender**: send any model on your character (or minions, mounts, summons) to Blender with one click, then export it back in place, into another mod option, a new mod, or automatically create a mashup of several mods. Imports automatically generate a compatible skeleton.\
   [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-a-Model-in-Blender)
 - **Textures**: edit textures in Photoshop, GIMP, Krita, Paint.NET or any TGA editor, including saving texture variants and directly setting them up as Penumbra option groups. \
   [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Textures)
-- **Substance Painter**: paint directly on any model with the exact textures you're currently using and save your edits back to the game with just one click. "Paint my Skin" under quick actions sends your entire character with your configured small clothes body, letting you easily create custom skin, tattoo and makeup mods.\
+- **Substance Painter**: paint directly on any model with the exact textures you're currently using and save your edits back to the game with just one click. "Paint my skin" under Quick Actions sends your entire character with your configured small clothes body, letting you easily create custom skin, tattoo and makeup mods.\
   [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Painting-in-Substance-Painter)
-- **Animations**: the listener finds the animation your character currently plays. Open them in the timeline, or load any emote, idle,\
-  sit, movement track or expression onto your GPose character from there. Edit the animations length, sounds, expressions,\
-  lip sync, effects and props, with a preview in GPose. Change how the animation moves your character through various editing layers: offsets work similar to LivePose bone offsets, but can be applied more granular over a limited time range of the animation to fix clipping. Amplitude layers let you easily control the strength of motions, while Pose Layers let you create your own animation from Poses, smoothly blending between them. Send the motion to Blender, edit it there, and bring it back into the timeline. \
+- **Animations**: the listener finds the animation your character currently plays. Open it in the Timeline, or load any emote, idle,\
+  sit, movement track or expression onto your GPose character from there. Edit the animation's length, sounds, expressions,\
+  lip sync, effects and props, with a preview in GPose. Change how the animation moves your character through various editing layers: offsets work similarly to LivePose bone offsets, but can be applied more granularly over a limited time range of the animation to fix clipping. Amplitude layers let you easily control the strength of motions, while Pose layers let you create your own animation from poses, smoothly blending between them. Send the motion to Blender, edit it there, and bring it back into the timeline. \
   [Editing](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Animations) ·
   [Timeline](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-the-Timeline) ·
   [In Blender](https://github.com/link-0402/XIV-Instant-Edit/wiki/Animations-in-Blender)
@@ -36,9 +36,9 @@ Penumbra mods.
 - **Quick Actions**: tasks for your whole character.
   - Fix skin seams between models, such as on your neck or between different face parts, like face and ears. Textures and materials are automatically blended into each other, getting rid of visible seams between models and parts.  \
     [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Fixing-the-Neck-Seam)
-  - Optimize your character textures automatically: uncompressed mod textures get evaluated as they load and only get compressed if there is no loss in visual quality, reducing the VRAM requirements by 75% and keeping your character nice and slim at all times for sync plugins. Hair mods whose texture layouts only use a small section of their textures, like many Sims 4 hair\
-    ports, automatically have their textures and UVs cropped to save memory at no impact to visuals. The originals are backed up and can be restored for loaded models at any time.
-  - Automatically fix your [Simple Heels](https://github.com/Caraxi/SimpleHeels) offset: measure how far shoes reach below the\
+  - Optimize your character textures automatically: uncompressed mod textures get evaluated as they load and only get compressed if there is no loss in visual quality, reducing the VRAM requirements by 75% and keeping your character nice and slim at all times for sync plugins. Hair mods whose texture layouts only use a small section of their textures, like many Sims 4 hair
+    ports, automatically have their textures and UVs cropped to save memory with no impact on visuals. The originals are backed up and can be restored for loaded models at any time.
+  - Automatically fix your [Simple Heels](https://github.com/Caraxi/SimpleHeels) offset: measure how far shoes reach below the
     ground and write the offset into the model file through an attribute, so heels stand on the ground instead of sinking into it.
   - Build body physics (Beta) for your chest and the areas your IVCS or YAS skeleton adds bones for, fitted to your
     body and previewed on your character before you save.\
@@ -49,8 +49,8 @@ Penumbra mods.
 - [XIVLauncher](https://goatcorp.github.io/) with Dalamud enabled
 - [Penumbra](https://github.com/xivdev/Penumbra) 1.7.1.0 or newer
 - [Blender](https://www.blender.org/) 4.5.0 or newer for model editing
-- Optional: an image editor that saves 32-bit TGA files, [Substance 3D Painter](https://www.adobe.com/products/substance3d/apps/painter.html)
-  10.0.1 or newer, and the LivePose plugin for animation editing
+- Optional: an image editor that saves 32-bit TGA files, and [Substance 3D Painter](https://www.adobe.com/products/substance3d/apps/painter.html)
+  10.0.1 or newer
 
 ## Installation
 
@@ -76,8 +76,8 @@ supported editor versions and manual setup, and the add-on's [README](Blender-Ad
 
 - The Blender add-on was initially derived from [Yet Another Addon](https://github.com/Arrenval/Yet-Another-Addon) and
   [XIVPy](https://github.com/Arrenval/XIVPy) by Arrenval; see [its credits](Blender-Addon/README.md#credits-and-license).
-- The animation tools adapt code from [VFXEditor](https://github.com/0ceal0t/Dalamud-VFXEditor) by 0ceal0t and follow
-  [LivePose](https://github.com/Caraxi/LivePose) by Caraxi; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- The animation tools adapt code from [VFXEditor](https://github.com/0ceal0t/Dalamud-VFXEditor) by 0ceal0t and read
+  [LivePose](https://github.com/Caraxi/LivePose) files as Caraxi's plugin writes them; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 - The motion editor's Bones window and its bones on the character adapt [Brio](https://github.com/Etheirys/Brio) by
   Etheirys and contributors, including its posing artwork.
 

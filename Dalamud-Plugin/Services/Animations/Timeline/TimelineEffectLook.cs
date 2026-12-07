@@ -15,28 +15,62 @@ internal sealed record TimelineEffectColor(Vector3 Rgb, int Uses);
 /// <param name="Tint">Multiplies the colour of the whole effect (RvR, RvG, RvB).</param>
 /// <param name="Size">Scales the whole effect (RvSx, RvSy, RvSz).</param>
 /// <param name="Offset">Moves the whole effect (RvPx, RvPy, RvPz).</param>
-/// <param name="Turn">Turns the whole effect (RvRx, RvRy, RvRz), in degrees.</param>
+/// <param name="Turn">Turns the whole effect (RvRx, RvRy, RvRz), in radians (shown in degrees).</param>
 /// <param name="Colors">The colours its parts use, most used first.</param>
 /// <param name="Glow">Whether its particles or lights have brightness for Glow to scale.</param>
 /// <param name="Opacity">Whether its particles have alpha for Opacity to scale.</param>
-/// <param name="LightRange">Whether it has a point light whose range Light range scales.</param>
+/// <param name="LightRange">Whether it has a point light whose distance scale (DstS) Light range changes.</param>
+/// <param name="Bound">Whether it is attached to a binder: a timeline (BnNo) or one of its items (BdNo) names one.</param>
+/// <param name="BinderPositions">The positions of its binders' property blocks, in file order.</param>
 internal sealed record TimelineEffectLook(Vector3? Tint, Vector3? Size, Vector3? Offset, Vector3? Turn,
-    ImmutableArray<TimelineEffectColor> Colors, bool Glow, bool Opacity, bool LightRange);
+    ImmutableArray<TimelineEffectColor> Colors, bool Glow, bool Opacity, bool LightRange, bool Bound,
+    ImmutableArray<TimelineEffectBinderPos> BinderPositions);
 
 /// <summary>
-/// The effect editor's changes to one effect. The whole-effect values replace the file's (null keeps
-/// it); the others scale or shift what the file has, so after a save they start from the saved copy.
-/// Saving or previewing writes them into a copy of the effect (<see cref="TimelineEffectLooks.Bake"/>).
+/// The position (Pos) of one property block of a binder.
+/// </summary>
+/// <param name="Binder">The binder's index among the file's Bind blocks.</param>
+/// <param name="Block">The property block: PrpS, Prp1, Prp2 or PrpG.</param>
+/// <param name="Constant">The position when it has one key (<paramref name="Keys"/> is 1): an axis without a key is 0. Null otherwise.</param>
+/// <param name="Keys">The most keys any of its X, Y and Z curves has; files leave out an axis that stays 0.</param>
+internal sealed record TimelineEffectBinderPos(int Binder, string Block, Vector3? Constant, int Keys);
+
+/// <summary>
+/// The effect editor's changes to one effect. The tint replaces the file's (null keeps it); the others
+/// scale or shift what the file has, so after a save they start from the saved copy. Saving or
+/// previewing writes them into a copy of the effect (<see cref="TimelineEffectLooks.Bake"/>).
 /// </summary>
 internal sealed record TimelineEffectEdit
 {
-    public const float MaxTint = 4, MinSize = .01f, MaxSize = 20, MaxOffset = 100, MaxTurn = 360;
-    public const float MaxSaturation = 2, MaxGlow = 4, MaxOpacity = 2, MaxLightRange = 4;
+    public const float MaxTint = 4, MinSize = .01f, MaxSize = 20, MaxMove = 100, MaxTurn = 2 * MathF.PI;
+    public const float MaxSaturation = 2, MaxGlow = 4, MaxOpacity = 2, MinLightRange = .01f, MaxLightRange = 4;
 
     public Vector3? Tint { get; init; }
+
+    /// <summary>Scales the whole effect by a factor per axis (1 keeps it). An attached effect can't be scaled.</summary>
     public Vector3? Size { get; init; }
-    public Vector3? Offset { get; init; }
+
+    /// <summary>
+    /// Moves the whole effect, in metres, from where the file puts it: an attached effect on its
+    /// attach point (its binder's positions), another by its root offset.
+    /// </summary>
+    public Vector3? Move { get; init; }
+
+    /// <summary>Turns the whole effect further, in radians (shown in degrees). An attached effect can't be turned.</summary>
     public Vector3? Turn { get; init; }
+
+    /// <summary>
+    /// Ends the effect this many frames after it starts, by a KILL in its schedule (<see cref="TimelineEffectFiles.WithKill"/>);
+    /// null lets it end as the file does. Only an Async VFX event (C173) sets it.
+    /// </summary>
+    public int? Stop { get; init; }
+
+    /// <summary>The move, turn and size when they change something: not null, a zero move or turn, or a size of 1.</summary>
+    internal Vector3? Moves => Move is { } move && move != Vector3.Zero ? move : null;
+
+    internal Vector3? Turns => Turn is { } turn && turn != Vector3.Zero ? turn : null;
+
+    internal Vector3? Sizes => Size is { } size && size != Vector3.One ? size : null;
 
     /// <summary>Turns every colour's hue, in degrees.</summary>
     public float Hue { get; init; }
@@ -55,10 +89,13 @@ internal sealed record TimelineEffectEdit
     /// <summary>Scales the particles' alpha.</summary>
     public float Opacity { get; init; } = 1;
 
-    /// <summary>Scales how far the point lights reach.</summary>
+    /// <summary>
+    /// Scales how far the point lights reach. Their DstS multiplies the distance before the falloff, so a
+    /// larger value reaches less far; the file's value is divided by this.
+    /// </summary>
     public float LightRange { get; init; } = 1;
 
-    public bool IsEmpty => Tint == null && Size == null && Offset == null && Turn == null && !Recolors &&
+    public bool IsEmpty => Tint == null && Sizes == null && Moves == null && Turns == null && Stop == null && !Recolors &&
                            Glow == 1 && Opacity == 1 && LightRange == 1;
 
     /// <summary>Whether the colours of the parts change.</summary>
@@ -84,25 +121,37 @@ internal sealed record TimelineEffectEdit
     public Vector3 Recolor(Vector3 rgb) =>
         Swapped(TimelineEffectLooks.Swatch(rgb)) ?? TimelineEffectLooks.Shift(rgb, Hue, Saturation);
 
+    // Move, turn and size compare as they change things, so a zero move equals none (as in IsEmpty).
     public bool Equals(TimelineEffectEdit? other) =>
         other is not null && (ReferenceEquals(this, other) ||
-            Tint == other.Tint && Size == other.Size && Offset == other.Offset && Turn == other.Turn && Hue == other.Hue &&
+            Tint == other.Tint && Sizes == other.Sizes && Moves == other.Moves && Turns == other.Turns && Stop == other.Stop && Hue == other.Hue &&
             Saturation == other.Saturation && Glow == other.Glow && Opacity == other.Opacity && LightRange == other.LightRange &&
             Colors.SequenceEqual(other.Colors));
 
-    public override int GetHashCode() => HashCode.Combine(Tint, Size, Offset, Turn, Hue, Saturation, Glow, HashCode.Combine(Opacity, LightRange, Colors.Length));
+    public override int GetHashCode() =>
+        HashCode.Combine(Tint, Sizes, Moves, Turns, Hue, Saturation, Glow, HashCode.Combine(Opacity, LightRange, Colors.Length, Stop));
 }
 
 /// <summary>
-/// Reads and changes the look of an effect (AVFX) file in place: the whole-effect tint, size, offset
-/// and turn (root fields), and the colours, brightness and alpha of its parts (curve keys). Only
-/// numbers the file already has change, so the file keeps its layout byte for byte. Layouts follow
-/// VFXEditor: a curve's keys are 16 bytes (frame, type, then three floats; a colour key's are its
-/// RGB, a single value is the third). Surveyed on the 5,095 effects of the mod library (2026-10-07):
-/// every one has the root fields; 4,424 colour their particles; 4,058 have particle brightness.
+/// Reads and changes the look of an effect (AVFX) file: the whole-effect tint, size, offset and turn
+/// (root fields), the colours, brightness and alpha of its parts (curve keys), and where an attached
+/// effect sits on its attach point (its binders' Pos curves). Only numbers the file already has
+/// change, so the file keeps its layout byte for byte, except that a move on an attached effect adds
+/// the position curves or keys it lacks. Layouts follow VFXEditor: a curve's keys are 16 bytes
+/// (frame, type, then three floats; a colour key's are its RGB, a single value is the third).
+/// Surveyed on the 5,095 effects of the mod library (2026-10-07): every one has the root fields;
+/// 4,424 colour their particles; 4,058 have particle brightness.
 /// </summary>
 internal static class TimelineEffectLooks
 {
+    public const string AttachedRefusal = "Turn and Size can't be used on an attached effect";
+    public const string AttachedSizeRefusal = "Size can't be used on an attached effect";
+    public const string NoPositionRefusal = "This effect can't be moved: its attach point has no position.";
+
+    /// <summary>The curves of a binder position in the order VFXEditor writes them: axis links, the axes, their random parts.</summary>
+    private static readonly string[] PositionOrder = ["ACT", "ACTR", "X", "Y", "Z", "XR", "YR", "ZR"];
+    private const short LinearKey = 1;
+
     private static readonly string[] TintFields = ["RvR", "RvG", "RvB"];
     private static readonly string[] SizeFields = ["RvSx", "RvSy", "RvSz"];
     private static readonly string[] OffsetFields = ["RvPx", "RvPy", "RvPz"];
@@ -129,13 +178,16 @@ internal static class TimelineEffectLooks
         Alpha,
         /// <summary>A particle's or light's brightness key.</summary>
         Glow,
-        /// <summary>A point light's range key.</summary>
+        /// <summary>A point light's distance scale key (DstS), divided by Light range.</summary>
         LightRange,
     }
 
     private readonly record struct Spot(Part Part, int At);
 
-    private sealed record Layout(Dictionary<string, int> Root, List<Spot> Spots);
+    private sealed record Layout(Dictionary<string, int> Root, List<Spot> Spots, bool Bound, List<TimelineEffectBinderPos> Binders);
+
+    /// <summary>A binder's property blocks, each of which may place the effect.</summary>
+    private static readonly HashSet<string> BinderBlocks = ["PrpS", "Prp1", "Prp2", "PrpG"];
 
     /// <summary>A colour as a swatch: each channel rounded to three decimals, so copies of one colour count as one.</summary>
     public static Vector3 Swatch(Vector3 rgb) =>
@@ -208,21 +260,50 @@ internal static class TimelineEffectLooks
         return new TimelineEffectLook(Root(avfx, layout, TintFields), Root(avfx, layout, SizeFields), Root(avfx, layout, OffsetFields),
             Root(avfx, layout, TurnFields), colours,
             layout.Spots.Any(s => s.Part == Part.Glow), layout.Spots.Any(s => s.Part == Part.Alpha),
-            layout.Spots.Any(s => s.Part == Part.LightRange));
+            layout.Spots.Any(s => s.Part == Part.LightRange), layout.Bound, [.. layout.Binders]);
     }
 
     /// <summary>
+    /// Why <see cref="Apply"/> would refuse <paramref name="edit"/> on the effect <paramref name="look"/>
+    /// was read from, for the editor to say first; null when it wouldn't. An attached effect can't be
+    /// turned or scaled (its binder has no rotation or scale), and moves only on a binder position.
+    /// </summary>
+    public static string? MoveRefusal(TimelineEffectLook look, TimelineEffectEdit edit) =>
+        Refusal(look.Bound, !look.BinderPositions.IsDefaultOrEmpty, edit);
+
+    /// <summary>
+    /// Why a VFX event's (C012) own Scale can't size the effect <paramref name="look"/> was read from; null
+    /// when it can or the effect isn't read yet. An attached effect ignores it (seen in game 2026-10-29 on
+    /// dk01pr_fir0t), though the event's Position and Rotation still place it.
+    /// </summary>
+    public static string? EventSizeRefusal(TimelineEffectLook? look) => look is { Bound: true } ? AttachedSizeRefusal : null;
+
+    private static string? Refusal(bool bound, bool positions, TimelineEffectEdit edit) =>
+        !bound ? null
+        : edit.Turns != null || edit.Sizes != null ? AttachedRefusal
+        : edit.Moves != null && !positions ? NoPositionRefusal
+        : null;
+
+    /// <summary>
     /// <paramref name="avfx"/> with <paramref name="edit"/> written in: the same bytes but for the numbers
-    /// it changes. Values out of the editor's ranges are clamped.
+    /// it changes, the position curves a move on an attached effect adds, and the KILL a stop adds
+    /// (<see cref="TimelineEffectFiles.WithKill"/>, which may refuse it). Values out of the
+    /// editor's ranges are clamped. Throws <see cref="InvalidDataException"/> with <see cref="MoveRefusal"/>'s
+    /// text for an edit it can't write.
     /// </summary>
     public static byte[] Apply(byte[] avfx, TimelineEffectEdit edit)
     {
         var layout = Scan(avfx);
+        if (Refusal(layout.Bound, layout.Binders.Count > 0, edit) is { } refusal)
+            throw new InvalidDataException(refusal);
         var output = (byte[])avfx.Clone();
         WriteRoot(output, layout, TintFields, edit.Tint, 0, TimelineEffectEdit.MaxTint);
-        WriteRoot(output, layout, SizeFields, edit.Size, TimelineEffectEdit.MinSize, TimelineEffectEdit.MaxSize);
-        WriteRoot(output, layout, OffsetFields, edit.Offset, -TimelineEffectEdit.MaxOffset, TimelineEffectEdit.MaxOffset);
-        WriteRoot(output, layout, TurnFields, edit.Turn, -TimelineEffectEdit.MaxTurn, TimelineEffectEdit.MaxTurn);
+        if (!layout.Bound)
+        {
+            ChangeRoot(output, layout, SizeFields, edit.Sizes, scale: true, TimelineEffectEdit.MinSize, TimelineEffectEdit.MaxSize);
+            ChangeRoot(output, layout, OffsetFields, edit.Moves, scale: false, -TimelineEffectEdit.MaxMove, TimelineEffectEdit.MaxMove);
+            ChangeRoot(output, layout, TurnFields, edit.Turns, scale: false, -TimelineEffectEdit.MaxTurn, TimelineEffectEdit.MaxTurn);
+        }
         var safe = edit with
         {
             Hue = float.IsFinite(edit.Hue) ? Math.Clamp(edit.Hue, -180, 180) : 0,
@@ -231,7 +312,7 @@ internal static class TimelineEffectLooks
         };
         var glow = Bounded(edit.Glow, TimelineEffectEdit.MaxGlow);
         var opacity = Bounded(edit.Opacity, TimelineEffectEdit.MaxOpacity);
-        var range = Bounded(edit.LightRange, TimelineEffectEdit.MaxLightRange);
+        var range = Math.Max(TimelineEffectEdit.MinLightRange, Bounded(edit.LightRange, TimelineEffectEdit.MaxLightRange));
         foreach (var (part, at) in layout.Spots)
             switch (part)
             {
@@ -255,11 +336,17 @@ internal static class TimelineEffectLooks
                     Scale(avfx, output, at, glow);
                     break;
                 case Part.LightRange when range != 1:
-                    Scale(avfx, output, at, range);
+                    // DstS scales the distance, so a wider reach is a smaller value (scaling it up narrowed the lit area in game, 2026-10-29).
+                    Scale(avfx, output, at, 1 / range);
                     break;
             }
-        return output;
+        if (layout.Bound && edit.Moves is { } move)
+            output = MoveBinders(output, Vector3.Clamp(Finite(move), new Vector3(-TimelineEffectEdit.MaxMove), new Vector3(TimelineEffectEdit.MaxMove)));
+        return edit.Stop is { } stop ? TimelineEffectFiles.WithKill(output, Math.Clamp(stop, 1, TimelineDocument.MaxFrames)) : output;
     }
+
+    /// <summary>Whether <paramref name="ev"/> has a look for <see cref="Bake"/> to write into a copy.</summary>
+    public static bool Bakes(TimelineEvent ev) => ev.Look is { IsEmpty: false };
 
     /// <summary>
     /// The document with every effect look written into a copy of its effect: the events use the
@@ -282,7 +369,7 @@ internal static class TimelineEffectLooks
                 return ev;
             if (look.IsEmpty)
                 return ev with { Look = null };
-            var bytes = effect(ev.Path) ?? throw new InvalidDataException($"{Path.GetFileName(ev.Path)} could not be read, so its look can't be used.");
+            var bytes = effect(ev.Path) ?? throw new InvalidDataException($"Could not read {Path.GetFileName(ev.Path)}, so its look can't be applied.");
             var edited = Apply(bytes, look);
             if (edited.AsSpan().SequenceEqual(bytes))
                 return ev with { Look = null };
@@ -327,7 +414,7 @@ internal static class TimelineEffectLooks
         var files = ImmutableDictionary.CreateBuilder<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         foreach (var (path, look) in looks)
         {
-            var bytes = effect(path) ?? throw new InvalidDataException($"{Path.GetFileName(path)} could not be read, so its look can't be used.");
+            var bytes = effect(path) ?? throw new InvalidDataException($"{Path.GetFileName(path)} could not be read, so its look changes can't be applied.");
             var edited = Apply(bytes, look);
             if (!edited.AsSpan().SequenceEqual(bytes))
                 files[path] = edited;
@@ -386,9 +473,18 @@ internal static class TimelineEffectLooks
         var length = RootLength(avfx);
         var root = new Dictionary<string, int>(StringComparer.Ordinal);
         var spots = new List<Spot>();
+        var bound = false;
+        var binders = new List<TimelineEffectBinderPos>();
+        var binder = 0;
         foreach (var (name, start, size) in AnimationDependencies.Chunks(avfx, 8, 8 + length))
             switch (name)
             {
+                case "TmLn":
+                    bound |= Timeline(avfx, start, size);
+                    break;
+                case "Bind":
+                    Binder(avfx, start, size, binder++, binders);
+                    break;
                 case "Ptcl":
                     Particle(avfx, start, size, spots);
                     break;
@@ -405,7 +501,53 @@ internal static class TimelineEffectLooks
                         root.TryAdd(name, start);
                     break;
             }
-        return new Layout(root, spots);
+        return new Layout(root, spots, bound, binders);
+    }
+
+    /// <summary>
+    /// Whether a timeline names a binder: its own (BnNo) or one of its items' (BdNo); -1 is none. Each
+    /// Item holds the items before it too, so the last one lists them all.
+    /// </summary>
+    private static bool Timeline(byte[] avfx, int start, int size)
+    {
+        var bound = false;
+        (int At, int Size)? items = null;
+        foreach (var (name, at, count) in AnimationDependencies.Chunks(avfx, start, start + size))
+            if (name == "BnNo" && count >= 4) bound |= BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(at)) != -1;
+            else if (name == "Item") items = (at, count);
+        if (items is { } last)
+            foreach (var (name, at, count) in AnimationDependencies.Chunks(avfx, last.At, last.At + last.Size))
+                if (name == "BdNo" && count >= 4) bound |= BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(at)) != -1;
+        return bound;
+    }
+
+    /// <summary>The positions of a binder's property blocks that have one (Pos, a curve per axis).</summary>
+    private static void Binder(byte[] avfx, int start, int size, int binder, List<TimelineEffectBinderPos> positions)
+    {
+        foreach (var (block, at, count) in AnimationDependencies.Chunks(avfx, start, start + size))
+            if (BinderBlocks.Contains(block))
+                foreach (var (field, from, bytes) in AnimationDependencies.Chunks(avfx, at, at + count))
+                    if (field == "Pos")
+                        positions.Add(Position(avfx, from, bytes, binder, block));
+    }
+
+    /// <summary>
+    /// A Pos block's key count and, when no axis has more than one key, its value (a single value is a
+    /// key's third float). Files leave out the curves of axes that stay 0, so those read 0.
+    /// </summary>
+    private static TimelineEffectBinderPos Position(byte[] avfx, int start, int size, int binder, string block)
+    {
+        var values = new float[3];
+        var keys = 0;
+        foreach (var (axis, at, count) in AnimationDependencies.Chunks(avfx, start, start + size))
+            if (axis is "X" or "Y" or "Z")
+            {
+                var found = Keys(avfx, at, count).ToList();
+                keys = Math.Max(keys, found.Count);
+                if (found.Count == 1)
+                    values[axis[0] - 'X'] = BinaryPrimitives.ReadSingleLittleEndian(avfx.AsSpan(found[0] + 12));
+            }
+        return new TimelineEffectBinderPos(binder, block, keys == 1 ? new Vector3(values[0], values[1], values[2]) : null, keys);
     }
 
     private static void Particle(byte[] avfx, int start, int size, List<Spot> spots)
@@ -500,6 +642,136 @@ internal static class TimelineEffectLooks
             yield return found.At + i * KeySize;
     }
 
+    /// <summary>Bytes to add at <paramref name="At"/>, and the size fields of the blocks they go into.</summary>
+    internal readonly record struct Addition(int At, byte[] Bytes, int[] Sizes);
+
+    /// <summary>
+    /// <paramref name="avfx"/> with <paramref name="move"/> added to the position (Pos) of every binder
+    /// property block: to each key of an axis that has keys, and as one new key, or a new curve, for an
+    /// axis that has none, written as VFXEditor writes them. An axis the move leaves at 0 is not touched.
+    /// Keys change in place, then the new bytes go in and every block around them grows.
+    /// </summary>
+    private static byte[] MoveBinders(byte[] avfx, Vector3 move)
+    {
+        var added = new List<Addition>();
+        foreach (var (name, start, size) in AnimationDependencies.Chunks(avfx, 8, avfx.Length))
+            if (name == "Bind")
+                foreach (var (block, at, count) in AnimationDependencies.Chunks(avfx, start, start + size))
+                    if (BinderBlocks.Contains(block))
+                        foreach (var (field, from, bytes) in AnimationDependencies.Chunks(avfx, at, at + count))
+                            if (field == "Pos")
+                                MovePosition(avfx, from, bytes, move, [4, start - 4, at - 4, from - 4], added);
+        return Grown(avfx, added);
+    }
+
+    /// <summary>A Pos block moved: each axis curve the move changes moved, or a new one put where VFXEditor writes it.</summary>
+    private static void MovePosition(byte[] avfx, int start, int size, Vector3 move, int[] sizes, List<Addition> added)
+    {
+        var curves = AnimationDependencies.Chunks(avfx, start, start + size).ToList();
+        for (var axis = 0; axis < 3; axis++)
+        {
+            var delta = move[axis];
+            if (delta == 0)
+                continue;
+            var name = PositionOrder[2 + axis];
+            var found = false;
+            foreach (var (curve, at, count) in curves)
+                if (curve == name)
+                {
+                    found = true;
+                    MoveCurve(avfx, at, count, delta, [.. sizes, at - 4], added);
+                }
+            if (found)
+                continue;
+            // Before the first curve that comes after it, else last.
+            var place = Array.IndexOf(PositionOrder, name);
+            var next = curves.FindIndex(c => Array.IndexOf(PositionOrder, c.Name) > place);
+            added.Add(new Addition(next < 0 ? start + size : curves[next].Start - 8, Block(name, NewCurve(delta)), sizes));
+        }
+    }
+
+    /// <summary>A curve moved: <paramref name="delta"/> added to each key's value; a curve without keys gets one holding it.</summary>
+    private static void MoveCurve(byte[] avfx, int start, int size, float delta, int[] sizes, List<Addition> added)
+    {
+        var keys = Keys(avfx, start, size).ToList();
+        foreach (var key in keys)
+        {
+            var value = BinaryPrimitives.ReadSingleLittleEndian(avfx.AsSpan(key + 12)) + delta;
+            if (float.IsFinite(value))
+                BinaryPrimitives.WriteSingleLittleEndian(avfx.AsSpan(key + 12), value);
+        }
+        if (keys.Count > 0)
+            return;
+        // The new key goes in front of any data its count leaves out, as the one key the count names.
+        (int At, int Size)? found = null;
+        foreach (var (name, at, bytes) in AnimationDependencies.Chunks(avfx, start, start + size))
+            if (name == "KeyC" && bytes >= 4) BinaryPrimitives.WriteInt32LittleEndian(avfx.AsSpan(at), 1);
+            else if (name == "Keys") found = (at, bytes);
+        added.Add(found is { } block
+            ? new Addition(block.At, NewKey(delta), [.. sizes, block.At - 4])
+            : new Addition(start + size, Block("Keys", NewKey(delta)), sizes));
+    }
+
+    /// <summary><paramref name="avfx"/> with <paramref name="added"/> put in and the size fields around each grown by it.</summary>
+    internal static byte[] Grown(byte[] avfx, List<Addition> added)
+    {
+        if (added.Count == 0)
+            return avfx;
+        foreach (var (_, bytes, sizes) in added)
+            foreach (var field in sizes)
+                BinaryPrimitives.WriteInt32LittleEndian(avfx.AsSpan(field), BinaryPrimitives.ReadInt32LittleEndian(avfx.AsSpan(field)) + bytes.Length);
+        var grown = new byte[avfx.Length + added.Sum(a => a.Bytes.Length)];
+        if (grown.Length > AnimationPap.MaxFileSize)
+            throw new InvalidDataException("The effect exceeds the file size limit.");
+        int from = 0, to = 0;
+        foreach (var (at, bytes, _) in added.OrderBy(a => a.At))
+        {
+            avfx.AsSpan(from, at - from).CopyTo(grown.AsSpan(to));
+            to += at - from;
+            bytes.CopyTo(grown, to);
+            to += bytes.Length;
+            from = at;
+        }
+        avfx.AsSpan(from).CopyTo(grown.AsSpan(to));
+        return grown;
+    }
+
+    /// <summary>A block as VFXEditor writes one: its name reversed and zero-padded to four bytes, its size, its payload padded to four.</summary>
+    internal static byte[] Block(string name, byte[] payload)
+    {
+        var block = new byte[8 + payload.Length + (-payload.Length & 3)];
+        for (var i = 0; i < name.Length; i++)
+            block[i] = (byte)name[name.Length - 1 - i];
+        BinaryPrimitives.WriteInt32LittleEndian(block.AsSpan(4), payload.Length);
+        payload.CopyTo(block, 8);
+        return block;
+    }
+
+    internal static byte[] Leaf(string name, int value)
+    {
+        var payload = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(payload, value);
+        return Block(name, payload);
+    }
+
+    /// <summary>
+    /// A curve's contents as VFXEditor writes a new one with a key: the key count, constant pre and post
+    /// behaviour, random type 0, then the key. The library's own binder position curves read the same.
+    /// </summary>
+    private static byte[] NewCurve(float value) =>
+        [.. Leaf("KeyC", 1), .. Leaf("BvPr", 0), .. Leaf("BvPo", 0), .. Leaf("RanT", 0), .. Block("Keys", NewKey(value))];
+
+    /// <summary>A key as VFXEditor adds one: frame 0, linear, then 1, 1 and the value.</summary>
+    private static byte[] NewKey(float value)
+    {
+        var key = new byte[KeySize];
+        BinaryPrimitives.WriteInt16LittleEndian(key.AsSpan(2), LinearKey);
+        BinaryPrimitives.WriteSingleLittleEndian(key.AsSpan(4), 1);
+        BinaryPrimitives.WriteSingleLittleEndian(key.AsSpan(8), 1);
+        BinaryPrimitives.WriteSingleLittleEndian(key.AsSpan(12), value);
+        return key;
+    }
+
     private static Vector3? Root(byte[] avfx, Layout layout, string[] fields)
     {
         var values = new float[3];
@@ -519,6 +791,24 @@ internal static class TimelineEffectLooks
         var clamped = Vector3.Clamp(Finite(wanted), new Vector3(min), new Vector3(max));
         for (var i = 0; i < 3; i++)
             BinaryPrimitives.WriteSingleLittleEndian(output.AsSpan(layout.Root[fields[i]]), clamped[i]);
+    }
+
+    /// <summary>
+    /// The root fields with <paramref name="change"/> added (or, to <paramref name="scale"/>, multiplied)
+    /// on each axis it changes, held to <paramref name="min"/>..<paramref name="max"/>; other axes keep their bytes.
+    /// </summary>
+    private static void ChangeRoot(byte[] output, Layout layout, string[] fields, Vector3? change, bool scale, float min, float max)
+    {
+        if (change is not { } by || Root(output, layout, fields) is not { } value)
+            return;
+        for (var i = 0; i < 3; i++)
+        {
+            if (!float.IsFinite(by[i]) || by[i] == (scale ? 1 : 0))
+                continue;
+            var result = scale ? value[i] * by[i] : value[i] + by[i];
+            if (float.IsFinite(result))
+                BinaryPrimitives.WriteSingleLittleEndian(output.AsSpan(layout.Root[fields[i]]), Math.Clamp(result, min, max));
+        }
     }
 
     private static Vector3 ReadRgb(byte[] avfx, int at) => new(BinaryPrimitives.ReadSingleLittleEndian(avfx.AsSpan(at)),

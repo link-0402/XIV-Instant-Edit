@@ -1,5 +1,6 @@
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.Painter;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
@@ -14,6 +15,8 @@ internal sealed record NeckSeamAnalysis(NeckSeamReport? Report, NeckSeamCaptured
 {
     /// <summary> Mod directories of skin seam previews among the measured files: measured with a preview active. </summary>
     public IReadOnlyList<string> PreviewSources { get; init; } = [];
+    /// <summary> Whether one of <see cref="PreviewSources"/> is another tool's preview (face asymmetry, the only other store passed in). </summary>
+    public bool OtherPreviewActive { get; init; }
     /// <summary> Why the neck wasn't measured (no face, the neck covered) when <see cref="Report"/> is null. </summary>
     public string NeckError { get; init; } = string.Empty;
     public BodySeamReport? Body { get; init; }
@@ -41,20 +44,21 @@ internal sealed class NeckSeamService
     private readonly PreviewModService _previews;
     private readonly IDataManager _data;
     private readonly IPluginLog _log;
-    private readonly Func<bool> _recompress;
     private readonly PainterLiveReader? _live;
+    private readonly IReadOnlyList<IPreviewModRegistry> _otherPreviews;
 
     /// <param name="live">Reads which parts and shape keys the game draws, so only drawn skin is compared.</param>
-    public NeckSeamService(PreviewModWriter previewMods, ITextureEditBackend textureBackend, IDataManager data, IPluginLog log, string configDirectory, Func<bool> recompress,
-        PainterLiveReader? live = null)
+    /// <param name="otherPreviews">Other tools' preview stores: their preview mods count as preview sources too.</param>
+    public NeckSeamService(PreviewModWriter previewMods, ITextureEditBackend textureBackend, IDataManager data, IPluginLog log, string configDirectory,
+        PainterLiveReader? live = null, IReadOnlyList<IPreviewModRegistry>? otherPreviews = null)
     {
         _textureBackend = textureBackend;
         _previews = new PreviewModService(previewMods);
         _data = data;
         _log = log;
-        _recompress = recompress;
         _live = live;
-        Store = new NeckSeamPreviewStore(configDirectory);
+        _otherPreviews = otherPreviews ?? [];
+        Store = new NeckSeamPreviewStore(configDirectory) { Warn = message => log.Warning("{Message}", message) };
         Store.Load();
         if (Store.LoadError.Length > 0)
             log.Warning(Store.LoadError);
@@ -79,11 +83,13 @@ internal sealed class NeckSeamService
         return await Task.Run(() =>
         {
             var captured = NeckSeamCapture.Capture(actor.ResourceRoots, Read, pbd, live);
+            if (captured.Input.Face is { } face)
+                captured = captured with { Input = captured.Input with { FaceOneSideExtent = OneSideExtent(face.GamePath) } };
             token.ThrowIfCancellationRequested();
             // The clothing and seam connectors around the seams, read once for the neck and the body seams.
             var around = SeamSurroundings.None;
             try { around = SeamSurroundings.Read(captured.Input, captured.Input.CharacterRace); }
-            catch (Exception e) when (e is not OperationCanceledException) { _log.Warning(e, "Could not read the clothing and seam connectors around the seams."); }
+            catch (Exception e) when (e is not OperationCanceledException) { _log.Warning(e, "Could not read the clothing and seam connectors."); }
             token.ThrowIfCancellationRequested();
             NeckSeamReport? report = null;
             var neckError = string.Empty;
@@ -115,11 +121,13 @@ internal sealed class NeckSeamService
                 toneError = e.Message;
             }
             var previews = Store.Previews.Select(p => p.ModDirectory).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var previewSources = captured.Sources.Values.Where(s => previews.Contains(s.ModDirectory)).Select(s => s.ModDirectory)
+            var previewSources = captured.Sources.Values
+                .Where(s => previews.Contains(s.ModDirectory) || s.ModDirectory.Length > 0 && _otherPreviews.Any(store => store.HoldsMod(s.ModDirectory)))
+                .Select(s => s.ModDirectory)
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             return new NeckSeamAnalysis(report, captured, actor.Name, actor.ObjectIndex, actor.Address)
             {
-                PreviewSources = previewSources, NeckError = neckError, Body = body, BodyError = bodyError, Tone = tone, ToneError = toneError,
+                PreviewSources = previewSources, OtherPreviewActive = previewSources.Any(d => !previews.Contains(d)), NeckError = neckError, Body = body, BodyError = bodyError, Tone = tone, ToneError = toneError,
             };
         }, token).ConfigureAwait(false);
     }
@@ -139,6 +147,20 @@ internal sealed class NeckSeamService
         {
             _log.Debug(e, "Could not read {Path} for the skin seams.", path);
             return null;
+        }
+    }
+
+    /// <summary> How much of a one-side face texture's width the game's own face model at <paramref name="modelPath"/> uses; 1 when unknown. </summary>
+    private float OneSideExtent(string modelPath)
+    {
+        try
+        {
+            return Read(PathRules.NormalizeGamePath(modelPath)) is { } bytes ? FaceAsymmetry.FaceAsymmetryPlanner.OneSideExtent(bytes) : 1f;
+        }
+        catch (Exception e) when (e is InvalidDataException or NotSupportedException or ArgumentException or IndexOutOfRangeException)
+        {
+            _log.Debug(e, "Could not read the game's face model {Path} for the skin seams.", modelPath);
+            return 1f;
         }
     }
 
@@ -179,8 +201,8 @@ internal sealed class NeckSeamService
                 owners.UnionWith(bodyFix?.Textures.SelectMany(t => t.Materials) ?? []);
                 var target = PathRules.NormalizeGamePath(tone.TargetPath);
                 if (changed.ContainsKey(target) || owners.Contains(target))
-                    throw new InvalidOperationException($"The skin tone match and a seam fix both change {target[(target.LastIndexOf('/') + 1)..]}. " +
-                                                        "Untick one of them, make the preview, and apply or discard it before the other.");
+                    throw new InvalidOperationException($"Skin tone match and a seam fix both edit {target[(target.LastIndexOf('/') + 1)..]}. " +
+                                                        "Untick one, preview and apply or discard it, then run the other.");
                 toneFix = SkinToneFixer.Build(toneReport, tone, changed);
             }
             return new SkinSeamFix(neckFix, bodyFix, toneFix);
@@ -196,7 +218,9 @@ internal sealed class NeckSeamService
         if (fix.Empty)
             throw new InvalidOperationException("The selected fixes don't change anything.");
         if (analysis.PreviewSources.Count > 0)
-            throw new InvalidOperationException("A skin seam preview is active for this character. Apply or discard it first, then measure again.");
+            throw new InvalidOperationException(analysis.OtherPreviewActive
+                ? "A face asymmetry preview is active. Apply or discard it, then measure again."
+                : "A skin seam preview is active. Apply or discard it, then measure again.");
         var plan = SkinSeamPreviewPlan.Build(analysis, fix);
         var id = Guid.NewGuid();
         var tag = id.ToString("N")[..8];
@@ -217,7 +241,7 @@ internal sealed class NeckSeamService
             for (var i = 0; i < plan.Textures.Count; i++)
             {
                 var texture = plan.Textures[i];
-                var previewRequested = plan.PreviewPath(texture, tag) ?? throw new InvalidDataException($"No material in the fix names {texture.GamePath}.");
+                var previewRequested = plan.PreviewPath(texture, tag) ?? throw new InvalidDataException($"No material in this fix uses {texture.GamePath}.");
                 var bytes = await EncodeAsync(texture.Image, texture.Original, $"{i}-{NeckSeamFixer.Label(texture.Sampler)}", work, token).ConfigureAwait(false);
                 files.Add((previewRequested, bytes));
                 records.Add(Record(texture.Kind, texture.GamePath, previewRequested, bytes));
@@ -259,7 +283,7 @@ internal sealed class NeckSeamService
         }
 
         var description = "Skin seam preview made by XIV Instant Edit for " + analysis.ActorName + ":\n" + string.Join("\n", fix.Changes) +
-                          "\n\nApply or discard it from the skin seam check on XIV Instant Edit's Quick Actions tab.";
+                          "\n\nApply or discard it from the skin seam check in Quick Actions.";
         var mod = await _previews.CreateAsync($"Skin Seam Preview - {analysis.ActorName}", description,
             files.Select(file => PreviewModEntry.At(file.GamePath, file.Bytes)).ToList(), analysis.ObjectIndex, FixModFallback, token).ConfigureAwait(false);
         var preview = new NeckSeamPreview
@@ -289,8 +313,7 @@ internal sealed class NeckSeamService
         {
             var header = TextureFiles.ReadOriginal(original).Header;
             mips = header.Mips > 1;
-            if (_recompress())
-                type = TextureFiles.OutputType(header.Format);
+            type = TextureFiles.OutputType(header.Format);
         }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException)
         {
@@ -317,14 +340,10 @@ internal sealed class NeckSeamService
         }
         catch (Exception e) when (e is InvalidDataException or NotSupportedException)
         {
-            _log.Debug(e, "Could not keep the original blocks of {Label}; the whole texture is re-encoded.", label);
+            _log.Debug(e, "Could not keep the original blocks of {Label}, so the whole texture is re-encoded.", label);
         }
         return bytes;
     }
-
-    /// <summary> What <see cref="ApplyAsync"/> would write, for the confirmation. </summary>
-    public static IReadOnlyList<(string Kind, NeckSeamSource Source)> ApplyTargets(NeckSeamPreview preview)
-        => preview.Files.Select(f => (f.Kind, f.Source)).ToList();
 
     /// <summary>
     /// Writes the preview's files over their sources: mod files in place (backed up first), game data
@@ -334,7 +353,8 @@ internal sealed class NeckSeamService
     public async Task<NeckSeamOutcome> ApplyAsync(NeckSeamPreview preview)
     {
         var result = await _previews.ApplyAsync(Shared(preview), $"Skin Seam Fix - {preview.ActorName}",
-            "Skin seam fix made by XIV Instant Edit for game files " + preview.ActorName + " uses.", FixModFallback, Recheck).ConfigureAwait(false);
+            "Skin seam fix made by XIV Instant Edit for game files " + preview.ActorName + " uses.", FixModFallback, Recheck,
+            new HistoryNote(HistorySource.SkinSeam, "Skin seam fix")).ConfigureAwait(false);
         Store.Remove(preview.Id);
         return new NeckSeamOutcome(result.Describe("Skin seam fix applied"), result.Warnings);
     }
@@ -351,7 +371,7 @@ internal sealed class NeckSeamService
         var warnings = await _previews.RestoreAsync(group, objectIndex, Recheck).ConfigureAwait(false);
         var mods = group.Files.Select(f => f.Source.ModName).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         return new NeckSeamOutcome($"Restored {group.Files.Count} file{(group.Files.Count == 1 ? "" : "s")} in {string.Join(", ", mods)} " +
-                                   $"as they were before {group.Created.ToLocalTime():d MMM, HH:mm}. The files replaced are backed up too.", warnings);
+                                   $"to their state before {group.Created.ToLocalTime():d MMM, HH:mm}. The replaced files were also backed up.", warnings);
     }
 
     public async Task<NeckSeamOutcome> DiscardAsync(NeckSeamPreview preview)

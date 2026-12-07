@@ -4,6 +4,10 @@ namespace InstantEdit.Services.Animations.Timeline;
 
 internal static partial class TimelineSoundEdits
 {
+    /// <summary>Whether sound <paramref name="ev"/> is chosen to be cut with the motion (see <see cref="BakeCuts"/>).</summary>
+    public static bool CutChosen(TimelineDocument doc, TimelineEvent ev) =>
+        doc.SoundCuts.TryGetValue(ev.Key, out var cut) && cut && TimelineSoundKey.Of(ev) != null;
+
     /// <summary>
     /// <paramref name="baked"/> with the sounds chosen to be cut with the motion (see
     /// <see cref="TimelineDocument.SoundCuts"/>) cut: each such event plays a copy of the file it plays
@@ -27,8 +31,9 @@ internal static partial class TimelineSoundEdits
         for (var i = 0; i < events.Length; i++)
         {
             var ev = events[i];
-            if (!doc.SoundCuts.TryGetValue(ev.Key, out var cut) || !cut || TimelineSoundKey.Of(ev) is not { } key)
+            if (!CutChosen(doc, ev))
                 continue;
+            var key = TimelineSoundKey.Of(ev)!.Value;
             var spans = TimelineSoundCuts.Spans(doc, ev.Start, audioSeconds(ev));
             if (spans.IsEmpty)
                 continue;

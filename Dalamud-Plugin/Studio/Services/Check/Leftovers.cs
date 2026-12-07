@@ -90,7 +90,7 @@ internal sealed partial class ModCheck
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            _notes.Add($"The mod's folder could not be listed ({ex.Message}), so files nothing uses were not looked for.");
+            _notes.Add($"Couldn't list the mod's folder ({ex.Message}), so unused files weren't checked.");
             return;
         }
         foreach (var file in files)
@@ -131,12 +131,12 @@ internal sealed partial class ModCheck
             var key = $"{code}:{mapping.Container.Option.Serialize()}:{mapping.Key}";
             var cluster = foreign ? $"From another mod: {mapping.Root.Label}" : $"Unused parts of {mapping.Root.Label}";
             AddFinding(key, code, CheckCategory.Leftovers, Severity.Info,
-                superseding is not null ? "Redirection under a wrong name" : foreign ? "Redirection for an item this mod doesn't change" : "Redirection nothing asks for",
+                superseding is not null ? "Redirection under the wrong name" : foreign ? "Redirection for an item this mod doesn't change" : "Unused redirection",
                 superseding is not null
-                    ? $"{mapping.Key} is never asked for; its file is what {ShortName(superseding[(superseding.LastIndexOf(':') + 1)..])} should be. It is removed once that is redirected properly."
+                    ? $"{mapping.Key} is never used; its file belongs to {ShortName(superseding[(superseding.LastIndexOf(':') + 1)..])}. It will be removed once that path is redirected."
                     : foreign
-                        ? $"{mapping.Key} goes to {mapping.RelPath}: no material in this mod uses it, and it is not a game file. It looks like a leftover from another mod, and would replace that mod's file if this mod had priority."
-                        : $"{mapping.Key} goes to {mapping.RelPath}: none of this mod's models or materials ask for it, and it is not a game file.",
+                        ? $"{mapping.Key} goes to {mapping.RelPath}. No material in this mod uses it, and it isn't a game file. It looks like a leftover from another mod."
+                        : $"{mapping.Key} goes to {mapping.RelPath}. Nothing in this mod uses it, and it isn't a game file.",
                 mapping.Key, mapping.Container, cluster: cluster);
             AddRepair($"remove:{mapping.Container.Option.Serialize()}:{mapping.Key}", key, CheckCategory.Leftovers, $"Remove {mapping.Key}",
                 "Remove the redirection. Penumbra never uses it.", superseding is null ? Array.Empty<string>() : new[] { superseding },
@@ -148,26 +148,26 @@ internal sealed partial class ModCheck
             var suffix = ResourceNaming.IsMangledKey(mapping.Key, out var real) ? real : null;
             var mappedElsewhere = suffix is not null && _providers.ContainsKey(suffix);
             var key = $"S005:{mapping.Container.Option.Serialize()}:{mapping.Key}";
-            const string cluster = "Game paths that aren't ones";
-            AddFinding(key, "S005", CheckCategory.Leftovers, Severity.Info, "Redirection with a game path that isn't one",
-                $"{mapping.Key} doesn't start with a game folder, so the game never asks for it."
-              + (suffix is null ? string.Empty : mappedElsewhere ? $" The real path {suffix} is already redirected elsewhere in this mod." : $" It looks like {suffix} with folder names in front."),
+            const string cluster = "Invalid game paths";
+            AddFinding(key, "S005", CheckCategory.Leftovers, Severity.Info, "Redirection has an invalid game path",
+                $"{mapping.Key} doesn't start with a game folder, so the game never loads it."
+              + (suffix is null ? string.Empty : mappedElsewhere ? $" {suffix} is already redirected elsewhere in this mod." : $" It looks like {suffix} with folder names in front."),
                 mapping.Key, mapping.Container, cluster: cluster);
             var remove = new RemoveFileEdit(mapping.Container.Option, mapping.Key, mapping.RelPath);
             if (mappedElsewhere || suffix is null)
             {
                 AddRepair($"remove:{mapping.Container.Option.Serialize()}:{mapping.Key}", key, CheckCategory.Leftovers, $"Remove {mapping.Key}",
-                    "Remove the redirection; the game can never ask for it.", Array.Empty<string>(), new RepairEdit[] { remove },
+                    "Remove the redirection; the game can never load it.", Array.Empty<string>(), new RepairEdit[] { remove },
                     preselected: mappedElsewhere, cluster: cluster, bytesFreed: FreedBy(mapping));
             }
             else
             {
                 var exclusive = $"junk:{mapping.Container.Option.Serialize()}:{mapping.Key}";
                 AddRepair($"rekey:{mapping.Container.Option.Serialize()}:{mapping.Key}", key, CheckCategory.Leftovers, $"Change it to {suffix}",
-                    "Keep the redirection under the game path it holds. This makes it active.", Array.Empty<string>(),
+                    "Keep the redirection under the corrected game path. This makes it active.", Array.Empty<string>(),
                     new RepairEdit[] { new RekeyFileEdit(mapping.Container.Option, mapping.Key, suffix!) }, forceOptIn: true, exclusiveGroup: exclusive, cluster: cluster);
                 AddRepair($"remove:{mapping.Container.Option.Serialize()}:{mapping.Key}", key, CheckCategory.Leftovers, $"Remove {mapping.Key}",
-                    "Remove the redirection; the game can never ask for it.", Array.Empty<string>(), new RepairEdit[] { remove },
+                    "Remove the redirection; the game can never load it.", Array.Empty<string>(), new RepairEdit[] { remove },
                     forceOptIn: true, exclusiveGroup: exclusive, cluster: cluster, bytesFreed: FreedBy(mapping));
             }
         }
@@ -181,7 +181,7 @@ internal sealed partial class ModCheck
             var cluster = $"From another mod: {root.Label}";
             var key = $"L004:{manipulation.Container.Option.Serialize()}:{manipulation.Parsed.Identity}";
             AddFinding(key, "L004", CheckCategory.Leftovers, Severity.Info, "Metadata for an item this mod doesn't change",
-                $"{manipulation.Parsed.Description} changes {root.Label}, which this mod has no files for.{(evidence ? " The mod also holds unused files of that item, so this is most likely left over from another mod." : string.Empty)}",
+                $"{manipulation.Parsed.Description} changes {root.Label}, which this mod has no files for.{(evidence ? " The mod also has unused files for that item, so this is likely left over from another mod." : string.Empty)}",
                 container: manipulation.Container, cluster: cluster);
             AddRepair($"meta:{manipulation.Container.Option.Serialize()}:{manipulation.Parsed.Identity}", key, CheckCategory.Leftovers, $"Remove {manipulation.Parsed.Description}",
                 "Remove the manipulation from this mod.", Array.Empty<string>(),
@@ -194,7 +194,7 @@ internal sealed partial class ModCheck
         {
             var cluster = orphan.Root is { } root && !_ownRoots.Contains(root) ? $"From another mod: {root.Label}" : "Unused files";
             var key = $"L005:{orphan.RelPath}";
-            AddFinding(key, "L005", CheckCategory.Leftovers, Severity.Info, "File nothing uses",
+            AddFinding(key, "L005", CheckCategory.Leftovers, Severity.Info, "Unused file",
                 $"{orphan.RelPath} ({FormatSize(orphan.Size)}) is not redirected by any option.", cluster: cluster);
             AddRepair($"delete:{orphan.RelPath}", key, CheckCategory.Leftovers, $"Delete {orphan.RelPath}",
                 "Delete the file. Penumbra never loads it.", Array.Empty<string>(), Array.Empty<RepairEdit>(),

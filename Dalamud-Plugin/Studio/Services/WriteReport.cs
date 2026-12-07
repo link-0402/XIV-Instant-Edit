@@ -93,6 +93,18 @@ internal sealed class WriteRequest
     /// <summary>Resources replaced or added from local files.</summary>
     public List<ResourceReplacement> Replacements { get; init; } = new();
 
+    /// <summary>Metadata entries set or taken out here (see <see cref="StudioProject.Manipulations"/>).</summary>
+    public List<ManipulationEdit> Manipulations { get; init; } = new();
+
+    /// <summary>Groups this plugin makes in the mod (see <see cref="StudioProject.OwnedGroups"/>).</summary>
+    public List<OwnedGroup> OwnedGroups { get; init; } = new();
+
+    /// <summary>Where meta.json is backed up before a metadata entry the mod had is first written over. Null: no backup.</summary>
+    public Backups.ModBackupStore? Backups { get; init; }
+
+    /// <summary>The cache folder the backups go into, resolved on the worker (see <see cref="Backups.BackupFolder"/>).</summary>
+    public Func<string>? CacheRoot { get; init; }
+
     /// <summary>
     /// The game's own files, for what starts from them: a material made from the game's, a game
     /// model whose materials are reassigned. Read on the worker, the way the resource tree does.
@@ -121,9 +133,6 @@ internal sealed class WriteRequest
 
     /// <summary>The set-up revision this was taken at, so the session knows what the mod has afterwards.</summary>
     public int Revision { get; init; }
-
-    /// <summary>Every local file the replacements are made from, to fingerprint (see <see cref="SourceFingerprint"/>).</summary>
-    public IReadOnlyList<string> SourcePaths { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>An immutable progress snapshot; the worker swaps in a new one per step.</summary>
@@ -141,9 +150,6 @@ internal sealed class WriteReport
 
     /// <summary>The set-up revision the update wrote.</summary>
     public int Revision { get; init; }
-
-    /// <summary>The fingerprint of the source files when the update read them.</summary>
-    public string SourceFingerprint { get; set; } = string.Empty;
 
     public DateTime FinishedAt { get; set; } = DateTime.UtcNow;
 
@@ -163,6 +169,9 @@ internal sealed class WriteReport
 
     /// <summary>Entries an earlier update wrote that this one took back out.</summary>
     public int Retracted      { get; set; }
+
+    /// <summary>The game paths of the entries taken back out (a set-up cleared here).</summary>
+    public List<string> RetractedPaths { get; } = new();
 
     /// <summary>Files an earlier update wrote that nothing used any more, deleted.</summary>
     public int Deleted        { get; set; }
@@ -188,6 +197,11 @@ internal sealed class WriteReport
     /// <summary>Whether anything in the mod folder changed, so Penumbra should read the mod again.</summary>
     public bool ChangedMod => FilesWritten > 0 || MetaWritten || Deleted > 0;
 
+    /// <summary>Whether a file it wrote or took back out shows only once the character is redrawn (<see cref="Models.Resources.ResourceKinds.NeedsRedraw"/>).</summary>
+    public bool NeedsRedraw
+        => Entries.Any(e => e.Outcome is WriteOutcome.Ok or WriteOutcome.Merged && Models.Resources.ResourceKinds.NeedsRedraw(e.GamePath))
+        || RetractedPaths.Any(Models.Resources.ResourceKinds.NeedsRedraw);
+
     public bool Succeeded => FatalError == null && !Cancelled && Failed == 0 && Conflicts.Count == 0;
 
     public void Add(WriteOutcome outcome, string label, string? gamePath = null, string? detail = null, Target? source = null)
@@ -204,10 +218,10 @@ internal sealed class WriteReport
         var parts = new List<string>();
         int written = Written;
         parts.Add(written > 0 ? $"{written} file(s) written" : MetaWritten ? "meta.json updated" : "nothing new to write");
-        if (Conflicts.Count > 0) parts.Add($"{Conflicts.Count} changed elsewhere, left as they are");
+        if (Conflicts.Count > 0) parts.Add($"{Conflicts.Count} changed elsewhere, left untouched");
         if (Failed        > 0) parts.Add($"{Failed} failed");
         if (Skipped       > 0) parts.Add($"{Skipped} skipped");
-        if (Retracted     > 0) parts.Add($"{Retracted} earlier entr{(Retracted == 1 ? "y" : "ies")} taken back out");
+        if (Retracted     > 0) parts.Add($"{Retracted} earlier entr{(Retracted == 1 ? "y" : "ies")} removed");
         if (Deleted       > 0) parts.Add($"{Deleted} unused file(s) removed");
         var text = string.Join(", ", parts);
         return char.ToUpperInvariant(text[0]) + text[1..] + $" · {Duration.TotalSeconds:0.0}s";
@@ -221,11 +235,11 @@ internal sealed class WriteReport
         sb.AppendLine($"Folder: {ModPath}");
         sb.AppendLine(Summary());
         if (Unchanged > 0)
-            sb.AppendLine($"{Unchanged} file(s) already as set up.");
+            sb.AppendLine($"{Unchanged} file(s) already up to date.");
         if (ReloadResult != null)
             sb.AppendLine(ReloadResult is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged
-                ? "Penumbra read the mod again."
-                : $"Penumbra did not read it again ({ReloadResult}) — reload the mod in Penumbra.");
+                ? "Penumbra reloaded the mod."
+                : $"Penumbra did not reload the mod ({ReloadResult}). Reload it in Penumbra.");
         sb.AppendLine();
 
         foreach (var conflict in Conflicts)

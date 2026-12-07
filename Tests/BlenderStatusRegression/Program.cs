@@ -128,6 +128,7 @@ static void CheckFirstTimeSetupConfiguration()
         Directory.CreateDirectory(Path.Combine(cleaned, "Contexts"));
         Directory.CreateDirectory(Path.Combine(cleaned, "Backups"));
         Directory.CreateDirectory(Path.Combine(cleaned, "skeleton-library"));
+        Directory.CreateDirectory(Path.Combine(cleaned, "face-libraries"));
         Directory.CreateDirectory(Path.Combine(cleaned, "game-exports", "chara"));
         Directory.CreateDirectory(Path.Combine(cleaned, "texture-backups"));
         File.WriteAllText(Path.Combine(cleaned, "texture-backups", new string('A', 64) + ".tex"), "original");
@@ -177,6 +178,14 @@ await Scenarios.RunAsync(TextureEditScenarios.RunAsync);
 await Scenarios.RunAsync(TextureEditScenarios.RunDropsAsync);
 await Scenarios.RunAsync(PreviewScenarios.RunAsync);
 await Scenarios.RunAsync(ModWriterScenarios.RunAsync);
+await Scenarios.RunAsync(LiveWriteScenarios.RunAsync);
+await Scenarios.RunAsync(LiveSaveScenarios.RunAsync);
+Scenarios.Run(PackMoveScenarios.Run);
+Scenarios.Run(PackClipScenarios.Run);
+Scenarios.Run(ModReorderScenarios.Run);
+await Scenarios.RunAsync(AdoptionScenarios.RunAsync);
+Scenarios.Run(ModFileReplaceFinishScenarios.Run);
+Scenarios.Run(ModelHistoryScenarios.Run);
 return Scenarios.Finish("Blender status and texture regressions");
 
 static string RepositoryRoot()
@@ -246,12 +255,15 @@ static async Task CheckBridgeResponsesAsync()
         typedException.HttpStatus == 400 && typedException.Failure.Code == "model_file_unavailable" &&
         typedException.Message.Contains("Diagnostic ID: 01234567", StringComparison.Ordinal),
         "typed Blender bridge exceptions expose structured failure details to the UI");
+    Require(
+        structured.ShortMessage == "Blender could not access the temporary model file. Run both applications as the same user.",
+        "the short message is the cause and remedy alone");
     var asynchronous = BridgeFailure.Create(
         "blender_addon", "import", "import_processing", "import_processing_failed",
         "The model operator failed.", "Review the diagnostic report.");
     Require(
         asynchronous.UserMessage.StartsWith(
-            "Blender finished receiving the model, but the import failed", StringComparison.Ordinal),
+            "Blender received the model, but import failed", StringComparison.Ordinal),
         "asynchronous import failures explain that request receipt already succeeded");
     Require(
         BridgeFailure.IsDiagnosticId(asynchronous.DiagnosticId),
@@ -447,8 +459,34 @@ static async Task CheckBridgeResponsesAsync()
         "an animation that changed no bone's Inherit Scale says nothing about it");
     var aligned = BlenderClient.ParseAnimationResponse(HttpStatusCode.OK,
         """{"ok":true,"queued":false,"applied":true,"action":"Live pose 19:43:10","armature":"Skeleton","frames":301,"frameRate":60.0,"frameStart":1,"frameEnd":301,"matchedBones":444,"missingBoneCount":0,"missingBones":[],"alignedBoneCount":4,"alignedBones":["j_sebo_a","j_asi_a_l","j_asi_b_l","j_asi_c_l"]}""");
-    Require(aligned.AlignedBoneCount == 4 && aligned.Describe().EndsWith("4 bones now inherit scale Aligned, so they scale the game's way.", StringComparison.Ordinal),
+    Require(aligned.AlignedBoneCount == 4 && aligned.Describe().EndsWith("4 bones now inherit Aligned scale, to match in-game scaling.", StringComparison.Ordinal),
         "the animation summary says how many bones Blender set to inherit scale Aligned");
+    var importedFiles = BlenderClient.ParseImportFilesResponse(HttpStatusCode.OK,
+        """{"ok":true,"queued":false,"imported":true,"message":"Imported 6 files (6 mesh objects); 5 matching armatures combined","warning":false}""");
+    Require(importedFiles is { Imported: true, Warning: false } && importedFiles.Message.StartsWith("Imported 6 files", StringComparison.Ordinal),
+        "model files Blender imported report its message");
+    var queuedFiles = BlenderClient.ParseImportFilesResponse(HttpStatusCode.Accepted, """{"ok":true,"queued":true,"imported":false}""");
+    Require(!queuedFiles.Imported, "model files Blender could not import yet are reported as queued");
+    try
+    {
+        BlenderClient.ParseImportFilesResponse((HttpStatusCode)422,
+            """{"component":"blender_addon","operation":"import_files","stage":"import_processing","code":"import_cancelled","cause":"Import failed: hair.glb failed: bad file","remedy":"Correct the reported file or scene issue, then send the files again.","diagnosticId":"89abcdef"}""");
+        throw new InvalidOperationException("file import failure did not throw");
+    }
+    catch (BlenderBridgeException error)
+    {
+        Require(error.Failure.Code == "import_cancelled" && error.Failure.Operation == "import_files",
+            "a file import Blender refused throws its structured failure");
+    }
+    try
+    {
+        BlenderClient.ParseImportFilesResponse(HttpStatusCode.OK, """{"ok":true}""");
+        throw new InvalidOperationException("unconfirmed file import did not throw");
+    }
+    catch (BlenderBridgeException error)
+    {
+        Require(error.Failure.Code == "invalid_success_response", "a file import without a confirmation is refused");
+    }
     var queuedAnimation = BlenderClient.ParseAnimationResponse(HttpStatusCode.Accepted, """{"ok":true,"queued":true,"applied":false}""");
     Require(!queuedAnimation.Applied && queuedAnimation.Describe().Contains("idle", StringComparison.Ordinal),
         "an animation Blender could not key yet is reported as queued");

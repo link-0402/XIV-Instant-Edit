@@ -5,7 +5,8 @@ namespace InstantEdit.Services.Physics;
 
 /// <summary>
 /// What a fit sets: a collision shape's size, the size of one chain's moving points, a chain's swing
-/// limit, or where a breast's tip sits.
+/// limit, where a body area's tip sits, or each moving point's own size. Stored by name in fit records,
+/// so new values go last.
 /// </summary>
 internal enum PhysicsFitTarget
 {
@@ -14,22 +15,7 @@ internal enum PhysicsFitTarget
     Chain,
     Swing,
     Place,
-}
-
-/// <summary> Where the fit puts a breast's tip. </summary>
-internal enum PhysicsTipAt
-{
-    /// <summary>
-    /// On the front of the breast, at the nipple, where presets put it: the tip moves as the nipple does and
-    /// settings work like a preset's, but its size covers only the front, so arms can sink into the sides.
-    /// </summary>
-    Nipple,
-
-    /// <summary>
-    /// In the middle of the breast, sized to fill it, so arms bump into it from any side. The tip is shorter,
-    /// so the same settings swing the breast more.
-    /// </summary>
-    Middle,
+    Points,
 }
 
 /// <summary>
@@ -40,21 +26,40 @@ internal enum PhysicsTipAt
 internal sealed record PhysicsTipMove(Vector3 Offset, float Distance, string Parent, Vector3 BonePosition, Quaternion BoneRotation);
 
 /// <summary>
+/// Where the fit puts a collision shape: its offsets from its bones (a sphere has only <see cref="Start"/>)
+/// and how far it moves. With <see cref="NewOn"/>, a sphere on that bone the skirt bumps into, added
+/// when the file lacks it.
+/// </summary>
+internal sealed record PhysicsShapeMove(Vector3 Start, Vector3 End, float Distance, string? NewOn = null);
+
+/// <summary>
+/// A move for a skirt bone's Customize+ position (in the bone's own axes, metres) that takes it out by
+/// <see cref="Distance"/>, as far as the hips there grew. Physics can't move where a skirt starts.
+/// </summary>
+internal sealed record PhysicsWaistMove(string Bone, Vector3 Translation, float Distance);
+
+/// <summary>
 /// A setting measured on the body: <see cref="Name"/> is the shape's name, or for a chain its bone,
 /// with the simulator and chain in <see cref="Simulator"/> and <see cref="Chain"/>. Sizes are radii in
 /// model units (metres), swings degrees, tip places their tip length (the move itself in <see cref="Move"/>).
 /// A tip's size also has <see cref="FittedAtPlace"/>, the size that fills the part once the same chain's
-/// tip moves.
+/// tip moves. A ball the fit places (on a body part, or on the butt for the skirt) also has its place in <see cref="Shape"/>. <see cref="Optional"/>
+/// items start unticked. Point sizes have one size per moving point in <see cref="Points"/>, the tip's last (it is
+/// <see cref="Fitted"/>), and the sizes now in <see cref="PointsNow"/>.
 /// </summary>
 internal sealed record PhysicsFitItem(PhysicsFitTarget Target, string Name, int Simulator, int Chain, string Label, string Detail, float Current,
-    float Fitted, PhysicsTipMove? Move = null, float? FittedAtPlace = null)
+    float Fitted, PhysicsTipMove? Move = null, float? FittedAtPlace = null, PhysicsShapeMove? Shape = null, bool Optional = false,
+    IReadOnlyList<float>? Points = null, IReadOnlyList<float>? PointsNow = null)
 {
-    /// <summary> The fit differs from the file: half a millimetre, half a degree, or a tip moved half a centimetre. </summary>
+    /// <summary> The fit differs from the file: half a millimetre, half a degree, a tip or shape moved half a centimetre, or a new shape. </summary>
     public bool Changes => Target switch
     {
         PhysicsFitTarget.Swing => MathF.Abs(Fitted - Current) >= 0.5f,
         PhysicsFitTarget.Place => Move is { Distance: >= 0.005f },
-        _ => MathF.Abs(Fitted - Current) >= 0.0005f || FittedAtPlace is { } moved && MathF.Abs(moved - Current) >= 0.0005f,
+        PhysicsFitTarget.Points => Points is { } sizes && PointsNow is { } now && sizes.Zip(now).Any(pair => MathF.Abs(pair.First - pair.Second) >= 0.0005f) ||
+                                   FittedAtPlace is { } moved && MathF.Abs(moved - Current) >= 0.0005f,
+        _ => MathF.Abs(Fitted - Current) >= 0.0005f || FittedAtPlace is { } moved && MathF.Abs(moved - Current) >= 0.0005f ||
+             Shape is { Distance: >= 0.005f } || Shape is { NewOn: not null } && Current <= 0,
     };
 
     /// <summary> What this item sets, given whether its chain's tip moves too. </summary>
@@ -62,10 +67,13 @@ internal sealed record PhysicsFitItem(PhysicsFitTarget Target, string Name, int 
 }
 
 /// <summary>
-/// The settings a fit measured, and what it couldn't measure, in plain words. <see cref="BreastTips"/>: the
-/// file has breast tips the fit can place, so where they go is worth choosing.
+/// The settings a fit measured, and what it couldn't measure, in plain words. <see cref="Waist"/>: skirt
+/// bones to move in Customize+.
 /// </summary>
-internal sealed record PhysicsFitResult(IReadOnlyList<PhysicsFitItem> Items, IReadOnlyList<string> Notes, bool BreastTips = false);
+internal sealed record PhysicsFitResult(IReadOnlyList<PhysicsFitItem> Items, IReadOnlyList<string> Notes, IReadOnlyList<PhysicsWaistMove>? Waist = null)
+{
+    public IReadOnlyList<PhysicsWaistMove> Waist { get; init; } = Waist ?? [];
+}
 
 /// <summary>
 /// Sizes a physics file's collision to a measured body. Only collision that body areas or the skirt use
@@ -74,11 +82,16 @@ internal sealed record PhysicsFitResult(IReadOnlyList<PhysicsFitItem> Items, IRe
 /// <list type="bullet">
 /// <item>A shape becomes the body's own thickness: the middle distance of the skin around it, over the
 /// points its bones carry most. The game's shoulder capsules measure exactly their 6 cm this way.</item>
-/// <item>A shape the skirt bumps into leaves room for the skirt points' own size, and never shrinks: the
-/// game's 2 cm thighs plus the skirt's 4 cm put the skirt on the skin, and its calves keep skirts off.</item>
+/// <item>A shape only the skirt bumps into, like a thigh, stays as the file has it: grown and moved to the body,
+/// the thighs made skirts snap while running (checked in game 2026-11-08).</item>
+/// <item>A skirt without a shape on the butt can get a ball on the hips for each butt cheek, sized like
+/// the thighs. Where the skirt starts, only Customize+ can move it, so the fit names the moves.</item>
 /// <item>A body area's tip becomes as wide as the part around its chain, but reaches past the skin ahead
 /// of it only a little, so it fills a breast as presets do without swelling a broad butt. A tip that sits
 /// outside the skin keeps its size: the preset made it so on purpose.</item>
+/// <item>A breast's tip moves into the middle of the breast and fills it, so arms bump into it from any side.</item>
+/// <item>Physics runs before Customize+, so tips and the balls on body area bones are placed from where their bones
+/// rest, onto the skin where Customize+ puts it: a profile that lifts the breast would otherwise leave the tip below it.</item>
 /// </list>
 /// Skin counts by area, so a dense nipple mesh doesn't outweigh the breast around it. A helper bone
 /// without skin of its own, like the elbow's, is measured on the limb it sits on.
@@ -93,15 +106,26 @@ internal static class PhysicsFit
     /// <summary> How much of a point an area's bones must carry for it to move with the area. </summary>
     private const float PartWeight = 0.1f;
 
-    private const float Smallest = 0.005f;
+    /// <summary> The smallest size a fit writes, half a centimetre. </summary>
+    internal const float Smallest = 0.005f;
     private const float Largest = 0.5f;
 
-    public static PhysicsFitResult Measure(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, PhysicsTipAt tipAt = PhysicsTipAt.Nipple)
+    /// <summary> The names of the butt balls the fit adds for the skirt, by side. </summary>
+    internal const string SkirtButtPrefix = "skirt_butt_";
+
+    /// <summary>
+    /// Fits <paramref name="file"/> to <paramref name="body"/>, measured with Customize+. <paramref name="unshaped"/>
+    /// is the same body standing in the skeleton's rest pose without it, where physics places tips and balls;
+    /// without it, they are placed on <paramref name="body"/> and no skirt bone moves are named.
+    /// </summary>
+    public static PhysicsFitResult Measure(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, PhysicsBody? unshaped = null)
     {
         var items = new List<PhysicsFitItem>();
         var notes = new List<string>();
         var users = ShapeUsers(file);
-        var breastTips = false;
+        // Each accessory is named once per area kind it was measured for.
+        var accessoryNotes = new HashSet<(string Kind, string Slot)>();
+        var rest = unshaped?.Pose ?? body.Pose;
 
         foreach (var capsule in file.Collision.Capsules)
         {
@@ -110,11 +134,19 @@ internal static class PhysicsFit
             var label = PhysicsShapeNames.Label(file.Collision, capsule.Name.Text, skeleton);
             if (!body.Pose.TryGetValue(capsule.StartBone.Text, out var start) || !body.Pose.TryGetValue(capsule.EndBone.Text, out var end))
             {
-                notes.Add($"{capsule.Name.Text}: your skeleton lacks its bones.");
+                notes.Add($"{capsule.Name.Text}: your skeleton is missing its bones.");
                 continue;
             }
             var a = start.Place(capsule.StartOffset);
             var b = end.Place(capsule.EndOffset);
+            if (capsule.StartBone.Equals(capsule.EndBone) && Vector3.Distance(a, b) < 0.01f &&
+                PartBall(body, skeleton, rest, use, PhysicsFitTarget.Capsule, capsule.Name.Text, label, capsule.StartBone.Text,
+                    (capsule.StartOffset + capsule.EndOffset) / 2, capsule.Radius, notes, out var ball))
+            {
+                if (ball != null)
+                    items.Add(ball);
+                continue;
+            }
             var thickness = Vector3.Distance(a, b) < 0.01f
                 ? AroundPlace(body, skeleton, capsule.StartBone.Text, (a + b) / 2)
                 : AroundSegment(body, Region(body, skeleton, PathBones(capsule.StartBone.Text, capsule.EndBone.Text, skeleton)), a, b, 0.1f, 0.9f)
@@ -124,25 +156,43 @@ internal static class PhysicsFit
                 notes.Add($"{capsule.Name.Text}: none of your skin moves with {capsule.StartBone.Text}.");
                 continue;
             }
-            items.Add(Shape(PhysicsFitTarget.Capsule, capsule.Name.Text, label, capsule.Radius, measured, use));
+            items.Add(Shape(PhysicsFitTarget.Capsule, capsule.Name.Text, label, capsule.Radius, measured));
         }
 
         foreach (var sphere in file.Collision.Spheres)
         {
-            if (!users.TryGetValue(sphere.Name.Text, out var use) || !use.Fits)
+            // The skirt's butt balls are measured on the butt below.
+            if (sphere.Name.Text.StartsWith(SkirtButtPrefix, StringComparison.Ordinal) || !users.TryGetValue(sphere.Name.Text, out var use) || !use.Fits)
                 continue;
             if (!body.Pose.TryGetValue(sphere.Bone.Text, out var frame))
             {
-                notes.Add($"{sphere.Name.Text}: your skeleton lacks {sphere.Bone.Text}.");
+                notes.Add($"{sphere.Name.Text}: your skeleton is missing {sphere.Bone.Text}.");
                 continue;
             }
-            if (AroundPlace(body, skeleton, sphere.Bone.Text, frame.Place(sphere.Offset)) is not { } measured)
+            var centre = frame.Place(sphere.Offset);
+            var sphereLabel = PhysicsShapeNames.Label(file.Collision, sphere.Name.Text, skeleton);
+            if (PartBall(body, skeleton, rest, use, PhysicsFitTarget.Sphere, sphere.Name.Text, sphereLabel, sphere.Bone.Text, sphere.Offset, sphere.Thickness, notes,
+                    out var ball))
+            {
+                if (ball != null)
+                    items.Add(ball);
+                continue;
+            }
+            if (AroundPlace(body, skeleton, sphere.Bone.Text, centre) is not { } measured)
             {
                 notes.Add($"{sphere.Name.Text}: none of your skin moves with {sphere.Bone.Text}.");
                 continue;
             }
-            items.Add(Shape(PhysicsFitTarget.Sphere, sphere.Name.Text, PhysicsShapeNames.Label(file.Collision, sphere.Name.Text, skeleton),
-                sphere.Thickness, measured, use));
+            items.Add(Shape(PhysicsFitTarget.Sphere, sphere.Name.Text, sphereLabel, sphere.Thickness, measured));
+        }
+
+        var skirt = SkirtChains(file);
+        var waist = new List<PhysicsWaistMove>();
+        if (skirt.Count > 0)
+        {
+            Butts(file, body, skeleton, rest, users, skirt, items, notes);
+            if (unshaped != null)
+                Waist(file, body, unshaped, skeleton, skirt, waist);
         }
 
         for (var s = 0; s < file.Simulators.Count; s++)
@@ -156,45 +206,71 @@ internal static class PhysicsFit
                 if (chain.Nodes.Count < 2 || PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text) is not { Body: true } kind)
                     continue;
                 var collides = CollidesOutside(simulator, chain);
-                var breast = kind.Part is PhysicsPart.Chest or PhysicsPart.Pecs;
-                if (!collides && !breast)
+                var rule = RuleOf(kind);
+                if (!collides && rule == TipRule.None)
                     continue;
                 var root = chain.Nodes[0].Bone.Text;
                 var name = $"{kind.Label}{Side(root)}";
-                if (!body.Pose.TryGetValue(root, out var rootFrame) || TipPlace(body, chain) is not { } tip)
+                var tipIndex = PhysicsKnobs.TipIndex(chain);
+                if (!body.Pose.TryGetValue(root, out var rootFrame))
                 {
-                    notes.Add($"{name}: your skeleton lacks {root}.");
+                    notes.Add($"{name}: your skeleton is missing {root}.");
+                    continue;
+                }
+                // The tip sits on the bone before it, which may be missing too. Physics runs before Customize+, so the
+                // tip is where the chain's bones rest; the skin is measured where Customize+ puts it.
+                if (TipPlace(rest, chain) is not { } tip || !rest.TryGetValue(root, out var rootAtRest))
+                {
+                    notes.Add($"{name}: your skeleton is missing {chain.Nodes[tipIndex - 1].Bone.Text}.");
+                    continue;
+                }
+                if (!chain.Nodes[tipIndex].Bone.IsEmpty && Vector3.Distance(tip, rootAtRest.Position) < 0.001f)
+                {
+                    notes.Add($"{name}: its tip sits on its bone, so there's nothing to measure.");
                     continue;
                 }
                 var bones = Region(body, skeleton, chain.Nodes.Select(node => node.Bone.Text).Where(bone => bone.Length > 0));
+                foreach (var slot in Accessories(body, bones))
+                    if (accessoryNotes.Add((kind.Label, slot)))
+                        notes.Add($"Your {slot} model moves with {root}, so it was measured for the {kind.Label.ToLowerInvariant()}.");
                 PhysicsTipMove? move = null;
+                Vector3? target = null;
                 float? middleSize = null;
-                if (breast && chain.Nodes[^1].Bone.IsEmpty)
+                // A breast's or testicle's tip goes to its middle, a member's to its end.
+                var toMiddle = rule is TipRule.Middle or TipRule.Breast;
+                if (rule != TipRule.None && chain.Nodes[tipIndex].Bone.IsEmpty)
                 {
-                    breastTips = true;
                     if (Front(body, bones, rootFrame.Position) is { } front)
                     {
-                        if (tipAt == PhysicsTipAt.Nipple)
-                            move = MoveTo(body, skeleton, chain, tip, front);
+                        if (!toMiddle)
+                            (move, target) = (MoveTo(rest, skeleton, chain, tip, front), front);
                         else if (Middle(body, bones, rootFrame.Position, front) is { } middle)
                         {
-                            move = MoveTo(body, skeleton, chain, tip, middle.Centre);
+                            (move, target) = (MoveTo(rest, skeleton, chain, tip, middle.Centre), middle.Centre);
                             middleSize = Clamp(middle.Radius);
                         }
                     }
                     if (move is null)
-                        notes.Add($"{name}: where its tip belongs couldn't be measured.");
+                        notes.Add($"{name}: couldn't measure the tip position.");
                 }
                 if (move != null)
                 {
-                    var to = tipAt == PhysicsTipAt.Nipple ? "onto the front of your breast, where the game's tips sit" : "into the middle of your breast, so its size covers the whole breast";
-                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Place, root, s, c, $"{name}: tip place",
-                        $"Moves the tip {Centimetres(move.Distance)} cm {to}. {LeverText(chain.LastBoneOffset.Length(), move.Offset.Length())}",
+                    var noun = PartNoun(kind);
+                    var to = rule switch
+                    {
+                        TipRule.Breast => "to the centre of your breast so its size covers the whole breast",
+                        TipRule.End => $"to the end of your {noun}",
+                        _ => $"to the centre of your {noun}",
+                    };
+                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Place, root, s, c, $"{name}: tip position",
+                        $"Moves the tip {Centimetres(move.Distance)} cm {to}. " +
+                        LeverText(chain.LastBoneOffset.Length(), move.Offset.Length(), rule == TipRule.Breast ? "breast" : noun),
                         chain.LastBoneOffset.Length(), move.Offset.Length(), move));
                 }
                 if (!collides)
                     continue;
-                var measured = AroundTip(body, bones, rootFrame.Position, tip, AheadOfSkin(kind.Part));
+                // The size fills the part you see: measured where Customize+ puts the tip, as the root is.
+                var measured = AroundTip(body, bones, rootFrame.Position, TipPlace(body.Pose, chain) ?? tip, AheadOfSkin(kind.Part));
                 float? moved = null;
                 if (middleSize is { } filled)
                 {
@@ -204,29 +280,300 @@ internal static class PhysicsFit
                     else
                         measured = filled;
                 }
-                else if (move is { Distance: >= 0.005f } && TipPlace(body, chain, move.Offset) is { } front &&
+                else if (move is { Distance: >= 0.005f } && target is { } front &&
                          AroundTip(body, bones, rootFrame.Position, front, AheadOfSkin(kind.Part), onSkin: true) is { } there)
                     moved = Clamp(there);
-                const string fills = "Fills the part around the tip.";
+                const string fills = "Fills the body part around the tip.";
+                var current = chain.Nodes[tipIndex].Radius;
+                // The tip's size where it is now; a tip outside the skin keeps its size, unless the fit moves it onto the skin.
+                float? tipSize = null;
+                var onlyWithPlace = false;
                 if (measured is null)
                     notes.Add($"{name}: none of your skin moves with {root}.");
                 else if (float.IsPositiveInfinity(measured.Value))
                 {
-                    // A tip outside the skin keeps its size, unless the fit moves it onto the skin.
-                    if (moved is { } size)
-                        items.Add(new PhysicsFitItem(PhysicsFitTarget.Chain, root, s, c, $"{name}: tip size", fills + " Only changes with the tip place.",
-                            chain.Nodes[^1].Radius, chain.Nodes[^1].Radius, FittedAtPlace: size));
+                    if (moved is not null)
+                        (tipSize, onlyWithPlace) = (current, true);
                     else
-                        notes.Add($"{name}: its tip sits outside your skin, so its size stays.");
+                        notes.Add($"{name}: its tip sits outside your skin, so its size is unchanged.");
                 }
                 else
-                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Chain, root, s, c, $"{name}: tip size", fills,
-                        chain.Nodes[^1].Radius, Clamp(measured.Value), FittedAtPlace: moved));
+                    tipSize = Clamp(measured.Value);
+
+                // A member's or testicle's longer chain: every moving point takes the part's thickness around it, in one row.
+                if (rule is TipRule.End or TipRule.Middle && tipIndex >= 2)
+                {
+                    // Where the tip will be when its place moves, since the last point's thickness reaches halfway to it. The points
+                    // measure the part you see, so they stand where Customize+ puts their bones.
+                    var tipThere = move is { Distance: >= 0.005f } && target is { } newPlace ? newPlace : TipPlace(body.Pose, chain) ?? tip;
+                    var places = chain.Nodes.Take(tipIndex).Select(node => body.Pose.TryGetValue(node.Bone.Text, out var at) ? at.Position : (Vector3?)null)
+                        .Append(tipThere).ToList();
+                    var sizes = PointSizes(body, bones, places);
+                    if (tipSize is null && sizes.All(found => found is null))
+                        continue;
+                    var now = chain.Nodes.Skip(1).Take(tipIndex).Select(node => node.Radius).ToList();
+                    var fitted = sizes.Select((found, n) => found is { } thickness ? Clamp(thickness) : now[n]).Append(tipSize ?? current).ToList();
+                    var tipLast = moved ?? fitted[^1];
+                    var each = string.Join(", ", fitted.Select((value, n) =>
+                        $"point {n + 2}: {Centimetres(now[n])} to {Centimetres(n == fitted.Count - 1 ? tipLast : value)} cm"));
+                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Points, root, s, c, $"{name}: point sizes", $"Fills the body part around each point. {each}.",
+                        current, fitted[^1], FittedAtPlace: moved, Points: fitted, PointsNow: now));
+                }
+                else if (tipSize is { } size)
+                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Chain, root, s, c, $"{name}: tip size", onlyWithPlace ? fills + " Only changes with the tip position." : fills,
+                        current, size, FittedAtPlace: moved));
             }
         }
         Swings(file, body, skeleton, items, notes);
-        return new PhysicsFitResult(items, notes, breastTips);
+        return new PhysicsFitResult(items, notes, waist);
     }
+
+    /// <summary>
+    /// A ball on a body part's own bone (a breast's j_mune, or iv_c_mune under it) that other body areas bump into, such as the
+    /// other breast, and the part's own chain doesn't: it stands for the part you see, so it moves to the part's middle (<see cref="Middle"/>) and takes its
+    /// size. The bone's root sits at the part's edge, where all the skin around it would swallow the other breast. False for
+    /// other shapes, which keep their rules; no <paramref name="item"/> when the part has no skin, with a note. The ball sits
+    /// at <paramref name="offset"/> from its bone where it rests in <paramref name="rest"/>, since physics runs before Customize+.
+    /// </summary>
+    private static bool PartBall(PhysicsBody body, PhysicsSkeleton skeleton, IReadOnlyDictionary<string, PhysicsFrame> rest, ShapeUse use,
+        PhysicsFitTarget target, string name, string label, string bone, Vector3 offset, float current, List<string> notes, out PhysicsFitItem? item)
+    {
+        item = null;
+        // A ball the part's own chain bumps into stays on its bone: moved into the part, it would sit on that chain's tip.
+        if (!use.Body || PartBone(bone, skeleton) is not { } part || use.BodyRoots.Contains(part) || PhysicsAreas.KindOf(part) is not { } kind ||
+            !rest.TryGetValue(bone, out var frame) || !body.Pose.TryGetValue(part, out var root))
+            return false;
+        var centre = frame.Place(offset);
+        var region = Region(body, skeleton, [part]);
+        // A breast's bone carries most of it; a butt's, belly's or thigh's jiggle bone a third at most, as for the skirt's butt balls.
+        var weight = kind.Part is PhysicsPart.Chest or PhysicsPart.Pecs ? LimbWeight : PartWeight;
+        if (Front(body, region, root.Position, weight) is not { } front || Middle(body, region, root.Position, front) is not { } middle)
+        {
+            notes.Add($"{name}: none of your skin moves with {bone}, so it stays unchanged.");
+            return true;
+        }
+        var moved = Local(frame, middle.Centre);
+        var noun = PartNoun(kind);
+        var sided = bone.EndsWith("_l", StringComparison.Ordinal) ? "left " : bone.EndsWith("_r", StringComparison.Ordinal) ? "right " : "";
+        var distance = Vector3.Distance(centre, middle.Centre);
+        item = new PhysicsFitItem(target, name, -1, -1, label,
+            $"Moves it {Centimetres(distance)} cm to the centre of your {sided}{noun} and sizes it to match the {noun}.", current, Clamp(middle.Radius),
+            Shape: new PhysicsShapeMove(moved, moved, distance));
+        return true;
+    }
+
+    /// <summary>
+    /// The body area bone a shape's bone stands for: the bone itself when it is one (j_mune_l), else the first one up its
+    /// parents while they aren't joints (iv_c_mune_l under j_mune_l, the <see cref="Region"/> rule). Null for any other bone.
+    /// </summary>
+    internal static string? PartBone(string bone, PhysicsSkeleton skeleton)
+    {
+        var current = bone;
+        for (var depth = 0; current.Length > 0 && depth < 512; depth++)
+        {
+            if (PhysicsAreas.KindOf(current) is { Body: true })
+                return current;
+            if (current.StartsWith("j_", StringComparison.Ordinal))
+                return null;
+            current = skeleton.Get(current)?.Parent ?? string.Empty;
+        }
+        return null;
+    }
+
+    /// <summary> What a body area's part is called in a sentence: "breast", "pec", "butt cheek", "thigh", "penis", "testicle", or its label. </summary>
+    internal static string PartNoun(PhysicsAreaKind kind) => kind.Part switch
+    {
+        PhysicsPart.Chest => "breast",
+        PhysicsPart.Pecs => "pec",
+        PhysicsPart.Butt => "butt cheek",
+        PhysicsPart.Thighs => "thigh",
+        _ when kind.Key.StartsWith("penis", StringComparison.Ordinal) => "penis",
+        _ when kind.Key.StartsWith("testicles", StringComparison.Ordinal) => "testicle",
+        _ => kind.Label.ToLowerInvariant(),
+    };
+
+    /// <summary> Where an area's tip goes: a breast's where you choose, a member's to its end, a testicle's to its middle; others stay. </summary>
+    private enum TipRule
+    {
+        None,
+        Breast,
+        End,
+        Middle,
+    }
+
+    private static TipRule RuleOf(PhysicsAreaKind kind) => kind.Key switch
+    {
+        "chest" or "pecs-ivcs" => TipRule.Breast,
+        "penis-ivcs" or "penis-soft-ivcs" => TipRule.End,
+        "testicles-ivcs" or "testicles-jiggle-ivcs" => TipRule.Middle,
+        _ => TipRule.None,
+    };
+
+    /// <summary>
+    /// The thickness around each of a chain's points between its bone and its tip (<paramref name="places"/> 1 to the second
+    /// last; the last is the tip): the middle distance from the chain's line of the skin its bones carry a tenth or more of,
+    /// beside the half segments either side of the point. Null for a point without such skin, or whose place is missing.
+    /// </summary>
+    private static float?[] PointSizes(PhysicsBody body, IReadOnlySet<int> bones, IReadOnlyList<Vector3?> places)
+    {
+        var count = Math.Max(0, places.Count - 2);
+        var values = Enumerable.Range(0, count).Select(_ => new List<(float Value, float Area)>()).ToArray();
+        // How far along a segment a point lies (0 at its start, 1 at its end), and how far from its line.
+        static (float Along, float Away)? Beside(Vector3? from, Vector3? to, Vector3 point)
+        {
+            if (from is not { } a || to is not { } b || (b - a).LengthSquared() < 1e-10f)
+                return null;
+            var t = Vector3.Dot(point - a, b - a) / (b - a).LengthSquared();
+            return (t, Vector3.Distance(point, a + t * (b - a)));
+        }
+        for (var i = 0; i < body.Points.Length; i++)
+        {
+            if (body.WeightOn(i, bones, accessories: true) < PartWeight)
+                continue;
+            for (var n = 1; n <= count; n++)
+            {
+                // The second half of the segment before the point, or the first half of the one after it, the nearer line first.
+                float? away = null;
+                if (Beside(places[n - 1], places[n], body.Points[i]) is { Along: >= 0.5f and <= 1 } before)
+                    away = before.Away;
+                if (Beside(places[n], places[n + 1], body.Points[i]) is { Along: >= 0 and <= 0.5f } after && !(away <= after.Away))
+                    away = after.Away;
+                if (away is { } distance)
+                    values[n - 1].Add((distance, body.Areas[i]));
+            }
+        }
+        return values.Select(list => Percentile(list, 0.5f)).ToArray();
+    }
+
+    /// <summary> A model-space point as an offset from a bone, the way physics files give them: turned with the bone, never scaled. </summary>
+    private static Vector3 Local(PhysicsFrame frame, Vector3 point) => Vector3.Transform(point - frame.Position, Quaternion.Conjugate(frame.Rotation));
+
+    /// <summary> Every skirt chain with moving points, by simulator and chain. </summary>
+    private static List<(int Simulator, int Chain)> SkirtChains(PhybFile file)
+    {
+        var chains = new List<(int, int)>();
+        for (var s = 0; s < file.Simulators.Count; s++)
+            if (!file.Simulators[s].Excluded)
+                for (var c = 0; c < file.Simulators[s].Chains.Count; c++)
+                    if (file.Simulators[s].Chains[c] is { Nodes.Count: >= 2 } chain && PhysicsAreas.KindOf(chain.Nodes[0].Bone.Text)?.Part == PhysicsPart.Skirt)
+                        chains.Add((s, c));
+        return chains;
+    }
+
+    /// <summary>
+    /// A ball for each butt cheek that the skirt bumps into, on the hips (which physics doesn't move):
+    /// in the middle of the cheek's skin, as big as the cheek less the skirt points' size, as thighs are.
+    /// Added only when no other shape the skirt bumps into sits on the butt or hips, and unticked, since
+    /// it adds to the file; balls added before are measured again.
+    /// </summary>
+    private static void Butts(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, IReadOnlyDictionary<string, PhysicsFrame> rest,
+        Dictionary<string, ShapeUse> users, List<(int Simulator, int Chain)> skirt, List<PhysicsFitItem> items, List<string> notes)
+    {
+        const string hips = "j_kosi";
+        var butt = PhysicsAreas.Kinds.Where(kind => kind.Part == PhysicsPart.Butt).SelectMany(kind => kind.Bones).ToHashSet(StringComparer.Ordinal);
+        bool OnButt(string bone) => bone == hips || butt.Contains(bone);
+        var covered = users.Where(pair => pair.Value.SkirtSize >= 0 && !pair.Key.StartsWith(SkirtButtPrefix, StringComparison.Ordinal)).Any(pair =>
+            file.Collision.Spheres.Any(sphere => sphere.Name.Text == pair.Key && OnButt(sphere.Bone.Text)) ||
+            file.Collision.Capsules.Any(capsule => capsule.Name.Text == pair.Key && (OnButt(capsule.StartBone.Text) || OnButt(capsule.EndBone.Text))));
+        if (covered || !rest.TryGetValue(hips, out var hipsAtRest))
+            return;
+        var skirtSize = skirt.Max(target => file.Simulators[target.Simulator].Chains[target.Chain].Nodes.Skip(1).Max(node => node.Radius));
+        PhybFile? planned = null;
+        foreach (var (side, label) in new[] { ("l", "Left"), ("r", "Right") })
+        {
+            var name = SkirtButtPrefix + side;
+            var bones = butt.Where(bone => bone.EndsWith("_" + side, StringComparison.Ordinal) && body.Pose.ContainsKey(bone)).ToList();
+            var region = Region(body, skeleton, bones);
+            if (bones.Count == 0 || region.Count == 0)
+            {
+                notes.Add("Butt for skirt: your skeleton has no butt bones with skin, so no butt collision was added.");
+                return;
+            }
+            var root = bones.Aggregate(Vector3.Zero, (sum, bone) => sum + body.Pose[bone].Position) / bones.Count;
+            if (Front(body, region, root, PartWeight) is not { } front || Middle(body, region, root, front) is not { } middle)
+            {
+                notes.Add($"{label} butt for skirt: none of your skin moves with it.");
+                continue;
+            }
+            var existing = file.Collision.Spheres.FirstOrDefault(sphere => sphere.Name.Text == name);
+            // Added to a copy, so the second ball counts the bit the first one takes.
+            if (existing is null && !PhysicsCollisions.Add(planned ??= file.Clone(), skirt, name))
+            {
+                notes.Add($"{label} butt for skirt: the skirt already collides with {PhysicsCollisions.MaxShapes} shapes.");
+                continue;
+            }
+            var offset = Local(hipsAtRest, middle.Centre);
+            var distance = existing is null ? 0 : Vector3.Distance(rest.TryGetValue(existing.Bone.Text, out var on) ? on.Place(existing.Offset) : middle.Centre, middle.Centre);
+            items.Add(new PhysicsFitItem(PhysicsFitTarget.Sphere, name, -1, -1, $"{label} butt cheek (skirt)",
+                $"{(existing is null ? "Adds a ball inside your butt cheek that the skirt bumps into" : "The ball the skirt bumps into on your butt cheek")}, so the " +
+                $"back of the skirt stays off your skin. Leaves {skirtSize * 100:0.#} cm for the skirt's own size.",
+                existing?.Thickness ?? 0, Clamp(middle.Radius - skirtSize), Shape: new PhysicsShapeMove(offset, offset, distance, hips),
+                Optional: existing is null));
+        }
+    }
+
+    /// <summary> How far either side of a skirt bone's height the hips are measured. </summary>
+    private const float WaistBand = 0.02f;
+
+    /// <summary> How far, in degrees, around a skirt bone's direction from the hips the hips are measured. </summary>
+    private const float WaistSpread = 20f;
+
+    /// <summary>
+    /// Customize+ moves for the bones skirts start from, which physics never moves: each goes out from
+    /// the hips as far as the hips' skin there grew (the outer tenth of it, at the bone's height, toward
+    /// it) from <paramref name="unshaped"/> to <paramref name="body"/>, less what Customize+ already moves it.
+    /// </summary>
+    private static void Waist(PhybFile file, PhysicsBody body, PhysicsBody unshaped, PhysicsSkeleton skeleton, List<(int Simulator, int Chain)> skirt,
+        List<PhysicsWaistMove> moves)
+    {
+        if (!unshaped.Pose.TryGetValue("j_kosi", out var hips) || !body.Pose.TryGetValue("j_kosi", out var shapedHips))
+            return;
+        string[] torso = ["j_kosi", "j_sebo_a", "j_asi_a_l", "j_asi_a_r"];
+        foreach (var bone in skirt.Select(target => file.Simulators[target.Simulator].Chains[target.Chain].Nodes[0].Bone.Text).Distinct())
+        {
+            if (!unshaped.Pose.TryGetValue(bone, out var atRest) || !body.Pose.TryGetValue(bone, out var shaped))
+                continue;
+            var direction = atRest.Position - hips.Position;
+            direction.Y = 0;
+            if (direction.Length() < 0.01f)
+                continue;
+            direction = Vector3.Normalize(direction);
+            // Each body is measured around its own hips, at the bone's own height, so a pelvis Customize+ raises is measured at the same slice.
+            if (Outer(body, skeleton, torso, shapedHips.Position, shaped.Position.Y, direction) is not { } grown ||
+                Outer(unshaped, skeleton, torso, hips.Position, atRest.Position.Y, direction) is not { } was || grown - was < 0.005f)
+                continue;
+            // Out from where the hips are now, so a pelvis Customize+ moves takes the skirt bone with it.
+            var extra = Vector3.Dot(atRest.Position + shapedHips.Position - hips.Position + direction * (grown - was) - shaped.Position, direction);
+            if (extra >= 0.005f)
+                moves.Add(new PhysicsWaistMove(bone, Vector3.Transform(direction * extra, Quaternion.Conjugate(shaped.Rotation)), extra));
+        }
+    }
+
+    /// <summary> How far out from the hips' middle the torso's skin reaches toward <paramref name="direction"/>, at one height. </summary>
+    private static float? Outer(PhysicsBody body, PhysicsSkeleton skeleton, string[] torso, Vector3 middle, float height, Vector3 direction)
+    {
+        var region = Region(body, skeleton, torso);
+        var minCos = MathF.Cos(WaistSpread * MathF.PI / 180);
+        var values = new List<(float Value, float Area)>();
+        for (var i = 0; i < body.Points.Length; i++)
+        {
+            if (MathF.Abs(body.Points[i].Y - height) > WaistBand || body.WeightOn(i, region) < LimbWeight)
+                continue;
+            var flat = body.Points[i] - middle;
+            flat.Y = 0;
+            var reach = Vector3.Dot(flat, direction);
+            if (reach > 0 && reach >= minCos * flat.Length())
+                values.Add((reach, body.Areas[i]));
+        }
+        return Percentile(values, 0.9f);
+    }
+
+    /// <summary> The accessory slots whose models these bones carry a tenth or more of somewhere, so an area measures them as its own part. </summary>
+    private static IEnumerable<string> Accessories(PhysicsBody body, IReadOnlySet<int> bones)
+        => Enumerable.Range(0, body.Points.Length)
+            .Where(i => body.PointAccessory[i] != null && body.WeightOn(i, bones, accessories: true) >= PartWeight)
+            .Select(i => body.PointAccessory[i]!)
+            .Distinct();
 
     private static string Centimetres(float metres) => (metres * 100).ToString("0.0", CultureInfo.InvariantCulture);
 
@@ -234,12 +581,12 @@ internal static class PhysicsFit
     /// What a new tip length does to the jiggle. The solver moves the tip by distances, which turn the bone
     /// less the further out the tip sits, so the same settings swing a shorter tip more, by the lengths' ratio.
     /// </summary>
-    internal static string LeverText(float from, float to)
+    internal static string LeverText(float from, float to, string part = "breast")
     {
         if (!(from > 1e-4f) || !(to > 1e-4f) || MathF.Abs(from / to - 1) < 0.1f)
             return "Tip length barely changes, so the jiggle stays the same.";
-        return $"Tip length {Centimetres(from)} to {Centimetres(to)} cm, so the same settings swing the breast about " +
-               $"{(from / to).ToString("0.0", CultureInfo.InvariantCulture)}x as much.";
+        return $"Tip length changes from {Centimetres(from)} to {Centimetres(to)} cm, so the same settings swing the {part} " +
+               $"about {(from / to).ToString("0.0", CultureInfo.InvariantCulture)}x as much.";
     }
 
     /// <summary> Body areas whose swing lets their skin sink into the torso get the swing that stays clear. </summary>
@@ -265,11 +612,11 @@ internal static class PhysicsFit
                     continue;
                 var root = chain.Nodes[0].Bone.Text;
                 items.Add(new PhysicsFitItem(PhysicsFitTarget.Swing, root, s, c, $"{kind.Label}{Side(root)}: swing",
-                    "How far it can swing before your skin there would sink into your body.", current, clear));
+                    "How far it can swing before the skin clips into your body.", current, clear));
             }
         }
         if (torso is { Count: 0 })
-            notes.Add("Swing: none of your skin is carried by your hips and spine, so swings weren't measured.");
+            notes.Add("Swing: none of your skin moves with your hips and spine, so swing limits weren't measured.");
     }
 
     /// <summary>
@@ -286,13 +633,31 @@ internal static class PhysicsFit
             {
                 case PhysicsFitTarget.Capsule:
                     foreach (var capsule in file.Collision.Capsules.Where(shape => shape.Name.Text == item.Name))
+                    {
                         capsule.Radius = item.Fitted;
+                        if (item.Shape is { } move)
+                            (capsule.StartOffset, capsule.EndOffset) = (move.Start, move.End);
+                    }
                     break;
                 case PhysicsFitTarget.Sphere:
+                    if (item.Shape is { NewOn: { } bone } && file.Collision.Spheres.All(shape => shape.Name.Text != item.Name))
+                    {
+                        // Without a bit left in the skirt, nothing would bump into the ball.
+                        if (!PhysicsCollisions.CanAdd(file, SkirtChains(file), item.Name))
+                            break;
+                        file.Collision.Spheres.Add(new PhybSphere { Name = PhybName.From(item.Name), Bone = PhybName.From(bone) });
+                    }
                     foreach (var sphere in file.Collision.Spheres.Where(shape => shape.Name.Text == item.Name))
+                    {
                         sphere.Thickness = item.Fitted;
+                        if (item.Shape is { } move)
+                            sphere.Offset = move.Start;
+                    }
+                    // The skirt bumps into the balls the fit makes for it, whether new or measured again.
+                    if (item.Shape is { NewOn: not null })
+                        PhysicsCollisions.Add(file, SkirtChains(file), item.Name);
                     break;
-                case PhysicsFitTarget.Chain or PhysicsFitTarget.Swing or PhysicsFitTarget.Place:
+                case PhysicsFitTarget.Chain or PhysicsFitTarget.Swing or PhysicsFitTarget.Place or PhysicsFitTarget.Points:
                     if (item.Simulator < 0 || item.Simulator >= file.Simulators.Count ||
                         item.Chain < 0 || item.Chain >= file.Simulators[item.Simulator].Chains.Count)
                         break;
@@ -304,6 +669,17 @@ internal static class PhysicsFit
                     {
                         if (item.Move is { } move)
                             MoveTip(simulator, item.Chain, move);
+                        break;
+                    }
+                    if (item.Target == PhysicsFitTarget.Points)
+                    {
+                        // Each point its own size; the tip's follows its place, as a tip size does.
+                        var tip = PhysicsKnobs.TipIndex(chain);
+                        if (item.Points is not { } sizes || sizes.Count != tip)
+                            break;
+                        for (var n = 1; n < tip; n++)
+                            chain.Nodes[n].Radius = sizes[n - 1];
+                        chain.Nodes[tip].Radius = item.FittedWith(MovesPlace(chosen, item));
                         break;
                     }
                     var knob = item.Target == PhysicsFitTarget.Swing ? PhysicsKnob.Swing : PhysicsKnob.Size;
@@ -335,11 +711,11 @@ internal static class PhysicsFit
             return;
         var turn = Between(from, to);
         var reach = to.Length() / from.Length();
-        var bone = chain.Nodes[^2];
+        var tip = PhysicsKnobs.TipIndex(chain);
+        var bone = chain.Nodes[tip - 1];
         if (Degrees(bone.ConeAxisOffset, from) <= PhysicsKnobs.SpringAimLimit)
             bone.ConeAxisOffset = Vector3.Transform(bone.ConeAxisOffset, turn);
-        foreach (var spring in simulator.Attracts.Where(attract => attract.Chain == index && attract.Node == chain.Nodes.Count - 1 &&
-                                                                   attract.Bone.Text == move.Parent))
+        foreach (var spring in simulator.Attracts.Where(attract => attract.Chain == index && attract.Node == tip && attract.Bone.Text == move.Parent))
         {
             var aim = spring.Offset - move.BonePosition;
             if (Degrees(aim, from) <= PhysicsKnobs.SpringAimLimit)
@@ -369,7 +745,10 @@ internal static class PhysicsFit
     {
         public bool Body;
         public float SkirtSize = -1;
-        public bool Fits => Body || SkirtSize >= 0;
+        /// <summary> The bones of the body area chains that bump into it. </summary>
+        public readonly HashSet<string> BodyRoots = new(StringComparer.Ordinal);
+        /// <summary> Sized to the body. Shapes only the skirt or hair bump into stay as the file has them. </summary>
+        public bool Fits => Body;
     }
 
     private static Dictionary<string, ShapeUse> ShapeUsers(PhybFile file)
@@ -392,7 +771,10 @@ internal static class PhysicsFit
                         if (skirt)
                             use.SkirtSize = Math.Max(use.SkirtSize, chain.Nodes[n].Radius);
                         else
+                        {
                             use.Body = true;
+                            use.BodyRoots.Add(chain.Nodes[0].Bone.Text);
+                        }
                     }
             }
         return users;
@@ -406,29 +788,23 @@ internal static class PhysicsFit
     private static bool CollidesOutside(PhybSimulator simulator, PhybChain chain)
         => chain.Nodes.Skip(1).Any(node => Shapes(simulator, chain, node).Any());
 
-    private static PhysicsFitItem Shape(PhysicsFitTarget target, string name, string label, float current, float measured, ShapeUse use)
-    {
-        if (use.Body || use.SkirtSize < 0)
-            return new PhysicsFitItem(target, name, -1, -1, label, "Your skin's thickness around it.", current, Clamp(measured));
-        // Skirt points sit on the cloth: the shape plus their size reaches the skin. Thinner legs keep the room the file gives.
-        var fitted = Math.Max(current, Clamp(measured - use.SkirtSize));
-        return new PhysicsFitItem(target, name, -1, -1, label, $"Leaves {use.SkirtSize * 100:0.#} cm for the skirt's own size.", current, fitted);
-    }
+    private static PhysicsFitItem Shape(PhysicsFitTarget target, string name, string label, float current, float measured)
+        => new(target, name, -1, -1, label, "Matches your skin's thickness around it.", current, Clamp(measured));
 
     private static float Clamp(float size) => MathF.Round(Math.Clamp(size, Smallest, Largest), 3);
 
-    /// <summary> Where a chain's tip is: its bone, or the place the chain gives it from the bone before it. </summary>
-    private static Vector3? TipPlace(PhysicsBody body, PhybChain chain)
+    /// <summary> Where a chain's tip (<see cref="PhysicsKnobs.TipIndex"/>) is: its bone, or the place the chain gives it from the bone before it. </summary>
+    private static Vector3? TipPlace(IReadOnlyDictionary<string, PhysicsFrame> pose, PhybChain chain)
     {
-        var tip = chain.Nodes[^1];
-        if (tip.Bone.Text.Length > 0 && body.Pose.TryGetValue(tip.Bone.Text, out var own))
+        var tip = chain.Nodes[PhysicsKnobs.TipIndex(chain)];
+        if (tip.Bone.Text.Length > 0 && pose.TryGetValue(tip.Bone.Text, out var own))
             return own.Position;
-        return TipPlace(body, chain, chain.LastBoneOffset);
+        return TipPlace(pose, chain, chain.LastBoneOffset);
     }
 
     /// <summary> Where a chain's tip would be at <paramref name="offset"/> from the bone before it. </summary>
-    private static Vector3? TipPlace(PhysicsBody body, PhybChain chain, Vector3 offset)
-        => body.Pose.TryGetValue(chain.Nodes[^2].Bone.Text, out var frame) ? frame.Place(offset) : null;
+    private static Vector3? TipPlace(IReadOnlyDictionary<string, PhysicsFrame> pose, PhybChain chain, Vector3 offset)
+        => pose.TryGetValue(chain.Nodes[PhysicsKnobs.TipIndex(chain) - 1].Bone.Text, out var frame) ? frame.Place(offset) : null;
 
     /// <summary> The share of a breast's skin, furthest out along it, whose middle is its front. </summary>
     private const float FrontShare = 0.03f;
@@ -436,16 +812,16 @@ internal static class PhysicsFit
     /// <summary>
     /// A breast's front: the middle of the skin furthest out (the outer <see cref="FrontShare"/> by area)
     /// along the breast's centre line, which runs from the bone through the middle of the skin it carries
-    /// most. Null without that skin.
+    /// most (at least <paramref name="weight"/>; a butt's bones carry a third of it at most). Null without that skin.
     /// </summary>
-    private static Vector3? Front(PhysicsBody body, IReadOnlySet<int> bones, Vector3 root)
+    private static Vector3? Front(PhysicsBody body, IReadOnlySet<int> bones, Vector3 root, float weight = LimbWeight)
     {
         var points = new List<int>();
         var middle = Vector3.Zero;
         var total = 0f;
         for (var i = 0; i < body.Points.Length; i++)
         {
-            if (body.WeightOn(i, bones) < LimbWeight)
+            if (body.WeightOn(i, bones, accessories: true) < weight)
                 continue;
             points.Add(i);
             middle += body.Points[i] * body.Areas[i];
@@ -488,7 +864,7 @@ internal static class PhysicsFit
             return null;
         var points = new List<(Vector3 Point, float Weight)>();
         for (var i = 0; i < body.Points.Length; i++)
-            if (body.WeightOn(i, bones) is var weight and >= PartWeight)
+            if (body.WeightOn(i, bones, accessories: true) is var weight and >= PartWeight)
                 points.Add((body.Points[i], weight * body.Areas[i]));
         if (points.Count == 0)
             return null;
@@ -518,15 +894,16 @@ internal static class PhysicsFit
     }
 
     /// <summary>
-    /// Moving a chain's tip to <paramref name="place"/>. Only a tip the chain places itself, without a bone
-    /// of its own, moves. Null without the bones.
+    /// Moving a chain's tip to <paramref name="place"/>, as an offset from the bone before it in <paramref name="pose"/>,
+    /// where physics has it. Only a tip the chain places itself, without a bone of its own, moves. Null without the bones.
     /// </summary>
-    private static PhysicsTipMove? MoveTo(PhysicsBody body, PhysicsSkeleton skeleton, PhybChain chain, Vector3 tip, Vector3 place)
+    private static PhysicsTipMove? MoveTo(IReadOnlyDictionary<string, PhysicsFrame> pose, PhysicsSkeleton skeleton, PhybChain chain, Vector3 tip, Vector3 place)
     {
-        if (!chain.Nodes[^1].Bone.IsEmpty)
+        var at = PhysicsKnobs.TipIndex(chain);
+        if (!chain.Nodes[at].Bone.IsEmpty)
             return null;
-        var before = chain.Nodes[^2].Bone.Text;
-        if (!body.Pose.TryGetValue(before, out var frame) || skeleton.Get(before) is not { Parent.Length: > 0 } bone)
+        var before = chain.Nodes[at - 1].Bone.Text;
+        if (!pose.TryGetValue(before, out var frame) || skeleton.Get(before) is not { Parent.Length: > 0 } bone)
             return null;
         var offset = Vector3.Transform(place - frame.Position, Quaternion.Conjugate(frame.Rotation));
         return new PhysicsTipMove(offset, Vector3.Distance(place, tip), bone.Parent, bone.Position, Quaternion.Normalize(bone.Rotation));
@@ -599,7 +976,7 @@ internal static class PhysicsFit
         var side = new List<(float Value, float Area)>();
         for (var i = 0; i < body.Points.Length; i++)
         {
-            if (body.WeightOn(i, bones) < PartWeight)
+            if (body.WeightOn(i, bones, accessories: true) < PartWeight)
                 continue;
             var offset = body.Points[i] - root;
             var forward = Vector3.Dot(offset, axis);

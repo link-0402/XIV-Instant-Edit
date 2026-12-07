@@ -193,7 +193,7 @@ public sealed class DbpfPackage : IDisposable
             CompressionZlib       => Inflate(raw, entry.MemSize, MaxResourceSize),
             CompressionRefPack    => RefPack.Decompress(raw, entry.MemSize),
             CompressionStreamable => throw new NotSupportedException(
-                $"Resource {entry.KeyString} uses streamable compression (0x5A43), which this importer cannot read."),
+                $"Resource {entry.KeyString} uses unsupported streamable compression (0x5A43)."),
             _ => throw new NotSupportedException(
                 $"Resource {entry.KeyString} uses unknown compression 0x{entry.CompressionType:X4}."),
         };
@@ -222,10 +222,10 @@ public sealed class DbpfPackage : IDisposable
     internal static void CheckDeclaredSize(long declared, long packedSize, string what)
     {
         if (declared < 0 || declared > MaxResourceSize)
-            throw new InvalidDataException($"{what} declares an impossible unpacked size ({declared:N0} bytes).");
+            throw new InvalidDataException($"{what} declares an invalid unpacked size ({declared:N0} bytes).");
         if (declared > packedSize * MaxCompressionRatio + 1024)
             throw new InvalidDataException(
-                $"{what} claims {declared:N0} bytes from {packedSize:N0} packed bytes, more than any compression yields.");
+                $"{what} claims {declared:N0} bytes from {packedSize:N0} packed bytes, which is more than compression can produce.");
     }
 
     /// <summary>

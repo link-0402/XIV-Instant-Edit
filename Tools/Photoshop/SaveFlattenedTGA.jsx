@@ -26,15 +26,15 @@
     try {
         targetFile = doc.fullName;
     } catch (e) {
-        alert("Save Flattened TGA:\n\n\"" + doc.name + "\" has never been saved to disk.\n" +
-              "Save it once as a .tga before using this script.");
+        alert("Save Flattened TGA:\n\n\"" + doc.name + "\" has not been saved yet.\n" +
+              "Save it as a .tga before using this script.");
         return;
     }
 
     var ext = targetFile.name.split(".").pop().toLowerCase();
     if (ext !== "tga") {
         alert("Save Flattened TGA:\n\n\"" + targetFile.name + "\" is not a .tga file.\n" +
-              "This script only overwrites Targa files it finds already saved on disk.");
+              "This script only overwrites existing Targa files.");
         return;
     }
 

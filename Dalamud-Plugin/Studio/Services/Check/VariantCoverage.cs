@@ -37,9 +37,9 @@ internal sealed partial class ModCheck
                 var provided = walk.Folders.Where(f => f != folder && folderUses.GetValueOrDefault(f)?.Any(u => u.Resolved!.Resolution.IsModFile) == true)
                     .Select(f => $"v{f:D4}").ToArray();
                 var key = $"V001:{walk.Container.Option.Serialize()}:{walk.Path}:{folder}";
-                AddFinding(key, "V001", CheckCategory.Variants, severity, $"Material set v{folder:D4} is not provided",
-                    $"{who}: IMC material set v{folder:D4} of {model.Directory}. This mod redirects the model for every variant, but its materials only in {string.Join(", ", provided)}, "
-                  + $"so {missing.Length} of the materials asked for in v{folder:D4} don't exist and the item is invisible.",
+                AddFinding(key, "V001", CheckCategory.Variants, severity, $"Material set v{folder:D4} is missing",
+                    $"{who}: IMC material set v{folder:D4} of {model.Directory}. This mod redirects the model for every variant, but only provides materials for {string.Join(", ", provided)}, "
+                  + $"so {missing.Length} of the materials needed by v{folder:D4} don't exist and the item is invisible.",
                     $"{model.Directory}/material/v{folder:D4}/", walk.Container);
                 var edits = fixable.Select(pair => (RepairEdit)new AddFileEdit(pair.source!.Value.Container, pair.use.Resolved!.Path, pair.source.Value.RelPath)).ToArray();
                 var agree = fixable.All(pair => pair.source!.Value.Agree);
@@ -57,7 +57,7 @@ internal sealed partial class ModCheck
                         "Variant hides the whole model",
                         $"{(row.Items.Count > 0 ? string.Join(", ", row.Items) : $"Variant {row.Variant}")}: the IMC attribute mask 0x{row.Entry.AttributeMask:X3} hides every part of {walk.Path}.",
                         walk.Path, walk.Container,
-                        "Turn on the model's variant attributes for this variant (an IMC edit in Penumbra), or take them off the meshes.");
+                        "Enable the variant attributes in Penumbra (an IMC edit), or remove them from the meshes.");
         }
     }
 
@@ -122,8 +122,8 @@ internal sealed partial class ModCheck
             }
             if (edits.Count > 0)
                 AddRepair($"placeholder-set:{walk.Container.Option.Serialize()}:{walk.Path}:{set}", key, CheckCategory.Variants,
-                    $"Use the materials of v{source:D4} for v{set:D4}{(items.Length > 0 ? $" ({string.Join(", ", items.Take(2))}{(items.Length > 2 ? " and more" : string.Empty)})" : string.Empty)}",
-                    $"Point {edits.Count} material{(edits.Count == 1 ? string.Empty : "s")} in v{set:D4} at the files v{source:D4} uses, so these items look like it.",
+                    $"Use v{source:D4} materials for v{set:D4}{(items.Length > 0 ? $" ({string.Join(", ", items.Take(2))}{(items.Length > 2 ? " and more" : string.Empty)})" : string.Empty)}",
+                    $"Point {edits.Count} material{(edits.Count == 1 ? string.Empty : "s")} in v{set:D4} at the files v{source:D4} uses so these items match.",
                     Array.Empty<string>(), edits, preselected: false, confidence: RepairConfidence.Medium);
         }
     }
@@ -213,8 +213,8 @@ internal sealed partial class ModCheck
                 var placeholder = broken == 0 && IsPlaceholderSet(walk, row.Entry.MaterialId);
                 Severity? status = broken > 0 ? Severity.Error : hidden || conditional > 0 || placeholder ? Severity.Warning : null;
                 var summary = broken > 0 ? $"{broken} material{(broken == 1 ? string.Empty : "s")} missing"
-                    : hidden ? "The attribute mask hides every part"
-                    : conditional > 0 ? $"{conditional} material{(conditional == 1 ? string.Empty : "s")} depend on another option"
+                    : hidden ? "Attribute mask hides all parts"
+                    : conditional > 0 ? $"Depends on another option ({conditional} material{(conditional == 1 ? string.Empty : "s")})"
                     : placeholder ? "Placeholder textures"
                     : "OK";
                 return new VariantRow(row.Variant, row.Items, row.Entry.MaterialId, row.Entry.AttributeMask, status, summary);

@@ -42,7 +42,7 @@ internal static class HeelsModelTag
         int declarationCount = U16(bytes, 12);
         int lodCount = bytes[64];
         if (bytes[66] != 0)
-            throw new NotSupportedException("The model uses edge geometry, which Instant Edit can't move.");
+            throw new NotSupportedException("The model uses edge geometry, which Instant Edit can't update.");
         if (stackSize != declarationCount * DeclarationSize)
             throw new InvalidDataException("The model's vertex declarations don't match its header.");
         var dataStart = checked(FileHeaderSize + (long)stackSize + runtimeSize);
@@ -72,7 +72,7 @@ internal static class HeelsModelTag
         if (neckMorphCount > 0 || U32(bytes, modelHeader + 48) > 0)
             throw new NotSupportedException("Face models can't hold the offset.");
         if (attributeCount > MaxAttributes)
-            throw new InvalidDataException($"The model lists {attributeCount} attributes, more than a model can use.");
+            throw new InvalidDataException($"The model has {attributeCount} attributes, more than a model can hold.");
 
         var elementIds = modelHeader + ModelHeaderSize;
         var lodTable = elementIds + elementIdCount * ElementIdSize;
@@ -102,7 +102,7 @@ internal static class HeelsModelTag
             var offset = U32(bytes, position);
             return offset <= int.MaxValue && stringAt.TryGetValue((int)offset, out var index)
                 ? index
-                : throw new InvalidDataException("The model names a string where its string table has none, so its names can't be rewritten.");
+                : throw new InvalidDataException("The model's string table is missing a name, so its names can't be rewritten.");
         }
 
         // Every other name in the header: element parents, materials, bones and shapes, by where their offsets sit.
@@ -138,7 +138,7 @@ internal static class HeelsModelTag
         if (tags.Count == 0)
         {
             if (attributeCount >= MaxAttributes)
-                throw new InvalidOperationException($"The model already has {MaxAttributes} attributes, the most a model can hold, so it has no room for the offset.");
+                throw new InvalidOperationException($"The model already has the maximum {MaxAttributes} attributes, leaving no room for the offset.");
             kept.Add(-1);
         }
         foreach (var index in kept)

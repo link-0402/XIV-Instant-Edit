@@ -11,11 +11,11 @@ from .heels          import apply_calculated_heels_offset, is_heels_offset_attri
 from .objects        import visible_meshobj, armature_for_object
 from .shapes         import get_shape_mix
 from ..io.model      import ModelExport, SceneHandler, exportable_shape_keys
-from ..io.logging    import YetAnotherLogger
+from ..io.model.handler import fully_weighted
 from ..properties    import get_settings
 from ..backups       import create_backup
 from ..instant_edit.character import is_hung_weapon
-from ..instant_edit.context import SIZE_COPY_NAME
+from ..instant_edit.context import CONTEXT_ARMATURE_PROPERTY, SIZE_COPY_NAME
 
 
 
@@ -131,6 +131,36 @@ def check_triangulation(objects=None) -> list[str]:
 
     return not_triangulated
 
+def _has_triangulate_modifier(obj) -> bool:
+    return any(modifier.type == "TRIANGULATE" for modifier in obj.modifiers)
+
+def triangulation_refusals(objects=None) -> list[str]:
+    """check_triangulation, less the meshes Auto Triangulate would fix on export."""
+    names = check_triangulation(objects)
+    if not names or not get_settings().auto_triangulate:
+        return names
+    visible = list(objects) if objects is not None else visible_meshobj()
+    keep = {obj.name for obj in visible if _has_triangulate_modifier(obj)}
+    return [name for name in names if name in keep]
+
+def auto_triangulate(objects) -> list[str]:
+    """With Auto Triangulate on, give untriangulated meshes without a Triangulate modifier one
+    (Fixed quads, Beauty n-gons, Keep Normals). Returns the names of the meshes that got one."""
+    if not get_settings().auto_triangulate:
+        return []
+    names = set(check_triangulation(objects))
+    added = []
+    for obj in objects:
+        if obj.name not in names or _has_triangulate_modifier(obj):
+            continue
+        modifier = obj.modifiers.new("Triangulate", "TRIANGULATE")
+        modifier.quad_method = "FIXED"
+        modifier.ngon_method = "BEAUTY"
+        modifier.min_vertices = 4
+        modifier.keep_custom_normals = True
+        added.append(obj.name)
+    return added
+
 def check_uv_layers(objects=None) -> list[str]:
     """Problems with the UV maps meshes would export, one sentence per mesh (see get_xiv_uv_layers)."""
     from ..io.model.com.exceptions import XIVMeshError
@@ -145,20 +175,128 @@ def check_uv_layers(objects=None) -> list[str]:
             problems.append(str(error))
     return problems
 
-def check_weights(objects=None) -> list[str]:
+def export_armature(objects, collection=None):
+    """The armature prepare_for_export gives a mesh without one: the one the export's Context
+    ``collection`` was imported onto (the plugin's Skeleton object when that setting is on), else
+    the one its meshes use, else the one the other exported meshes use, else Simple Import's
+    Skeleton Object. None when that isn't a single armature in the scene."""
+    scene_objects = bpy.context.scene.objects
+
+    def sole(armatures):
+        found = {armature for armature in armatures
+                 if getattr(armature, "type", None) == "ARMATURE" and armature.name in scene_objects}
+        return found.pop() if len(found) == 1 else None
+
+    sources = []
+    if collection is not None:
+        sources.append((collection.get(CONTEXT_ARMATURE_PROPERTY),))
+        sources.append(obj if obj.type == "ARMATURE" else armature_for_object(obj)
+                       for obj in collection.all_objects if obj.type in {"ARMATURE", "MESH"})
+    sources.append(armature_for_object(obj) for obj in objects)
+    sources.append((get_settings().simple_import_skeleton,))
+    for armatures in sources:
+        armature = sole(armatures)
+        if armature is not None:
+            return armature
+    return None
+
+def _gets_armature(obj, fallback) -> bool:
+    """Whether prepare_for_export gives ``obj`` the armature ``fallback``."""
+    return fallback is not None and armature_for_object(obj) is None and obj.is_editable
+
+def add_missing_armatures(objects, armature) -> list[str]:
+    """Give the meshes without an armature an Armature modifier for ``armature``, filling in an
+    empty one they have. Returns the names of the meshes that got it."""
+    added = []
+    for obj in dict.fromkeys(objects):
+        if not _gets_armature(obj, armature):
+            continue
+        modifier = next((modifier for modifier in obj.modifiers
+                         if modifier.type == "ARMATURE" and modifier.object is None), None)
+        if modifier is None:
+            modifier = obj.modifiers.new(name="Armature", type="ARMATURE")
+        modifier.object = armature
+        added.append(obj.name)
+    return added
+
+def apply_object_transforms(objects) -> list[str]:
+    """Apply the meshes' own location, rotation and scale to their vertices and shape keys, as
+    Blender's Apply All Transforms does; they look the same and export the same. Left as they are:
+    meshes in Edit Mode, linked or sharing their mesh, animated, with a zero or mirroring scale
+    (Blender bends their custom normals and faces), or with a modifier other than Armature (Mirror,
+    Solidify, Bevel and the like work in the mesh's own space, so their result would change).
+    Returns the names of the meshes applied."""
+    applied = []
+    for obj in dict.fromkeys(objects):
+        matrix = obj.matrix_basis.copy()
+        if matrix == Matrix.Identity(4) or matrix.determinant() <= 1e-12:
+            continue
+        data = obj.data
+        animation = obj.animation_data
+        if (obj.mode == "EDIT" or not obj.is_editable or not data.is_editable or data.users > 1
+                or (animation is not None and (animation.action is not None or animation.drivers))
+                or any(modifier.type != "ARMATURE" for modifier in obj.modifiers)):
+            continue
+        data.transform(matrix, shape_keys=True)
+        data.update()
+        for child in obj.children:
+            # Children keep their place: the parent's applied transform moves into their parent inverse.
+            child.matrix_parent_inverse = matrix @ child.matrix_parent_inverse
+        obj.location = obj.delta_location = (0.0, 0.0, 0.0)
+        obj.rotation_euler = obj.delta_rotation_euler = (0.0, 0.0, 0.0)
+        obj.rotation_quaternion = obj.delta_rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        obj.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+        obj.scale = obj.delta_scale = (1.0, 1.0, 1.0)
+        applied.append(obj.name)
+    return applied
+
+def prepare_for_export(objects, collection=None) -> None:
+    """Set the meshes up for export as one would by hand: a mesh without an armature gets an
+    Armature modifier for export_armature's armature, and every mesh its transforms applied."""
+    objects = list(objects)
+    if any(armature_for_object(obj) is None for obj in objects):
+        armature = export_armature(objects, collection)
+        if armature is not None:
+            add_missing_armatures(objects, armature)
+    apply_object_transforms(objects)
+    bpy.context.view_layer.update()
+
+def _weighted_without_armature(obj, fallback=None) -> bool:
+    """A mesh with faces and a weight on every vertex they use but no armature to drive it."""
+    if armature_for_object(obj) is not None or _gets_armature(obj, fallback) or not obj.vertex_groups:
+        return False
+    return fully_weighted(obj)
+
+def check_armatures(objects=None, fallback=None) -> list[str]:
+    """Names of fully weighted meshes without an armature: the armature is what they miss. Meshes
+    prepare_for_export gives ``fallback`` (export_armature's) are not missing one."""
+    visible = list(objects) if objects is not None else visible_meshobj()
+    return [obj.name for obj in visible if _weighted_without_armature(obj, fallback)]
+
+def check_weights(objects=None, no_armature=None, fallback=None) -> list[str]:
     """Names of meshes without a vertex group for any bone of their armature.
 
     A quick check for the sidebar and before an export starts; the export itself
     then refuses every vertex without a bone weight (SceneHandler.check_weights).
+    Fully weighted meshes without an armature are left to check_armatures; pass its
+    result as ``no_armature`` to skip scanning their vertices again. Meshes
+    prepare_for_export gives ``fallback`` are checked against its bones.
     """
     visible = list(objects) if objects is not None else visible_meshobj()
+    if no_armature is None:
+        no_armature = check_armatures(visible, fallback)
     unweighted = []
 
     for obj in visible:
         # A bone-parented mesh without groups follows its bone; the MDL writer weights it fully.
         if not obj.vertex_groups and obj.parent_type == "BONE" and obj.parent_bone:
             continue
-        armature = armature_for_object(obj)
+        # An empty mesh is refused as one ("Empty meshes"), not for its weights too.
+        if len(obj.data.vertices) == 0:
+            continue
+        if obj.name in no_armature:
+            continue
+        armature = armature_for_object(obj) or (fallback if _gets_armature(obj, fallback) else None)
         bones    = armature.data.bones if armature is not None else ()
         if not any(group.name in bones for group in obj.vertex_groups):
             unweighted.append(obj.name)
@@ -204,18 +342,12 @@ def draw_dropped_shape_keys(layout: UILayout, names: list[str]) -> None:
     layout.label(text="Turn on Keep Shape Keys in Options > Export to keep them.", icon="BLANK1")
 
 def flush_edit_mode(objects) -> None:
-    """Write Edit Mode changes into the meshes, which exports and checks read."""
+    """Write Edit Mode changes, and material slots changed by hand, into the meshes, which exports and checks read."""
+    from ..materials import follow_hand_changed_slots
     for obj in objects or ():
         if obj.mode == "EDIT":
             obj.update_from_editmode()
-
-def get_export_path(directory: Path, file_name: str, subfolder: bool, body_slot:str ="") -> str:
-    if subfolder:
-        export_path = directory / body_slot / file_name
-    else:
-        export_path = directory / file_name
-
-    return export_path
+    follow_hand_changed_slots(objects or ())
 
 @contextmanager
 def _showing(export_objects):
@@ -236,12 +368,12 @@ def _showing(export_objects):
                 obj.hide_set(True)
 
 
-def export_result(file_path: Path, file_format: str, logger: YetAnotherLogger=None, batch=False, export_objects=None) -> None:
+def export_result(file_path: Path, file_format: str, batch=False, export_objects=None) -> None:
     settings = get_settings()
     flush_edit_mode(export_objects)
     with _showing(export_objects), _clean_export_state(export_objects, settings.reset_scaling_on_export):
         bpy.context.evaluated_depsgraph_get().update()
-        export = FileExport(file_path, file_format, logger=logger, batch=batch, export_objects=export_objects)
+        export = FileExport(file_path, file_format, batch=batch, export_objects=export_objects)
         export.export_template()
 
 class ShapeExports:
@@ -307,8 +439,7 @@ class ShapeExports:
         with self._named_copies():
             self._reset_heels_offsets()
             heels_offset = apply_calculated_heels_offset(copies) if settings.calculate_heels_offset else None
-            if settings.backup_models_on_export:
-                create_backup(file_path.parent, file_path.name + ".mdl")
+            create_backup(file_path.parent, file_path.name + ".mdl")
             _export_stats = ModelExport.export_scene(
                 copies, str(file_path) + ".mdl", settings.use_lods, [], **settings.get_model_flags())
         if heels_offset is not None:
@@ -593,9 +724,29 @@ def get_export_settings(format: str) -> dict[str, str | int | bool]:
         }
     
 
+@contextmanager
+def _hidden_outside_export(export_objs):
+    """Hide the visible meshes that are not part of this export while Blender's FBX or glTF exporter runs.
+
+    Those exporters write every visible object, not the list the MDL writer is given, so a mesh the chosen
+    Parts leave out ("Visible except mannequin", "Context collection only") would be written into the file.
+    """
+    keep = set(export_objs)
+    hidden = []
+    for obj in bpy.context.view_layer.objects:
+        if obj.type == "MESH" and obj not in keep and obj.visible_get():
+            obj.hide_set(True)
+            hidden.append(obj)
+    try:
+        yield
+    finally:
+        for obj in hidden:
+            if obj.name in bpy.data.objects:
+                obj.hide_set(False)
+
+
 class FileExport:
-    def __init__(self, file_path: Path, file_format: str, logger: YetAnotherLogger=None, batch=False, export_objects=None):
-        self.logger      = logger
+    def __init__(self, file_path: Path, file_format: str, batch=False, export_objects=None):
         self.file_format = file_format
         self.file_path   = file_path
         self.batch       = batch
@@ -606,9 +757,7 @@ class FileExport:
 
         scene_handler = None
         try:
-            scene_handler = SceneHandler(
-                logger=self.logger, batch=self.batch, source_objects=self.export_objects
-            )
+            scene_handler = SceneHandler(batch=self.batch, source_objects=self.export_objects)
             scene_handler.prepare_scene()
             scene_handler.process_scene()
 
@@ -618,39 +767,29 @@ class FileExport:
                 # and shape-key basis match what the exporter writes.
                 heels_offset = apply_calculated_heels_offset(scene_handler.export_objs)
 
-            if self.logger:
-                self.logger.log_separator()
-                self.logger.log(f"Exporting {self.file_path.stem}")
-                self.logger.log_separator()
-                self.logger.last_item = None
-
             if self.file_format == 'GLTF':
-                bpy.ops.export_scene.gltf(
-                                    filepath=str(self.file_path) + ".gltf", 
-                                    **get_export_settings('GLTF')
-                                )
+                with _hidden_outside_export(scene_handler.export_objs):
+                    bpy.ops.export_scene.gltf(
+                                        filepath=str(self.file_path) + ".gltf", 
+                                        **get_export_settings('GLTF')
+                                    )
 
             elif self.file_format == 'FBX':
-                settings = get_settings()
-                if settings.backup_models_on_export:
-                    create_backup(self.file_path.parent, self.file_path.name + ".fbx")
-                bpy.ops.export_scene.fbx(
-                                    filepath=str(self.file_path) + ".fbx", 
-                                    **get_export_settings('FBX')
-                                )
+                create_backup(self.file_path.parent, self.file_path.name + ".fbx")
+                with _hidden_outside_export(scene_handler.export_objs):
+                    bpy.ops.export_scene.fbx(
+                                        filepath=str(self.file_path) + ".fbx", 
+                                        **get_export_settings('FBX')
+                                    )
                 
             else:
-                if self.logger:
-                    self.logger.log(f"Converting to MDL...", 2)
                 settings = get_settings()
-                if settings.backup_models_on_export:
-                    create_backup(self.file_path.parent, self.file_path.name + ".mdl")
+                create_backup(self.file_path.parent, self.file_path.name + ".mdl")
                 _export_stats = ModelExport.export_scene(
                                                 scene_handler.export_objs, 
                                                 str(self.file_path) + ".mdl",
                                                 settings.use_lods,
                                                 [],
-                                                logger=self.logger,
                                                 **settings.get_model_flags()
                                             )
 

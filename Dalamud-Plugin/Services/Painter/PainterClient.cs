@@ -28,7 +28,7 @@ public sealed record PainterStatus(bool Reachable, string AddonVersion, string P
 
     public static string MismatchMessage(string? pluginVersion, string minimum)
         => $"The Painter plugin is {(string.IsNullOrEmpty(pluginVersion) ? "an older version" : pluginVersion)}; " +
-           $"this plugin needs {minimum} or newer. Update it from Settings.";
+           $"Instant Edit needs {minimum} or newer. Update it in Settings.";
 }
 
 /// <summary> Talks to the XIV Instant Edit plugin's listener inside Substance Painter. </summary>
@@ -81,7 +81,7 @@ public sealed class PainterClient : IDisposable
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or JsonException or InvalidOperationException)
         {
-            return "Substance Painter is not reachable. Start it with the XIV Instant Edit plugin enabled.";
+            return "Can't reach Substance Painter. Start it with the XIV Instant Edit plugin enabled.";
         }
     }
 

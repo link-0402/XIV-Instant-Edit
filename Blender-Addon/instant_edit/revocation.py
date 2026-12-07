@@ -78,8 +78,8 @@ def _read_or_set_aside(path, *, keep_damaged: bool = True) -> list[dict]:
             operation="context_revocation",
             stage="revocation_persistence",
             code="revocation_queue_damaged",
-            cause="Blender's queue of pending context revocations was damaged and was set aside.",
-            remedy="Nothing to do: contexts it named expire in the plugin after the retention set in its Settings.",
+            cause="Blender's pending context revocation queue was damaged and set aside.",
+            remedy="No action needed. Those contexts expire in the plugin after the retention period in Settings.",
             endpoint="/context/revoke",
             exception=error,
         )
@@ -122,6 +122,12 @@ def _save_locked(records: list[dict]) -> None:
 
 def queue_context_revocations(collections) -> int:
     """Persist tombstones before callers remove the scene's local metadata."""
+    return queue_revocation_records(revocation_records(collections))
+
+
+def revocation_records(collections) -> list[dict]:
+    """The tombstones for these context collections, read now so they can be queued after the
+    collections are gone (queue_revocation_records)."""
     additions = []
     for collection in collections:
         context_id = _value(collection, "context_id", "")
@@ -130,7 +136,7 @@ def queue_context_revocations(collections) -> int:
         ports = candidate_ports(collection)
         if not all(isinstance(value, str) and value for value in (context_id, import_id, capability)) or not ports:
             raise ValueError(
-                f"context {context_id or '<unknown>'} has incomplete revocation metadata"
+                f"context {context_id or '<unknown>'} has incomplete revocation data"
             )
         additions.append({
             "contextId": context_id,
@@ -138,6 +144,11 @@ def queue_context_revocations(collections) -> int:
             "capability": capability,
             "ports": ports,
         })
+    return additions
+
+
+def queue_revocation_records(additions: list[dict]) -> int:
+    """Persist tombstones read by revocation_records."""
     if not additions:
         return 0
 
@@ -195,7 +206,7 @@ def _send(record: dict) -> bool:
                 endpoint="/context/revoke",
                 operation="context_revoke",
                 code="response_too_large",
-                cause="The Dalamud plugin returned a response larger than the bridge limit.",
+                cause="The Dalamud plugin's response exceeded the size limit.",
             )
             continue
         except (URLError, TimeoutError, OSError, ValueError, UnicodeError):
@@ -219,7 +230,7 @@ def _worker(generation: int, records: list[dict]) -> None:
                     stage="revocation_request",
                     code="context_revocation_failed",
                     cause="Blender hit an unexpected error while revoking a plugin context.",
-                    remedy="The revocation stays queued and is retried later.",
+                    remedy="The revocation stays queued and will be retried later.",
                     endpoint="/context/revoke",
                     exception=error,
                 )
@@ -255,7 +266,7 @@ def _poll_results():
                 stage="revocation_persistence",
                 code="revocation_update_failed",
                 cause="Blender could not update the pending context revocation queue.",
-                remedy="Restart Blender and retry after the Dalamud plugin is running.",
+                remedy="Restart Blender and try again once the Dalamud plugin is running.",
                 endpoint="/context/revoke",
                 exception=error,
             )
@@ -277,7 +288,7 @@ def schedule_revocations() -> None:
             stage="revocation_persistence",
             code="revocation_queue_unavailable",
             cause="Blender could not load the pending context revocation queue.",
-            remedy="Set a writable cache directory in XIV Instant Edit's in-game settings and restart Blender.",
+            remedy="Set a writable cache folder in XIV Instant Edit's in-game settings and restart Blender.",
             endpoint="/context/revoke",
             exception=error,
         )

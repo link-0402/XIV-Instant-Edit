@@ -7,9 +7,9 @@ using InstantEdit.Studio.Windows.UI;
 namespace InstantEdit.Studio.Windows.Studio;
 
 /// <summary>
-/// Edit mode's "Add from game" view: the game's item browser, adding gear or a character feature to
-/// the open mod. An added item's models are listed in the mod's tree with the game's materials and
-/// textures under them, and files dropped on them go into the option picked here.
+/// Edit mode's "Add from game" view: the game's item browser, adding an item to the open mod. An
+/// added item's models are listed in the mod's tree with the game's materials and textures under
+/// them, and files dropped on them go into the option picked here.
 /// </summary>
 internal sealed class ModBrowseView
 {
@@ -33,7 +33,8 @@ internal sealed class ModBrowseView
             return;
 
         var meta = project.Meta;
-        Gui.SectionHeader("Into", "Which part of the mod the files you put on an added item go into: its default files (always on), or one option of a group.");
+        Lu.SectionHeader("Add into");
+        Lu.Tooltip("Choose whether added item files go into the default files (always on) or an option.");
         var option = _session.AddInto;
         if (!meta.OptionExists(option))
             option = _session.AddInto = Services.Project.OptionRef.Default;
@@ -45,37 +46,42 @@ internal sealed class ModBrowseView
         var subject = _browser.Highlighted;
         if (subject == null)
         {
-            Gui.HintWrapped("Click a row to see what the game ships for it. Press + on it, or drag it onto the list on the left, to add it to the mod.");
+            Lu.HintWrapped("Select a row to view its game files. Click + or drag it to the list on the left to add it.");
             return;
         }
 
         var added = _session.FindAddedItem(subject.Key);
-        Gui.SectionHeader(subject.DisplayName, added != null ? "Already added to the mod." : null);
+        Lu.SectionHeader(subject.DisplayName);
+        if (added != null)
+            Lu.Tooltip("Already added to the mod.");
         if (subject is GearSubject gear)
         {
-            Gui.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
-            Gui.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set id and variant.");
+            Lu.LabeledValue("Slot", SlotInfo.DisplayLabelMap[gear.Item.Slot]);
+            Lu.LabeledValue("Model", gear.Item.ModelIdDisplay, "Model set ID and variant.");
         }
         else if (subject is FeatureSubject feature)
         {
-            Gui.LabeledValue("Race", feature.Race.DisplayName);
-            Gui.LabeledValue("Id", feature.IdDisplay);
+            Lu.LabeledValue("Race", feature.Race.DisplayName);
+            Lu.LabeledValue("ID", feature.IdDisplay);
         }
-        Gui.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace));
-        Gui.LabeledValue("Textures", subject.TextureFolder);
+        if (subject is not AnimationSubject)
+        {
+            Lu.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace));
+            Lu.LabeledValue("Textures", subject.TextureFolder);
+        }
 
         if (subject.MultiRace)
         {
             ImGui.Spacing();
             var native = _host.GameData.GetNativeRaces(subject);
-            ImGui.TextColored(Theme.Muted, subject is GearSubject ? "Races with their own model (each is listed)" : "Races that have this id (each is listed)");
+            ImGui.TextColored(Theme.Muted, subject is GearSubject ? "Races with their own model (each is listed)" : "Races with this ID (each is listed)");
             if (ImGui.BeginTable("##AddRaces", 2, ImGuiTableFlags.SizingStretchSame))
             {
                 foreach (var rg in RaceInfo.AllRaces)
                 {
                     ImGui.TableNextColumn();
                     bool has = native.Contains(rg);
-                    Gui.Icon(has ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, has ? Theme.Good : Theme.Faint);
+                    Lu.Icon(has ? FontAwesomeIcon.Check : FontAwesomeIcon.Minus, has ? Theme.Good : Theme.Faint);
                     ImGui.SameLine();
                     ImGui.TextColored(has ? Theme.Muted : Theme.Faint, rg.DisplayName);
                 }
@@ -87,13 +93,15 @@ internal sealed class ModBrowseView
         ImGui.Spacing();
         if (added != null)
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.ArrowRight, "Open it", "Show its files in the mod's tree."))
+            if (Lu.IconTextButton(FontAwesomeIcon.ArrowRight, "Open in mod", "Show this item's files in the mod tree."))
                 _session.FocusItem(added);
         }
-        else if (Gui.PrimaryButton(FontAwesomeIcon.Plus, "Add to the mod", Theme.S(170),
-                     $"Lists its game files in the mod, ready for files of your own — they go into {meta.OptionLabel(_session.AddInto)}."))
+        else
         {
-            _session.AddItem(subject, _session.AddInto);
+            bool addClicked = Lu.PrimaryButton("Add to mod", FontAwesomeIcon.Plus, width: Theme.S(170));
+            Lu.Tooltip($"Lists this item's game files in {meta.OptionLabel(_session.AddInto)}, ready for your files.");
+            if (addClicked)
+                _session.AddItem(subject, _session.AddInto);
         }
     }
 }

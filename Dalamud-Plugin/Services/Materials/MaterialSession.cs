@@ -1,4 +1,5 @@
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PreviewMods;
 
 namespace InstantEdit.Services.Materials;
@@ -131,29 +132,70 @@ internal sealed class MaterialSession
         return move() ? onEdit(History.Current, Classify(before, History.Current)) : Task.CompletedTask;
     }
 
-    /// <summary>
-    /// Writes the material over the mod's file (backed up, after checking the file is still the one
-    /// opened), or into a new mod named <paramref name="newModName"/> for a game file; then redraws.
-    /// </summary>
-    public async Task<PreviewApplyResult> SaveAsync(PreviewModService previews, string newModName)
+    /// <summary>What a save writes: the document and every file that goes with it, as they are now.</summary>
+    internal sealed record SaveJob(MaterialDocument Doc, byte[] Bytes, IReadOnlyList<(string GamePath, byte[] Bytes)> Added,
+        IReadOnlyList<(PreviewSource Model, byte[] Bytes)> Models);
+
+    /// <summary>Takes what a save writes, on the thread that edits the session.</summary>
+    public SaveJob PrepareSave()
     {
-        var saved = Current;
-        var bytes = saved.Write();
-        var added = NewFilesFor(saved);
-        var models = ModelChangesFor(saved);
-        var result = await previews.WriteAsync(SaveWrites(Source, bytes, added, models), Source.ObjectIndex, newModName, "Material written by XIV Instant Edit.",
-            FallbackModName, "Open the material again").ConfigureAwait(false);
-        if (Source.IsGameData && result.FixMod is { } mod && await previews.ModRootAsync().ConfigureAwait(false) is { Length: > 0 } root)
-            Source = Source.SavedInto(root, mod, PreviewSource.Hash(bytes));
-        else if (!Source.IsGameData)
-            Source = Source with { Sha256 = PreviewSource.Hash(bytes) };
-        foreach (var file in added)
-            newFiles.Remove(file.GamePath);
+        var doc = Current;
+        return new SaveJob(doc, doc.Write(), NewFilesFor(doc), ModelChangesFor(doc));
+    }
+
+    /// <summary>
+    /// Writes <paramref name="job"/> over the mod's file (backed up, after checking the file is still the
+    /// one opened), or into a new mod named <paramref name="newModName"/> for a game file; then redraws.
+    /// Safe off the session's thread: it touches no session state. Finish runs on the session's thread
+    /// afterwards, so an edit made meanwhile is never marked saved.
+    /// </summary>
+    public async Task<(PreviewApplyResult Result, Action Finish)> SaveAsync(SaveJob job, PreviewModService previews, string newModName)
+    {
+        var source = Source;
+        var result = await previews.WriteAsync(SaveWrites(source, job.Bytes, job.Added, job.Models), source.ObjectIndex, newModName,
+            "Material saved by XIV Instant Edit.", FallbackModName, "Open the material again", new HistoryNote(HistorySource.Material, "Saved material"))
+            .ConfigureAwait(false);
+        var root = source.IsGameData && result.FixMod != null ? await previews.ModRootAsync().ConfigureAwait(false) : null;
+        return (result, () =>
+        {
+            var hash = PreviewSource.Hash(job.Bytes);
+            if (source.IsGameData && result.FixMod is { } mod && root is { Length: > 0 })
+                Source = source.SavedInto(root, mod, hash);
+            else if (!source.IsGameData)
+                Source = source with { Sha256 = hash };
+            foreach (var file in job.Added)
+                newFiles.Remove(file.GamePath);
+            ModelChangesSaved(job.Models);
+            if (ReferenceEquals(History.Current, job.Doc))
+                History.MarkSaved();
+        });
+    }
+
+    /// <summary>
+    /// Writes changed models over their own mod files (backed up, after the hash check), as Save does:
+    /// how Save as variant and Save as copy keep a model's new second UV map, which other materials of the
+    /// model don't read. <paramref name="label"/> names the write in the save history. Safe off the
+    /// session's thread; Finish, on the session's thread, takes them out of the save.
+    /// </summary>
+    public async Task<(PreviewApplyResult Result, Action Finish)> SaveModelsAsync(IReadOnlyList<(PreviewSource Model, byte[] Bytes)> models,
+        PreviewModService previews, int objectIndex, string label)
+    {
+        var result = await previews.WriteAsync(ModelWrites(models), objectIndex, string.Empty, string.Empty, FallbackModName, "Open the material again",
+            new HistoryNote(HistorySource.Material, label)).ConfigureAwait(false);
+        return (result, () => ModelChangesSaved(models));
+    }
+
+    /// <summary>What <see cref="SaveModelsAsync"/> writes: each model over its own mod file. A game model has no mod file to write over.</summary>
+    internal static PreviewWrites ModelWrites(IReadOnlyList<(PreviewSource Model, byte[] Bytes)> models)
+        => models.Any(model => !model.Model.IsModFile)
+            ? throw new InvalidOperationException("A game model can only be changed together with a game material in a new mod.")
+            : new PreviewWrites(models.ToList(), [], []);
+
+    /// <summary>Takes model changes that were written out of the save.</summary>
+    public void ModelChangesSaved(IReadOnlyList<(PreviewSource Model, byte[] Bytes)> models)
+    {
         foreach (var (model, _) in models)
             modelChanges.Remove(PathRules.NormalizeGamePath(model.GamePath));
-        if (ReferenceEquals(History.Current, saved))
-            History.MarkSaved();
-        return result;
     }
 
     /// <summary>
@@ -168,7 +210,7 @@ internal sealed class MaterialSession
         var modModels = models.Where(m => m.Model.IsModFile).Select(m => (m.Model, m.Bytes)).ToList();
         var gameModels = models.Where(m => !m.Model.IsModFile).ToList();
         if (gameModels.Count > 0 && !source.IsGameData)
-            throw new InvalidOperationException("A game model can only change together with a game material, which goes into a new mod.");
+            throw new InvalidOperationException("A game model can only be changed together with a game material in a new mod.");
         if (source.IsGameData)
             return new PreviewWrites(modModels, [], [PreviewModEntry.At(source.GamePath, bytes), .. added.Select(file => PreviewModEntry.At(file.GamePath, file.Bytes)),
                 .. gameModels.Select(m => PreviewModEntry.At(m.Model.GamePath, m.Bytes))]);
@@ -357,7 +399,7 @@ internal sealed class MaterialSession
             {
                 var path = IndexPathFor(normal.Path);
                 doc = doc.WithAddedSlot(IndexSampler, path);
-                notes.Add($"Added an Index texture slot ({path}). Make that texture if it does not exist.");
+                notes.Add($"Added an Index texture slot ({path}). Make that texture if it doesn't exist.");
             }
         }
         return (doc, notes);
@@ -378,7 +420,23 @@ internal sealed class MaterialSession
             if (!taken(candidate))
                 return candidate;
         }
-        throw new IOException("No free path for the new texture was found beside " + path + ".");
+        throw new IOException("Could not find a free texture name beside " + path + ".");
+    }
+
+    /// <summary>
+    /// Where an image dropped on a slot reading <paramref name="slotPath"/> goes: a free _ie name beside it (an earlier
+    /// drop's _ie number left off). Never the slot's own path, so the drop is an edit undo can take back and the
+    /// character redraws, and never a path another file of the session holds.
+    /// </summary>
+    internal static string DroppedTexturePath(string slotPath, Func<string, bool> taken)
+    {
+        var stem = slotPath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) ? slotPath[..^".tex".Length] : slotPath;
+        var mark = stem.LastIndexOf("_ie", StringComparison.OrdinalIgnoreCase);
+        if (mark >= 0 && stem[(mark + 3)..].All(char.IsAsciiDigit))
+            stem = stem[..mark];
+        var start = stem + ".tex";
+        return FreeTexturePath(start, path => path.Equals(start, StringComparison.OrdinalIgnoreCase)
+                                              || path.Equals(slotPath, StringComparison.OrdinalIgnoreCase) || taken(path));
     }
 
     /// <summary>The index texture beside a normal map: …_norm.tex or …_n.tex becomes …_id.tex.</summary>

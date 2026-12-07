@@ -66,7 +66,7 @@ internal static class BlenderMotion
     public static (MotionClip Motion, BlenderMotionReport Report) Build(MotionClip fill, AnimationRead read, string gamePath, string clipName)
     {
         if (read.Times.Length != fill.Samples)
-            throw new InvalidDataException("Blender's reply doesn't fit this animation.");
+            throw new InvalidDataException("The data from Blender doesn't match this animation.");
         var skeleton = fill.Skeleton;
         var count = skeleton.Bones.Length;
         var slots = Enumerable.Repeat(-1, count).ToArray();

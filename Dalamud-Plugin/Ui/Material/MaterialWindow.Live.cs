@@ -44,6 +44,16 @@ internal sealed partial class MaterialWindow
         return live.IsValid();
     }
 
+    /// <summary>The material this open window shows on the object, under the paths the game may have loaded it as, for the look picker; framework thread.</summary>
+    internal OpenMaterial? Showing(int objectIndex)
+    {
+        if (!IsOpen || session is not { } current || current.Source.ObjectIndex != objectIndex)
+            return null;
+        var source = current.Source;
+        return new OpenMaterial(MaterialPathMatch.Candidates(source.GamePath, source.IsGameData ? null : source.ActualPath, preview.FileFor(source.GamePath)),
+            current.Current);
+    }
+
     /// <summary>Writes a value edit into the loaded material; false when it can't be shown live (not on screen, or rows changed).</summary>
     private bool WriteLive(MaterialDocument doc)
     {
@@ -146,6 +156,7 @@ internal sealed partial class MaterialWindow
                 ["sessionShown"] = current?.PreviewShown ?? false,
             },
         };
+        state["pick"] = PickTestState();
         if (current == null)
             return state;
         state["source"] = new JsonObject

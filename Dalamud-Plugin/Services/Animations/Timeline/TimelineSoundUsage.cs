@@ -70,7 +70,7 @@ internal static class TimelineSoundUsage
         {
             var file = Path.GetFileName(path);
             var resource = resources.FirstOrDefault(r => string.Equals(r.GamePath, path, StringComparison.OrdinalIgnoreCase))
-                ?? throw new InvalidDataException($"{file} wasn't read for this save.");
+                ?? throw new InvalidDataException($"{file} wasn't loaded for this save.");
             if (resource.Hash != replacement.BaseHash)
                 throw new IOException($"{file} changed while saving. Open the timeline again.");
             if (resource.ModDirectory == null || resource.ModDirectory != edited.ModDirectory)

@@ -82,9 +82,9 @@ def validate_open(payload) -> dict:
     job_id = payload.get("jobId")
     manifest = payload.get("manifestPath")
     if not isinstance(job_id, str) or len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
-        raise ValueError("The job id is invalid.")
+        raise ValueError("The job ID is invalid.")
     if not isinstance(manifest, str) or not manifest.lower().endswith("job.json") or len(manifest) > 1024:
-        raise ValueError("The manifest path is invalid.")
+        raise ValueError("The job file path is invalid.")
     return {"jobId": job_id, "manifestPath": manifest}
 
 

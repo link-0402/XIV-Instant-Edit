@@ -21,8 +21,7 @@ internal sealed partial class PhysicsWindow
             ["findProblem"] = findProblem,
             ["loading"] = loading != null,
             ["working"] = working != null,
-            ["fitting"] = fitting != null || refitting != null,
-            ["fitTipAt"] = TipAt.ToString(),
+            ["fitting"] = fitting != null,
             ["message"] = message,
             ["messageSeverity"] = messageSeverity.ToString(),
             ["autoPreview"] = config.PhysicsAutoPreview,
@@ -40,12 +39,30 @@ internal sealed partial class PhysicsWindow
                 ["identifier"] = mod.Identifier.ToString(),
             }).ToArray()),
             ["saveName"] = saveName,
+            ["hairSave"] = hairSave.ToString(),
+            ["hairSaveProblem"] = hairSaveProblem,
+            ["saveIntoMod"] = intoFile is null ? null : hairSave == HairSaveTarget.HairMod ? intoFile.HairMod?.Directory : intoFile.Owner,
             ["moving"] = Moving ? playback.Timeline.ToString() : null,
             ["overlay"] = OverlayWanted,
             ["overlayShown"] = config.PhysicsShowOverlay,
             ["overlayParts"] = ((PhysicsOverlayShown)config.PhysicsOverlayShown).ToString(),
             ["overlayHover"] = overlayLit.Part?.ToString(),
             ["overlayHoverShape"] = overlayLit.Shape,
+            ["selection"] = selection is null ? null : new JsonObject
+            {
+                ["point"] = selection.Point is { } point ? $"{point.Simulator}/{point.Chain}/{point.Node}" : null,
+                ["shape"] = selection.Shape,
+                ["row"] = selection.Row is { } row ? $"{row.Kind} {row.Index}" : null,
+            },
+            ["focus"] = new JsonObject
+            {
+                ["kind"] = focus.Kind.ToString(),
+                ["area"] = focus.Area,
+                ["chain"] = focus.Chain,
+                ["node"] = focus.Node,
+                ["shape"] = focus.Shape,
+            },
+            ["mirrorSides"] = bothSides,
         };
         if (target is { } found)
         {
@@ -57,7 +74,19 @@ internal sealed partial class PhysicsWindow
                 ["skeletonFamily"] = found.Character.Skeleton.Family,
                 ["bones"] = found.Character.Skeleton.Count,
                 ["collection"] = found.CollectionName,
-                ["physics"] = Loaded(found.Physics),
+                ["physics"] = Loaded(found.File(PhysicsSlot.Body)),
+                ["files"] = new JsonArray(found.Files.Select(file => (JsonNode)new JsonObject
+                {
+                    ["slot"] = file.Slot.ToString(),
+                    ["gamePath"] = file.GamePath,
+                    ["label"] = file.Label,
+                    ["mod"] = file.Mod,
+                    ["owner"] = file.Owner,
+                    ["preview"] = file.Preview,
+                    ["problem"] = file.Problem,
+                    ["managedHair"] = file.ManagedHair,
+                    ["hairMod"] = file.HairMod?.Directory,
+                }).ToArray()),
                 ["skeleton"] = Loaded(found.Skeleton),
             };
         }
@@ -70,6 +99,8 @@ internal sealed partial class PhysicsWindow
                 ["sourceLabel"] = current.Source.Label,
                 ["sourcePath"] = current.Source.Path,
                 ["sourceMod"] = current.Source.Mod,
+                ["slot"] = current.Slot.ToString(),
+                ["gamePath"] = current.GamePath,
                 ["race"] = current.Race,
                 ["dirty"] = current.Dirty,
                 ["revision"] = current.Revision,

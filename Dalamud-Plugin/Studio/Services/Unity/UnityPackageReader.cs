@@ -25,6 +25,19 @@ internal static class UnityPackageReader
     private const int MaxYamlBytes = 4 * 1024 * 1024;
     private const int MaxMetaBytes = 256 * 1024;
     private const int MaxPreviewBytes = 1024 * 1024;
+    private const int MaxPathnameBytes = 64 * 1024;
+
+    /// <summary>All the meta text and thumbnails a scan keeps; past it they are no longer kept (a package of zeros must not fill memory).</summary>
+    internal static long MaxKeptBytes = 256L * 1024 * 1024;
+
+    /// <summary>The largest single asset an extraction writes.</summary>
+    internal static long MaxEntryBytes = 4L * 1024 * 1024 * 1024;
+
+    /// <summary>The most one extraction writes in all; past it the run stops and is cleaned up.</summary>
+    internal static long MaxExtractedBytes = 16L * 1024 * 1024 * 1024;
+
+    /// <summary>The free space on the drive of a path (a test stands in a small drive).</summary>
+    internal static Func<string, long> FreeSpaceOf = FreeSpace;
 
     private static readonly byte[] YamlMagic = Encoding.ASCII.GetBytes("%YAML");
 
@@ -40,30 +53,57 @@ internal static class UnityPackageReader
         var yaml      = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         int count = 0;
+        long kept = 0;   // what the kept entries take in memory: text at two bytes a character
+        bool full = false;
+        // Whether another entry of this size still fits the scan's budget; the first miss is reported.
+        bool HasRoom(long bytes)
+        {
+            if (kept + bytes <= MaxKeptBytes)
+                return true;
+            if (!full)
+            {
+                full = true;
+                result.Warnings.Add("The package is too large to scan completely; some assets, materials, thumbnails and import settings were skipped.");
+            }
+            return false;
+        }
         ForEachEntry(path, ct, (guid, file, entry) =>
         {
             if (++count % 50 == 0)
-                progress($"Reading the package ({count} entries)");
+                progress($"Reading package ({count} entries)");
             switch (file)
             {
                 case "pathname":
-                    if (ReadText(entry, 64 * 1024) is { } text)
+                    if (HasRoom(Math.Min(entry.Length, MaxPathnameBytes) * 2) && ReadText(entry, MaxPathnameBytes) is { } text)
                     {
-                        pathnames[guid] = FirstLine(text);
+                        var line = FirstLine(text);
+                        kept += line.Length * 2L - (pathnames.TryGetValue(guid, out var oldLine) ? oldLine.Length * 2L : 0);
+                        pathnames[guid] = line;
                         // Text read before its path was known (an animation clip, a scene) that turns
                         // out not to be a material or prefab is let go of at once.
-                        if (UnityAsset.KindOf(pathnames[guid]) is not (UnityAssetKind.Material or UnityAssetKind.Prefab)
+                        if (UnityAsset.KindOf(line) is not (UnityAssetKind.Material or UnityAssetKind.Prefab)
                             && yaml.Remove(guid, out var dropped))
+                        {
+                            kept -= dropped.Length * 2L;
                             result.BufferedAssetBytes -= System.Text.Encoding.UTF8.GetByteCount(dropped);
+                        }
                     }
                     break;
                 case "asset.meta":
-                    if (ReadText(entry, MaxMetaBytes) is { } meta)
+                    // A model's meta can run far longer (its rig, its clips), but all that is read
+                    // from one (the GUID, the texture type, the material remap) comes at its start.
+                    if (HasRoom(Math.Min(entry.Length, MaxMetaBytes) * 2) && ReadHead(entry, MaxMetaBytes) is { } meta)
+                    {
+                        kept += meta.Length * 2L - (metas.TryGetValue(guid, out var oldMeta) ? oldMeta.Length * 2L : 0);
                         metas[guid] = meta;
+                    }
                     break;
                 case "preview.png":
-                    if (entry.Length <= MaxPreviewBytes && ReadBytes(entry, MaxPreviewBytes) is { } png)
+                    if (entry.Length <= MaxPreviewBytes && HasRoom(entry.Length) && ReadBytes(entry, MaxPreviewBytes) is { } png)
+                    {
+                        kept += png.Length - (previews.TryGetValue(guid, out var oldPng) ? oldPng.Length : 0);
                         previews[guid] = png;
+                    }
                     break;
                 case "asset":
                     sizes[guid] = entry.Length;
@@ -73,8 +113,9 @@ internal static class UnityPackageReader
                     bool wanted = pathnames.TryGetValue(guid, out var known)
                         ? UnityAsset.KindOf(known) is UnityAssetKind.Material or UnityAssetKind.Prefab
                         : true;
-                    if (wanted && entry.Length <= MaxYamlBytes && ReadYaml(entry) is { } body)
+                    if (wanted && entry.Length <= MaxYamlBytes && HasRoom(entry.Length * 2) && ReadYaml(entry) is { } body)
                     {
+                        kept += body.Length * 2L - (yaml.TryGetValue(guid, out var oldBody) ? oldBody.Length * 2L : 0);
                         yaml[guid] = body;
                         result.BufferedAssetBytes += entry.Length;
                     }
@@ -87,16 +128,18 @@ internal static class UnityPackageReader
             if (!sizes.TryGetValue(guid, out var size))
                 continue;   // a folder: it has a path and a meta file, but no asset
             var kind = UnityAsset.KindOf(packagePath);
-            var meta = metas.TryGetValue(guid, out var m) ? UnityYaml.ReadMeta(m) : (null, -1);
+            var metaText = metas.GetValueOrDefault(guid);
+            var meta = metaText != null ? UnityYaml.ReadMeta(metaText) : (null, -1);
             result.Assets.Add(new UnityAsset
             {
-                Guid        = guid.ToLowerInvariant(),
-                PackagePath = packagePath,
-                Kind        = kind,
-                Size        = size,
-                PreviewPng  = previews.GetValueOrDefault(guid),
-                TextureType = kind == UnityAssetKind.Texture ? meta.TextureType : -1,
-                Selected    = kind is UnityAssetKind.Texture or UnityAssetKind.Model,
+                Guid          = guid.ToLowerInvariant(),
+                PackagePath   = packagePath,
+                Kind          = kind,
+                Size          = size,
+                PreviewPng    = previews.GetValueOrDefault(guid),
+                TextureType   = kind == UnityAssetKind.Texture ? meta.TextureType : -1,
+                MaterialRemap = kind == UnityAssetKind.Model && metaText != null ? UnityYaml.ReadMaterialRemap(metaText) : new Dictionary<string, string>(),
+                Selected      = kind is UnityAssetKind.Texture or UnityAssetKind.Model,
             });
 
             if (!yaml.TryGetValue(guid, out var body))
@@ -120,14 +163,21 @@ internal static class UnityPackageReader
     /// earlier extraction of the package it would have replaced is kept (see <see cref="Stash.ExtractionFolder"/>).
     /// </summary>
     public static UnityExtraction Extract(UnityScanResult scan, string outputDir, Action<string> progress, CancellationToken ct)
+        => Extract(new[] { scan }, outputDir, progress, ct);
+
+    /// <summary>
+    /// Several packages extracted together, into one folder named after the first, so a material in
+    /// one finds its textures in another. Where two packages write the same path, the first one's file is kept.
+    /// </summary>
+    public static UnityExtraction Extract(IReadOnlyList<UnityScanResult> scans, string outputDir, Action<string> progress, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        var source = Path.GetFullPath(scan.PackagePath);
-        var claim = Stash.ExtractionFolder.Claim(outputDir, PathNormalizer.SafeSegment(scan.PackageName), folder => IsOwnRun(folder, source));
+        var sources = scans.Select(s => Path.GetFullPath(s.PackagePath)).ToList();
+        var claim = Stash.ExtractionFolder.Claim(outputDir, PathNormalizer.SafeSegment(scans[0].PackageName), folder => IsOwnRun(folder, sources));
         bool finished = false;
         try
         {
-            var extraction = Write(scan, claim.Path, progress, ct);
+            var extraction = Write(scans, claim.Path, progress, ct);
             finished = true;
             return extraction;
         }
@@ -138,53 +188,91 @@ internal static class UnityPackageReader
         }
     }
 
-    private static UnityExtraction Write(UnityScanResult scan, string root, Action<string> progress, CancellationToken ct)
+    private static UnityExtraction Write(IReadOnlyList<UnityScanResult> scans, string root, Action<string> progress, CancellationToken ct)
     {
         var result = new UnityExtraction { RootFolder = root };
         var rootFull = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-
-        var targets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var asset in scan.Assets.Where(a => a.Selected && a.Extractable))
-        {
-            var relative = SafeRelative(asset.PackagePath);
-            var target = relative == null ? null : Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
-            if (target == null || !target.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
-            {
-                result.Refused.Add(asset.PackagePath);
-                continue;
-            }
-            targets[asset.Guid] = target;
-        }
-
         var report = new StringBuilder();
-        report.AppendLine($"Extracted from {scan.PackagePath} on {DateTime.Now:yyyy-MM-dd HH:mm}");
-        int done = 0;
+
+        // Per package, GUID → file; a GUID or path an earlier package already writes is left to that one.
+        var targets = scans.Select(_ => new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)).ToList();
+        var guids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < scans.Count; i++)
+            foreach (var asset in scans[i].Assets.Where(a => a.Selected && a.Extractable))
+            {
+                var relative = SafeRelative(asset.PackagePath);
+                var target = relative == null ? null : Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
+                if (target == null || !target.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Refused.Add(asset.PackagePath);
+                    continue;
+                }
+                if (!guids.Add(asset.Guid))
+                    continue;
+                if (!paths.Add(target))
+                {
+                    result.Skipped++;
+                    report.AppendLine($"skipped  {asset.PackagePath} from {scans[i].PackageName}: already written by an earlier package");
+                    continue;
+                }
+                targets[i][asset.Guid] = target;
+            }
+
+        report.Insert(0, $"Extracted from {string.Join(", ", scans.Select(s => s.PackagePath))} on {DateTime.Now:yyyy-MM-dd HH:mm}{Environment.NewLine}");
+        int done = 0, total = targets.Sum(t => t.Count);
+        long written = 0;
         try
         {
             Directory.CreateDirectory(root);
-            ForEachEntry(scan.PackagePath, ct, (guid, file, entry) =>
+            // The whole run has to fit the drive, not each file on its own. (One over the size cap fails on its own below.)
+            long needed = 0;
+            for (int i = 0; i < scans.Count; i++)
+                foreach (var asset in scans[i].Assets.Where(a => targets[i].ContainsKey(a.Guid) && a.Size <= MaxEntryBytes))
+                    needed += asset.Size;
+            if (needed > FreeSpaceOf(root))
+                throw new IOException("The drive does not have enough free space for the ticked files.");
+            for (int i = 0; i < scans.Count; i++)
             {
-                if (file != "asset" || !targets.TryGetValue(guid, out var target) || entry.DataStream == null)
-                    return;
-                progress($"Writing {Path.GetFileName(target)} ({++done} of {targets.Count})");
-                try
+                var wanted = targets[i];
+                ForEachEntry(scans[i].PackagePath, ct, (guid, file, entry) =>
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                    // Listed before it is written, so even a half-written file is known to be ours.
-                    result.FileByGuid[guid] = target;
-                    using (var output = File.Create(target))
-                        entry.DataStream.CopyTo(output);
-                    result.WrittenFiles.Add(target);
-                    report.AppendLine($"written  {target}");
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    result.Failed++;
-                    report.AppendLine($"FAILED   {target}: {ex.Message}");
-                    try { File.Delete(target); result.FileByGuid.Remove(guid); }
-                    catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { /* stays listed, so the next run removes it */ }
-                }
-            });
+                    if (file != "asset" || !wanted.TryGetValue(guid, out var target) || entry.DataStream == null)
+                        return;
+                    progress($"Writing {Path.GetFileName(target)} ({++done} of {total})");
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                        // The tar header's size is the package's word: refuse what is absurd or does not fit the drive.
+                        if (entry.Length > MaxEntryBytes || entry.Length > FreeSpaceOf(target))
+                            throw new IOException($"size ({entry.Length} bytes) exceeds the limit or available drive space");
+                        // Listed before it is written, so even a half-written file is known to be ours.
+                        result.FileByGuid[guid] = target;
+                        using (var output = File.Create(target))
+                        {
+                            var buffer = new byte[1 << 16];
+                            int read;
+                            while ((read = entry.DataStream.Read(buffer, 0, buffer.Length)) > 0)
+                            {
+                                ct.ThrowIfCancellationRequested();   // a large file stops part way
+                                written += read;
+                                if (written > MaxExtractedBytes)
+                                    throw new InvalidDataException("The package exceeds the maximum extracted size, so extraction was stopped.");
+                                output.Write(buffer, 0, read);
+                            }
+                        }
+                        result.WrittenFiles.Add(target);
+                        report.AppendLine($"written  {target}");
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        result.Failed++;
+                        report.AppendLine($"FAILED   {target}: {ex.Message}");
+                        try { File.Delete(target); result.FileByGuid.Remove(guid); }
+                        catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { /* stays listed, so the next run removes it */ }
+                    }
+                });
+            }
         }
         finally
         {
@@ -195,7 +283,7 @@ internal static class UnityPackageReader
             try
             {
                 File.WriteAllText(Path.Combine(root, "extract-report.txt"), report.ToString());
-                Stash.StashManifest.ForUnity(scan, result).Write(root);
+                Stash.StashManifest.ForUnity(scans, result).Write(root);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
@@ -206,16 +294,17 @@ internal static class UnityPackageReader
     }
 
     /// <summary>
-    /// Whether <paramref name="folder"/> holds nothing but an earlier extraction of <paramref name="source"/>:
-    /// its stash.json names that package and lists every file there. Files someone else put there
-    /// make it another's folder, which is never touched.
+    /// Whether <paramref name="folder"/> holds nothing but an earlier extraction of <paramref name="sources"/>:
+    /// its stash.json names those packages, no more and no fewer, and lists every file there besides
+    /// the models Blender saved into it (which the next run keeps). Files someone else put there make
+    /// it another's folder, which is never touched.
     /// </summary>
-    private static bool IsOwnRun(string folder, string source)
+    private static bool IsOwnRun(string folder, IReadOnlyList<string> sources)
     {
         try
         {
             var manifest = Stash.StashManifest.Read(folder);
-            if (manifest == null || !string.Equals(manifest.Source, source, StringComparison.OrdinalIgnoreCase))
+            if (manifest == null || !manifest.AllSources.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(sources))
                 return false;
             var prefix = Path.TrimEndingDirectorySeparator(folder) + Path.DirectorySeparatorChar;
             var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -230,7 +319,7 @@ internal static class UnityPackageReader
                     owned.Add(path);
             }
             foreach (var file in Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories))
-                if (!owned.Contains(Path.GetFullPath(file)))
+                if (!owned.Contains(Path.GetFullPath(file)) && !Stash.BlenderExports.IsBlenderFile(folder, file))
                     return false;
             return true;
         }
@@ -242,7 +331,9 @@ internal static class UnityPackageReader
 
     /// <summary>
     /// A package path made safe to write under the output folder: "Assets/A/b.png" becomes "A/b.png".
-    /// Null for a rooted path, a drive, or one that climbs with "..".
+    /// One that would land in the Blender/ folder or sidecar Blender saves into keeps "Assets/" (or gets it), so a
+    /// re-extraction never takes a model Blender saved for the package's. Null for a rooted path, a drive, or one
+    /// that climbs with "..".
     /// </summary>
     public static string? SafeRelative(string packagePath)
     {
@@ -252,6 +343,9 @@ internal static class UnityPackageReader
         var segments = path.Split('/').ToList();
         if (segments.Count > 1 && string.Equals(segments[0], "Assets", StringComparison.OrdinalIgnoreCase))
             segments.RemoveAt(0);
+        if (segments.Count > 1 && string.Equals(segments[0], Stash.BlenderExports.FolderName, StringComparison.OrdinalIgnoreCase) ||
+            segments.Count == 1 && segments[0].StartsWith(Stash.BlenderExports.FileName, StringComparison.OrdinalIgnoreCase))
+            segments.Insert(0, "Assets");
         if (segments.Any(s => s.Length == 0 || s is "." or ".."))
             return null;
         return string.Join('/', segments.Select(PathNormalizer.SafeSegment));
@@ -280,6 +374,12 @@ internal static class UnityPackageReader
         }
     }
 
+    private static long FreeSpace(string path)
+    {
+        try { return new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace; }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException) { return long.MaxValue; }   // network or odd roots: the other limits still apply
+    }
+
     private static string FirstLine(string text)
     {
         var end = text.IndexOf('\n');
@@ -297,6 +397,16 @@ internal static class UnityPackageReader
 
     private static string? ReadText(TarEntry entry, int max)
         => ReadBytes(entry, max) is { } bytes ? Encoding.UTF8.GetString(bytes) : null;
+
+    /// <summary>The entry's text, or only its first <paramref name="max"/> bytes when it is longer.</summary>
+    private static string? ReadHead(TarEntry entry, int max)
+    {
+        if (entry.DataStream == null)
+            return null;
+        var buffer = new byte[Math.Min(entry.Length, max)];
+        entry.DataStream.ReadExactly(buffer);
+        return Encoding.UTF8.GetString(buffer);
+    }
 
     /// <summary>The entry's text when it starts like a Unity YAML file; otherwise null, having read only its first bytes.</summary>
     private static string? ReadYaml(TarEntry entry)

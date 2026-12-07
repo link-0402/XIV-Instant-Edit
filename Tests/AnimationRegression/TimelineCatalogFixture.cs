@@ -1,7 +1,9 @@
-﻿using System.Buffers.Binary;
+using System.Buffers.Binary;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using Dalamud.Plugin.Services;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 
@@ -24,6 +26,7 @@ internal static class TimelineCatalogFixture
         {
             Catalog(check, temp);
             Imports(check, reject, temp);
+            FaceLibraries(check, temp);
         }
         finally { Directory.Delete(temp, true); }
     }
@@ -171,6 +174,10 @@ internal static class TimelineCatalogFixture
               !resident.Contains("cfxf_smile") && TimelineCatalogData.Empty.ResidentMotions == null,
             "a face many libraries hold is listed once, preferring its expression's library and knowing the others; " +
             "the always loaded faces are known by name");
+        check(data.MotionPacks.GetValueOrDefault("cfxf_smile").SequenceEqual(["smile", "emot/laugh"]) &&
+              data.MotionPacks.GetValueOrDefault("cfxl_lip_laugh").SequenceEqual(["emot/laugh"]) &&
+              !data.MotionPacks.ContainsKey("cfxf_angry") && TimelineCatalogData.Empty.MotionPacks.IsEmpty,
+            "every library a face or lip shape is in is known by motion name; always loaded ones have none");
         check(Expression("cfxf_laugh", "emot/laugh")!.Request(TimelineAddKind.Expression, 12, 30) ==
               new TimelineAddRequest(TimelineAddKind.Expression, 12, "cfxf_laugh", 30, "emot/laugh"),
             "a catalog item becomes the add request that places it");
@@ -222,7 +229,7 @@ internal static class TimelineCatalogFixture
             "unreadable mod settings and game files are noted, not fatal");
 
         var faceless = builder.Build(sheets, new TimelineCatalogKey(801, "f0003"));
-        check(faceless.Expressions.IsEmpty && faceless.LipShapes.IsEmpty && faceless.Notes.Contains("No face animations for f0003, so no expressions.") &&
+        check(faceless.Expressions.IsEmpty && faceless.LipShapes.IsEmpty && faceless.Notes.Contains("No face animations found for f0003; expressions are unavailable.") &&
               faceless.ModFiles.Count == 0 && faceless.Sounds.All(s => s.Origin == TimelineCatalogOrigin.Emote),
             "a face folder without animations offers no expressions and says so");
 
@@ -311,14 +318,14 @@ internal static class TimelineCatalogFixture
         string? message = null;
         try { TimelineImports.Effect(effectFile, _ => false); }
         catch (InvalidDataException e) { message = e.Message; }
-        check(message == "Missing next to the effect: a.atex, known.atex, c.scd.",
+        check(message == "Missing files next to the effect: a.atex, known.atex, c.scd.",
             "an effect missing files is refused, naming them");
         var many = Path.Combine(eff, "many.avfx");
         File.WriteAllBytes(many, Avfx(["x/1.atex", "x/2.atex", "x/3.atex", "x/4.atex", "x/5.atex"], []));
         message = null;
         try { TimelineImports.Effect(many, _ => false); }
         catch (InvalidDataException e) { message = e.Message; }
-        check(message == "Missing next to the effect: 1.atex, 2.atex, 3.atex and 2 more.", "a refusal names at most three missing files");
+        check(message == "Missing files next to the effect: 1.atex, 2.atex, 3.atex and 2 more.", "a refusal names at most three missing files");
         var spaced = Path.Combine(eff, "spaced.avfx");
         File.WriteAllBytes(spaced, Avfx(["vfx/te st/x.atex"], []));
         reject(() => TimelineImports.Effect(spaced, _ => true), "an effect naming a path the game cannot load is refused");
@@ -354,6 +361,178 @@ internal static class TimelineCatalogFixture
         var bytes = items.Concat(strings).ToArray();
         Int(bytes, 4, bytes.Length);
         return bytes;
+    }
+
+    /// <summary>
+    /// The expression sets installed mods add (FaceLibraryIndex): found in every option of a mod's
+    /// settings, the game's own and broken files left out, saved and read back like the skeleton
+    /// library, and offered only from mods the collection plays, each face from its own set.
+    /// </summary>
+    private static void FaceLibraries(Action<bool, string> check, string temp)
+    {
+        var empty = Tmb();
+        var mod = Path.Combine(temp, "faces-mod");
+        Directory.CreateDirectory(Path.Combine(mod, "pap"));
+        var mine = Path.Combine(mod, "pap", "mine.pap");
+        var other = Path.Combine(mod, "pap", "other.pap");
+        File.WriteAllBytes(mine, Pap(("cfxf_mine_grin", 17, empty), ("cfxf_angry", 17, empty), ("cfxl_mine_lip", 19, empty), ("cbem_body", 7, empty)));
+        File.WriteAllBytes(Path.Combine(mod, "pap", "smile.pap"), Pap(("cfxf_smile", 17, empty)));
+        File.WriteAllBytes(other, Pap(("cfxf_other", 17, empty)));
+        File.WriteAllBytes(Path.Combine(mod, "pap", "broken.pap"), [1, 2, 3]);
+        const string minePath = "chara/human/c0801/animation/f0002/nonresident/mine/faces.pap";
+        const string otherPath = "chara/human/c0101/animation/f0001/nonresident/other.pap";
+        File.WriteAllText(Path.Combine(mod, "meta.json"), new JsonObject
+        {
+            ["DefaultData"] = new JsonObject { ["Files"] = new JsonObject
+            {
+                [minePath] = "pap\\mine.pap",
+                ["chara/human/c0801/animation/f0002/nonresident/smile.pap"] = "pap/smile.pap",
+                ["chara/human/c0801/animation/f0002/nonresident/broken.pap"] = "pap/broken.pap",
+                ["chara/human/c0801/animation/f0002/nonresident/out.pap"] = "..\\outside.pap",
+                ["chara/human/c0801/animation/a0001/bt_common/emote/x.pap"] = "pap/other.pap",
+            } },
+            ["Groups"] = new JsonArray(new JsonObject
+            {
+                ["Options"] = new JsonArray(new JsonObject { ["Files"] = new JsonObject { [minePath] = "pap\\mine.pap", [otherPath] = "pap/other.pap" } }),
+            }),
+        }.ToJsonString());
+        var found = FaceLibraryIndex.Scan([("faces-mod", "My Faces", mod)],
+            path => path == "chara/human/c0801/animation/f0002/nonresident/smile.pap", File.ReadAllBytes, CancellationToken.None);
+        static string Shape(FaceLibrary l) => $"{l.Pack}|{l.Race}|{l.Face}|{l.GamePath}|{Path.GetFileName(l.File)}|{l.ModDirectory}|{l.ModName}|" +
+            string.Join(",", l.Motions.Select(m => m.Name + (m.Lip ? "+lip" : "")));
+        check(found.Select(Shape).SequenceEqual([
+                $"mine/faces|c0801|f0002|{minePath}|mine.pap|faces-mod|My Faces|cfxf_mine_grin,cfxf_angry,cfxl_mine_lip+lip",
+                $"other|c0101|f0001|{otherPath}|other.pap|faces-mod|My Faces|cfxf_other"]),
+            "a mod's expression sets are found in every option once, with their faces and lip shapes; the game's own, broken files, files " +
+            "outside the mod and other animations are left out");
+        check(FaceLibraryIndex.TryParse("Chara/Human/c0801/animation/f0002/nonresident/emot/laugh.pap", out var race, out var face, out var pack) &&
+              (race, face, pack) == ("c0801", "f0002", "emot/laugh") &&
+              !FaceLibraryIndex.TryParse("chara/human/c0801/animation/f0002/resident/face.pap", out _, out _, out _) &&
+              !FaceLibraryIndex.TryParse("chara/human/c08x1/animation/f0002/nonresident/a.pap", out _, out _, out _) &&
+              !FaceLibraryIndex.TryParse("chara/human/c0801/animation/f0002/nonresident/a/../b.pap", out _, out _, out _),
+            "only a race face's nonresident PAPs are expression sets, named as a TMPP can name them");
+
+        var built = new DateTime(2026, 10, 19, 12, 0, 0, DateTimeKind.Utc);
+        var states = found.ToDictionary(l => l.File, l => (true, 100L, built));
+        var json = FaceLibraryIndex.Serialize(found, built, file => states[file]);
+        check(FaceLibraryIndex.TryLoad(json, file => states[file], out var loaded, out var missing, out var changed, out var builtUtc) &&
+              loaded.Select(Shape).SequenceEqual(found.Select(Shape)) && missing == 0 && changed == 0 && builtUtc == built,
+            "a saved list reads back as it was built");
+        states[other] = (false, 0, DateTime.MinValue);
+        states[mine] = (true, 200L, built);
+        check(FaceLibraryIndex.TryLoad(json, file => states[file], out loaded, out missing, out changed, out _) &&
+              loaded.Length == 1 && loaded[0].Pack == "mine/faces" && missing == 1 && changed == 1,
+            "a saved list stays in use: removed files are left out and counted, changed ones kept and counted");
+        check(!FaceLibraryIndex.TryLoad("{", _ => default, out _, out _, out _, out _) &&
+              !FaceLibraryIndex.TryLoad(json.Replace("\"Version\":1", "\"Version\":9", StringComparison.Ordinal), _ => default, out _, out _, out _, out _) &&
+              !FaceLibraryIndex.TryLoad(json.Replace("mine/faces.pap", "mine/../faces.pap", StringComparison.Ordinal), file => states[file], out _, out _, out _, out _),
+            "an unreadable, unknown or tampered list is built again");
+
+        var twin = found[0] with { File = Path.Combine(mod, "pap", "twin.pap"), ModDirectory = "twin-mod" };
+        var candidates = new[] { twin, found[0], found[1] };
+        check(FaceLibraryIndex.Active(candidates, "c0801", "f0002", path => path == minePath ? mine.ToUpperInvariant() : null)
+                  .Select(l => l.ModDirectory).SequenceEqual(["faces-mod"]) &&
+              FaceLibraryIndex.Active(candidates, "c0801", "f0002", path => path).IsEmpty &&
+              FaceLibraryIndex.Active(candidates, "c0101", "f0001", path => path == otherPath ? other : null).Single().Pack == "other",
+            "only sets the collection resolves to their own file count, for the clip's race and face");
+        var resident = new HashSet<string>(StringComparer.Ordinal) { "cfxf_angry" };
+        var faces = FaceLibraryIndex.Items([found[0]], false, resident);
+        var lips = FaceLibraryIndex.Items([found[0]], true, resident);
+        check(faces.Length == 1 && faces[0] is { Path: "cfxf_mine_grin", Pack: "mine/faces", Origin: TimelineCatalogOrigin.Installed, Detail: "My Faces" } &&
+              faces[0].Label == TimelineCatalogBuilder.Readable("cfxf_mine_grin") && faces[0].Packs.SequenceEqual(["mine/faces"]) &&
+              lips.Single().Path == "cfxl_mine_lip",
+            "a set's faces and lip shapes are offered from it, named after its mod, without the always loaded ones");
+        var lengths = FaceLibraryIndex.Frames([new("cfxf_mine_grin", 17, 0, 0), new("cfxl_mine_lip", 19, 1, 0), new("cbem_body", 0, 2, 0),
+            new("cfxf_unread", 17, 3, 0), new("cfxf_mine_grin", 17, 4, 0)], new Dictionary<int, float> { [0] = 4f, [1] = 1 / 3f, [2] = 2f, [4] = 9f });
+        check(lengths.Count == 2 && lengths["cfxf_mine_grin"] == 120 && lengths["cfxl_mine_lip"] == 10,
+            "a set's face lengths are its faces' and lip shapes' own, the first of a name, without unread clips or other motions");
+        check(FaceLibraryIndex.Items([found[0]], false, resident, pack => pack == "mine/faces" ? lengths : null).Single().Frames == 120 &&
+              FaceLibraryIndex.Items([found[0]], true, resident, _ => null).Single().Frames == null && faces[0].Frames == null,
+            "a set's rows carry their own length once the set is read, and none before");
+
+        // The picker starts the list every frame: a failed build waits before it is tried again.
+        var builds = 0;
+        var cache = Directory.CreateDirectory(Path.Combine(temp, "face-cache")).FullName;
+        var index = new FaceLibraryIndex(() => { builds++; throw new IOException("Penumbra is not ready."); }, _ => false, () => cache,
+            () => true, DispatchProxy.Create<IPluginLog, QuietLog>());
+        var start = new DateTime(2026, 10, 23, 12, 0, 0, DateTimeKind.Utc);
+        index.Start(CancellationToken.None, start);
+        for (var frame = 1; frame <= 100; frame++)
+            index.Start(CancellationToken.None, start.AddMilliseconds(frame * 16));
+        var waited = builds;
+        index.Start(CancellationToken.None, start + FaceLibraryIndex.RetryDelay + TimeSpan.FromSeconds(2));
+        check(waited == 1 && builds == 2 && index.Status.State == FaceLibraryState.Failed,
+            $"a failed expression set build is tried again after a delay, not every frame (builds {waited}, then {builds})");
+
+        // Read my installed mods off, nothing saved: neither the picker's calls nor Rebuild read the mods until it is turned on.
+        var read = false;
+        var reads = 0;
+        var gatedCache = Directory.CreateDirectory(Path.Combine(temp, "face-cache-gated")).FullName;
+        FaceLibraryIndex Gated() => new(() => { reads++; return Task.FromResult(Array.Empty<(string, string, string)>()); }, _ => false,
+            () => gatedCache, () => read, DispatchProxy.Create<IPluginLog, QuietLog>());
+        var gated = Gated();
+        for (var frame = 0; frame < 10; frame++)
+            gated.Start(CancellationToken.None);
+        gated.RebuildAsync(CancellationToken.None).GetAwaiter().GetResult();
+        var offState = gated.Status.State;
+        var offReads = reads;
+        read = true;
+        gated.Start(CancellationToken.None);
+        SpinWait.SpinUntil(() => gated.Status.State is FaceLibraryState.Ready or FaceLibraryState.Failed, TimeSpan.FromSeconds(5));
+        check(offState == FaceLibraryState.Off && offReads == 0 && reads == 1 && gated.Status.State == FaceLibraryState.Ready,
+            $"with reading the mods off nothing is built, and the next call after turning it on builds the list (state {offState}, reads {offReads}, then {reads})");
+
+        // Off again, with the list now saved: it loads, and still nothing reads the mods.
+        read = false;
+        var saved = Gated();
+        saved.Start(CancellationToken.None);
+        SpinWait.SpinUntil(() => saved.Status.State is FaceLibraryState.Ready or FaceLibraryState.Off or FaceLibraryState.Failed, TimeSpan.FromSeconds(5));
+        saved.RebuildAsync(CancellationToken.None).GetAwaiter().GetResult();
+        check(saved.Status.State == FaceLibraryState.Ready && reads == 1,
+            $"with reading the mods off a saved list still loads and Rebuild reads nothing (state {saved.Status.State}, reads {reads})");
+
+        // A save into a library before anything loaded the saved list: the list loads first and takes the library in.
+        var library = Path.Combine(temp, "library-mod");
+        Directory.CreateDirectory(library);
+        const string libraryPath = "chara/human/c0801/animation/f0002/nonresident/library_pack.pap";
+        File.WriteAllBytes(Path.Combine(library, "faces.pap"), Pap(("cfxf_mine_grin", 17, empty), ("cfxl_sound_0123456789", 19, empty)));
+        File.WriteAllText(Path.Combine(library, "meta.json"),
+            new JsonObject { ["DefaultData"] = new JsonObject { ["Files"] = new JsonObject { [libraryPath] = "faces.pap" } } }.ToJsonString());
+        var updateCache = Directory.CreateDirectory(Path.Combine(temp, "face-cache-update", "face-libraries")).Parent!.FullName;
+        File.WriteAllText(Path.Combine(updateCache, "face-libraries", "face-libraries.json"), FaceLibraryIndex.Serialize(found, built, file =>
+        {
+            var info = new FileInfo(file);
+            return (info.Exists, info.Length, info.LastWriteTimeUtc);
+        }));
+        var scans = 0;
+        var unloaded = new FaceLibraryIndex(() => { scans++; return Task.FromResult(Array.Empty<(string, string, string)>()); }, _ => false,
+            () => updateCache, () => true, DispatchProxy.Create<IPluginLog, QuietLog>());
+        unloaded.UpdateAsync("library-mod", "Library", library, libraryPath).GetAwaiter().GetResult();
+        check(unloaded.Status.State == FaceLibraryState.Ready && scans == 0 &&
+              unloaded.Libraries.Select(l => l.ModDirectory).Order(StringComparer.Ordinal).SequenceEqual(["faces-mod", "faces-mod", "library-mod"]) &&
+              FaceLibraryIndex.Items(unloaded.Libraries.Where(l => l.ModDirectory == "library-mod"), true, null).Single().Path == "cfxl_sound_0123456789",
+            $"a save before the list loaded loads the saved list and adds its library, lips included, without reading every mod " +
+            $"(state {unloaded.Status.State}, scans {scans}, {unloaded.Libraries.Length} sets)");
+
+        // Nothing saved yet: a save doesn't start a build of every mod; the first build reads the library anyway.
+        var unsaved = new FaceLibraryIndex(() => { scans++; return Task.FromResult(Array.Empty<(string, string, string)>()); }, _ => false,
+            () => Directory.CreateDirectory(Path.Combine(temp, "face-cache-none")).FullName, () => true, DispatchProxy.Create<IPluginLog, QuietLog>());
+        unsaved.UpdateAsync("library-mod", "Library", library, libraryPath).GetAwaiter().GetResult();
+        check(unsaved.Status.State == FaceLibraryState.NotLoaded && scans == 0 && unsaved.Libraries.IsEmpty,
+            $"with no saved list a save builds nothing (state {unsaved.Status.State}, scans {scans})");
+
+        // A saved list that can't be read: a save loads nothing and reads no mod (only Settings or the picker build); the picker's next call still builds it.
+        var brokenCache = Directory.CreateDirectory(Path.Combine(temp, "face-cache-broken", "face-libraries")).Parent!.FullName;
+        File.WriteAllText(Path.Combine(brokenCache, "face-libraries", "face-libraries.json"), "{");
+        var brokenScans = 0;
+        var broken = new FaceLibraryIndex(() => { brokenScans++; return Task.FromResult(Array.Empty<(string, string, string)>()); }, _ => false,
+            () => brokenCache, () => true, DispatchProxy.Create<IPluginLog, QuietLog>());
+        broken.UpdateAsync("library-mod", "Library", library, libraryPath).GetAwaiter().GetResult();
+        var afterSave = (broken.Status.State, brokenScans, broken.Libraries.Length);
+        broken.Start(CancellationToken.None);
+        SpinWait.SpinUntil(() => broken.Status.State is FaceLibraryState.Ready or FaceLibraryState.Failed, TimeSpan.FromSeconds(5));
+        check(afterSave == (FaceLibraryState.NotLoaded, 0, 0) && brokenScans == 1 && broken.Status.State == FaceLibraryState.Ready,
+            $"with the saved list unreadable a save builds nothing, and the picker still builds it (after the save {afterSave}, then scans {brokenScans}, state {broken.Status.State})");
     }
 
     /// <summary>A PAP holding one clip per entry, each with its own timeline, aligned as the game aligns them.</summary>
@@ -402,4 +581,11 @@ internal static class TimelineCatalogFixture
         if (sounds.Length > 0) body.AddRange(Chunk("Emit", sounds.SelectMany(s => Chunk("SdNm", Text(s))).ToArray()));
         return Chunk("AVFX", [.. body]);
     }
+}
+
+/// <summary>An <see cref="IPluginLog"/> that drops everything.</summary>
+public class QuietLog : DispatchProxy
+{
+    protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        => targetMethod?.ReturnType is { IsValueType: true } type && type != typeof(void) ? Activator.CreateInstance(type) : null;
 }

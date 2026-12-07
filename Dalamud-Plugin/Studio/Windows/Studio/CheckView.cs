@@ -1,17 +1,19 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using InstantEdit.Services.Skeletons;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Backups;
 using InstantEdit.Studio.Services.Check;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.UI;
-using ComboWheel = InstantEdit.Ui.ComboWheel;
+using InstantEdit.Ui;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
@@ -87,19 +89,19 @@ internal sealed partial class CheckView
 
     private void DrawTopRow(CheckSession check)
     {
-        using (Gui.Disabled(check.Busy || _session.Project == null))
+        using (Lu.Disabled(check.Busy || _session.Project == null))
         {
-            if (Gui.IconTextButton(FontAwesomeIcon.Stethoscope, "Check the mod", "Trace every model, material and texture the mod's options use, and what the game would load."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Stethoscope, "Check mod", "Check every model, material and texture the mod's options use, and what the game loads."))
                 StartCheck();
         }
         ImGui.SameLine();
         var useCollection = check.UseCollection;
-        using (Gui.Disabled(!_host.PenumbraIpc.IsAvailable))
+        using (Lu.Disabled(!_host.PenumbraIpc.IsAvailable))
         {
             if (ImGui.Checkbox("Use my collection", ref useCollection))
                 check.UseCollection = useCollection;
         }
-        Gui.Tooltip("Also look at your Penumbra collection: whether the mod is on, which mod provides what this one lacks, and which of its files another mod replaces.");
+        Lu.Tooltip("Also checks your Penumbra collection: whether the mod is enabled and which other mods affect it.");
 
         ImGui.SameLine(0, Theme.S(18));
         ImGui.AlignTextToFramePadding();
@@ -109,7 +111,7 @@ internal sealed partial class CheckView
             ImGui.SameLine();
             ImGui.ProgressBar(progress.Total > 0 ? (float)progress.Current / progress.Total : 0, new Vector2(Theme.S(120), 0), string.Empty);
             ImGui.SameLine();
-            if (Gui.IconButton(FontAwesomeIcon.Times, "cancelcheck", "Stop the check"))
+            if (Lu.IconButton("cancelcheck", FontAwesomeIcon.Times, "Stop check"))
                 check.Cancel();
         }
         else if (check.OperationLabel is { } label)
@@ -121,17 +123,17 @@ internal sealed partial class CheckView
                 ImGui.ProgressBar((float)shown.Current / shown.Total, new Vector2(Theme.S(120), 0), string.Empty);
             }
             ImGui.SameLine();
-            if (Gui.IconButton(FontAwesomeIcon.Times, "canceloperation", "Stop. A batch stops after the file it is on; files already changed stay changed and can be restored."))
+            if (Lu.IconButton("canceloperation", FontAwesomeIcon.Times, "Stop after the current file. Finished files can be restored."))
                 check.Cancel();
         }
         else if (check.Report is { } report)
         {
             ImGui.TextColored(check.IsStale ? Theme.Warn : Theme.Faint,
-                check.IsStale ? "The mod changed since it was checked. Check it again." : $"Checked at {report.At.ToLocalTime():HH:mm}");
+                check.IsStale ? "The mod has changed since the last check. Check it again." : $"Checked at {report.At.ToLocalTime():HH:mm}");
         }
         else
         {
-            Gui.Hint("Not checked yet.");
+            Lu.Hint("Not checked yet.");
         }
 
         if (check.Error is { } error)
@@ -141,7 +143,7 @@ internal sealed partial class CheckView
             var lines = last.Message.Split('\n');
             ImGui.TextColored(last.Ok ? Theme.Good : Theme.Bad, lines[0]);
             if (lines.Length > 1)
-                Gui.Tooltip(last.Message);
+                Lu.Tooltip(last.Message);
         }
     }
 
@@ -149,9 +151,12 @@ internal sealed partial class CheckView
     {
         if (_session.Project is not { } project || Check.Busy)
             return;
-        var input = CheckInput.From(project, _host.GameData.VanillaFiles, _host.GameData, _host.PlayerRace(), null);
-        var ipc = _host.PenumbraIpc;
+        // Captured now, so a later Relocate can't change which folders the worker reads.
         var folder = project.FolderName;
+        var modRoot = Path.GetDirectoryName(project.FolderPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)) ?? string.Empty;
+        var input = CheckInput.From(project, _host.GameData.VanillaFiles, _host.GameData, _host.PlayerRace(), null,
+            () => HairSkeletonIds.Users(modRoot, folder));
+        var ipc = _host.PenumbraIpc;
         Check.Start(input, Check.UseCollection && ipc.IsAvailable ? () => PenumbraCollectionView.CaptureAsync(ipc, folder) : null);
         SelectedFinding = null;
     }
@@ -164,7 +169,7 @@ internal sealed partial class CheckView
         (CheckCategory.Variants,     "Item variants"),
         (CheckCategory.Races,        "Races"),
         (CheckCategory.Dependencies, "Other mods"),
-        (CheckCategory.Structure,    "The mod's files and meta.json"),
+        (CheckCategory.Structure,    "Mod files and meta.json"),
         (CheckCategory.Leftovers,    "Leftovers"),
     };
 
@@ -172,14 +177,14 @@ internal sealed partial class CheckView
     {
         if (report is null)
         {
-            Gui.HintWrapped("Check the mod to see why any of its items might not show up, and what can be fixed.");
+            Lu.HintWrapped("Check the mod to see why items may not show up and what can be fixed.");
             return;
         }
         if (report.Findings.Count == 0)
         {
-            Gui.Icon(FontAwesomeIcon.CheckCircle, Theme.Good);
+            Lu.Icon(FontAwesomeIcon.CheckCircle, Theme.Good);
             ImGui.SameLine();
-            ImGui.TextColored(Theme.Good, "Nothing found.");
+            ImGui.TextColored(Theme.Good, "No problems found.");
         }
 
         // The fix checkboxes in the order drawn last frame, for shift-click ranges.
@@ -206,7 +211,7 @@ internal sealed partial class CheckView
                     DrawFinding(report, finding);
             }
             foreach (var note in report.Notes)
-                Gui.HintWrapped(note);
+                Lu.HintWrapped(note);
         }
         ImGui.EndChild();
         DrawApplyFooter(report);
@@ -215,7 +220,7 @@ internal sealed partial class CheckView
     private void DrawFinding(ModCheckReport report, CheckFinding finding)
     {
         ImGui.PushID(finding.Key);
-        Gui.Icon(SeverityIcon(finding.Severity), Gui.SeverityColor(finding.Severity));
+        Lu.Icon(SeverityIcon(finding.Severity), LocalWidgets.SeverityColor(finding.Severity));
         ImGui.SameLine();
         if (ImGui.Selectable($"{finding.Title}##sel", SelectedFinding == finding.Key, ImGuiSelectableFlags.None,
                 new Vector2(ImGui.CalcTextSize(finding.Title).X, 0)))
@@ -223,7 +228,7 @@ internal sealed partial class CheckView
             SelectedFinding = finding.Key;
             SelectedTexture = null;
         }
-        Gui.Tooltip(finding.Detail);
+        Lu.Tooltip(finding.Detail);
         if (finding.Where is { } where)
         {
             ImGui.SameLine();
@@ -232,7 +237,7 @@ internal sealed partial class CheckView
         if (FindNode(finding) is { } node)
         {
             ImGui.SameLine();
-            if (Gui.IconButton(FontAwesomeIcon.Sitemap, "showres", "Show in Resources"))
+            if (Lu.IconButton("showres", FontAwesomeIcon.Sitemap, "Show in Resources"))
             {
                 _session.GoToView(StudioView.Resources);
                 _session.Focus(node.Target);
@@ -246,12 +251,12 @@ internal sealed partial class CheckView
                 continue;
             ImGui.Indent(Theme.S(24));
             var ticked = selection.IsTicked(repair.Id);
-            using (Gui.Disabled(Check.Busy))
+            using (Lu.Disabled(Check.Busy))
             {
                 if (ImGui.Checkbox($"{repair.Title}##{repair.Id}", ref ticked))
                     TickClicked(selection, repair.Id, ticked);
             }
-            Gui.Tooltip($"{repair.Explanation}\n\nShift-click to set every fix from the last one you clicked.");
+            Lu.Tooltip($"{repair.Explanation}\n\nShift-click to tick a range of fixes.");
             _drawnRepairs.Add(repair.Id);
             if (repair.Candidates is { Count: > 1 } candidates)
             {
@@ -264,12 +269,12 @@ internal sealed partial class CheckView
                     {
                         if (ImGui.Selectable($"{candidate.Label}##{candidate.Label}", candidate.Label == current))
                             selection.Choose(repair.Id, candidate.Label);
-                        Gui.Tooltip($"{candidate.Confidence} confidence: {candidate.Reason}");
+                        Lu.Tooltip($"{candidate.Confidence} confidence: {candidate.Reason}");
                     }
                     ImGui.EndCombo();
                 }
-                else if (!Check.Busy && ComboWheel.Steps() is var steps and not 0
-                         && ComboWheel.Pick(candidates, candidate => candidate.Label == current, steps).Label is var picked && picked != current)
+                else if (!Check.Busy && LinkUi.ComboWheel.Steps() is var steps and not 0
+                         && LinkUi.ComboWheel.Pick(candidates, candidate => candidate.Label == current, steps).Label is var picked && picked != current)
                     selection.Choose(repair.Id, picked);
             }
             ImGui.Unindent(Theme.S(24));
@@ -293,12 +298,12 @@ internal sealed partial class CheckView
         var ids = findings.SelectMany(f => f.RepairIds).Distinct().ToArray();
         if (ids.Length == 0 || Check.Selection is not { } selection)
             return;
-        Gui.Tooltip("Right-click to tick or untick all fixes here.");
+        Lu.Tooltip("Right-click to tick or untick all fixes here.");
         if (!ImGui.BeginPopupContextItem($"##catmenu{(int)category}"))
             return;
-        using (Gui.Disabled(Check.Busy))
+        using (Lu.Disabled(Check.Busy))
         {
-            if (ImGui.MenuItem(ids.Length == 1 ? "Tick the fix here" : $"Tick all {ids.Length} fixes here"))
+            if (ImGui.MenuItem(ids.Length == 1 ? "Tick this fix" : $"Tick all {ids.Length} fixes here"))
                 selection.SetMany(ids, true);
             if (ImGui.MenuItem("Untick all fixes here"))
                 selection.SetMany(ids, false);
@@ -313,33 +318,33 @@ internal sealed partial class CheckView
             return;
         ImGui.Separator();
         var deleteReleased = selection.DeleteReleasedFiles;
-        using (Gui.Disabled(Check.Busy))
+        using (Lu.Disabled(Check.Busy))
         {
-            if (ImGui.Checkbox("Also delete files the fixes leave unused", ref deleteReleased))
+            if (ImGui.Checkbox("Also delete files left unused by fixes", ref deleteReleased))
                 selection.DeleteReleasedFiles = deleteReleased;
         }
-        Gui.Tooltip("Files a removed or changed redirection pointed at, when nothing else uses them. They are backed up first.");
+        Lu.Tooltip("Deletes files left unused by a removed or changed redirection, backing them up first.");
 
         var count = selection.Count;
         var why = count == 0 ? "Tick the fixes to apply."
-            : Check.Busy ? "Wait until the check or the change under way is done."
-            : RepairApplier.WhyNot(_session.Project, report, _editor.Sync.Busy, _host.PenumbraIpc.IsAvailable, Check.IsStale);
-        using (Gui.Disabled(why != null))
+            : Check.Busy ? "Wait until the current check or operation finishes."
+            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
+            : RepairApplier.WhyNot(_session.Project, report, _editor.Sync.Busy, _host.PenumbraIpc.IsAvailable, Check.IsStale, _editor.IsReplacing);
+        using (Lu.Disabled(why != null))
         {
-            if (Gui.PrimaryButton(FontAwesomeIcon.Wrench, count == 1 ? "Apply 1 fix" : $"Apply {count} fixes", Theme.S(200),
-                    why ?? "Back up what changes, make the fixes, and check the mod again."))
+            bool applyClicked = Lu.PrimaryButton(count == 1 ? "Apply 1 fix" : $"Apply {count} fixes", FontAwesomeIcon.Wrench, width: Theme.S(200));
+            Lu.Tooltip(why ?? "Back up affected files, apply the fixes, and check the mod again.");
+            if (applyClicked)
                 StartApply(report, selection);
         }
-        if (why != null)
-            Gui.Tooltip(why);
 
-        using (Gui.Disabled(Check.Busy || report.Repairs.Count == 0))
+        using (Lu.Disabled(Check.Busy || report.Repairs.Count == 0))
         {
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.CheckSquare, "Tick all", "Tick every fix in the list. Of two fixes that can't both be made, only the first."))
+            if (Lu.IconTextButton(FontAwesomeIcon.CheckSquare, "Tick all", "Tick every fix, keeping only the first where two conflict."))
                 selection.SetMany(report.Repairs.Select(repair => repair.Id), true);
             ImGui.SameLine();
-            if (Gui.IconTextButton(FontAwesomeIcon.Square, "Untick all", "Untick every fix in the list."))
+            if (Lu.IconTextButton(FontAwesomeIcon.Square, "Untick all", "Untick every fix in the list."))
                 selection.SetMany(report.Repairs.Select(repair => repair.Id), false);
         }
     }
@@ -371,15 +376,16 @@ internal sealed partial class CheckView
     {
         if (report is null || report.Variants.Count == 0)
         {
-            Gui.HintWrapped(report is null ? "Check the mod to see its items' variants." : "The mod has no gear, weapon or monster models with variants.");
+            Lu.HintWrapped(report is null ? "Check the mod to see its item variants." : "The mod has no gear, weapon or monster models with variants.");
             return;
         }
         foreach (var table in report.Variants)
         {
             ImGui.PushID(table.ModelPath + table.Option.Serialize());
-            Gui.SectionHeader(FileName(table.ModelPath), $"{table.ModelPath}\n{table.Where}");
+            Lu.SectionHeader(FileName(table.ModelPath));
+            Lu.Tooltip($"{table.ModelPath}\n{table.Where}");
             if (table.Note is { } note)
-                Gui.HintWrapped(note);
+                Lu.HintWrapped(note);
             if (ImGui.BeginTable("##variants", 5, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingStretchProp))
             {
                 ImGui.TableSetupColumn("Variant", ImGuiTableColumnFlags.WidthFixed, Theme.S(56));
@@ -400,7 +406,7 @@ internal sealed partial class CheckView
                     ImGui.TableNextColumn();
                     ImGui.TextUnformatted($"0x{row.AttributeMask:X3}");
                     ImGui.TableNextColumn();
-                    ImGui.TextColored(row.Status is { } status ? Gui.SeverityColor(status) : Theme.Good, row.Summary);
+                    ImGui.TextColored(row.Status is { } status ? LocalWidgets.SeverityColor(status) : Theme.Good, row.Summary);
                 }
                 ImGui.EndTable();
             }
@@ -413,14 +419,15 @@ internal sealed partial class CheckView
     {
         if (report is null || report.Races.Count == 0)
         {
-            Gui.HintWrapped(report is null ? "Check the mod to see which races wear its gear." : "The mod has no gear models made for a race.");
+            Lu.HintWrapped(report is null ? "Check the mod to see which races wear its gear." : "The mod has no race-specific gear models.");
             return;
         }
         var selection = Check.Selection;
         foreach (var table in report.Races)
         {
             ImGui.PushID(table.Label);
-            Gui.SectionHeader(table.Label, $"The mod ships models for {string.Join(", ", table.Shipped.Select(RaceInfo.NameOf))}.");
+            Lu.SectionHeader(table.Label);
+            Lu.Tooltip($"The mod includes models for {string.Join(", ", table.Shipped.Select(RaceInfo.NameOf))}.");
             if (ImGui.BeginTable("##races", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH | ImGuiTableFlags.SizingStretchProp))
             {
                 ImGui.TableSetupColumn("Race");
@@ -443,12 +450,13 @@ internal sealed partial class CheckView
                     if (row.RepairId is { } repairId && selection is not null)
                     {
                         var ticked = selection.IsTicked(repairId);
-                        using (Gui.Disabled(Check.Busy))
+                        using (Lu.Disabled(Check.Busy))
                         {
                             if (ImGui.Checkbox($"##{repairId}", ref ticked))
                                 selection.Set(repairId, ticked);
                         }
-                        Gui.Tooltip(report.Find(repairId)?.Explanation);
+                        if (report.Find(repairId)?.Explanation is { } explanation)
+                            Lu.Tooltip(explanation);
                         ImGui.SameLine();
                     }
                     ImGui.TextColored(row.UsesModModel ? Theme.Good : Theme.Muted, row.UsesModModel ? "Yes" : "No");

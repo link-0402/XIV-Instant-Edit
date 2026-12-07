@@ -15,6 +15,8 @@ internal static class TextureFiles
 {
     public const string CacheFolder = "XIV Instant Edit";
     public const string LegacyCacheFolder = "XIV-Instant-Edit";
+    /// <summary>The cache root's ownership marker.</summary>
+    internal const string CacheMarker = ".instant-edit-cache.json";
     private const string CacheSchema = "instant-edit.cache";
     private const int CacheVersion = 1;
     // Top-level entries the plugin or the Blender add-on write into the cache.
@@ -22,19 +24,25 @@ internal static class TextureFiles
     private static readonly HashSet<string> OwnedRootDirectories = new(StringComparer.OrdinalIgnoreCase)
     {
         "imports", "exports", "backups", "texture-edits", "AnimationEdits", "skeleton-library", "Contexts", "painter", "game-exports",
-        "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports",
+        "texture-backups", "animation-preview", "physics-preview", "mod-backups", "package-imports", "face-libraries", "history-kept", "item-effect-preview",
     };
     private static readonly HashSet<string> OwnedRootFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "TextureSessions.json", "TextureSessions.json.tmp", "pending-context-revocations.json",
         "library-scans.json", "library-scans.json.tmp",
+        "ModBackups.json", "ModBackups.json.tmp", "CompressedTextures.json", "CompressedTextures.json.tmp",
+        "History.json", "History.json.tmp",
     };
     private static readonly System.Text.RegularExpressions.Regex OwnedRootTemporary = new(
-        @"^\.pending-context-revocations\.json\.[0-9a-f]{32}\.tmp$",
+        // The second form is a copy CacheMove hasn't checked yet; it removes leftovers itself. The third is the save history's
+        // atomic write cut off. The fourth is a list that couldn't be read, set aside by ModBackupStore, TextureBackupStore or HistoryLog.
+        @"^((\.pending-context-revocations\.json|\.cache-move|History\.json)\.[0-9a-f]{32}\.tmp|(ModBackups|CompressedTextures|History)\.json\.unreadable-\d{8}T\d{6})$",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     public const int MaxBytes = 512 * 1024 * 1024;
     public const int MaxDimension = 8192;
-    private const uint Uncompressed = (uint)TexFile.TextureFormat.B8G8R8A8;
+    /// <summary>The smallest side a new texture may have: one 4 × 4 block.</summary>
+    public const int MinDimension = 4;
+    internal const uint Uncompressed = (uint)TexFile.TextureFormat.B8G8R8A8;
     public static string Hash(ReadOnlySpan<byte> data) => Convert.ToHexString(SHA256.HashData(data));
     public static TextureType OutputType(uint format) => (TexFile.TextureFormat)format switch
     {
@@ -54,9 +62,6 @@ internal static class TextureFiles
     };
 
     public static bool IsBlockCompressed(uint format) => OutputType(format) != TextureType.RgbaTex;
-
-    /// <summary>Encoding for the next save: the captured format, or uncompressed when recompression is off.</summary>
-    public static uint SaveFormat(TextureEditSession session, bool recompress) => recompress ? session.Format : Uncompressed;
 
     /// <summary>A session's destination holds either its captured format or an uncompressed save.</summary>
     public static bool IsSessionFormat(uint format, TextureEditSession session) => format == session.Format || format == Uncompressed;
@@ -81,7 +86,7 @@ internal static class TextureFiles
     {
         EnsureLocalPath(root);
         Directory.CreateDirectory(root);
-        var marker = Path.Combine(root, ".instant-edit-cache.json");
+        var marker = Path.Combine(root, CacheMarker);
         if (File.Exists(marker))
         {
             using var document = JsonDocument.Parse(File.ReadAllText(marker));
@@ -89,21 +94,21 @@ internal static class TextureFiles
                 schema.GetString() != CacheSchema ||
                 !document.RootElement.TryGetProperty("version", out var version) ||
                 version.GetInt32() != CacheVersion)
-                throw new IOException("The cache ownership marker is invalid.");
+                throw new IOException("The cache folder's marker file is invalid.");
         }
         else
         {
             // Temp cleaners delete the marker once it is old, while newer cache files
             // survive. A folder holding only entries this cache creates is still ours.
             if (Directory.EnumerateFileSystemEntries(root).Any(entry => !IsOwnedRootEntry(entry)))
-                throw new IOException("The cache directory is not empty and is not owned by XIV Instant Edit.");
+                throw new IOException("The cache folder must be empty or already used by Instant Edit.");
             File.WriteAllText(marker, "{\"schema\":\"instant-edit.cache\",\"version\":1}");
         }
         foreach (var folder in new[] { "imports", "exports", "backups" })
             Directory.CreateDirectory(Path.Combine(root, folder));
     }
 
-    private static bool IsOwnedRootEntry(string path)
+    internal static bool IsOwnedRootEntry(string path)
     {
         var attributes = File.GetAttributes(path);
         if ((attributes & FileAttributes.ReparsePoint) != 0)
@@ -113,6 +118,9 @@ internal static class TextureFiles
             ? OwnedRootDirectories.Contains(name)
             : OwnedRootFiles.Contains(name) || OwnedRootTemporary.IsMatch(name);
     }
+
+    /// <summary> Whether <see cref="ReadOriginal"/> writes these bytes back as they are (its mip table needs no rebuilding). </summary>
+    public static bool KeepsBytes(byte[] bytes) => NormalizeMipOffsets(bytes).AsSpan().SequenceEqual(bytes);
 
     /// <summary>
     /// Reads a TEX the plugin didn't write, a mod's or the game's. Its mip offsets are normalized
@@ -198,15 +206,15 @@ internal static class TextureFiles
 
     public static TextureHeader ReadTex(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length < 80 || bytes.Length > MaxBytes) throw new InvalidDataException("TEX file is truncated or too large.");
+        if (bytes.Length < 80 || bytes.Length > MaxBytes) throw new InvalidDataException("The TEX file is incomplete or too large.");
         var type = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
         if ((type & 0x13C00000) != 0x00800000 || BinaryPrimitives.ReadUInt16LittleEndian(bytes[12..]) > 1 || bytes[15] > 1)
-            throw new NotSupportedException("Only ordinary 2D textures are supported; arrays, cubes and volumes cannot be edited.");
+            throw new NotSupportedException("Only 2D textures can be edited, not arrays, cubes or volumes.");
         var h = new TextureHeader(BinaryPrimitives.ReadUInt32LittleEndian(bytes[4..]),
             BinaryPrimitives.ReadUInt16LittleEndian(bytes[8..]), BinaryPrimitives.ReadUInt16LittleEndian(bytes[10..]), bytes[14] & 0x7f);
         _ = OutputType(h.Format);
         if (h.Width is < 1 or > MaxDimension || h.Height is < 1 or > MaxDimension || h.Mips is < 1 or > 13 || h.Mips > FullMipCount(h.Width, h.Height))
-            throw new InvalidDataException($"Unsupported TEX dimensions or mip count (maximum size: {MaxDimension} × {MaxDimension}).");
+            throw new InvalidDataException($"Unsupported size or mip count. The maximum is {MaxDimension} × {MaxDimension}.");
         long previousEnd = 80;
         for (var mip = 0; mip < h.Mips; mip++)
         {
@@ -344,6 +352,44 @@ internal static class TextureFiles
         return result;
     }
 
+    /// <summary>
+    /// Puts the original's data back into the part of a wider re-encode that copies it unchanged,
+    /// starting <paramref name="offsetX"/> full-size pixels from the left. For each mip level both
+    /// files hold, the original level's rows of blocks are copied in when its width and the offset at
+    /// that level fall on block edges (4 pixels, or 1 for uncompressed data) and it is at least one
+    /// block tall; other levels keep the re-encode. Returns <paramref name="encoded"/> unchanged
+    /// unless both files have the same format and height and <paramref name="encoded"/> is wider.
+    /// </summary>
+    public static byte[] KeepHalf(byte[] original, byte[] encoded, int offsetX)
+    {
+        var (source, from) = ReadOriginal(original);
+        var to = ReadTex(encoded);
+        if (from.Format != to.Format || from.Height != to.Height || to.Width <= from.Width || offsetX < 0)
+            return encoded;
+        var uncompressed = from.Format == Uncompressed;
+        var blockBytes = uncompressed ? 4 : from.Format is (uint)TexFile.TextureFormat.BC1 or (uint)TexFile.TextureFormat.BC4 ? 8 : 16;
+        var blockPixels = uncompressed ? 1 : 4;
+        var result = (byte[])encoded.Clone();
+        for (var mip = 0; mip < Math.Min(from.Mips, to.Mips); mip++)
+        {
+            // A level narrower than one pixel, or whose offset isn't a whole pixel there, has no matching columns.
+            if (from.Width >> mip == 0 || (offsetX >> mip) << mip != offsetX)
+                continue;
+            int levelWidth = from.Width >> mip, levelHeight = Math.Max(1, from.Height >> mip);
+            int targetWidth = Math.Max(1, to.Width >> mip), offset = offsetX >> mip;
+            if (levelWidth % blockPixels != 0 || offset % blockPixels != 0 || levelHeight < blockPixels || offset + levelWidth > targetWidth)
+                continue;
+            int blocksX = levelWidth / blockPixels, blocksY = (levelHeight + blockPixels - 1) / blockPixels;
+            var targetBlocksX = (targetWidth + blockPixels - 1) / blockPixels;
+            var sourceOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(source.AsSpan(28 + mip * 4));
+            var targetOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(result.AsSpan(28 + mip * 4));
+            for (var by = 0; by < blocksY; by++)
+                source.AsSpan(sourceOffset + by * blocksX * blockBytes, blocksX * blockBytes)
+                    .CopyTo(result.AsSpan(targetOffset + (by * targetBlocksX + offset / blockPixels) * blockBytes));
+        }
+        return result;
+    }
+
     public static void ValidateOutput(byte[] bytes, uint format, int width, int height, bool mipMaps)
     {
         var header = ReadTex(bytes);
@@ -361,14 +407,6 @@ internal static class TextureFiles
         return header;
     }
 
-    /// <summary>Block-compressed formats encode whole 4 × 4 tiles; Direct3D requires this of the top level.</summary>
-    public static void ValidateEncodable(uint format, int width, int height)
-    {
-        if (IsBlockCompressed(format) && (width % 4 != 0 || height % 4 != 0))
-            throw new InvalidDataException($"{FormatName(format)} needs a width and height divisible by 4; this save is {width} × {height}. " +
-                "Resize it, or turn off texture recompression in Options to save uncompressed.");
-    }
-
     /// <summary>Identity of the decoded image. The size participates so a same-area resize still counts as a change.</summary>
     public static string PixelHash(byte[] uncompressedTex)
     {
@@ -384,6 +422,24 @@ internal static class TextureFiles
         return Convert.ToHexString(hash.GetHashAndReset());
     }
 
+    /// <summary>
+    /// Why a texture can't be written at this size, or empty when it can: every texture this plugin writes
+    /// from a new image has sides that are multiples of 4 (whole compression blocks) up to 8192. Existing
+    /// textures of other sizes still open and re-encode at their own size.
+    /// </summary>
+    public static string SizeProblem(int width, int height)
+        => IsTextureSide(width) && IsTextureSide(height) ? string.Empty
+            : $"Texture sides must be a multiple of {MinDimension}, up to {MaxDimension}; this one is {width} × {height}.";
+
+    private static bool IsTextureSide(int side) => side >= MinDimension && side <= MaxDimension && side % MinDimension == 0;
+
+    /// <summary>Refuses a save whose size <see cref="SizeProblem"/> rules out.</summary>
+    public static void ValidateSaveSize(int width, int height)
+    {
+        if (SizeProblem(width, height) is { Length: > 0 } problem)
+            throw new InvalidDataException(problem);
+    }
+
     public static void ValidateTga(ReadOnlySpan<byte> bytes, int width, int height)
     {
         var size = ValidateTga(bytes);
@@ -396,10 +452,10 @@ internal static class TextureFiles
     {
         if (bytes.Length < 18 || bytes.Length > MaxBytes || bytes[1] != 0 || bytes[2] is not (2 or 10) ||
             bytes[16] != 32 || (bytes[17] & 15) != 8 || (bytes[17] & 0xc0) != 0)
-            throw new InvalidDataException("Save a 32-bit true-color TGA with an 8-bit alpha channel (uncompressed or RLE).");
+            throw new InvalidDataException("Save a 32-bit TGA with an 8-bit alpha channel, uncompressed or RLE.");
         int width = BinaryPrimitives.ReadUInt16LittleEndian(bytes[12..]), height = BinaryPrimitives.ReadUInt16LittleEndian(bytes[14..]);
         if (width is < 1 or > MaxDimension || height is < 1 or > MaxDimension)
-            throw new InvalidDataException($"Texture size must be 1 to {MaxDimension} pixels per side; this save is {width} × {height}.");
+            throw new InvalidDataException($"Each side must be 1 to {MaxDimension} pixels. This save is {width} × {height}.");
         var offset = 18 + bytes[0];
         var remaining = checked(width * height);
         if (bytes[2] == 2)
@@ -412,7 +468,7 @@ internal static class TextureFiles
             if (offset >= bytes.Length) throw new InvalidDataException("TGA RLE save is incomplete.");
             var packet = bytes[offset++];
             var count = (packet & 127) + 1;
-            if (count > remaining) throw new InvalidDataException("TGA RLE packet exceeds the image size.");
+            if (count > remaining) throw new InvalidDataException("The TGA file's RLE data exceeds the image size.");
             offset += (packet & 128) != 0 ? 4 : count * 4;
             if (offset > bytes.Length) throw new InvalidDataException("TGA RLE save is incomplete.");
             remaining -= count;
@@ -422,13 +478,13 @@ internal static class TextureFiles
 
     public static void EnsureLocalPath(string path)
     {
-        if (!Path.IsPathFullyQualified(path) || path.StartsWith("\\\\", StringComparison.Ordinal))
-            throw new IOException("Choose a local absolute path.");
+        if (!Path.IsPathFullyQualified(path) || PathRules.IsNetworkPath(path))
+            throw new IOException("Choose a full local path.");
         var current = Path.GetFullPath(path);
         while (!string.IsNullOrEmpty(current))
         {
             if ((File.Exists(current) || Directory.Exists(current)) && (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException("Linked files and directories are not supported for texture editing.");
+                throw new IOException("Linked files and folders can't be used for texture editing.");
             current = Path.GetDirectoryName(current);
         }
     }
@@ -439,7 +495,7 @@ internal static class TextureFiles
         root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar);
         using var marker = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, ".instant-edit-cache.json")));
         if (marker.RootElement.GetProperty("schema").GetString() != "instant-edit.cache" || marker.RootElement.GetProperty("version").GetInt32() != 1)
-            throw new IOException("The cache ownership marker is invalid. Reconnect Blender to synchronize its cache.");
+            throw new IOException("The cache folder isn't recognised. Reconnect Blender to resync its cache.");
         return root;
     }
 
@@ -458,7 +514,7 @@ internal static class TextureFiles
         EnsureLocalPath(path);
         var temp = path + ".tmp";
         EnsureLocalPath(temp);
-        File.WriteAllText(temp, JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
+        DurableFile.WriteAllText(temp, JsonSerializer.Serialize(value, new JsonSerializerOptions { WriteIndented = true }));
         File.Move(temp, path, true);
     }
 
@@ -468,10 +524,10 @@ internal static class TextureFiles
         EnsureLocalPath(target);
         if (!ModPaths.IsSafeGameResourcePath(relative, ".tex") || !PathRules.IsPathWithin(target, root) ||
             !string.Equals(Path.GetFullPath(target), Path.GetFullPath(Path.Combine(root, relative)), StringComparison.OrdinalIgnoreCase))
-            throw new TextureConflictException("The replacement target is outside the captured texture mod.");
+            throw new TextureConflictException("The file to replace is outside the texture's mod.");
         _ = ReadTex(bytes);
         if (Hash(Read(target)) != expectedHash)
-            throw new TextureConflictException("Something else changed the texture's file. Your TGA is kept; reconnect its session in the Sessions tab to save over the change, or reopen the texture.");
+            throw new TextureConflictException("The texture file changed elsewhere. Your TGA is kept. Reconnect it in the History tab to overwrite it.");
         var temp = target + $".{Guid.NewGuid():N}.tmp";
         try
         {
@@ -480,15 +536,33 @@ internal static class TextureFiles
             if (!current()) throw new OperationCanceledException("A newer save is pending.");
             var backup = backups.Create(target, mod, relative);
             if (Hash(Read(backup)) != expectedHash)
-                throw new TextureConflictException("Something else changed the texture's file during the save. Reconnect its session in the Sessions tab to save over the change.");
+                throw new TextureConflictException("The texture file changed elsewhere during the save. Reconnect it in the History tab to overwrite it.");
             token.ThrowIfCancellationRequested();
             if (!current()) throw new OperationCanceledException("A newer save is pending.");
             EnsureLocalPath(target);
             if (Hash(Read(target)) != expectedHash)
-                throw new TextureConflictException("Something else changed the texture's file during the save. Reconnect its session in the Sessions tab to save over the change.");
-            File.Replace(temp, target, null);
+                throw new TextureConflictException("The texture file changed elsewhere during the save. Reconnect it in the History tab to overwrite it.");
+            ReplaceWithRetry(temp, target);
             return backup;
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+
+    /// <summary>
+    /// Swaps <paramref name="temp"/> in for <paramref name="target"/>. Windows refuses the swap while another
+    /// reader has the old file open without allowing deletes (the game loading it, a scan), and that clears
+    /// within moments, so it is tried again a few times before giving up.
+    /// </summary>
+    internal static void ReplaceWithRetry(string temp, string target, int attempts = 8, int delayMs = 250)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            try { File.Replace(temp, target, null); return; }
+            catch (IOException error) when ((error.HResult & 0xFFFF) is 32 or 33 or 1175)
+            {
+                if (attempt < attempts) { Thread.Sleep(delayMs); continue; }
+                throw new IOException($"{Path.GetFileName(target)} is still in use by another program. Try again in a moment.", error);
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@ using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
+using InstantEdit.Services.History;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
@@ -42,11 +43,11 @@ internal sealed record CompressionRun
     /// <summary> "file: error" for textures that couldn't be compressed. </summary>
     public IReadOnlyList<string> Failed { get; init; } = [];
     public IReadOnlyList<string> Warnings { get; init; } = [];
-    /// <summary> Hairstyles refit to the part of their textures their UVs use (see <see cref="HairRefitPlanner"/>). </summary>
+    /// <summary> Hairstyles and gear refit to the part of their textures their UVs use (see <see cref="RefitPlanner"/>). </summary>
     public int Refit { get; init; }
-    /// <summary> "file: reason" for each worn hair texture that uses only part of its space but can't be refit safely. </summary>
+    /// <summary> "file: reason" for each worn hair or gear texture that uses only part of its space but can't be refit safely. </summary>
     public IReadOnlyList<string> NotRefit { get; init; } = [];
-    /// <summary> File names of worn textures and hair whose originals were restored, which only Optimize now changes again. </summary>
+    /// <summary> File names of worn textures, hair and gear whose originals were restored, which only Optimize now changes again. </summary>
     public IReadOnlyList<string> Restored { get; init; } = [];
 
     /// <summary>
@@ -76,9 +77,65 @@ internal static class CompressionTrigger
            gamePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase);
 }
 
-/// <summary> What restoring did: originals written back (textures, and refit hairstyles), and files it left alone. </summary>
+/// <summary> What restoring did: originals written back (textures, and refit hairstyles and gear), and files it left alone. </summary>
 internal sealed record CompressionRestore(int Restored, IReadOnlyList<string> Changed, IReadOnlyList<string> Failed, IReadOnlyList<string> Warnings,
     int Hairstyles = 0);
+
+/// <summary>
+/// One optimization run in the save history: the run's id goes on every texture it records, the textures whose files it
+/// replaced are collected, and once the run is over they become one "Compressed textures" entry; each refit group adds an
+/// entry of its own. A history entry that can't be added is warned about and never fails the run. Restoring adds none.
+/// Dalamud-free.
+/// </summary>
+internal sealed class CompressionHistory(HistoryLog? history, Action<Exception>? warn)
+{
+    private readonly List<CompressedTexture> _written = [];
+
+    public Guid Run { get; } = Guid.NewGuid();
+
+    /// <summary> Records the texture under this run, then writes its file through <paramref name="replace"/>; a failed write forgets it again. </summary>
+    public async Task<CompressedTexture> WriteAsync(TextureBackupStore backups, CompressedTexture entry, Func<Task> replace)
+    {
+        entry = entry with { Run = Run };
+        // The original goes into the list first, so no crash can lose it.
+        backups.Record(entry);
+        try
+        {
+            await replace().ConfigureAwait(false);
+        }
+        catch
+        {
+            backups.Forget([entry]);
+            throw;
+        }
+        _written.Add(entry);
+        return entry;
+    }
+
+    /// <summary> Adds the run's entry, when it replaced any file. </summary>
+    public void Finish(DateTimeOffset at)
+    {
+        if (_written.Count > 0)
+            Add(() => HistoryEntries.Compression(Run, _written, at));
+    }
+
+    /// <summary> Adds a refit group whose files were all written. </summary>
+    public void Refit(RefitGroup group) => Add(() => HistoryEntries.Refit(group, group.ModDirectory, group.ModName));
+
+    private void Add(Func<HistoryEntry> entry)
+    {
+        if (history is null)
+            return;
+        try
+        {
+            history.Add(entry());
+        }
+        catch (Exception e)
+        {
+            warn?.Invoke(e);
+        }
+    }
+}
 
 /// <summary>
 /// Optimizes the mod textures the local player wears, as they are loaded. While it is on, every
@@ -89,8 +146,8 @@ internal sealed record CompressionRestore(int Restored, IReadOnlyList<string> Ch
 /// compressed already or not, is shrunk to 16 × 16 pixels of that color first. The result is
 /// decoded again and kept only when <see cref="CompressionCheck"/> finds that what the shaders read
 /// stays the same. The original is copied into the cache folder first, then the new file replaces it
-/// in its mod; the mods are reloaded and the player redrawn once. When hair refitting is on too, hair
-/// whose UVs use only part of its textures is refit first (<see cref="HairRefitPlanner"/>).
+/// in its mod; the mods are reloaded and the player redrawn once. When refitting is on too, hair and
+/// gear whose UVs use only part of its textures is refit first (<see cref="RefitPlanner"/>).
 /// Optimize now runs the same on demand, also while automatic optimization is off. Restoring writes
 /// the originals of what the player has loaded back over files that still hold what replaced them,
 /// and marks those files so that only Optimize now changes them again.
@@ -100,7 +157,7 @@ internal sealed class TextureCompressionService : IDisposable
     /// <summary> How long a run waits after the character's last model or material load, so an outfit change is taken in one go. </summary>
     private const long SettleMs = 3000;
     private const long MaxMaterialBytes = 4L * 1024 * 1024;
-    private const string Recheck = "It is looked at again the next time it loads";
+    private const string Recheck = "It will be checked again next time it loads";
     private static readonly TimeSpan ConvertTimeout = TimeSpan.FromMinutes(3);
 
     private readonly Configuration _config;
@@ -118,6 +175,7 @@ internal sealed class TextureCompressionService : IDisposable
     private readonly IPluginLog _log;
     private readonly IDalamudPluginInterface _pi;
     private readonly IReadOnlyList<IPreviewModRegistry> _previews;
+    private readonly HistoryLog? _history;
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lock _sessionLock = new();
     // Textures Penumbra couldn't convert this session, by path and content, so every load doesn't retry them.
@@ -132,10 +190,10 @@ internal sealed class TextureCompressionService : IDisposable
     // Compressed textures a run found to hold more than one color, or that still hold what an earlier
     // run wrote, with the file's size and write time then, so later runs don't read them again.
     private readonly ConcurrentDictionary<string, FileStamp> _manyColors = new(StringComparer.OrdinalIgnoreCase);
-    // Worn hair textures the refit looked at, with the stamps of the texture and of its mod's meta.json
+    // Worn hair and gear textures the refit looked at, with the stamps of the texture and of its mod's meta.json
     // then and why they can't be refit, so later runs don't plan the same mod again.
     private readonly ConcurrentDictionary<string, (FileStamp Texture, FileStamp? Meta, string[] Reasons)> _refitChecked = new(StringComparer.OrdinalIgnoreCase);
-    // Hair textures refit this session, by path and original content; one that is put back as it was
+    // Hair and gear textures refit this session, by path and original content; one that is put back as it was
     // is left alone, as with compression.
     private readonly HashSet<string> _refitOriginals = new(StringComparer.OrdinalIgnoreCase);
     private EventSubscriber<nint, string, string>? _resolved;
@@ -152,7 +210,8 @@ internal sealed class TextureCompressionService : IDisposable
 
     public TextureCompressionService(Configuration config, Action saveConfig, PenumbraIpc penumbra, ModFileService modFiles, ITextureEditBackend textureBackend, OnScreenService onScreen,
         TextureEditService textures, IFramework framework, IObjectTable objects, IClientState clientState, ICondition condition,
-        IDataManager data, IPluginLog log, IDalamudPluginInterface pi, string configDirectory, IReadOnlyList<IPreviewModRegistry> previews)
+        IDataManager data, IPluginLog log, IDalamudPluginInterface pi, string configDirectory, IReadOnlyList<IPreviewModRegistry> previews,
+        string? backupJournalDirectory, HistoryLog? history = null)
     {
         _config = config;
         _saveConfig = saveConfig;
@@ -169,7 +228,10 @@ internal sealed class TextureCompressionService : IDisposable
         _log = log;
         _pi = pi;
         _previews = previews;
-        Backups = new TextureBackupStore(configDirectory);
+        _history = history;
+        // The list of replaced files: in the config folder until a cache folder is confirmed, then in that cache;
+        // null when the confirmed cache didn't open, and the config folder's list is read but never changed.
+        Backups = backupJournalDirectory is null ? new TextureBackupStore(configDirectory, readOnly: true) : new TextureBackupStore(backupJournalDirectory);
         Backups.Load();
         if (Backups.LoadError.Length > 0)
             log.Warning(Backups.LoadError);
@@ -191,7 +253,7 @@ internal sealed class TextureCompressionService : IDisposable
     public string Progress => _progress;
     public CompressionRun? LastRun => Volatile.Read(ref _lastRun);
     public bool Busy => Volatile.Read(ref _busy) != 0;
-    /// <summary> Raised on the run's thread after a run that compressed textures or refit hair, automatic or Optimize now. </summary>
+    /// <summary> Raised on the run's thread after a run that compressed textures or refit hair or gear, automatic or Optimize now. </summary>
     public event Action<CompressionRun>? Optimized;
 
     /// <summary> Turns automatic compression on or off. Turning it on looks at what the character wears now. </summary>
@@ -232,7 +294,7 @@ internal sealed class TextureCompressionService : IDisposable
         Schedule(0);
     }
 
-    /// <summary> Turns hair refitting on or off. Turning it on while optimization is on looks at the hair the character wears now. </summary>
+    /// <summary> Turns hair and gear refitting on or off. Turning it on while optimization is on looks at what the character wears now. </summary>
     public void SetRefitHair(bool enabled)
     {
         if (_config.RefitHairUvs == enabled)
@@ -327,8 +389,10 @@ internal sealed class TextureCompressionService : IDisposable
     }
 
     /// <summary> What one run did so far. </summary>
-    private sealed class RunTally
+    private sealed class RunTally(CompressionHistory history)
     {
+        /// <summary> The run's save history entry: its id, and the textures it replaced. </summary>
+        public readonly CompressionHistory History = history;
         public readonly List<string> Kept = [];
         public readonly List<string> Failed = [];
         public readonly List<string> Warnings = [];
@@ -344,7 +408,7 @@ internal sealed class TextureCompressionService : IDisposable
 
     private async Task CompressAsync(bool manual, CancellationToken token)
     {
-        var tally = new RunTally();
+        var tally = new RunTally(new CompressionHistory(_history, e => _log.Warning(e, "Optimized textures couldn't be added to the save history.")));
         CompressionRun finished;
         try
         {
@@ -361,6 +425,8 @@ internal sealed class TextureCompressionService : IDisposable
                 _log.Warning(e, "Automatic texture compression failed.");
                 tally.Warnings.Add(e.Message);
             }
+            // What the run wrote, also when it was stopped partway: each texture was written whole.
+            tally.History.Finish(DateTimeOffset.UtcNow);
             await ReloadChangedModsAsync(tally).ConfigureAwait(false);
         }
         finally
@@ -406,7 +472,7 @@ internal sealed class TextureCompressionService : IDisposable
         var candidates = CompressionCapture.Collect(actor.ResourceRoots, ReadMaterial,
             directory => directory.Length > 0 && _previews.Any(store => store.HoldsMod(directory)));
         var edited = _textures.Sessions.SelectMany(EditedFiles).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        // Refit hair first: its cut textures are then compressed like any other.
+        // Refit hair and gear first: their cut textures are then compressed like any other.
         if (_config.RefitHairUvs)
             await RefitHairAsync(candidates, edited, tally, manual, token).ConfigureAwait(false);
         var work = new List<(CompressionCandidate Candidate, TexInfo Info)>();
@@ -435,10 +501,10 @@ internal sealed class TextureCompressionService : IDisposable
             token.ThrowIfCancellationRequested();
             var (candidate, info) = work[i];
             _phase = CompressionPhase.Compressing;
-            _progress = $"Optimizing {i + 1} of {work.Count}: {candidate.FileName}";
+            _progress = $"Optimising {i + 1} of {work.Count}: {candidate.FileName}";
             try
             {
-                var outcome = await CompressOneAsync(candidate, info, cacheRoot, token).ConfigureAwait(false);
+                var outcome = await CompressOneAsync(candidate, info, cacheRoot, tally.History, token).ConfigureAwait(false);
                 if (outcome.Kept is { } reason)
                     tally.Kept.Add($"{candidate.FileName}: {reason}");
                 else if (outcome.Entry is { } entry)
@@ -477,20 +543,19 @@ internal sealed class TextureCompressionService : IDisposable
     }
 
     /// <summary>
-    /// Refits the hair the character wears whose UVs use only part of its textures. Each mod with
-    /// such hair is planned as a whole (<see cref="HairRefitPlanner"/>): every model and texture of a
-    /// group changes together, in all the mod's options. Hair left as it is is remembered until its
-    /// texture or the mod's options change. Hair with a restored file is left alone, unless
+    /// Refits the hair and gear the character wears whose UVs use only part of their textures. Each mod with
+    /// such hair or gear is planned as a whole (<see cref="RefitPlanner"/>): every model and texture of a
+    /// group changes together, in all the mod's options. What is left as it is is remembered until its
+    /// texture or the mod's options change. What has a restored file is left alone, unless
     /// <paramref name="manual"/> (Optimize now) refits it again.
     /// </summary>
     private async Task RefitHairAsync(IReadOnlyList<CompressionCandidate> candidates, HashSet<string> edited, RunTally tally, bool manual,
         CancellationToken token)
     {
-        var hair = candidates.Where(candidate => !candidate.InPreview && candidate.Source.IsModFile &&
-                                                 candidate.Uses.Any(use => string.Equals(use.ShaderPackage, HairRefitPlanner.HairShader,
-                                                     StringComparison.OrdinalIgnoreCase))).ToList();
-        tally.Restored.UnionWith(hair.Where(candidate => Backups.IsRestored(candidate.File)).Select(candidate => candidate.File));
-        var worn = hair.Where(candidate => !Backups.IsRestored(candidate.File));
+        var refittable = candidates.Where(candidate => !candidate.InPreview && candidate.Source.IsModFile &&
+                                                       candidate.Uses.Any(use => RefitPlanner.CanRefit(use.ShaderPackage))).ToList();
+        tally.Restored.UnionWith(refittable.Where(candidate => Backups.IsRestored(candidate.File)).Select(candidate => candidate.File));
+        var worn = refittable.Where(candidate => !Backups.IsRestored(candidate.File));
         foreach (var mod in worn.GroupBy(candidate => candidate.Source.ModDirectory, StringComparer.OrdinalIgnoreCase))
         {
             token.ThrowIfCancellationRequested();
@@ -515,20 +580,20 @@ internal sealed class TextureCompressionService : IDisposable
             try
             {
                 var map = ModFileMap.Read(await File.ReadAllTextAsync(Path.Combine(root, "meta.json"), token).ConfigureAwait(false));
-                var planner = new HairRefitPlanner(map, file => ReadModFile(root, file), file => ReadMaterialNames(root, file), _data.FileExists);
+                var planner = new RefitPlanner(map, file => ReadModFile(root, file), file => ReadMaterialNames(root, file), _data.FileExists);
                 result = planner.Plan(fresh.Select(candidate => Path.GetRelativePath(root, candidate.File)));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             {
-                _log.Warning(e, "Could not look at the hair of {Mod} for refitting.", source.ModName);
+                _log.Warning(e, "Could not look at the hair and gear of {Mod} for refitting.", source.ModName);
                 tally.Failed.Add($"{source.ModName}: {e.Message}");
                 continue;
             }
             var reasons = result.Refusals.ToLookup(refusal => Path.GetFullPath(Path.Combine(root, refusal.Texture)),
                 refusal => $"{Path.GetFileName(refusal.Texture)}: {refusal.Reason}", StringComparer.OrdinalIgnoreCase);
             tally.NotRefit.AddRange(reasons.SelectMany(group => group));
-            // Hair skipped for now (a file open in a texture session, a file that couldn't be read or written)
-            // is looked at again by the next run; hair that can't be refit is remembered with why.
+            // Groups skipped for now (a file open in a texture session, a file that couldn't be read or written)
+            // are looked at again by the next run; textures that can't be refit are remembered with why.
             var retry = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var failures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var plan in result.Plans)
@@ -541,7 +606,7 @@ internal sealed class TextureCompressionService : IDisposable
                     retry.UnionWith(plan.Textures.Select(file => Path.GetFullPath(Path.Combine(root, file))));
                     continue;
                 }
-                // Hair restored with files the character doesn't wear now, such as another option's
+                // Groups restored with files the character doesn't wear now, such as another option's
                 // textures, stays as it is; Optimize now refits it again.
                 if (!manual && planFiles.Any(Backups.IsRestored))
                     continue;
@@ -549,7 +614,7 @@ internal sealed class TextureCompressionService : IDisposable
                     return;
                 try
                 {
-                    if (await ApplyRefitAsync(root, source, plan, cacheRoot, token).ConfigureAwait(false) is not { } group)
+                    if (await ApplyRefitAsync(root, source, plan, cacheRoot, tally.History, token).ConfigureAwait(false) is not { } group)
                         continue;
                     Backups.ClearRestored(planFiles);
                     tally.Refit++;
@@ -559,8 +624,8 @@ internal sealed class TextureCompressionService : IDisposable
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    _log.Warning(e, "Could not refit the hair of {Mod}.", source.ModName);
-                    tally.Failed.Add($"{source.ModName}, hair: {e.Message}");
+                    _log.Warning(e, "Could not refit the {Kind} of {Mod}.", plan.Hair ? "hair" : "gear", source.ModName);
+                    tally.Failed.Add($"{source.ModName}, {(plan.Hair ? "hair" : "gear")}: {e.Message}");
                     foreach (var texture in plan.Textures.Select(file => Path.GetFullPath(Path.Combine(root, file))))
                     {
                         if (e is IOException or UnauthorizedAccessException)
@@ -587,23 +652,28 @@ internal sealed class TextureCompressionService : IDisposable
     /// aren't cancelled halfway; when one fails, the files written so far are put back. Null when
     /// the group was refit earlier this session and something put an original back.
     /// </summary>
-    private async Task<RefitGroup?> ApplyRefitAsync(string root, PreviewSource mod, RefitPlan plan, string cacheRoot, CancellationToken token)
+    private async Task<RefitGroup?> ApplyRefitAsync(string root, PreviewSource mod, RefitPlan plan, string cacheRoot, CompressionHistory history,
+        CancellationToken token)
     {
         var changes = new List<(RefitFile File, byte[] Original, byte[] Changed)>();
-        foreach (var relative in plan.Textures.Concat(plan.Models.Keys))
+        // Gear materials scale their tile patterns with the UVs; hair materials stay as they are.
+        foreach (var relative in plan.Textures.Concat(plan.Models.Keys).Concat(plan.Hair ? [] : plan.Materials))
         {
             var file = Path.GetFullPath(Path.Combine(root, relative));
             var original = await File.ReadAllBytesAsync(file, token).ConfigureAwait(false);
             var sha = TextureBackupStore.Hash(original);
             var model = relative.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase);
+            var material = relative.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase);
             lock (_sessionLock)
             {
-                if (!model && _refitOriginals.Contains(ContentKey(file, sha)))
+                if (!model && !material && _refitOriginals.Contains(ContentKey(file, sha)))
                     return null;
             }
-            var changed = model
-                ? RefitModel.Read(original).WithWindow(plan.Models[relative].ToHashSet(), plan.Window)
+            var changed = model ? RefitModel.Read(original).WithWindow(plan.Models[relative].ToHashSet(), plan.Window, plan.Hair)
+                : material ? RefitMaterial.WithWindow(original, plan.Window)
                 : TextureCrop.Crop(TextureFiles.NormalizeMipOffsets(original), plan.Window);
+            if (material && changed.AsSpan().SequenceEqual(original))
+                continue;
             changes.Add((new RefitFile
             {
                 File = file, RelativePath = ModFileMap.FileKey(relative), Backup = string.Empty, OriginalSha256 = sha, OriginalLength = original.LongLength,
@@ -621,13 +691,35 @@ internal sealed class TextureCompressionService : IDisposable
             ModDirectory = mod.ModDirectory, ModName = mod.ModName, ModStableId = mod.ModStableId, Window = plan.Window.ToString(), Files = files,
             Refit = DateTimeOffset.UtcNow,
         };
-        Backups.RecordRefit(group);
+        await WriteRefitAsync(Backups, group, changes.Select(change => (change.Original, change.Changed)).ToList(), _modFiles.ReplaceModFileAsync, history,
+            (e, file) => _log.Warning(e, "Could not put {File} back after a failed refit; Restore originals has its backup.", file)).ConfigureAwait(false);
+        lock (_sessionLock)
+        {
+            foreach (var file in files.Where(file => file.File.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)))
+                _refitOriginals.Add(ContentKey(file.File, file.OriginalSha256));
+        }
+        _log.Information($"Refit the {(plan.Hair ? "hair" : "gear")} of {mod.ModName} to the {plan.Window} of its textures: {plan.Textures.Count} textures cut, " +
+                         $"{plan.Models.Count} models moved, {group.Files.Sum(file => file.OriginalLength):N0} to {group.Files.Sum(file => file.NewLength):N0} bytes.");
+        return group;
+    }
+
+    /// <summary>
+    /// <see cref="ApplyRefitAsync"/>'s writes through <paramref name="replace"/> (source, expected hash, bytes, what happens after a
+    /// conflict): the group is remembered first, then each file gets its refit bytes. When one fails, the files written so far get their
+    /// originals back and the group is forgotten (kept when one couldn't be put back, for Restore originals), and nothing is added to the
+    /// history. Once every file is written, the group adds its history entry.
+    /// </summary>
+    internal static async Task WriteRefitAsync(TextureBackupStore backups, RefitGroup group, IReadOnlyList<(byte[] Original, byte[] Changed)> bytes,
+        Func<PreviewSource, string, byte[], string, Task> replace, CompressionHistory history, Action<Exception, string>? log = null)
+    {
+        var files = group.Files;
+        backups.RecordRefit(group);
         var written = 0;
         try
         {
             for (; written < files.Count; written++)
-                await _modFiles.ReplaceModFileAsync(SourceOf(group, files[written], files[written].OriginalSha256), files[written].OriginalSha256,
-                    changes[written].Changed, Recheck).ConfigureAwait(false);
+                await replace(SourceOf(group, files[written], files[written].OriginalSha256), files[written].OriginalSha256, bytes[written].Changed, Recheck)
+                    .ConfigureAwait(false);
         }
         catch
         {
@@ -636,27 +728,19 @@ internal sealed class TextureCompressionService : IDisposable
             {
                 try
                 {
-                    await _modFiles.ReplaceModFileAsync(SourceOf(group, files[i], files[i].NewSha256), files[i].NewSha256, changes[i].Original,
-                        "It was left as it is").ConfigureAwait(false);
+                    await replace(SourceOf(group, files[i], files[i].NewSha256), files[i].NewSha256, bytes[i].Original, "It was left as it is").ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
                     stuck = true;
-                    _log.Warning(e, "Could not put {File} back after a failed hair refit; Restore originals has its backup.", files[i].File);
+                    log?.Invoke(e, files[i].File);
                 }
             }
             if (!stuck)
-                Backups.ForgetRefits([group]);
+                backups.ForgetRefits([group]);
             throw;
         }
-        lock (_sessionLock)
-        {
-            foreach (var file in files.Where(file => !file.File.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)))
-                _refitOriginals.Add(ContentKey(file.File, file.OriginalSha256));
-        }
-        _log.Information($"Refit the hair of {mod.ModName} to the {plan.Window} of its textures: {plan.Textures.Count} textures cut, " +
-                         $"{plan.Models.Count} models moved, {group.Files.Sum(file => file.OriginalLength):N0} to {group.Files.Sum(file => file.NewLength):N0} bytes.");
-        return group;
+        history.Refit(group);
     }
 
     /// <summary> A file of a mod by its path inside the mod folder, for the refit planner; null when it is missing or lies outside the folder. </summary>
@@ -699,7 +783,7 @@ internal sealed class TextureCompressionService : IDisposable
         {
             // A fight or cutscene may have started while the textures were encoded. Only Penumbra
             // calls follow, which run on the framework thread anyway.
-            _progress = "Waiting until your character is free to reload the changed mods";
+            _progress = "Waiting to reload the changed mods";
             while (await _framework.RunOnFrameworkThread(Occupied).ConfigureAwait(false))
                 await Task.Delay(1000, _lifetime.Token).ConfigureAwait(false);
             _progress = "Reloading the changed mods";
@@ -712,7 +796,7 @@ internal sealed class TextureCompressionService : IDisposable
         catch (Exception e)
         {
             _log.Warning(e, "Could not reload the mods after compressing textures.");
-            tally.Warnings.Add("The changed mods couldn't be reloaded; redraw your character in Penumbra.");
+            tally.Warnings.Add("Couldn't reload the changed mods. Redraw your character in Penumbra.");
         }
     }
 
@@ -722,9 +806,9 @@ internal sealed class TextureCompressionService : IDisposable
     /// <summary>
     /// One texture: one that holds one color becomes a 16 × 16 texture of that color, Penumbra encodes
     /// it and decodes the result, the check compares what its shaders read, and a passing texture is
-    /// backed up, remembered and written over its mod file.
+    /// backed up, remembered under the run and written over its mod file.
     /// </summary>
-    private async Task<Outcome> CompressOneAsync(CompressionCandidate candidate, TexInfo info, string cacheRoot, CancellationToken token)
+    private async Task<Outcome> CompressOneAsync(CompressionCandidate candidate, TexInfo info, string cacheRoot, CompressionHistory run, CancellationToken token)
     {
         // Stamped before reading: a file that changes while it is read is read again by the next run.
         var stamp = FileStamp.Of(candidate.File);
@@ -789,24 +873,14 @@ internal sealed class TextureCompressionService : IDisposable
 
             // The original goes into the cache folder and the list first, so no crash can lose it.
             var backup = TextureBackupStore.StoreBackup(cacheRoot, original, sha);
-            var entry = new CompressedTexture
+            var entry = await run.WriteAsync(Backups, new CompressedTexture
             {
                 File = candidate.File, ModDirectory = candidate.Source.ModDirectory, ModName = candidate.Source.ModName,
                 ModStableId = candidate.Source.ModStableId, RelativePath = candidate.Source.RelativePath, Backup = backup,
                 OriginalSha256 = sha, OriginalLength = original.LongLength, OriginalFormat = info.Format,
                 CompressedSha256 = TextureBackupStore.Hash(encoded), CompressedLength = encoded.LongLength, CompressedFormat = target,
                 Width = info.Width, Height = info.Height, Shrunk = shrunk, Compressed = DateTimeOffset.UtcNow,
-            };
-            Backups.Record(entry);
-            try
-            {
-                await _modFiles.ReplaceModFileAsync(candidate.Source with { Sha256 = sha }, sha, encoded, Recheck).ConfigureAwait(false);
-            }
-            catch
-            {
-                Backups.Forget([entry]);
-                throw;
-            }
+            }, () => _modFiles.ReplaceModFileAsync(candidate.Source with { Sha256 = sha }, sha, encoded, Recheck)).ConfigureAwait(false);
             lock (_sessionLock)
                 _compressedOriginals.Add(ContentKey(candidate.File, sha));
             _log.Information(!shrunk
@@ -836,7 +910,7 @@ internal sealed class TextureCompressionService : IDisposable
             if (_failed.Contains(key))
                 return "Penumbra couldn't convert it earlier this session";
             if (_compressedOriginals.Contains(key))
-                return "it was compressed earlier this session, then something put the original back";
+                return "it was compressed earlier, then replaced by its original";
         }
         return null;
     }
@@ -939,91 +1013,119 @@ internal sealed class TextureCompressionService : IDisposable
     /// automatic optimization leaves it alone until Optimize now. Files that changed since are left
     /// alone and keep their backups. Off the framework thread only.
     /// </summary>
-    public async Task<CompressionRestore> RestoreAsync()
+    public Task<CompressionRestore> RestoreAsync() => RestoreSelectedAsync(() =>
     {
+        _progress = "Reading what your character has loaded";
+        var actor = _onScreen.CaptureLocalPlayer(_lifetime.Token) ?? throw new InvalidOperationException("Your character isn't loaded.");
+        return TextureBackupStore.Covering(Backups.Compressed, Backups.Refits, CompressionCapture.ModFiles(actor.ResourceRoots));
+    }, false);
+
+    /// <summary>
+    /// What <see cref="RestoreAsync"/> would put back now: the records that cover what the character has loaded. Restore originals undoes the
+    /// save history rows of their runs and refits instead, when it lists them. Off the framework thread only.
+    /// </summary>
+    public (IReadOnlyList<CompressedTexture> Compressed, IReadOnlyList<RefitGroup> Refits) CoveringLoaded()
+    {
+        var actor = _onScreen.CaptureLocalPlayer(_lifetime.Token) ?? throw new InvalidOperationException("Your character isn't loaded.");
+        return TextureBackupStore.Covering(Backups.Compressed, Backups.Refits, CompressionCapture.ModFiles(actor.ResourceRoots));
+    }
+
+    /// <summary>
+    /// The save history's undo of one run: the originals of the textures it compressed, whether or not the character has them loaded,
+    /// marked restored as <see cref="RestoreAsync"/> marks them. With <paramref name="overwriteChanged"/> a file changed since gets its
+    /// original back too. Never for <see cref="Guid.Empty"/>, which every record from before runs had ids shares.
+    /// </summary>
+    public Task<CompressionRestore> RestoreRunAsync(Guid run, bool overwriteChanged)
+        => run == Guid.Empty
+            ? throw new ArgumentException("Restore the records without a run by their files.", nameof(run))
+            : RestoreSelectedAsync(() => (OfRun(Backups.Compressed, run), []), overwriteChanged);
+
+    /// <summary>As <see cref="RestoreRunAsync"/>, for the records without a run (an imported history row) of these files only.</summary>
+    public Task<CompressionRestore> RestoreFilesAsync(IReadOnlyCollection<string> files, bool overwriteChanged)
+        => RestoreSelectedAsync(() => (OfFiles(Backups.Compressed, files), []), overwriteChanged);
+
+    /// <summary>As <see cref="RestoreRunAsync"/>, for the refit group made at <paramref name="refit"/>, put back whole or not at all.</summary>
+    public Task<CompressionRestore> RestoreRefitGroupAsync(DateTimeOffset refit, bool overwriteChanged)
+        => RestoreSelectedAsync(() => ([], OfRefit(Backups.Refits, refit)), overwriteChanged);
+
+    /// <summary> Why <see cref="RestoreRunAsync"/> (<see cref="RestoreFilesAsync"/> for <see cref="Guid.Empty"/>) would refuse before writing; null when it wouldn't. </summary>
+    public string? RunRefusal(Guid run, IReadOnlyCollection<string> files)
+        => Refusal(Backups, () => run == Guid.Empty ? OfFiles(Backups.Compressed, files) : OfRun(Backups.Compressed, run));
+
+    /// <summary> Why <see cref="RestoreRefitGroupAsync"/> would refuse before writing; null when it wouldn't. </summary>
+    public string? RefitRefusal(DateTimeOffset refit) => Refusal(Backups, () => OfRefit(Backups.Refits, refit));
+
+    /// <summary> The list can't be written, or <paramref name="select"/> finds nothing listed: the reason; else null. </summary>
+    internal static string? Refusal(TextureBackupStore backups, Func<object> select)
+    {
+        if (backups.ReadOnly)
+            return CacheFolderRules.UnavailableMessage;
+        try
+        {
+            _ = select();
+            return null;
+        }
+        catch (InvalidOperationException e)
+        {
+            return e.Message;
+        }
+    }
+
+    /// <summary> One run's records; throws when none is left in the list. </summary>
+    internal static IReadOnlyList<CompressedTexture> OfRun(IEnumerable<CompressedTexture> compressed, Guid run)
+        => Listed(compressed.Where(entry => entry.Run == run).ToList());
+
+    /// <summary> The records without a run of these files; throws when none is left in the list. </summary>
+    internal static IReadOnlyList<CompressedTexture> OfFiles(IEnumerable<CompressedTexture> compressed, IEnumerable<string> files)
+    {
+        var wanted = files.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return Listed(compressed.Where(entry => entry.Run == Guid.Empty && wanted.Contains(Path.GetFullPath(entry.File))).ToList());
+    }
+
+    /// <summary> The refit group made at that time; throws when it is no longer in the list. </summary>
+    internal static IReadOnlyList<RefitGroup> OfRefit(IEnumerable<RefitGroup> refits, DateTimeOffset refit)
+        => Listed(refits.Where(group => group.Refit == refit).ToList());
+
+    private static List<T> Listed<T>(List<T> found) => found.Count > 0 ? found : throw new InvalidOperationException("Its backups are no longer listed.");
+
+    /// <summary>
+    /// <see cref="RestoreEntriesAsync"/> over what <paramref name="select"/> picks, as the one job running: a run in progress is stopped first.
+    /// Off the framework thread only.
+    /// </summary>
+    private async Task<CompressionRestore> RestoreSelectedAsync(Func<(IReadOnlyList<CompressedTexture>, IReadOnlyList<RefitGroup>)> select, bool overwriteChanged)
+    {
+        // Its list can't record what a restore puts back while the cache folder is unavailable: refused before any file is written.
+        if (Backups.ReadOnly)
+            throw new IOException(CacheFolderRules.UnavailableMessage);
         CancelRun();
         while (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
             await Task.Delay(100, _lifetime.Token).ConfigureAwait(false);
-        var restored = 0;
-        var hairstyles = 0;
-        var changed = new List<string>();
-        var failed = new List<string>();
-        var mods = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        IReadOnlyList<string> warnings = [];
         try
         {
             _phase = CompressionPhase.Restoring;
-            // One compressed texture; false when its file holds neither its original nor what was written over it.
-            async Task<bool> RestoreCompressedAsync(CompressedTexture entry)
-            {
-                try
+            var (entries, selected) = select();
+            var io = new RestoreIo(Backups,
+                (source, expected, bytes) => _modFiles.ReplaceModFileAsync(source, expected, bytes, "It was left as it is"),
+                mods =>
                 {
-                    if (!File.Exists(entry.File))
-                    {
-                        failed.Add($"{entry.Label}: the file is no longer there");
-                        return true;
-                    }
-                    var current = TextureBackupStore.Hash(await File.ReadAllBytesAsync(entry.File).ConfigureAwait(false));
-                    if (string.Equals(current, entry.OriginalSha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ForgetRestored(entry);
-                        restored++;
-                        return true;
-                    }
-                    if (!string.Equals(current, entry.CompressedSha256, StringComparison.OrdinalIgnoreCase))
-                        return false;
-                    var original = File.Exists(entry.Backup) ? await File.ReadAllBytesAsync(entry.Backup).ConfigureAwait(false) : null;
-                    if (original is null || !string.Equals(TextureBackupStore.Hash(original), entry.OriginalSha256, StringComparison.OrdinalIgnoreCase))
-                    {
-                        failed.Add($"{entry.Label}: its backup is missing or damaged");
-                        return true;
-                    }
-                    await _modFiles.ReplaceModFileAsync(SourceOf(entry), entry.CompressedSha256, original, "It was left as it is").ConfigureAwait(false);
-                    ForgetRestored(entry);
-                    restored++;
-                    mods.Add(entry.ModDirectory);
-                }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+                    _progress = "Reloading the changed mods";
+                    return _modFiles.ReloadModsAndRedrawPlayerAsync(mods);
+                },
+                entry =>
                 {
-                    _log.Warning(e, "Could not restore {File}.", entry.File);
-                    failed.Add($"{entry.Label}: {e.Message}");
-                }
-                return true;
-            }
-
-            _progress = "Reading what your character has loaded";
-            var actor = _onScreen.CaptureLocalPlayer(_lifetime.Token) ?? throw new InvalidOperationException("Your character isn't loaded.");
-            var (entries, selected) = TextureBackupStore.Covering(Backups.Compressed, Backups.Refits, CompressionCapture.ModFiles(actor.ResourceRoots));
-            var afterRefits = new List<CompressedTexture>();
-            for (var i = 0; i < entries.Count; i++)
-            {
-                _progress = $"Restoring {i + 1} of {entries.Count}: {Path.GetFileName(entries[i].RelativePath)}";
-                if (!await RestoreCompressedAsync(entries[i]).ConfigureAwait(false))
-                    afterRefits.Add(entries[i]);
-            }
-            // Refit hair after the compressed textures, which may have been cut by a refit first, and
-            // the newest group first: an older one sharing a model expects what the newer one found.
-            var groups = Enumerable.Reverse(selected).ToList();
-            for (var i = 0; i < groups.Count; i++)
-            {
-                _progress = $"Restoring hairstyle {i + 1} of {groups.Count}";
-                if (await RestoreRefitAsync(groups[i], changed, failed).ConfigureAwait(false))
+                    lock (_sessionLock)
+                        _compressedOriginals.Remove(ContentKey(entry.File, entry.OriginalSha256));
+                },
+                files =>
                 {
-                    hairstyles++;
-                    mods.Add(groups[i].ModDirectory);
-                }
-            }
-            // A texture compressed before its hair was refit holds what it was compressed to again only
-            // once the refit is undone.
-            foreach (var entry in afterRefits)
-                if (!await RestoreCompressedAsync(entry).ConfigureAwait(false))
-                    changed.Add(entry.Label);
-            Backups.MarkRestored(entries.Select(entry => entry.File).Concat(selected.SelectMany(group => group.Files).Select(file => file.File)));
-            if (mods.Count > 0)
-            {
-                _progress = "Reloading the changed mods";
-                warnings = await _modFiles.ReloadModsAndRedrawPlayerAsync(mods).ConfigureAwait(false);
-            }
+                    lock (_sessionLock)
+                        foreach (var file in files)
+                            _refitOriginals.Remove(ContentKey(file.File, file.OriginalSha256));
+                    _refitChecked.Clear();
+                },
+                progress => _progress = progress,
+                (e, file) => _log.Warning(e, "Could not restore {File}.", file));
+            return await RestoreEntriesAsync(io, entries, selected, overwriteChanged).ConfigureAwait(false);
         }
         finally
         {
@@ -1031,17 +1133,126 @@ internal sealed class TextureCompressionService : IDisposable
             _phase = _config.AutoCompressTextures ? CompressionPhase.Watching : CompressionPhase.Off;
             Interlocked.Exchange(ref _busy, 0);
         }
+    }
+
+    /// <summary>
+    /// What a restore works through: the list, the mod file write (source, expected hash, bytes), the reload and redraw of the changed
+    /// mods, what the service forgets of a restored texture and of a refit group's restored files, the progress line and the log.
+    /// </summary>
+    internal sealed record RestoreIo(TextureBackupStore Backups, Func<PreviewSource, string, byte[], Task> Replace,
+        Func<IReadOnlyCollection<string>, Task<IReadOnlyList<string>>> Reload, Action<CompressedTexture>? Forgotten = null,
+        Action<IReadOnlyList<RefitFile>>? RefitRestored = null, Action<string>? Progress = null, Action<Exception, string>? Log = null);
+
+    /// <summary>
+    /// Puts back the originals of <paramref name="entries"/> and the refit groups <paramref name="selected"/> (each whole or not at all),
+    /// then marks every file they cover restored and reloads the changed mods. A texture whose file holds neither its original nor what
+    /// was written over it is left alone and keeps its backup, unless <paramref name="overwriteChanged"/>. Adds no history entry.
+    /// </summary>
+    internal static async Task<CompressionRestore> RestoreEntriesAsync(RestoreIo io, IReadOnlyList<CompressedTexture> entries, IReadOnlyList<RefitGroup> selected,
+        bool overwriteChanged)
+    {
+        var restored = 0;
+        var hairstyles = 0;
+        var changed = new List<string>();
+        var failed = new List<string>();
+        var mods = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<string> warnings = [];
+        void ForgetRestored(CompressedTexture entry)
+        {
+            io.Backups.Forget([entry]);
+            io.Forgotten?.Invoke(entry);
+        }
+        // One compressed texture; false when its file holds neither its original nor what was written over it.
+        async Task<bool> RestoreCompressedAsync(CompressedTexture entry)
+        {
+            try
+            {
+                if (!File.Exists(entry.File))
+                {
+                    failed.Add($"{entry.Label}: the file is no longer there");
+                    return true;
+                }
+                var current = TextureBackupStore.Hash(await File.ReadAllBytesAsync(entry.File).ConfigureAwait(false));
+                if (string.Equals(current, entry.OriginalSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    ForgetRestored(entry);
+                    restored++;
+                    return true;
+                }
+                if (!overwriteChanged && !string.Equals(current, entry.CompressedSha256, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                var original = File.Exists(entry.Backup) ? await File.ReadAllBytesAsync(entry.Backup).ConfigureAwait(false) : null;
+                if (original is null || !string.Equals(TextureBackupStore.Hash(original), entry.OriginalSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    failed.Add($"{entry.Label}: its backup is missing or damaged");
+                    return true;
+                }
+                await io.Replace(SourceOf(entry), current, original).ConfigureAwait(false);
+                ForgetRestored(entry);
+                restored++;
+                mods.Add(entry.ModDirectory);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+            {
+                io.Log?.Invoke(e, entry.File);
+                failed.Add($"{entry.Label}: {e.Message}");
+            }
+            return true;
+        }
+
+        var afterRefits = new List<CompressedTexture>();
+        for (var i = 0; i < entries.Count; i++)
+        {
+            io.Progress?.Invoke($"Restoring {i + 1} of {entries.Count}: {Path.GetFileName(entries[i].RelativePath)}");
+            if (!await RestoreCompressedAsync(entries[i]).ConfigureAwait(false))
+                afterRefits.Add(entries[i]);
+        }
+        // Refit hair after the compressed textures, which may have been cut by a refit first, and
+        // the newest group first: an older one sharing a model expects what the newer one found.
+        var groups = Enumerable.Reverse(selected).ToList();
+        for (var i = 0; i < groups.Count; i++)
+        {
+            io.Progress?.Invoke($"Restoring refit {i + 1} of {groups.Count}");
+            var files = await RestoreRefitWholeAsync(groups[i], io.Replace, changed, failed, io.Log, overwriteChanged).ConfigureAwait(false);
+            if (files is null)
+                continue;
+            io.RefitRestored?.Invoke(files);
+            io.Backups.UpdateRefit(groups[i], []);
+            if (files.Count > 0)
+            {
+                hairstyles++;
+                mods.Add(groups[i].ModDirectory);
+            }
+        }
+        // A texture compressed before its hair was refit holds what it was compressed to again only
+        // once the refit is undone.
+        foreach (var entry in afterRefits)
+            if (!await RestoreCompressedAsync(entry).ConfigureAwait(false))
+                changed.Add(entry.Label);
+        io.Backups.MarkRestored(entries.Select(entry => entry.File).Concat(selected.SelectMany(group => group.Files).Select(file => file.File)));
+        if (mods.Count > 0)
+            warnings = await io.Reload(mods).ConfigureAwait(false);
         return new CompressionRestore(restored, changed, failed, warnings, hairstyles);
     }
 
     /// <summary>
-    /// Puts back the files of one refit group that still hold what the refit wrote, and keeps the
-    /// group, with only the files left, when others changed since. True when it wrote anything back.
+    /// What putting back a refit group would do, worked out before anything is written: the files that still
+    /// hold what the refit wrote (with their originals, read and verified, and the refit bytes to put back if a
+    /// later write fails), and why any other file blocks it.
     /// </summary>
-    private async Task<bool> RestoreRefitAsync(RefitGroup group, List<string> changed, List<string> failed)
+    internal sealed record RefitRestorePlan(IReadOnlyList<(RefitFile File, byte[] Original, byte[] Refit)> Restorable, List<string> Changed,
+        List<string> Failed)
     {
-        var remaining = new List<RefitFile>();
-        var wrote = false;
+        /// <summary> A file that is neither the original nor what the refit wrote, is gone, or has no usable backup. </summary>
+        public bool Blocked => Changed.Count > 0 || Failed.Count > 0;
+    }
+
+    /// <param name="overwriteChanged">A file changed since is put back too, as one still holding what the refit wrote is.</param>
+    internal static async Task<RefitRestorePlan> PlanRefitRestoreAsync(RefitGroup group, Action<Exception, string>? log = null, bool overwriteChanged = false)
+    {
+        var restorable = new List<(RefitFile File, byte[] Original, byte[] Refit)>();
+        var changed = new List<string>();
+        var failed = new List<string>();
         foreach (var file in group.Files)
         {
             var label = $"{group.ModName}: {file.RelativePath}";
@@ -1050,48 +1261,87 @@ internal sealed class TextureCompressionService : IDisposable
                 if (!File.Exists(file.File))
                 {
                     failed.Add($"{label}: the file is no longer there");
-                    remaining.Add(file);
                     continue;
                 }
-                var current = TextureBackupStore.Hash(await File.ReadAllBytesAsync(file.File).ConfigureAwait(false));
+                var refit = await File.ReadAllBytesAsync(file.File).ConfigureAwait(false);
+                var current = TextureBackupStore.Hash(refit);
                 if (string.Equals(current, file.OriginalSha256, StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (!string.Equals(current, file.NewSha256, StringComparison.OrdinalIgnoreCase))
+                if (!overwriteChanged && !string.Equals(current, file.NewSha256, StringComparison.OrdinalIgnoreCase))
                 {
                     changed.Add(label);
-                    remaining.Add(file);
                     continue;
                 }
                 var original = File.Exists(file.Backup) ? await File.ReadAllBytesAsync(file.Backup).ConfigureAwait(false) : null;
                 if (original is null || !string.Equals(TextureBackupStore.Hash(original), file.OriginalSha256, StringComparison.OrdinalIgnoreCase))
                 {
                     failed.Add($"{label}: its backup is missing or damaged");
-                    remaining.Add(file);
                     continue;
                 }
-                await _modFiles.ReplaceModFileAsync(SourceOf(group, file, file.NewSha256), file.NewSha256, original, "It was left as it is").ConfigureAwait(false);
-                wrote = true;
-                lock (_sessionLock)
-                    _refitOriginals.Remove(ContentKey(file.File, file.OriginalSha256));
+                restorable.Add((file, original, refit));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
             {
-                _log.Warning(e, "Could not restore {File}.", file.File);
+                log?.Invoke(e, file.File);
                 failed.Add($"{label}: {e.Message}");
-                remaining.Add(file);
             }
         }
-        Backups.UpdateRefit(group, remaining);
-        _refitChecked.Clear();
-        return wrote;
+        return new RefitRestorePlan(restorable, changed, failed);
     }
 
-    /// <summary> Drops a restored texture's entry; Optimize now compresses it again. </summary>
-    private void ForgetRestored(CompressedTexture entry)
+    /// <summary>
+    /// Puts a refit group back together or not at all. A refit changed the hair's model, its materials and its
+    /// textures to go with each other (the cropped texture and the model's moved UVs); undoing some of them would
+    /// leave the model reading a full-size texture's UVs from a cropped one. So when any file of the group changed
+    /// since (unless <paramref name="overwriteChanged"/>), is gone, or has no usable backup, nothing of it is written,
+    /// the group stays whole, and the files in the way are reported. The writes go through <paramref name="replace"/>
+    /// (source, expected hash, bytes), and when one fails the files already written get what they held back. The files
+    /// written back, or null when the group was left as it is.
+    /// </summary>
+    internal static async Task<IReadOnlyList<RefitFile>?> RestoreRefitWholeAsync(RefitGroup group, Func<PreviewSource, string, byte[], Task> replace,
+        List<string> changed, List<string> failed, Action<Exception, string>? log = null, bool overwriteChanged = false)
     {
-        Backups.Forget([entry]);
-        lock (_sessionLock)
-            _compressedOriginals.Remove(ContentKey(entry.File, entry.OriginalSha256));
+        var plan = await PlanRefitRestoreAsync(group, log, overwriteChanged).ConfigureAwait(false);
+        changed.AddRange(plan.Changed);
+        failed.AddRange(plan.Failed);
+        var leftAsItIs = $"{group.ModName}: this refit was left unchanged because some of its files can't be restored together";
+        if (plan.Blocked)
+        {
+            failed.Add(leftAsItIs);
+            return null;
+        }
+
+        var restored = new List<(RefitFile File, byte[] Refit)>();
+        foreach (var (file, original, refit) in plan.Restorable)
+        {
+            try
+            {
+                var current = TextureBackupStore.Hash(refit);
+                await replace(SourceOf(group, file, current), current, original).ConfigureAwait(false);
+                restored.Add((file, refit));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+            {
+                log?.Invoke(e, file.File);
+                failed.Add($"{group.ModName}: {file.RelativePath}: {e.Message}");
+                // A model back to its original reads the cropped texture with the wrong UVs: what was written goes back to the refit.
+                foreach (var (done, refitBytes) in restored)
+                {
+                    try
+                    {
+                        await replace(SourceOf(group, done, done.OriginalSha256), done.OriginalSha256, refitBytes).ConfigureAwait(false);
+                    }
+                    catch (Exception undo) when (undo is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException or NotSupportedException)
+                    {
+                        log?.Invoke(undo, done.File);
+                        failed.Add($"{group.ModName}: {done.RelativePath}: {undo.Message}");
+                    }
+                }
+                failed.Add(leftAsItIs);
+                return null;
+            }
+        }
+        return restored.Select(item => item.File).ToList();
     }
 
     /// <summary>

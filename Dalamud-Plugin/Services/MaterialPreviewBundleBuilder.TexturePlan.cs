@@ -71,7 +71,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             var materialPath = knownMaterialPath?.Invoke(modelMaterial) ?? ResolveMaterialPath(modelGamePath, modelMaterial, resources, warnings);
             if (materialPath is null)
             {
-                materials.Add(new TexturePlanMaterial(modelMaterial, "", "", "", [], "The material could not be resolved."));
+                materials.Add(new TexturePlanMaterial(modelMaterial, "", "", "", [], "The material could not be found."));
                 continue;
             }
             var material = await ResolvePlanResourceAsync(materialPath, resources, MaxMaterialBytes, cancellationToken).ConfigureAwait(false);
@@ -90,7 +90,7 @@ public sealed partial class MaterialPreviewBundleBuilder
             catch (Exception e)
             {
                 materials.Add(new TexturePlanMaterial(modelMaterial, materialPath, material.Value.SourcePath, "", [],
-                    $"The material could not be parsed: {e.Message}"));
+                    $"Could not read the material: {e.Message}"));
                 continue;
             }
 
@@ -106,7 +106,7 @@ public sealed partial class MaterialPreviewBundleBuilder
                 if (!IsSafeGameResourcePath(stored, ".tex"))
                 {
                     textures.Add(new TexturePlanTexture(sampler.SamplerId, usage, uvSet, stored, "", null, 0, 0, 0,
-                        "The material names an invalid texture path."));
+                        "The material has an invalid texture path."));
                     continue;
                 }
                 var effective = Dx11TexturePath(stored, offset.Flags);

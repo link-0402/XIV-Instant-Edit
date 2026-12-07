@@ -5,12 +5,14 @@ from bpy.types       import Object
 from numpy.typing    import NDArray
  
 from .accessors      import *
+from .               import vertex_rules
 from ..com.schema    import get_array_type
 from ..com.helpers   import vector_to_bytes, byte_sign, ZERO_FLOW_BYTES
 from ....xivpy.model import VertexDeclaration, VertexUsage, Mesh as XIVMesh
 
 
-def get_submesh_streams(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bool) -> tuple[NDArray, dict[int, NDArray], dict[str, NDArray], NDArray]:
+def get_corner_vertices(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bool, notes: list[str] | None = None) -> tuple:
+        """Read the corner data an MDL vertex holds and map each corner to its MDL vertex."""
         loop_count = len(obj.data.loops)
         uv_count   = vert_decl.usage_count(VertexUsage.UV)
         col_count  = vert_decl.usage_count(VertexUsage.COLOUR)
@@ -21,6 +23,11 @@ def get_submesh_streams(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bo
         loop_colours   = get_col_attributes(obj, loop_vertices, loop_count, col_count)
         loop_bitangents = get_bitangents(obj, loop_count, uv_layers[0].name)
         loop_flow = get_flow_colours(obj, loop_vertices, loop_count) if mesh_flow else None
+        loop_uvs, loop_colours, loop_flow, lines = vertex_rules.apply(
+            obj, loop_vertices, loop_uvs, loop_colours, loop_flow, uv_count, vertex_rules.plan(obj)
+        )
+        if notes is not None:
+            notes.extend(lines)
 
         # MDL stores these values per vertex, while Blender stores them per face
         # corner. Split only the vertices whose exported corner data differs.
@@ -29,6 +36,13 @@ def get_submesh_streams(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bo
             corner_arrays.append(loop_flow)
         indices, source_vertices, source_loops = create_corner_vertex_map(
             obj, loop_vertices, corner_arrays
+        )
+        return indices, source_vertices, source_loops, loop_uvs, loop_colours, loop_bitangents, loop_flow
+
+def get_submesh_streams(obj: Object, vert_decl: VertexDeclaration, mesh_flow: bool, notes: list[str] | None = None) -> tuple[NDArray, dict[int, NDArray], dict[str, NDArray], NDArray]:
+        loop_count = len(obj.data.loops)
+        indices, source_vertices, source_loops, loop_uvs, loop_colours, loop_bitangents, loop_flow = (
+            get_corner_vertices(obj, vert_decl, mesh_flow, notes)
         )
 
         vert_count = len(source_vertices)

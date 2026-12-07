@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import count
 import re
 import uuid
 
 import bpy
+from bpy.app.handlers import persistent
 
 from .io.model.exp.validators import clean_material_path, USHORT_LIMIT
 from .instant_edit.context import (
     MASHUP_SOURCE_MATERIAL_PROPERTY,
+    _LOD_SUFFIX,
+    _parse_mesh_name,
     ContextValidationError,
     active_mesh_id_plan,
     context_id_for_object,
@@ -208,12 +212,57 @@ def mesh_part_instance_key(obj) -> str:
     return f"collection:{','.join(collection_ids)}|label:{label}"
 
 
+def _import_id(obj) -> str:
+    value = obj.get("instant_edit_import_instance_id", "")
+    return value if isinstance(value, str) else ""
+
+
+def _copied_import_keys(objects) -> dict[int, str]:
+    """Object pointer -> what tells apart copies of one imported part.
+
+    A copy of an imported mesh (Duplicate, or Join then Separate) keeps its
+    import instance id, group and part, so it would read as the same part. Where
+    two objects of one import share a group, part and LOD, every object of that
+    part is told apart by its label (by its name where labels match too); its
+    LODs share the label and stay together. The check reads the names, not a
+    drag's planned IDs, so a part keeps its key while it is dragged.
+    """
+    import_ids = {_import_id(obj) for obj in objects if getattr(obj, "type", None) == "MESH"} - {""}
+    if not import_ids:
+        return {}
+    parts = defaultdict(list)
+    for obj in bpy.data.objects:
+        if obj.type != "MESH" or _import_id(obj) not in import_ids:
+            continue
+        try:
+            info = _parse_mesh_name(obj)
+        except ContextValidationError:
+            continue
+        label = " ".join(info.label.split()).casefold()
+        parts[(_import_id(obj), info.mesh_group, info.mesh_part)].append((obj, info.lod, label))
+    keys = {}
+    for members in parts.values():
+        lods = defaultdict(int)
+        for _obj, lod, _label in members:
+            lods[lod] += 1
+        if max(lods.values()) < 2:
+            continue
+        shared = defaultdict(int)
+        for _obj, lod, label in members:
+            shared[(lod, label)] += 1
+        for obj, lod, label in members:
+            keys[obj.as_pointer()] = f"label:{label}" if shared[(lod, label)] == 1 else f"object:{obj.name}"
+    return keys
+
+
 def mesh_part_instances(
     objects,
     mesh_index: int,
     part_index: int | None = None,
 ) -> tuple[MeshPartInstance, ...]:
     """Group visible objects into independently movable part instances."""
+    objects = tuple(objects)
+    copies = _copied_import_keys(objects)
     grouped = defaultdict(list)
     for obj in objects:
         if getattr(obj, "type", None) != "MESH":
@@ -224,7 +273,9 @@ def mesh_part_instances(
         group, part, _lod = ids
         if group != mesh_index or (part_index is not None and part != part_index):
             continue
-        grouped[(part, mesh_part_instance_key(obj))].append(obj)
+        key = mesh_part_instance_key(obj)
+        copy = copies.get(obj.as_pointer())
+        grouped[(part, f"{key}|{copy}" if copy else key)].append(obj)
 
     instances = []
     for (part, instance_key), part_objects in grouped.items():
@@ -321,7 +372,7 @@ def convert_suffix_mesh_names(objects) -> int:
             f"{target} ({', '.join(names)})"
             for target, names in sorted(conflicts.items())
         )
-        raise ValueError(f"Mesh ID conversion would create name collisions: {details}")
+        raise ValueError(f"Moving mesh IDs would create duplicate names: {details}")
 
     all_names = {obj.name for obj in objects}
     temporary_names = []
@@ -419,7 +470,7 @@ def attribute_group_data(
     if invalid_custom:
         names = ", ".join(sorted(invalid_custom))
         raise ValueError(
-            "Custom Penumbra attribute groups require attributes beginning with "
+            "Custom attributes for Penumbra attribute groups must start with "
             f"atrx_: {names}"
         )
     return tuple(tags), masks
@@ -471,8 +522,9 @@ def hair_skeleton_tags(objects) -> tuple[list[dict] | None, str]:
             for (entry, race), names in sorted(tagged.items())
         )
         return None, (
-            f"The meshes are weighted to different hair skeletons: {described}. "
-            "Weight them all to one; the EST entry is left unchanged."
+            f"Meshes are weighted to different hair skeletons: {described}. "
+            "Weight them all to the same skeleton; the EST entry is left "
+            "unchanged."
         )
     if not tagged:
         return [], ""
@@ -647,8 +699,8 @@ def _plan_game_hidden_parts(plan, objects, hidden, group_move) -> dict[int, tupl
         other = taken.get((context_of(obj), planned[0], planned[1], info.lod))
         if other is not None:
             raise ValueError(
-                f"Mesh movement would give {obj.name} the number of {other.name}, a part the game "
-                "doesn't show that still exports with the model. Unhide it to move it with the others."
+                f"This would give {obj.name} the same number as {other.name}, a part hidden in game "
+                "that still exports with the model. Unhide it to move it with the others."
             )
     return plan
 
@@ -671,7 +723,7 @@ def _rename_mesh_targets(targets, objects=None) -> int:
     ]
     desired_names = [name for _obj, name in desired]
     if len(set(desired_names)) != len(desired_names):
-        raise ValueError("Mesh movement would create duplicate object names.")
+        raise ValueError("This would create duplicate object names.")
 
     target_ids = {obj.as_pointer() for obj, _name in desired}
     pool = bpy.data.objects if objects is None else objects
@@ -681,7 +733,7 @@ def _rename_mesh_targets(targets, objects=None) -> int:
     conflicts = sorted(set(desired_names) & existing_names)
     if conflicts:
         raise ValueError(
-            "Mesh movement would collide with existing objects: " + ", ".join(conflicts)
+            "This would conflict with existing objects: " + ", ".join(conflicts)
         )
 
     plan = active_mesh_id_plan()
@@ -713,6 +765,68 @@ def _rename_mesh_targets(targets, objects=None) -> int:
             obj.name = old_name
         raise
     return len(desired)
+
+
+def rename_mesh_parts(targets, objects=None) -> int:
+    """Rename (object, mesh, part, lod, label) targets in one collision-checked pass."""
+    return _rename_mesh_targets(targets, objects)
+
+
+def split_mesh_label(obj) -> tuple[str, int]:
+    """Return the label and LOD Split by Material names `obj`'s pieces with.
+
+    A plain name such as "Top LOD1" has no mesh ID, so its LOD suffix is read here, up to
+    LOD2 as mesh names allow.
+    """
+    try:
+        lod = mesh_name_info(obj).lod
+    except ContextValidationError:
+        name = str(obj.name).strip()
+        suffix = _LOD_SUFFIX.search(name)
+        if suffix is None or int(suffix.group(1)) > 2 or not name[:suffix.start()].strip():
+            return mesh_display_name(obj), 0
+        return name[:suffix.start()].rstrip(), int(suffix.group(1))
+    return mesh_display_name(obj), lod
+
+
+def split_mesh_plan(meshes, taken) -> dict[tuple[str, str | None], tuple[int, int, int, str]]:
+    """Number the meshes Split by Material makes, one per material.
+
+    `meshes` holds (name, label, lod, materials) per selected mesh, `materials` naming
+    the materials its faces use in slot order (None for an empty slot). `taken` holds
+    the mesh numbers the other visible meshes keep. Each material gets the next free
+    number in order of first appearance, meshes by name and then slot order. Its pieces
+    are parts 0 to n-1 in name order. A LOD joins the part with its label that has no
+    piece at that LOD yet, and a split mesh's pieces add their material to the label.
+    Returns (name, material) -> (mesh, part, lod, label).
+    """
+    meshes = sorted(meshes, key=lambda mesh: mesh[0])
+    taken = set(taken)
+    free = (number for number in count() if number not in taken)
+    numbers = {}
+    for _name, _label, _lod, materials in meshes:
+        for material in materials:
+            if material not in numbers:
+                numbers[material] = next(free)
+    parts = defaultdict(int)
+    labelled = defaultdict(list)
+    filled = set()
+    plan = {}
+    for name, label, lod, materials in meshes:
+        for material in materials:
+            group = numbers[material]
+            if len(materials) > 1 and material is not None:
+                piece_label = f"{label} {material}"
+            else:
+                piece_label = label
+            part = next((part for part in labelled[group, piece_label] if (group, part, lod) not in filled), None)
+            if part is None:
+                part = parts[group]
+                parts[group] += 1
+                labelled[group, piece_label].append(part)
+            filled.add((group, part, lod))
+            plan[name, material] = (group, part, lod, piece_label)
+    return plan
 
 
 def _property(obj, name: str, default=None):
@@ -832,7 +946,7 @@ def material_mismatch_parts(objects) -> set[int]:
 def normalize_material_path(value: str) -> str:
     value = value.strip()
     if not value:
-        raise ValueError("Material path cannot be empty")
+        raise ValueError("Enter a material path")
     return clean_material_path(MATERIAL_PRESETS.get(value.lower(), value))
 
 
@@ -844,17 +958,272 @@ def find_material_group(context, mesh_index: int) -> MaterialGroup | None:
 
 
 def assign_material_path(objects, value: str) -> str:
-    """Assign one normalized FFXIV material path to every submesh in a group."""
+    """Assign one normalized FFXIV material path to every submesh in a group.
+
+    The meshes also take the Blender material of a mesh that already uses that
+    path, so the preview shows the new material's textures."""
     path = normalize_material_path(value)
+    preview = preview_material_for(path, objects)
     for obj in objects:
+        _keep_imported_preview(obj)
         obj["xiv_material"] = path
         obj.pop(MASHUP_SOURCE_MATERIAL_PROPERTY, None)
-        if "instant_edit_xiv_material" in obj or context_id_for_object(obj):
+        if "instant_edit_xiv_material" in obj or _context_of(obj):
             obj["instant_edit_xiv_material"] = path
+        if preview is not None:
+            _set_preview_material(obj, preview)
+            obj[SLOT_MATERIAL_PROPERTY] = preview.name
     return path
 
 
-def material_suggestions(group: MaterialGroup) -> list[tuple[str, str]]:
+# The Blender material a mesh was imported with, kept once its material path is
+# changed so choosing the imported path again brings that preview back.
+IMPORTED_PREVIEW_PROPERTY = "instant_edit_imported_preview"
+
+
+def _slot_material(obj):
+    slots = getattr(obj, "material_slots", ())
+    return slots[0].material if slots else None
+
+
+def _keep_imported_preview(obj) -> None:
+    if IMPORTED_PREVIEW_PROPERTY in obj:
+        return
+    imported, material = imported_material_path(obj), _slot_material(obj)
+    if material is not None and imported and matching_material_path(export_material_path(obj), (imported,)):
+        obj[IMPORTED_PREVIEW_PROPERTY] = material
+
+
+def _set_preview_material(obj, material) -> None:
+    if obj.type != "MESH":
+        return
+    if not obj.material_slots:
+        obj.data.materials.append(material)
+    for slot in obj.material_slots:
+        slot.material = material
+
+
+def preview_material_for(path: str, objects):
+    """Return the Blender material that previews ``path`` for ``objects``.
+
+    It is a mesh's imported preview of that path, else the material of another
+    mesh exporting that path, from the same Contexts first. With none, it is a
+    plain material named after the path."""
+    target = (path,)
+    group = {obj.as_pointer() for obj in objects}
+    contexts = {_context_of(obj) for obj in objects}
+    candidates = sorted(
+        (obj for obj in bpy.data.objects if obj.type == "MESH"),
+        key=lambda obj: (_context_of(obj) not in contexts, obj.as_pointer() not in group, obj.name),
+    )
+    for obj in candidates:
+        if matching_material_path(imported_material_path(obj), target):
+            kept = obj.get(IMPORTED_PREVIEW_PROPERTY)
+            if isinstance(kept, bpy.types.Material):
+                return kept
+            if matching_material_path(export_material_path(obj), target) and _slot_material(obj) is not None:
+                return _slot_material(obj)
+    for obj in candidates:
+        if obj.as_pointer() not in group and _slot_material(obj) is not None \
+                and matching_material_path(export_material_path(obj), target):
+            return _slot_material(obj)
+    from .io.model.importer import create_material
+    return create_material(path, _mesh_index(objects[0]) if objects else 0)
+
+
+def imported_material_path(obj) -> str:
+    """Return the normalized material path ``obj`` was imported with, if any."""
+    value = _property(obj, "original_material", "")
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        return clean_material_path(value.strip())
+    except (AttributeError, TypeError, ValueError):
+        return ""
+
+
+# The Blender material a mesh's xiv_material was last set with, so a later
+# change of its material slot by hand is told apart.
+SLOT_MATERIAL_PROPERTY = "instant_edit_slot_material"
+
+
+def _slot_material_path(obj, current: str) -> str:
+    """The material path the slot's Blender material is named after, in ``current``'s folder; "" when it names none."""
+    material = _slot_material(obj)
+    name = material.name if material is not None else ""
+    if ".mtrl" not in name.casefold():
+        return ""
+    file_name = clean_material_path(name).rsplit("/", 1)[-1]
+    folder = current.rsplit("/", 1)[0] if "/" in current else ""
+    return f"{folder}/{file_name}"
+
+
+def hand_changed_slot_path(obj) -> str:
+    """The material path a material slot changed by hand gives ``obj``; "" when it has none.
+
+    The slot counts as changed by hand when it no longer holds the material the
+    mesh's xiv_material was set with (on import, or last here or by the Material
+    field), and holds another FFXIV material instead. A mashup's material alias
+    stays."""
+    if getattr(obj, "type", None) != "MESH" or getattr(obj, "library", None) is not None:
+        return ""
+    if MASHUP_SOURCE_MATERIAL_PROPERTY in obj:
+        return ""
+    current = obj.get("xiv_material")
+    material = _slot_material(obj)
+    if not isinstance(current, str) or not current.strip() or material is None:
+        return ""
+    current = current.strip()
+    followed = obj.get(SLOT_MATERIAL_PROPERTY)
+    if not isinstance(followed, str) or not followed:
+        imported = imported_material_path(obj)
+        if not imported or not matching_material_path(current, (imported,)):
+            return ""
+        followed = obj.get("original_material")
+    if material.name == followed:
+        return ""
+    path = _slot_material_path(obj, current)
+    if not path or matching_material_path(path, (normalize_material_path(current),)):
+        return ""
+    return path
+
+
+def follow_hand_changed_slots(objects) -> list:
+    """Give each mesh whose material slot was changed by hand that material's path; return the meshes changed."""
+    changed = []
+    for obj in objects:
+        path = hand_changed_slot_path(obj)
+        if not path:
+            continue
+        original = obj.get("original_material")
+        if IMPORTED_PREVIEW_PROPERTY not in obj and isinstance(original, str) \
+                and matching_material_path(obj["xiv_material"], (imported_material_path(obj),)):
+            imported = bpy.data.materials.get(original)
+            if imported is not None:
+                obj[IMPORTED_PREVIEW_PROPERTY] = imported
+        obj["xiv_material"] = path
+        if "instant_edit_xiv_material" in obj or _context_of(obj):
+            obj["instant_edit_xiv_material"] = path
+        obj[SLOT_MATERIAL_PROPERTY] = _slot_material(obj).name
+        changed.append(obj)
+    return changed
+
+
+def _follow_slots_now():
+    try:
+        follow_hand_changed_slots(bpy.data.objects)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+        pass
+    return None
+
+
+@persistent
+def follow_slots_after_update(_scene, _depsgraph) -> None:
+    """Follow material slots changed by hand once a burst of updates settles."""
+    if bpy.app.timers.is_registered(_follow_slots_now):
+        bpy.app.timers.unregister(_follow_slots_now)
+    bpy.app.timers.register(_follow_slots_now, first_interval=0.2)
+
+
+def stop_following_slots() -> None:
+    if bpy.app.timers.is_registered(_follow_slots_now):
+        bpy.app.timers.unregister(_follow_slots_now)
+
+
+def _context_of(obj) -> str:
+    """The object's Context, or "" when it is linked to several. Used where the answer only decides what a panel or
+    a menu offers; the export path keeps the strict check."""
+    try:
+        return context_id_for_object(obj)
+    except ContextValidationError:
+        return ""
+
+
+def shared_base_contexts(objects) -> dict:
+    """Map the Contexts of ``objects`` to (source mod name, collection) when two or
+    more of them were imported from the same base model, such as two faces that
+    both replace Miqo'te face 2. Other Contexts are left out."""
+    context_ids = {_context_of(obj) for obj in objects} - {"", None}
+    by_model = defaultdict(dict)
+    for collection in bpy.data.collections:
+        context_id = _property(collection, "context_id", "")
+        if context_id in context_ids:
+            game_path = str(_property(collection, "source_game_path", "")).casefold()
+            mod_name = _property(collection, "source_mod_name", "") or "Unknown mod"
+            by_model[game_path][context_id] = (mod_name, collection)
+    return {
+        context_id: source
+        for contexts in by_model.values() if len(contexts) > 1
+        for context_id, source in contexts.items()
+    }
+
+
+def material_sources(group_objects, objects, shared=None) -> list[tuple[str, str]]:
+    """Return a mesh group's materials, each with the source mod it comes from.
+
+    The mod is only named while visible Contexts share a base model; it is ""
+    otherwise. A material comes from the part's own Context when that Context
+    imported it, else from another Context sharing the base that did, which is
+    where a mashup takes it from too.
+    """
+    shared = shared_base_contexts(objects) if shared is None else shared
+    imported = {
+        context_id: {
+            _material_identity_key(path)
+            for path in map(imported_material_path, collection.all_objects) if path
+        }
+        for context_id, (_mod, collection) in shared.items()
+    }
+    sources = {}
+    for obj in sorted(group_objects, key=lambda obj: (
+            mesh_ids_from_name(obj)[2], mesh_ids_from_name(obj)[1], obj.name.casefold())):
+        path = export_material_path(obj)
+        if not path:
+            continue
+        key = _material_identity_key(path)
+        own = _context_of(obj)
+        candidates = [own] + [context_id for context_id in shared if context_id != own]
+        source = next((context_id for context_id in candidates if key in imported.get(context_id, ())), own)
+        sources.setdefault(key, (path, shared.get(source, ("", None))[0]))
+    return sorted(sources.values(), key=lambda item: item[0].casefold())
+
+
+def same_context_objects(objects, group: MaterialGroup) -> list:
+    """Keep the objects from the Contexts the group's parts belong to.
+
+    A Context's mod only has its own materials, so another Context's material
+    would not load for these parts and would fail a mashup.
+    """
+    contexts = {_context_of(obj) for obj in group.objects}
+    return [obj for obj in objects if _context_of(obj) in contexts]
+
+
+def material_suggestions(group: MaterialGroup, shared=None) -> list[tuple[str, str]]:
+    """Return the group's imported materials first, then its current ones with part counts.
+
+    ``shared`` is shared_base_contexts(): an imported material then names the
+    mod it was imported from."""
+    shared = shared or {}
+    mods = {}
+    for obj in group.objects:
+        path = imported_material_path(obj)
+        if path:
+            mods.setdefault(path, shared.get(_context_of(obj), ("", None))[0])
+    imported = sorted(mods, key=str.casefold)
+    current = _current_material_suggestions(group)
+    suggestions = []
+    for path in imported:
+        usage = next((usage for current_path, usage in current
+                      if matching_material_path(current_path, (path,))), "")
+        label = f"Imported from {mods[path]}" if mods[path] else "Imported"
+        suggestions.append((path, f"{label}, {usage}" if usage else label))
+    suggestions.extend(
+        (path, usage) for path, usage in current
+        if matching_material_path(path, imported) is None)
+    return suggestions
+
+
+def _current_material_suggestions(group: MaterialGroup) -> list[tuple[str, str]]:
     """Return material candidates and per-part usage information for one group."""
     counts = defaultdict(int)
     representatives = {}

@@ -118,14 +118,25 @@ internal static class NeckSeamFixer
             var d = new Vector4[seam.Count];
             for (var i = 0; i < seam.Count; i++)
                 d[i] = b.Sample(seam.BodyUv[i]) - f.Sample(seam.FaceUv[i]);
-            return NeckSeamAnalyzer.Smooth(seam, d);
+            // One pass leaves what changes within a few centimetres along the seam (a face painted at the back of the neck)
+            // at the seam. Each further pass adds the smoothed rest; pores, which a pass removes, stay out.
+            var delta = NeckSeamAnalyzer.Smooth(seam, d);
+            for (var pass = 0; pass < 3; pass++)
+            {
+                var rest = NeckSeamAnalyzer.Smooth(seam, d.Zip(delta, (wanted, have) => wanted - have).ToArray());
+                for (var i = 0; i < delta.Length; i++)
+                    delta[i] += rest[i];
+            }
+            return delta;
         }
         var diffuseDelta = Delta(SkinMaterial.DiffuseSampler);
         var maskDelta = Delta(SkinMaterial.MaskSampler);
-        var normalDelta = Delta(SkinMaterial.NormalSampler);
         Vector3[]? source = null, target = null;
+        var normalDelta = Delta(SkinMaterial.NormalSampler);
+        Vector4[]? faceInfluence = null;
         if (face.TryGetValue(SkinMaterial.NormalSampler, out var faceNormal) && body.TryGetValue(SkinMaterial.NormalSampler, out var bodyNormal))
         {
+            faceInfluence = NeckSeamAnalyzer.Smooth(seam, seam.FaceUv.Select(faceNormal.Sample).ToArray());
             var src = new Vector4[seam.Count];
             var dst = new Vector4[seam.Count];
             for (var i = 0; i < seam.Count; i++)
@@ -165,11 +176,18 @@ internal static class NeckSeamFixer
                         case SkinMaterial.MaskSampler when maskDelta is not null:
                             value += new Vector4(maskDelta[texel.Seam].X, maskDelta[texel.Seam].Y, maskDelta[texel.Seam].Z, 0) * w;
                             break;
-                        case SkinMaterial.NormalSampler when normalDelta is not null && source is not null && target is not null:
+                        case SkinMaterial.NormalSampler when normalDelta is not null && faceInfluence is not null && source is not null && target is not null:
                             var world = NeckSeamAnalyzer.ToWorld(value, texel.Frame);
                             var rotated = Rotate(world, source[texel.Seam], target[texel.Seam], w);
                             var rg = NeckSeamAnalyzer.ToTexel(rotated, texel.Frame);
-                            value = new Vector4(rg.X, rg.Y, value.Z + normalDelta[texel.Seam].Z * w, value.W);
+                            // The skin tone influence is scaled toward white or black, not offset: an offset pushes the higher texels of
+                            // an uneven face past white, which leaves the seam below the body. Scaling keeps the face's own pattern (scales).
+                            var have = faceInfluence[texel.Seam].Z;
+                            var want = have + normalDelta[texel.Seam].Z;
+                            var blue = want >= have
+                                ? 1 - (1 - value.Z) * (1 + (Share(1 - want, 1 - have) - 1) * w)
+                                : value.Z * (1 + (Share(want, have) - 1) * w);
+                            value = new Vector4(rg.X, rg.Y, blue, value.W);
                             break;
                         default:
                             continue;
@@ -186,6 +204,9 @@ internal static class NeckSeamFixer
         }
         return result;
     }
+
+    /// <summary> How much of <paramref name="current"/> stays to reach <paramref name="wanted"/>, from none to all of it. </summary>
+    private static float Share(float wanted, float current) => current > 1e-3f ? Math.Clamp(wanted / current, 0f, 1f) : 1f;
 
     internal static float Falloff(float distance, float band)
     {

@@ -20,6 +20,7 @@ internal static class PainterScenarios
         ObjWriterFlipsAndScales();
         TgaRoundTrips();
         CoverageKeepsUncoveredTexels();
+        CoverageSurvivesAbsurdUvs();
         CharacterChannelLayout();
         SkinAndHairLayouts();
         CollisionsAndExhaustion();
@@ -38,6 +39,15 @@ internal static class PainterScenarios
         OptionalSetsStayOutUntilTicked();
         PluginShipsWithTheAssembly();
         PainterVersionChecks();
+        RefusalsKeepTheirReason();
+    }
+
+    /// <summary> The export server rewrites every error body; a Painter refusal's reason and code must survive it. </summary>
+    private static void RefusalsKeepTheirReason()
+    {
+        var (_, body) = PainterJobService.Error(404, ResultCode.UnknownProject, "Open it again.");
+        var (code, cause) = ExportServer.ErrorCause(body);
+        Require(code == ResultCode.UnknownProject && cause == "Open it again.", "a Painter refusal keeps its code and reason through the export server");
     }
 
     /// <summary> Painter is online at or above the declared minimum Painter plugin version, newer included. </summary>
@@ -49,8 +59,8 @@ internal static class PainterScenarios
         Require(State("2.1.0") == PainterConnectionState.VersionMismatch && State("") == PainterConnectionState.VersionMismatch,
             "an older or unknown Painter plugin is a mismatch");
         Require(PainterStatus.Offline.Classify("2.2.0") == PainterConnectionState.Offline, "an unreachable Painter is offline");
-        Require(PainterStatus.MismatchMessage("2.1.0", "2.2.0") == "The Painter plugin is 2.1.0; this plugin needs 2.2.0 or newer. Update it from Settings." &&
-                PainterStatus.MismatchMessage("", "2.2.0") == "The Painter plugin is an older version; this plugin needs 2.2.0 or newer. Update it from Settings.",
+        Require(PainterStatus.MismatchMessage("2.1.0", "2.2.0") == "The Painter plugin is 2.1.0; Instant Edit needs 2.2.0 or newer. Update it in Settings." &&
+                PainterStatus.MismatchMessage("", "2.2.0") == "The Painter plugin is an older version; Instant Edit needs 2.2.0 or newer. Update it in Settings.",
             "the Painter mismatch text names the installed plugin and the minimum");
     }
 
@@ -111,6 +121,23 @@ internal static class PainterScenarios
                 [mesh1], [44], 3, [0, 1, 2], 1, []),
         };
         return BuildModel(meshes, ["atr_a", "atr_b"], ["/mt_a.mtrl", "/mt_b.mtrl"], materialTableOrder: [1, 0]);
+    }
+
+    /// <summary> One square mesh per material, laid out on the UV map from (U0, V0) to (U1, V1): float3 positions and float2 UVs in one stream. </summary>
+    internal static byte[] UvSquaresModel(params (string Material, float U0, float V0, float U1, float V1)[] squares)
+    {
+        var meshes = squares.Select((square, m) =>
+        {
+            var stream = new byte[4 * 20];
+            var uvs = new[] { (square.U0, square.V0), (square.U1, square.V0), (square.U1, square.V1), (square.U0, square.V1) };
+            for (var v = 0; v < 4; v++)
+            {
+                WriteF32(stream, v * 20, v % 2, v / 2, 0);
+                WriteF32(stream, v * 20 + 12, uvs[v].Item1, uvs[v].Item2);
+            }
+            return new MeshSpec([new Element(0, 0, 2, 0), new Element(0, 12, 1, 4)], [stream], [20], 4, [0, 1, 2, 0, 2, 3], (ushort)m, []);
+        }).ToArray();
+        return BuildModel(meshes, [], squares.Select(s => s.Material).ToArray(), Enumerable.Range(0, squares.Length).ToArray());
     }
 
     private static byte[] BuildModel(MeshSpec[] meshes, string[] attributes, string[] materialStrings, int[] materialTableOrder)
@@ -258,6 +285,22 @@ internal static class PainterScenarios
             "a mesh without submeshes becomes one submesh over its index range");
         Require(second.Positions[1] == new Vector3(3, 0, 0) && Math.Abs(second.Uvs[2].Y - 0.4f) < 1e-6, "a single float4 stream decodes position and UV");
         Reject(() => ModelMeshReader.Read(SyntheticModel()[..200]), "a truncated model is rejected");
+
+        // A mesh whose 3000 submeshes each cover the whole 3000-index buffer would decode to 9 million indices
+        // from a few kilobytes; with 65535 submeshes of 60000 indices it took gigabytes.
+        var stream = new byte[4 * 12];
+        var triangle = Enumerable.Range(0, 3000).Select(i => (ushort)(i % 3)).ToArray();
+        var overlapping = BuildModel(
+            [new MeshSpec([new Element(0, 0, 2, 0)], [stream], [12], 4, triangle, 0,
+                Enumerable.Repeat((0, 3000, 1u), 3000).ToArray())],
+            [], ["/mt_a.mtrl"], [0]);
+        Reject(() => ModelMeshReader.Read(overlapping), "submeshes that read the index buffer many times over are refused");
+        var partitioned = BuildModel(
+            [new MeshSpec([new Element(0, 0, 2, 0)], [stream], [12], 4, triangle, 0,
+                Enumerable.Range(0, 1000).Select(i => (i * 3, 3, 1u)).ToArray())],
+            [], ["/mt_a.mtrl"], [0]);
+        Require(ModelMeshReader.Read(partitioned).Meshes[0].Submeshes.Count == 1000,
+            "and a mesh whose submeshes split the index buffer between them is read whole");
     }
 
     private static void ObjWriterFlipsAndScales()
@@ -314,6 +357,24 @@ internal static class PainterScenarios
         Require(new RgbaImage(3, 2, (byte[])image.Pixels.Clone()).PixelHash() == image.PixelHash() &&
                 new RgbaImage(2, 3, (byte[])image.Pixels.Clone()).PixelHash() != image.PixelHash(), "pixel hashes cover size and pixels");
         Reject(() => TgaImage.Read(rle[..20]), "truncated run-length data is rejected");
+    }
+
+    private static void CoverageSurvivesAbsurdUvs()
+    {
+        // UVs of a billion tiles: the pixel extent of such a triangle wrapped around as an int, passed the
+        // "larger than a few tiles" guard and kept the Painter send rasterizing for billions of steps.
+        // Each call runs on its own task with a time limit, so a regression fails the check instead of hanging the suite.
+        var far = new[] { (new Vector2(-1e9f, 0), new Vector2(1e9f, 0), new Vector2(0, 0.5f)) };
+        var farTask = Task.Run(() => UvCoverage.Rasterize(64, 64, far, 0));
+        var farDone = farTask.Wait(TimeSpan.FromSeconds(10));
+        Require(farDone, "a triangle with absurd UVs is skipped, not rasterized");
+        if (!farDone)
+            return;
+        var kept = new[] { (new Vector2(0, 0), new Vector2(0.5f, 0), new Vector2(0, 1)), (new Vector2(5e8f, 0), new Vector2(5e8f + 0.5f, 0), new Vector2(5e8f, 1)) };
+        var keptTask = Task.Run(() => UvCoverage.Rasterize(8, 8, kept, 0));
+        var keptDone = keptTask.Wait(TimeSpan.FromSeconds(10));
+        Require(keptDone && keptTask.Result.IsCovered(0, 0) && keptTask.Result.IsCovered(1, 4),
+            "and the triangles next to it still count");
     }
 
     private static void CoverageKeepsUncoveredTexels()
@@ -480,7 +541,10 @@ internal static class PainterScenarios
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", uvSet: 1)).Length > 0, "second-UV-set textures are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", kind: "")).Length > 0, "external files are not offered");
         Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", format: (uint)TexFile.TextureFormat.BC2)).Length > 0, "formats sessions can't keep are not offered");
-        Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1026)).Length > 0, "compressed sizes must divide by 4");
+        Require(PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1026)).Length > 0 &&
+                PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1002, format: (uint)TexFile.TextureFormat.B8G8R8A8)).Contains("multiple of 4") &&
+                PainterRules.EditReason(Planned("diffuse", "chara/x.tex", size: 1000)) == "",
+            "textures whose sides aren't a multiple of 4 are not offered, compressed or not; others are");
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         Require(PainterRules.UniqueName("--c0101e0001_top_norm", used, "t") == "--c0101e0001_top_norm" &&
                 PainterRules.UniqueName("--C0101E0001_TOP_NORM", used, "t") == "--C0101E0001_TOP_NORM_2" &&
@@ -525,13 +589,19 @@ internal static class PainterScenarios
         Directory.CreateDirectory(legacy);
         File.WriteAllText(Path.Combine(legacy, "PainterJobs.json"), $$"""
             {"schema":"instant-edit.painter-jobs","version":1,"jobs":[{"Id":"{{Guid.NewGuid()}}","Capability":"c","Targets":[{"Key":"k","Width":512,"Height":512,
-             "Protect":true,"Coverage":[{"Source":"chara/b.mdl","Vanilla":true,"Meshes":[1]}]}]}]}
+             "Protect":true,"Coverage":[{"Source":"chara/b.mdl","Vanilla":true,"Meshes":[1]}]},
+             {"Key":"face_base","Width":1024,"Height":2048,"Protect":false,"Coverage":[]}]}]}
             """);
         var old = new PainterJobStore(legacy);
         old.Load();
         var oldTarget = old.Jobs.Single().Targets[0];
         Require(old.LoadError.Length == 0 && oldTarget.ExportWidth == 0 && oldTarget.Coverage[0].AttributeMasks is null &&
                 oldTarget.Coverage[0].Draws(new ModelSubmesh(0, [], 0b1)), "older projects load, uncropped and with every part drawn");
+        // Older projects only kept the texels outside their UV islands for textures they thought shared; a face texture
+        // another face draws the teeth from was taken whole, so such a target's sends are refused.
+        Require(PainterJobService.SendRefusal(oldTarget) is null &&
+                PainterJobService.SendRefusal(old.Jobs.Single().Targets[1]) == PainterJobService.OldProjectRefusal,
+            "a target limited to its UV islands sends; an older project's whole-texture target is refused");
         Require(reloaded.Authorize(job.Id.ToString("N"), job.Capability) is not null, "the job's capability authorizes it");
         Require(reloaded.Authorize(job.Id.ToString("N"), job.Capability + "x") is null && reloaded.Authorize(Guid.NewGuid().ToString("N"), job.Capability) is null &&
                 reloaded.Authorize("not-a-guid", job.Capability) is null, "a wrong capability or job id is refused");
@@ -618,11 +688,11 @@ internal static class PainterScenarios
         Require(PainterVisibility.Draws([0b011], new ModelSubmesh(0, [], 0b011)) && !PainterVisibility.Draws([0b001], new ModelSubmesh(0, [], 0b011)),
             "a part is drawn only while all of its attributes are enabled");
         Require(PainterVisibility.Draws([0b001, 0b010], new ModelSubmesh(0, [], 0b010)), "a part drawn by any loaded copy of the model counts");
-        Require(PainterVisibility.NormalizePath(@"|1_2_3|G:\Penumbra\My Mod\A.mdl") == "g:/penumbra/my mod/a.mdl" &&
+        Require(PainterVisibility.NormalizePath(@"|1_2_3|D:\Mods\My Mod\A.mdl") == "d:/mods/my mod/a.mdl" &&
                 PainterVisibility.NormalizePath("chara/x.mdl") == "chara/x.mdl", "Penumbra's path prefix and separators are normalized");
-        var live = new PainterLiveCharacter([new PainterLiveModel("g:/penumbra/my mod/a.mdl", 0b1), new PainterLiveModel("chara/v.mdl", 0b10),
-            new PainterLiveModel("g:/penumbra/my mod/a.mdl", 0b100)], null);
-        Require(live.MasksFor(new PainterModelRef("chara/a.mdl", @"G:\Penumbra\My Mod\A.mdl", false)).SequenceEqual([0b1u, 0b100u]) &&
+        var live = new PainterLiveCharacter([new PainterLiveModel("d:/mods/my mod/a.mdl", 0b1), new PainterLiveModel("chara/v.mdl", 0b10),
+            new PainterLiveModel("d:/mods/my mod/a.mdl", 0b100)], null);
+        Require(live.MasksFor(new PainterModelRef("chara/a.mdl", @"D:\Mods\My Mod\A.mdl", false)).SequenceEqual([0b1u, 0b100u]) &&
                 live.MasksFor(new PainterModelRef("chara/v.mdl", "chara/v.mdl", true)).SequenceEqual([0b10u]) &&
                 live.MasksFor(new PainterModelRef("chara/w.mdl", "chara/w.mdl", true)).Count == 0,
             "loaded models match by their file, or by game path for vanilla ones");
@@ -698,9 +768,6 @@ internal static class PainterScenarios
         Require(!PainterSkin.IsBodySkin(gear) && !PainterSkin.IsFaceSkin(gear), "other shaders are no skin, whatever their keys");
         var triangles = PainterSkin.DrawnTriangles(Parts(("/b.mtrl", [0, 1, 2]), ("/g.mtrl", [0])), [0b01]);
         Require(triangles["/B.MTRL"] == 2 && triangles["/g.mtrl"] == 1, "drawn triangles leave out parts whose attributes are off, by material name");
-        Require(PainterRules.TextureSources([Material("/x.mtrl", "x", "skin.shpk", null, "a.tex", "b.tex"),
-                new TexturePlanMaterial("/y.mtrl", "", "", "", [Planned("diffuse", "c.tex")], "")]).SequenceEqual(["a.tex", "b.tex"]),
-            "texture sources are the files read, leaving out textures that weren't");
     }
 
     private static void SmallclothesFollowTheGamesRules()
@@ -818,7 +885,7 @@ internal static class PainterScenarios
 
         var otherHands = Candidate("Hands", "chara/equipment/e0000/model/c0201e0000_glv.mdl", Parts((extra.ModelMaterial, [0])), [], extra);
         Require(PainterSkin.SharedBodyMaterial([torso, otherHands, legs, feet], out problem) is null &&
-                problem.Contains("don't share one skin material") && problem.Contains("hands: mt_c0201b0001_b.mtrl"),
+                problem.Contains("use different skin materials") && problem.Contains("hands: mt_c0201b0001_b.mtrl"),
             "body parts without one shared skin are refused, naming what each draws");
         var coveredLegs = Candidate("Legs", "chara/equipment/e0000/model/c0201e0000_dwn.mdl", Parts((skin.ModelMaterial, [0b10])), [0b01], skin);
         Require(PainterSkin.SharedBodyMaterial([torso, hands, coveredLegs, feet], out problem) is null &&
@@ -841,8 +908,7 @@ internal static class PainterScenarios
         Require(PainterSkin.HeadMaterial(Candidate("Head", faceModel, Parts((iris.ModelMaterial, [0])), [], iris)) is null, "a face without face skin has no head");
 
         var sets = PainterProjectBuilder.BuildSets([skin, faceA], _ => true, out var setByMaterial);
-        Require(sets.Count == 2 && sets[0].AlwaysShared && !sets[1].AlwaysShared,
-            "body skin sets keep the texels outside the project's UV islands, which models it doesn't know draw too; the face's don't");
+        Require(sets.Count == 2, "the body skin and the face skin each get a set");
         Require(setByMaterial[skin.ModelMaterial] == sets[0].Name && sets[0].Textures.All(t => t.Editable && t.Selected == (t.Texture.Usage != "index")),
             "the skin's own textures are ticked");
     }

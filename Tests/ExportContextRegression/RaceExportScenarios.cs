@@ -1,6 +1,7 @@
 using System.Text.Json.Nodes;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -21,9 +22,72 @@ internal static class RaceExportScenarios
         FilesTheModUsesAreNotTaken(Path.Combine(testRoot, "RaceUsedFiles"));
         SharedRaceFilesAreNotWrittenOver(Path.Combine(testRoot, "RaceShared"));
         RestoreUndoesTheOptions(Path.Combine(testRoot, "RaceRestore"));
+        RestorePointIsInTheHistory(Path.Combine(testRoot, "RaceHistory"));
         AccessoriesAndNewMods(Path.Combine(testRoot, "RaceAccessory"));
         UnusableModsAreRefused(Path.Combine(testRoot, "RaceRefused"));
+        ScaledExportsTurnOnTheModelFlag();
         RequestsAreValidated();
+    }
+
+    private static int[] EqdpEntries(JsonNode? container)
+        => Eqdp(container).Select(item => item["Manipulation"]!["Entry"]!.GetValue<int>()).ToArray();
+
+    private static JsonObject ModelFlag(int entry) => new()
+    {
+        ["Type"] = "Eqdp",
+        ["Manipulation"] = new JsonObject
+        {
+            ["Entry"] = entry, ["Gender"] = "Female", ["Race"] = "Miqote", ["SetId"] = 6001, ["Slot"] = "Body",
+        },
+    };
+
+    private static void ScaledExportsTurnOnTheModelFlag()
+    {
+        // Scaled meshes exported in place into the mod's own c0801 file, which the race doesn't load yet.
+        var meta = Metadata(Files((RacePath, "Files/miqo.mdl")));
+        Require(RaceExportService.EnsureRaceModelEqdpMeta(meta, RacePath, "Files/miqo.mdl", 801, 1) &&
+                EqdpEntries(meta["DefaultData"]).SequenceEqual([0b1100]),
+            "scaled export: the race's EQDP model flag is turned on, keeping the game's material flag");
+        Require(!RaceExportService.EnsureRaceModelEqdpMeta(meta, RacePath, "Files/miqo.mdl", 801, 1) &&
+                EqdpEntries(meta["DefaultData"]).SequenceEqual([0b1100]),
+            "scaled export: exporting again leaves the entry as it is");
+
+        var vanilla = Metadata(Files((RacePath, "Files/miqo.mdl")));
+        Require(!RaceExportService.EnsureRaceModelEqdpMeta(vanilla, RacePath, "Files/miqo.mdl", 801, 0b11) &&
+                Eqdp(vanilla["DefaultData"]).Length == 0,
+            "scaled export: no entry when the game already gives the race its own model");
+
+        var off = Files((RacePath, "Files/miqo.mdl"));
+        off["Manipulations"] = new JsonArray(ModelFlag(0b0100));
+        var withOff = Metadata(off);
+        Require(RaceExportService.EnsureRaceModelEqdpMeta(withOff, RacePath, "Files/miqo.mdl", 801, 0b11) &&
+                EqdpEntries(withOff["DefaultData"]).SequenceEqual([0b1100]),
+            "scaled export: the mod's own entry with the model flag off is turned on");
+
+        // An option holding the file: the default data's entry counts, and an added one keeps its material flag.
+        var defaultOn = Files();
+        defaultOn["Manipulations"] = new JsonArray(ModelFlag(0b1100));
+        var optionMeta = Metadata(defaultOn, Group("Fit", ("Scaled", Files((RacePath, "Files/opt.mdl")))));
+        Require(!RaceExportService.EnsureRaceModelEqdpMeta(optionMeta, RacePath, "Files/opt.mdl", 801, 1) &&
+                Eqdp(Option(optionMeta, "Fit", "Scaled")).Length == 0,
+            "scaled export: an option needs no entry when the default data turns the model flag on");
+        var defaultOff = Files();
+        defaultOff["Manipulations"] = new JsonArray(ModelFlag(0b0000));
+        optionMeta = Metadata(defaultOff, Group("Fit", ("Scaled", Files((RacePath, "Files/opt.mdl"))), ("Other", Files())));
+        Require(RaceExportService.EnsureRaceModelEqdpMeta(optionMeta, RacePath, "Files/opt.mdl", 801, 1) &&
+                EqdpEntries(Option(optionMeta, "Fit", "Scaled")).SequenceEqual([0b1000]) &&
+                EqdpEntries(optionMeta["DefaultData"]).SequenceEqual([0b0000]) && Eqdp(Option(optionMeta, "Fit", "Other")).Length == 0,
+            "scaled export: only the option holding the file gets the entry, with the default data's material flag");
+
+        var untouched = Metadata(Files((RacePath, "Files/miqo.mdl"), (TopPath, "Files/top.mdl")));
+        var before = untouched.ToJsonString();
+        Require(!RaceExportService.EnsureRaceModelEqdpMeta(untouched, RacePath, "Files/other.mdl", 801, 1) &&
+                !RaceExportService.EnsureRaceModelEqdpMeta(untouched, RacePath, "Files/miqo.mdl", 201, 1) &&
+                !RaceExportService.EnsureRaceModelEqdpMeta(untouched, TopPath, "Files/top.mdl", 801, 1) &&
+                !RaceExportService.EnsureRaceModelEqdpMeta(untouched, "chara/human/c0801/obj/hair/h0101/model/c0801h0101_hir.mdl",
+                    "Files/miqo.mdl", 801, 1) &&
+                untouched.ToJsonString() == before,
+            "scaled export: other files, races and models than gear or accessories are left alone");
     }
 
     private static JsonObject Metadata(JsonObject? defaultData = null, params JsonObject[] groups) => new()
@@ -251,6 +315,55 @@ internal static class RaceExportScenarios
         File.Delete(backup);
         store.Cleanup();
         Require(!File.Exists(backup + ".race.json"), "race export restore: a backup's record goes with it");
+    }
+
+    /// <summary>A race export's history entry is its restore point: the imported model's backup, which carries the race record.</summary>
+    private static void RestorePointIsInTheHistory(string root)
+    {
+        var mod = Path.Combine(Path.GetFullPath(root), "Ring Mod");
+        Write(mod, Metadata(Files((TopPath, "Files/top.mdl"), (RacePath, "Files/miqo.mdl"))));
+        var imported = Path.Combine(mod, "Files", "top.mdl");
+        var raceFile = Path.Combine(mod, "Files", "miqo.mdl");
+        var exported = Path.Combine(root, "export.mdl");
+        File.WriteAllText(imported, "imported model");
+        File.WriteAllText(raceFile, "old race model");
+        File.WriteAllText(exported, "new race model");
+        var planError = RaceExportService.PlanRaceModel(mod, TopPath, "Files/top.mdl", 801, 1, out var plan);
+        var store = new ModelBackupStore(Path.Combine(root, "Config"));
+        var error = RaceExportService.CreateRaceRestorePoint(store, mod, "Ring Mod", imported, plan!, raceFile, exported, null, out var point,
+            out var written);
+        Require(planError is null && error is null && point is not null, $"race export history: the restore point is made ({planError ?? error})");
+        var backup = store.Resolve(point!.BackupTargetId, point.BackupName);
+        Require(point is { RelativePath: "Files/top.mdl", ModDirectory: "Ring Mod" } && point.FullPath == imported &&
+                point.BackupTargetId == store.Describe("Ring Mod", "Files/top.mdl").Id && store.ReadRaceState(backup) is not null &&
+                File.ReadAllText(backup) == "imported model" &&
+                point.BeforeHash == TextureFiles.Hash("imported model"u8) && point.AfterHash == point.BeforeHash,
+            "race export history: its file is the imported model's backup with its race record, which the export leaves as it was");
+
+        Require(written is { RelativePath: "Files/miqo.mdl", GamePath: RacePath, BackupName: "", BackupTargetId: "" } &&
+                written.FullPath == raceFile && written.BeforeHash == TextureFiles.Hash("old race model"u8) &&
+                written.AfterHash == TextureFiles.Hash("new race model"u8),
+            "race export history: the race's file is listed too, its old and written hashes, with no backup of its own");
+
+        var history = new HistoryLog(null);
+        ModelFileWriter.AddToHistory(history, HistorySource.RaceExport, "Race export", [point, written!], mod, TopPath, null, e => throw e);
+        Require(history.Entries.Single() is { Source: HistorySource.RaceExport, Label: "Race export", ModName: "User mod" } entry &&
+                entry.Files.Select(file => file.GamePath).SequenceEqual([TopPath, RacePath]) &&
+                HistoryEntry.KindOf(entry.Source, ".mdl") == HistoryKind.Models,
+            "race export history: one Race export entry under Models, each file with its own game path");
+
+        // A race file the export creates was absent before.
+        File.Delete(raceFile);
+        RaceExportService.CreateRaceRestorePoint(store, mod, "Ring Mod", imported, plan!, raceFile, exported, null, out _, out var created);
+        Require(created is { BeforeHash: "", BackupName: "" } && created.AfterHash == TextureFiles.Hash("new race model"u8),
+            "race export history: a race file the export creates has no before hash");
+
+        // The race's file is the imported model itself: one file, its hashes covering the write.
+        var same = RaceExportService.CreateRaceRestorePoint(store, mod, "Ring Mod", imported, plan!, imported, exported, null,
+            out var samePoint, out var sameWritten);
+        Require(same is null && sameWritten is null && samePoint is { RelativePath: "Files/top.mdl" } &&
+                samePoint.BeforeHash == TextureFiles.Hash("imported model"u8) && samePoint.AfterHash == TextureFiles.Hash("new race model"u8),
+            "race export history: when the race's file is the imported model, it is listed once with the written hash");
     }
 
     private static void AccessoriesAndNewMods(string root)

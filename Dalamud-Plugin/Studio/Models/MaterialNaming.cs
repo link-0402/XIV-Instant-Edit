@@ -1,5 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text.RegularExpressions;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 
@@ -38,6 +41,33 @@ public static class MaterialNaming
     public static string BaseRaceCode(PlayerGender gender) => RaceInfo.BaseFor(gender).RaceCode;
 
     /// <summary>
+    /// The race a gear model's materials are looked up under: the model's own race when the game's
+    /// Eqdp entry for it (<paramref name="eqdp"/>) has the slot's material bit, else its gender's base.
+    /// </summary>
+    internal static RaceGender GearMaterialRace(EquipSlot slot, RaceGender modelRace, ushort eqdp)
+        => (eqdp & EqdpInfo.Material(slot)) != 0 ? modelRace : RaceInfo.BaseFor(modelRace.Gender);
+
+    /// <summary>
+    /// The races a port writes a copy of each material for (see <see cref="GameDataService.MaterialRaces"/>),
+    /// with <paramref name="materialRaceFor"/> giving the race each model race's materials are looked up under.
+    /// </summary>
+    internal static IReadOnlyList<RaceGender?> MaterialRaces(PortSubject subject, IReadOnlyList<RaceModelEntry> models,
+        Func<RaceGender, RaceGender> materialRaceFor)
+    {
+        if (!subject.HasRaces)
+            return subject.MaterialRaces(models);
+        if (models.Count == 0)
+            return subject.BaseRace is { } baseRace
+                ? new RaceGender?[] { materialRaceFor(baseRace) }
+                : subject.MaterialRaces(models);
+
+        return models.Select(m => (RaceGender?)materialRaceFor(m.RaceGender))
+            .Distinct()
+            .OrderBy(r => r!.Value.RaceCode, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    /// <summary>
     /// Default material name for an item, e.g. <c>mt_c0101e0164_top_a</c>.
     /// <paramref name="variant"/> is the 1-based material slot, mapped to the
     /// game's letter-suffix convention (1 → <c>_a</c>, 2 → <c>_b</c>, …) — real
@@ -71,6 +101,14 @@ public static class MaterialNaming
                 return string.Concat(name.AsSpan(0, i + 1), raceCode, name.AsSpan(i + 5));
         }
         return name;
+    }
+
+    /// <summary>The race code a material's name carries (mt_c0201e6000_top_a: "0201"), "" for none, found the way <see cref="WithRaceCode"/> finds it.</summary>
+    public static string RaceCodeIn(string name)
+    {
+        var marked = WithRaceCode(name, "####");
+        int at = marked.IndexOf("####", StringComparison.Ordinal);
+        return at < 0 ? string.Empty : name.Substring(at, 4);
     }
 
     /// <summary>Default postfix for a texture role, before the user edits it.</summary>
@@ -151,7 +189,7 @@ public static class MaterialNaming
     {
         var name = materialName.Replace('\\', '/').Trim().TrimStart('/');
         if (name.Length == 0 || !name.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
-            return new MaterialRequest(MaterialRequestKind.Invalid, null, Reason: $"'{materialName}' is not a material name.");
+            return new MaterialRequest(MaterialRequestKind.Invalid, null, Reason: $"'{materialName}' is not a valid material name.");
         if (name.Contains('/'))
             return ResourceNaming.HasValidRoot(name)
                 ? new MaterialRequest(MaterialRequestKind.Path, PathNormalizer.GamePath(name))

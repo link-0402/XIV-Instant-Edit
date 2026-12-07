@@ -187,7 +187,7 @@ internal static class SymmetryLayerFixture
             "a middle pick mirrors its sides and leaves middle bones alone");
         check(MotionSymmetry.Plan(Body(), Sym(bones: "j_sebo_c"), new HashSet<int> { 0, 1, 2, 3, 4, 5, 6, 7, 9 }).Pairs.All(p => p.Target != BreastR),
             "a pair with no track on either bone is left to physics");
-        reject(() => MotionSymmetry.Plan(Body(), Sym(bones: "j_missing_l")), "a picked bone the skeleton lacks is refused");
+        reject(() => MotionSymmetry.Plan(Body(), Sym(bones: "j_missing_l")), "a picked bone the skeleton is missing is refused");
         check(MotionSymmetry.DefaultName(MotionSide.Left) == "Symmetry (Left → Right)" && MotionSymmetry.DefaultName(MotionSide.Right) == "Symmetry (Right → Left)",
             "a symmetry layer's default name says which way it copies");
     }
@@ -295,11 +295,10 @@ internal static class SymmetryLayerFixture
         {
             var resource = new AnimationResource("chara/human/c0801/animation/a0001/bt_common/emote/pose04_loop.pap", "pose04_loop.pap", "hash");
             var clip = new AnimationClip(resource.GamePath, "loop", 0, 0, 42, "chara/test.sklb");
-            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Idle", clip, null, [resource.GamePath], [resource],
-                new PoseSnapshot(0, 0, 0, false, [], DateTime.UtcNow, ""), DateTime.UtcNow, true);
+            var capture = new AnimationCapture("clip", 1, 1, Guid.NewGuid(), "Test", "Idle", clip, null, [resource.GamePath], [resource], DateTime.UtcNow, true);
             var layer = Sym(MotionSide.Right, .5f, PoseComponents.Rotation | PoseComponents.Scale, bones: "j_sako_l");
             var request = new AnimationBakeRequest(Guid.NewGuid(), capture, AnimationDestination.NewMod, "Motion", false,
-                ImmutableHashSet<PoseBoneId>.Empty, PoseComponents.None, AnimationOperation.EditTimeline,
+                AnimationOperation.EditTimeline,
                 Timeline: new AnimationTimelineEdit(false, 0, null, [layer]));
             new AnimationJournalStore(temp).Save(new AnimationEditJournal { Id = request.Id, Request = AnimationCommitService.RecoveryRequest(request) });
             var loaded = new AnimationJournalStore(temp).Load().Single().Request.Timeline!.Motion.Single();

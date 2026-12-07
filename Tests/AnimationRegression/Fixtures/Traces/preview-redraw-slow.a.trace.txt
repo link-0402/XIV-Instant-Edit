@@ -1,0 +1,13 @@
+# playback trace 1
+start | timeline=3182 loop
+0 QueuePreview | available actor=201 drawn shown target clip(match=Matched key=Same decoded newmotion playhead=0 sought=0 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job | 
+3 Poll | available actor=201 drawn shown target building clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job | 
+24 Worker | - | - | ShowMod@StartPreview(201 1files)
+27 Poll | available actor=201 drawn shown target modbusy building clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job | 
+64 Poll | available actor=201 drawn shown target mod modbusy building clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job | 
+97 Worker | - | - | Redraw@StartPreview(201)
+101 Poll | actor=201 mod building redrawn clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | timeline=3182 actor=201 loop job | 
+2497 Job.BuildPlay | actor=201 mod building redrawn clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | print=A timeline=3182 actor=201 loop job | Play@StartPreview(3182 A 201 body)
+2499 Poll | actor=201 mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | print=A timeline=3182 actor=201 loop | 
+2531 Poll | available actor=201 drawn target mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | print=A timeline=3182 actor=201 loop | 
+2566 Poll | available actor=201 drawn shown target mod redrawn built clip(match=Matched key=Same decoded newmotion playhead=0 sought=-1 clipline=3182 bound=A clipbound=A filebound=A) | print=A timeline=3182 actor=201 loop | 
