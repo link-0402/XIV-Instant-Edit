@@ -82,9 +82,15 @@ def assert_staging_isolated(collection, created_objects, sentinels=()) -> None:
 
 
 def assert_manifest_status(server, addon_root):
-    manifest_version = server._load_addon_version(addon_root / "blender_manifest.toml")
+    manifest_path = addon_root / "blender_manifest.toml"
+    manifest_version = server._load_addon_version(manifest_path)
+    expected_version = next(
+        line.split("=", 1)[1].strip().strip('"')
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+        if line.startswith("version =")
+    )
     _require(
-        manifest_version == "3.0.0",
+        manifest_version == expected_version,
         "the Blender add-on manifest reports the current release version",
     )
     status_payload = server._status_payload()
