@@ -15,6 +15,9 @@ internal enum LayerMenuItem : byte
     ExpressionMix,
     Penetration,
     MouthShapes,
+    Impact,
+    Jiggle,
+    Tail,
 }
 
 /// <summary>
@@ -30,10 +33,10 @@ internal sealed class LayerMenu(TimelineSession session, LivePosePanel livePose,
         LayerMenuItem.Pose, LayerMenuItem.Offset, LayerMenuItem.LookAt, LayerMenuItem.HandShape, LayerMenuItem.Pin, LayerMenuItem.Balance, LayerMenuItem.MotionKeys,
         LayerMenuItem.AddMotionKey,
         LayerMenuItem.Separator,
-        LayerMenuItem.Amplitude, LayerMenuItem.Smooth, LayerMenuItem.Swing, LayerMenuItem.Noise, LayerMenuItem.Repeat,
+        LayerMenuItem.Amplitude, LayerMenuItem.Smooth, LayerMenuItem.Swing, LayerMenuItem.Noise, LayerMenuItem.Jiggle, LayerMenuItem.Tail, LayerMenuItem.Repeat,
         LayerMenuItem.Idle, LayerMenuItem.CopyMotion, LayerMenuItem.Symmetry,
         LayerMenuItem.Separator,
-        LayerMenuItem.Link, LayerMenuItem.Penetration,
+        LayerMenuItem.Link, LayerMenuItem.Penetration, LayerMenuItem.Impact,
         LayerMenuItem.Separator,
         LayerMenuItem.Fix,
     ];
@@ -81,6 +84,9 @@ internal sealed class LayerMenu(TimelineSession session, LivePosePanel livePose,
         LayerMenuItem.ExpressionMix => MotionLayerKind.ExpressionMix,
         LayerMenuItem.Penetration => MotionLayerKind.Penetration,
         LayerMenuItem.MouthShapes => MotionLayerKind.MouthShapes,
+        LayerMenuItem.Impact => MotionLayerKind.Impact,
+        LayerMenuItem.Jiggle => MotionLayerKind.Jiggle,
+        LayerMenuItem.Tail => MotionLayerKind.Tail,
         _ => null,
     };
 
@@ -164,6 +170,11 @@ internal sealed class LayerMenu(TimelineSession session, LivePosePanel livePose,
                     // A penetration needs its partner: the item opens the penetration picker.
                     session.PenetrationPicker?.DrawAddItem($"{MotionEdits.KindName(MotionLayerKind.Penetration)} layer", readOnly,
                         TimelineWindowViews.LayerKindHint(MotionLayerKind.Penetration), bones);
+                    break;
+                case LayerMenuItem.Impact:
+                    // An impact picks its areas and hitters first: the item opens the impact picker.
+                    session.ImpactPicker?.DrawAddItem($"{MotionEdits.KindName(MotionLayerKind.Impact)} layer", readOnly,
+                        TimelineWindowViews.LayerKindHint(MotionLayerKind.Impact), bones);
                     break;
                 default:
                     if (KindOf(item) is { } kind)

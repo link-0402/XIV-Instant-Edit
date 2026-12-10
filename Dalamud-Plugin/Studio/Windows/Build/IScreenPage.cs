@@ -40,6 +40,9 @@ internal interface IScreenPage
     void DrawCanvas();
     void DrawInspector();
 
+    /// <summary>The centre width the active view asks for, in pixels: a node view's three columns. 0 takes what the panes leave.</summary>
+    float WantedCanvasWidth => 0;
+
     /// <summary>Tooltip on the Penumbra dot while Penumbra is not available.</summary>
     string PenumbraOffHint { get; }
     IReadOnlyList<PortIssue> Issues { get; }

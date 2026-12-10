@@ -642,7 +642,7 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
             string Layout(SkeletonCandidate c) => string.Join('/', channels.Bones.Select(i => c.Skeleton.Bones[i].Name));
             bool Named(SkeletonCandidate c) => !string.IsNullOrEmpty(channels.OriginalSkeleton) && channels.OriginalSkeleton == c.Skeleton.Name;
             // Skeleton mods put different bones after the shared ones: IVCS's physics bones sit
-            // where NFLB has its own. First bones whose animated bones are named as in the first
+            // where an nf_ rig has its own. First bones whose animated bones are named as in the first
             // bones of the skeleton the animation names are the layout it was made for.
             var namedLayouts = available.Where(p => p.Candidate.Source.LeadingBones > 0 && Named(p.Candidate))
                 .Select(p => Layout(p.Candidate)).ToHashSet(StringComparer.Ordinal);

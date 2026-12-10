@@ -61,6 +61,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private Func<ushort?, CancellationToken, Task<System.Collections.Immutable.ImmutableHashSet<string>?>>? physicsBones;
     private Func<CancellationToken, Task<ClipBodyMeasure>>? measureClipBody;
     private Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<BodyOpenings>>? readOpenings;
+    private Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<ImpactBody>>? readImpactBody;
     // The save history Undo last save goes through: the log it finds its save in and the shared undo; null until the plugin attaches them.
     private (Services.History.HistoryLog Log, Services.History.HistoryUndoFlow Flow)? history;
     private readonly IObjectTable objects;
@@ -484,6 +485,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
         made.PhysicsBones = physicsBones;
         made.MeasureClipBody = measureClipBody;
         made.ReadOpenings = readOpenings;
+        made.ReadImpactBody = readImpactBody;
         if (history is { } attached)
             made.Footer.AttachHistory(attached.Log, attached.Flow);
         workspaces[key] = made;
@@ -836,6 +838,18 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
             readOpenings = value;
             foreach (var workspace in workspaces.Values)
                 workspace.ReadOpenings = value;
+        }
+    }
+
+    /// <summary>Reads where a GPose actor's soft areas' skin is from its drawn body for impact layers; the plugin sets it.</summary>
+    internal Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<ImpactBody>>? ReadImpactBody
+    {
+        get => readImpactBody;
+        set
+        {
+            readImpactBody = value;
+            foreach (var workspace in workspaces.Values)
+                workspace.ReadImpactBody = value;
         }
     }
 

@@ -8,7 +8,42 @@ namespace InstantEdit.Studio.Services;
 
 internal enum BuildOutcome { Ok, Skipped, Failed }
 
-internal enum BuildCategory { Model, Texture, Variant, Material, Meta, Animation }
+internal enum BuildCategory { Model, Texture, Variant, Material, Meta, Animation, Effect }
+
+/// <summary>
+/// The effect an item's set-up gives it, as it is written: the file under the set's effect number, the
+/// other files a library effect needs, and the item's default IMC row with the number in it (the variant
+/// rows are the request's <see cref="ItemBuildRequest.ImcOverrides"/>).
+/// </summary>
+internal sealed class ItemEffectBuild
+{
+    /// <summary>The effect number the item's rows name.</summary>
+    public required byte Number { get; init; }
+
+    /// <summary>Where the effect file goes: the set's effect folder, under <see cref="Number"/>.</summary>
+    public required string GamePath { get; init; }
+
+    /// <summary>The effect file on disk; empty for a game effect.</summary>
+    public string SourcePath { get; init; } = string.Empty;
+
+    /// <summary>The game effect it is a copy of; empty for a file.</summary>
+    public string GameSource { get; init; } = string.Empty;
+
+    /// <summary>A game effect's bytes for a build, whose worker reads no game data; null in a mod window, where the writer reads them.</summary>
+    public byte[]? Content { get; init; }
+
+    /// <summary>The other files a library effect needs: game path to the file on disk.</summary>
+    public IReadOnlyDictionary<string, string> Files { get; init; } = new Dictionary<string, string>();
+
+    /// <summary>The item's default row (variant 0): the place's own, with the number in it.</summary>
+    public ModImcOverride? DefaultRow { get; init; }
+
+    /// <summary>Why the effect can't be written, for the user; null when it can. Nothing of it is written then.</summary>
+    public string? Problem { get; init; }
+
+    /// <summary>The effect's name for the report.</summary>
+    public string Label { get; init; } = string.Empty;
+}
 
 /// <summary>
 /// One file (or one attempted file) the build produced. <see cref="SubjectKey"/>/<see cref="ItemName"/>
@@ -72,8 +107,21 @@ internal sealed class ItemBuildRequest
     /// </summary>
     public IReadOnlyDictionary<int, DyeableBuildSource> SharedDyeables { get; init; } = new Dictionary<int, DyeableBuildSource>();
 
-    /// <summary>Every IMC variant of the item pointed at v0001: written when the item has materials, and read for its part toggle group either way.</summary>
+    /// <summary>
+    /// Every IMC variant of the item pointed at v0001 (with an effect and no materials, at its own folder, the effect number in it):
+    /// written when the item has materials or an effect, and read for its part toggle group either way.
+    /// </summary>
     public List<ModImcOverride>?            ImcOverrides       { get; init; }
+
+    /// <summary>The effect set up for the item (gear), or null.</summary>
+    public ItemEffectBuild?                 Effect             { get; init; }
+
+    /// <summary>Whether the item's IMC rows are written: it has materials, or an effect that can be written.</summary>
+    public bool WritesImc => ImcOverrides != null && (Materials.Count > 0 || Effect is { Problem: null });
+
+    /// <summary>The IMC rows to write: the default row an effect adds, then every variant's; none when <see cref="WritesImc"/> is false.</summary>
+    public IReadOnlyList<ModImcOverride> ImcRows
+        => !WritesImc ? [] : Effect is { Problem: null, DefaultRow: { } row } ? [row, .. ImcOverrides!] : ImcOverrides!;
 
     /// <summary>Equipment parameters the user changed from the game's own (gear only).</summary>
     public ModEqpOverride?                  EqpOverride        { get; init; }

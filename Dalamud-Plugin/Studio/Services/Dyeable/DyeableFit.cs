@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
@@ -12,10 +13,20 @@ namespace InstantEdit.Studio.Services;
 /// <param name="OnlyDiffuse">The diffuse is the stash's only texture for it.</param>
 /// <param name="HasNormal">The stash has a normal for it.</param>
 /// <param name="HasVariants">Its diffuse slot holds colour variants.</param>
-internal sealed record DyeableCandidate(int Material, string Diffuse, bool OnlyDiffuse, bool HasNormal, bool HasVariants);
+internal sealed record DyeableCandidate(int Material, string Diffuse, bool OnlyDiffuse, bool HasNormal, bool HasVariants)
+{
+    /// <summary>Its diffuse slot's files, <see cref="Diffuse"/> first: its colour variants, or that one file. Empty reads as that one file.</summary>
+    public IReadOnlyList<string> Diffuses { get; init; } = [];
 
-/// <summary>What the user picked for a candidate: make it dyeable from its diffuse, and make its normal from that diffuse.</summary>
-internal sealed record DyeableChoice(int Material, bool Dyeable, bool Normal);
+    /// <summary>The black-and-white part masks the stash has for it that its meshes draw on, as full paths (see <see cref="FoundTextures.PartMasks"/>).</summary>
+    public IReadOnlyList<string> Masks { get; init; } = [];
+}
+
+/// <summary>
+/// What the user picked for a candidate: make it dyeable from its diffuse (of colour variants, the one <paramref name="From"/>
+/// names, else the first) with its part masks or without, and make its normal from that diffuse.
+/// </summary>
+internal sealed record DyeableChoice(int Material, bool Dyeable, bool Normal, string? From = null, bool Masks = true);
 
 /// <summary>A finished fit with candidates, held until the user confirms what is made dyeable.</summary>
 /// <param name="FromDrop">The fit is of a model dropped or picked, not of Fit to model.</param>
@@ -35,8 +46,9 @@ internal static class DyeableFit
         => candidates.Select(c => new DyeableChoice(c.Material, c.OnlyDiffuse && !c.HasVariants, c.OnlyDiffuse && !c.HasNormal)).ToList();
 
     /// <summary>
-    /// Puts the choices into the fit's materials; a choice for a material that is no candidate is skipped, and a diffuse
-    /// of colour variants keeps its variants. Returns how many were made dyeable.
+    /// Puts the choices into the fit's materials; a choice for a material that is no candidate is skipped. A diffuse of colour
+    /// variants made dyeable is made from the one picked, and its other variants are dropped; one made dyeable without its masks
+    /// drops them. A normal made from the diffuse uses the one picked. Returns how many were made dyeable.
     /// </summary>
     public static int Apply(MaterialFitResult fit, IReadOnlyList<DyeableChoice> choices)
     {
@@ -47,16 +59,35 @@ internal static class DyeableFit
                 || candidate.Material < 0 || candidate.Material >= fit.Materials.Count)
                 continue;
             var material = fit.Materials[candidate.Material];
-            if (choice.Dyeable && !candidate.HasVariants && material.Textures.FirstOrDefault(t => t.Type == TextureType.Diffuse) is { } diffuse)
+            var normalFrom = candidate.Diffuse;
+            if (choice.Dyeable && material.Textures.FirstOrDefault(t => t.Type == TextureType.Diffuse) is { } diffuse)
             {
+                if (candidate.HasVariants)
+                {
+                    diffuse.SourcePath   = FromOf(candidate, choice.From);
+                    diffuse.UseVariants  = false;
+                    diffuse.VariantGroup = null;
+                    diffuse.VariantPaths = new List<string>();
+                }
+                if (!choice.Masks)
+                    diffuse.DyeableMasks.Clear();
                 DyeableSetup.Enable(material, diffuse);
+                normalFrom = diffuse.SourcePath;
                 dyeable++;
             }
             if (choice.Normal && material.Textures.FirstOrDefault(t => t.Type == TextureType.Normal) is { } normal)
-                NormalFromDiffuse(normal, candidate.Diffuse);
+                NormalFromDiffuse(normal, normalFrom);
         }
         return dyeable;
     }
+
+    /// <summary>The candidate's diffuse files, <see cref="DyeableCandidate.Diffuse"/> alone when it lists none.</summary>
+    public static IReadOnlyList<string> DiffusesOf(DyeableCandidate candidate)
+        => candidate.Diffuses.Count > 0 ? candidate.Diffuses : [candidate.Diffuse];
+
+    /// <summary>The diffuse a choice makes the candidate dyeable from: the one of its files <paramref name="from"/> names, else the first.</summary>
+    public static string FromOf(DyeableCandidate candidate, string? from)
+        => DiffusesOf(candidate).FirstOrDefault(d => string.Equals(d, from, StringComparison.OrdinalIgnoreCase)) ?? DiffusesOf(candidate)[0];
 
     /// <summary>The next finished fit, as <see cref="MaterialFitJobs.TakeFinished"/>; none while one waits for the user, so the rest stay in the jobs.</summary>
     public static bool TakeNextFit(MaterialFitJobs jobs, PendingFit? pending, [NotNullWhen(true)] out FinishedFit? done)

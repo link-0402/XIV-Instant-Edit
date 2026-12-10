@@ -23,6 +23,7 @@ internal sealed class ModelInspector
     private readonly PortSession _session;
     private readonly TextureSlotEditor _textures;
     private readonly PortEditor _tree;
+    private readonly ItemMetaPanel _meta;
 
     private int _presetIndex;
 
@@ -36,13 +37,14 @@ internal sealed class ModelInspector
         _session  = session;
         _textures = textures;
         _tree     = tree;
+        _meta     = new ItemMetaPanel(host, session);
     }
 
     public void Draw()
     {
         if (_session.Selection is not { } sel || _session.FindItem(sel.Item) is not { } item)
         {
-            Lu.Hint(_session.Items.Count == 0 ? "Add gear or a feature from the game first." : "Pick a tile to see it here.");
+            Lu.Hint(_session.Items.Count == 0 ? "Add gear or a feature from the game first." : "Pick a node to see it here.");
             return;
         }
 
@@ -58,10 +60,60 @@ internal sealed class ModelInspector
                                       && sel.SubIndex >= 0 && sel.SubIndex < item.Materials[sel.Index].Textures.Count:
                 DrawTexture(item, sel.Index, sel.SubIndex);
                 break;
+            case TargetKind.Meta:
+                // The item's Metadata node: EQDP, EQP and EST, as under the tiles before.
+                using (Lu.Disabled(ReadOnlyUi.Active))
+                    _meta.Draw(item);
+                break;
+            case TargetKind.Effect when item.Meta.Effect is { } effect:
+                DrawEffect(item, effect);
+                break;
             default:
                 DrawItem(item);
                 break;
         }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Effect
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The effect an item's set-up gives it: where it comes from, where it is written, and the ways to change or remove it.</summary>
+    private void DrawEffect(PortItem item, ItemEffectSetup effect)
+    {
+        Lu.SectionHeader(effect.DisplayName);
+        var number = _session.EffectNumber(item);
+        if (effect.File.Length > 0)
+            Lu.LabeledValue("File", effect.File);
+        else
+            Lu.LabeledValue("Game effect", effect.GamePath);
+        if (effect.Files.Count > 0)
+            Lu.LabeledValue("Other files", effect.Files.Count.ToString(), "Textures and sounds the effect needs. They are copied with it.");
+        if (number is { Number: > 0 })
+            Lu.LabeledValue("Game path", number.GamePath, "Where the effect is written in the mod.");
+        Lu.LabeledValue("Written with", "The item's IMC entry");
+
+        if ((number?.Problem ?? _session.EffectRefusal(item)) is { } problem)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
+            ImGui.TextWrapped(problem);
+            ImGui.PopStyleColor();
+        }
+
+        ImGui.Spacing();
+        using (Lu.Disabled(ReadOnlyUi.Active))
+        {
+            // A place that takes no effect greys Browse, as the node menu greys Choose effect, and says why.
+            var refusal = _session.EffectRefusal(item);
+            if (Lu.IconTextButton(FontAwesomeIcon.FolderOpen, "Browse", refusal ?? "Choose another effect.", enabled: refusal == null))
+                ImGui.OpenPopup(PortEditor.EffectPopup);
+            ImGui.SameLine();
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
+            if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove effect", null))
+                _session.RemoveEffect(item);
+            ImGui.PopStyleColor();
+        }
+        _tree.DrawEffectPopup(item);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -750,7 +802,8 @@ internal sealed class ModelInspector
 
         // Dyeable reads the item's models under the material races the build writes.
         if (_textures.DrawFull(mat, tex, _host.Configuration.ShowThumbnails, item.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)),
-                dyeable: () => DyeableSetup.SourceFor(item, materialIndex, race => _host.GameData.MaterialRaceFor(item.Subject, race))))
+                dyeable: () => DyeableSetup.SourceFor(item, materialIndex, race => _host.GameData.MaterialRaceFor(item.Subject, race)),
+                findMasks: _session.FindPartMasks, holdsSlot: _session.HoldsSlot))
             _session.MarkDirty();
 
         // A shared slot writes no file of its own, so it goes nowhere.

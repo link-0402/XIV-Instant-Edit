@@ -123,7 +123,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
     // Sounds to and Effects to as picked, by kind: a library's mod folder, null for this mod; absent without a pick. Save moves the files there.
     private readonly Dictionary<TimelineAddKind, string?> picks = [];
     // Expressions to as picked in this popup (null: no pick), and the pack the expression library plays as, read when the popup opens
-    // (null: not installed, or not read yet while the task runs).
+    // (null: not installed, or not read yet while the task runs). Each footer reads which of its faces come from your libraries (ReadOwnLibraryFaces).
     private bool? expressionsPick;
     // The Expressions tick: off keeps the faces and lip sync as last saved. Ticked again each time the popup opens.
     private bool buildExpressions = true;
@@ -184,11 +184,15 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
         pressed = key;
         openAsked = true;
         var all = workspaces();
+        // New option puts every actor's option into the pressed clip's mod.
+        var optionMod = all.FirstOrDefault(workspace => workspace.Key == key)?.Footer.OwnMod;
         foreach (var workspace in all)
         {
             names[workspace.Key] = workspace.Footer.OptionName;
             workspace.Footer.AskBatchRaces();
             workspace.Footer.ReadLibraries?.Invoke();
+            workspace.Footer.PopupOpened(workspace.Key == key);
+            workspace.Footer.ReadOwnLibraryFaces(optionMod);
         }
         rootTask = service.ModRootAsync();
         packTask = Task.Run(service.ExpressionLibraryPackAsync);
@@ -475,9 +479,10 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
             if (!showRows && d == AnimationDestination.NewMod)
                 DrawOptionName(key);
             ImGui.Separator();
-            // Then where what the save copies goes, a line for each kind it copies.
+            // Then where what the save copies goes, a line for each kind it copies. Expressions counts as This mod copies, so a line
+            // only This mod needs (a face from one of your libraries) stays while the library is picked, and can be picked back.
             if (footer != null && ExpressionsIntoMod(footer, showRows) is var intoMod &&
-                footer.ExpressionsRow(d, ExpressionCounts(footer, showRows), intoMod) is { } expressions)
+                footer.ExpressionsRow(d, ExpressionCounts(footer, showRows, d), intoMod) is { } expressions)
                 footer.DrawExpressionsTo(expressions, intoMod, picked => expressionsPick = picked, buildExpressions,
                     footer.KeepExpressionsProblem(d, intoMod, libraryPack), build => buildExpressions = build);
             if (footer != null)
@@ -561,18 +566,19 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
     }
 
     /// <summary>
-    /// The faces and lips the save copies: with actor rows (<paramref name="showRows"/>) every ticked row's together, else the pressed
+    /// The faces and lips a save to <paramref name="d"/> copies into This mod, each clip's faces from your libraries as its footer read them
+    /// (<see cref="SaveFooter.OwnLibrarySets"/>): with actor rows (<paramref name="showRows"/>) every ticked row's together, else the pressed
     /// actor's (<paramref name="pressedFooter"/>).
     /// </summary>
-    private (int Faces, int Lips) ExpressionCounts(SaveFooter pressedFooter, bool showRows)
+    private (int Faces, int Lips) ExpressionCounts(SaveFooter pressedFooter, bool showRows, AnimationDestination d)
     {
         if (!showRows)
-            return pressedFooter.ExpressionCounts();
+            return pressedFooter.ExpressionCounts(true, pressedFooter.OwnLibrarySets(d));
         var (faces, lips) = (0, 0);
         foreach (var row in rows.Where(row => row.Enabled && row.Ticked))
             if (FooterOf(row.Actor.Key) is { } footer)
             {
-                var counts = footer.ExpressionCounts();
+                var counts = footer.ExpressionCounts(true, footer.OwnLibrarySets(d));
                 (faces, lips) = (faces + counts.Faces, lips + counts.Lips);
             }
         return (faces, lips);
@@ -586,6 +592,7 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
     {
         if (expressionsPick is { } picked)
             return picked;
+        // A face from one of your libraries, which only This mod copies, doesn't count: it would always start on that library.
         var copying = SavingFooters(pressedFooter, showRows).Where(footer => footer.ExpressionCounts() != (0, 0)).ToList();
         if (copying.Count > 0 && copying.All(footer => footer.ExpressionsPlayFrom(libraryPack)))
             return false;
@@ -669,12 +676,13 @@ internal sealed class SaveBatch(TimelineSaveSettings settings, Func<IReadOnlyLis
     }
 
     /// <summary>
-    /// Why Save waits: a ticked actor's libraries are read, which its save moves files into or copies files from, or the expression
-    /// library Expressions to may start on; not for a library save.
+    /// Why Save waits: a ticked actor's libraries are read, which its save moves files into or copies files from, or which of its faces
+    /// come from your expression libraries, or the expression library Expressions to may start on; not for a library save.
     /// </summary>
     private string? LibrariesWait(AnimationDestination d) =>
         d != AnimationDestination.Library && (packTask != null ||
-        rows.Where(row => row.Enabled && row.Ticked).Any(row => FooterOf(row.Actor.Key)?.LibrariesReading?.Invoke() == true))
+        rows.Where(row => row.Enabled && row.Ticked).Any(row => FooterOf(row.Actor.Key) is { } footer &&
+            (footer.LibrariesReading?.Invoke() == true || footer.OwnLibraryFacesReading)))
             ? "Reading the libraries." : null;
 
     /// <summary>The clip column: the clip's file, for In place the mod it comes from.</summary>

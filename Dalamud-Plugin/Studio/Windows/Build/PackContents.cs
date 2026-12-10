@@ -27,6 +27,9 @@ internal sealed class PackContents
 
     public PackContents(IContentsActions actions) => _actions = actions;
 
+    /// <summary>What the filter box holds, for a centre that narrows with the list.</summary>
+    public string Filter => _filter.Trim();
+
     public void Draw()
     {
         _actions.DrawModTile(new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(detail: true)));

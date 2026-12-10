@@ -18,6 +18,12 @@ internal sealed class TurnIkState
 
     /// <summary>The bones any frame of this turn keyed, so a frame that no longer turns one keys it back.</summary>
     public HashSet<int> Keyed { get; } = [];
+
+    /// <summary>What a hip turn holds (<see cref="HipSolver.Turn"/>), found on its first frame; null before it.</summary>
+    public ImmutableArray<HipAnchor>? Anchors { get; set; }
+
+    /// <summary>The back base's move (model space) a hip turn has keyed so far, so each frame keys only the step since.</summary>
+    public Vector3 BackMove { get; set; }
 }
 
 /// <summary>

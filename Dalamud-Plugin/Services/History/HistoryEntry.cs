@@ -6,7 +6,7 @@ namespace InstantEdit.Services.History;
 internal enum HistorySource
 {
     TextureSession, TextureCopy, TextureVariant, Compression, Refit, Material, NeckSeam, SkinSeam, FaceAsymmetry, Heels,
-    Animation, AnimationBatch, ModelImport, RaceExport, SizesExport, ModBrowser, ImportedBackup, SoundLibrary,
+    Animation, AnimationBatch, ModelImport, RaceExport, SizesExport, ModBrowser, ImportedBackup, SoundLibrary, Physics,
 }
 
 /// <summary>The group a history entry is listed under.</summary>
@@ -66,7 +66,10 @@ internal sealed class HistoryEntry
     public DateTimeOffset LastAt { get; set; }
     public List<HistoryFile> Files { get; set; } = [];
     public List<HistorySave> Saves { get; set; } = [];
-    /// <summary>The feature's own id: journal, batch, session (plus "/variant"), Mod Browser entry, compression run or refit time.</summary>
+    /// <summary>
+    /// The feature's own id: journal, batch, session (plus "/variant"), Mod Browser entry, compression run or refit time; for a physics save,
+    /// the edit its undo takes back, as JSON.
+    /// </summary>
     public string Record { get; set; } = string.Empty;
     public HistoryState State { get; set; }
     public DateTimeOffset? UndoneAt { get; set; }

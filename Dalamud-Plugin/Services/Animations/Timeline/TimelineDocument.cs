@@ -181,7 +181,7 @@ internal sealed record TimelineDocument(
     /// may change it counts without its partner's track, which the document doesn't hold: such a save bakes, and changes nothing while the layer is off.
     /// </summary>
     public bool MotionChanged => MotionEvaluator.Changes(Motion) || Motion.Any(MotionLinks.MayChange) || Motion.Any(MotionLooks.MayChange) ||
-                                 Motion.Any(MotionPins.MayChange) || Motion.Any(MotionPenetrations.MayChange);
+                                 Motion.Any(MotionPins.MayChange) || Motion.Any(MotionPenetrations.MayChange) || Motion.Any(MotionImpacts.MayChange);
 
     /// <summary>
     /// Bones the clip animates that saving leaves without a track, by name, in order: nothing in the
@@ -321,7 +321,7 @@ internal sealed record TimelineDocument(
     public static bool Loops(TimelineEvent ev) => ev.Loop && Kept(ev);
 
     /// <summary>The most copies a looping face is saved as after its first play: a short face would need thousands.</summary>
-    public const int MaxLoopCopies = 100;
+    public const int MaxLoopCopies = 1000;
 
     /// <summary>Why a moving face needing more than <see cref="MaxLoopCopies"/> copies doesn't loop.</summary>
     public const string TooShortToLoop = "This face is too short to loop. Use a face made to loop.";
@@ -344,12 +344,14 @@ internal sealed record TimelineDocument(
         motionFrames != null && motionFrames.TryGetValue(ev.Path, out var frames) && frames > PoseFrames ? frames : null;
 
     /// <summary>
-    /// Whether <paramref name="ev"/> is a face over the whole of a looping clip: a C010 face from frame 0 that lasts to the clip's end, timed
-    /// to it or past it, or at its own speed (it then stays until the end). The game shows it on the first loop only, with time control
-    /// on or off (seen in game 2026-11-28 on an emote loop). A kept face is not one.
+    /// Whether <paramref name="ev"/>, an editable C010 face of a looping clip from frame 0 whose length reaches the clip's end, shows on the
+    /// first loop only: another face starts later in the loop. The game then never shows the frame-0 face again after the first pass, with
+    /// time control on or off. Alone it plays on every pass, and so does one that ends earlier or starts on frame 1 (measured in game
+    /// 2026-12-10 on a 168-frame emote loop, in GPose and outside it). A kept face is not one.
     /// </summary>
     public bool FirstLoopOnly(TimelineEvent ev, bool loops) =>
-        loops && ev.Magic == "C010" && IsFace(ev) && ev.Start <= 0 && !Kept(ev) && (OwnPace(ev) || ev.Start + ev.Duration >= Length);
+        loops && CanKeep(ev) && ev.Start <= 0 && !Kept(ev) && ev.Start + ev.Duration >= Length && !Events.IsDefault &&
+        Events.Any(other => other.Key != ev.Key && other.Magic == "C010" && IsFace(other) && other.Start > ev.Start && other.Start < Length);
 
     /// <summary>Whether <paramref name="ev"/> is a C010 face with a length of its own: time control on, not kept. Only these fade into each other.</summary>
     private static bool Timed(TimelineEvent ev) =>

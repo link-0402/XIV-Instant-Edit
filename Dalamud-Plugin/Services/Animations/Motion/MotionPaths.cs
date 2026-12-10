@@ -50,7 +50,8 @@ internal static class MotionPaths
         // The kinds the Bones window never shows as keyed (BonePosing.StateOf) mark no frame either.
         if (layer == null || layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or
                 MotionLayerKind.Swing or MotionLayerKind.Smooth or MotionLayerKind.Noise or MotionLayerKind.LookAt or MotionLayerKind.Link or MotionLayerKind.Repeat or
-                MotionLayerKind.Balance or MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes)
+                MotionLayerKind.Balance or MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes or
+                MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail)
             return frames;
         foreach (var key in layer.Keys)
             if (key.Bones.ContainsKey(bone))

@@ -5,9 +5,10 @@ using InstantEdit.Services.Animations.Timeline;
 namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The sounds a penetration layer plays at the deepest point of each stroke (<see cref="TimelineEvent.HitsOf"/>): sound events on the
-/// clip's sound lane that the layer places and gives its sound (<see cref="MotionPenetration.Sound"/>). They don't move, copy or
-/// delete on their own; deleting one takes the layer's sound off, and with it every hit. No ImGui or Dalamud dependencies.
+/// The sounds a penetration layer plays at the deepest point of each stroke, or an impact layer at each hit (<see cref="TimelineEvent.HitsOf"/>):
+/// sound events on the clip's sound lane that the layer places and gives its sound (<see cref="MotionPenetration.Sound"/>,
+/// <see cref="MotionImpact.Sound"/>). They don't move, copy or delete on their own; deleting one takes the layer's sound off, and with it
+/// every hit. No ImGui or Dalamud dependencies.
 /// </summary>
 internal static class StrokeHits
 {
@@ -16,15 +17,33 @@ internal static class StrokeHits
         Events(doc).Where(ev => ev.HitsOf == layerKey).OrderBy(ev => ev.Start);
 
     /// <summary>
-    /// The stroke sound of <paramref name="layer"/>; null for another kind, one without a sound, and one turned off or at no amount,
-    /// whose hits go with its motion (and come back with it).
+    /// The hit sound of <paramref name="layer"/>, a penetration's or an impact's; null for another kind, one without a sound, and one
+    /// turned off or at no amount, whose hits go with its motion (and come back with it).
     /// </summary>
-    public static StrokeSound? SoundOf(MotionLayer? layer) =>
-        layer is { Kind: MotionLayerKind.Penetration, Enabled: true, Amount: > 0, Penetration.Sound: { } sound } ? sound : null;
+    public static StrokeSound? SoundOf(MotionLayer? layer) => layer is { Enabled: true, Amount: > 0 } ? Stored(layer) : null;
 
-    /// <summary>The penetration layer that placed <paramref name="hit"/>; null for another event or once the layer is gone.</summary>
+    /// <summary>Whether <paramref name="layer"/> is a kind that places hits: a penetration or an impact layer with its record.</summary>
+    public static bool Takes(MotionLayer? layer) => layer is { Kind: MotionLayerKind.Penetration, Penetration: not null } or { Kind: MotionLayerKind.Impact, Impact: not null };
+
+    /// <summary>The layer that placed <paramref name="hit"/>; null for another event or once the layer is gone.</summary>
     public static MotionLayer? LayerOf(TimelineDocument doc, TimelineEvent hit) =>
-        hit.HitsOf is { } key && MotionEdits.Find(doc, key) is { Kind: MotionLayerKind.Penetration } layer ? layer : null;
+        hit.HitsOf is { } key && MotionEdits.Find(doc, key) is { } layer && Takes(layer) ? layer : null;
+
+    /// <summary><paramref name="doc"/> with layer <paramref name="layerKey"/>'s hit sound set to <paramref name="sound"/>; the same instance for a layer that takes none.</summary>
+    public static TimelineDocument WithSound(TimelineDocument doc, string layerKey, StrokeSound? sound) => MotionEdits.Find(doc, layerKey) switch
+    {
+        { Kind: MotionLayerKind.Penetration, Penetration: { } penetration } => MotionEdits.SetPenetration(doc, layerKey, penetration with { Sound = sound }),
+        { Kind: MotionLayerKind.Impact, Impact: { } impact } => MotionEdits.SetImpact(doc, layerKey, impact with { Sound = sound }),
+        _ => doc,
+    };
+
+    /// <summary>The hit sound <paramref name="layer"/> holds, on or off.</summary>
+    private static StrokeSound? Stored(MotionLayer? layer) => layer switch
+    {
+        { Kind: MotionLayerKind.Penetration, Penetration.Sound: { } sound } => sound,
+        { Kind: MotionLayerKind.Impact, Impact.Sound: { } sound } => sound,
+        _ => null,
+    };
 
     /// <summary>
     /// <paramref name="doc"/> with layer <paramref name="layerKey"/>'s hits at <paramref name="frames"/> (ascending, each once), playing its
@@ -97,20 +116,20 @@ internal static class StrokeHits
     }
 
     /// <summary>
-    /// <paramref name="doc"/> with the sound taken off every penetration layer one of <paramref name="keys"/> is a hit of, so its hits go
-    /// with the next settling (<see cref="Settle"/>). The same instance when none is a hit.
+    /// <paramref name="doc"/> with the sound taken off every layer one of <paramref name="keys"/> is a hit of, so its hits go with the
+    /// next settling (<see cref="Settle"/>). The same instance when none is a hit.
     /// </summary>
     public static TimelineDocument Release(TimelineDocument doc, IEnumerable<string> keys)
     {
         var set = keys.ToHashSet(StringComparer.Ordinal);
         foreach (var layerKey in Events(doc).Where(ev => ev.HitsOf != null && set.Contains(ev.Key)).Select(ev => ev.HitsOf!).Distinct().ToList())
-            if (MotionEdits.Find(doc, layerKey)?.Penetration is { Sound: not null } penetration)
-                doc = MotionEdits.SetPenetration(doc, layerKey, penetration with { Sound = null });
+            if (Stored(MotionEdits.Find(doc, layerKey)) != null)
+                doc = WithSound(doc, layerKey, null);
         return doc;
     }
 
     /// <summary>
-    /// A clip as read again (Edit again), its file holding the hits as plain sounds: for each penetration layer with a sound and its
+    /// A clip as read again (Edit again), its file holding the hits as plain sounds: for each layer with a hit sound and its
     /// saved <paramref name="frames"/> (<c>AnimationEditService.StrokeHitFrames</c>) and no hits yet, the sound events on those frames
     /// that play its entry in the file most of them play become its hits again, one per frame, and the layer takes that file (a save
     /// writes an edited sound under a name of its own). The rest stay as they are; the same instance when none link.
@@ -125,8 +144,7 @@ internal static class StrokeHits
         foreach (var (layerKey, saved) in frames)
         {
             // A layer that has its hits already (kept edits, or linked once) takes no more.
-            if (MotionEdits.Find(doc, layerKey)?.Penetration is not { Sound: { } sound } penetration || saved.IsDefaultOrEmpty ||
-                events.Any(ev => ev.HitsOf == layerKey))
+            if (Stored(MotionEdits.Find(doc, layerKey)) is not { } sound || saved.IsDefaultOrEmpty || events.Any(ev => ev.HitsOf == layerKey))
                 continue;
             var wanted = saved.ToHashSet();
             // The sounds on the saved frames playing the layer's entry, by file: the file most of the frames have is the hits', so a
@@ -149,7 +167,7 @@ internal static class StrokeHits
                 changed = true;
             }
             if (path != null && !string.Equals(path, sound.Path, StringComparison.OrdinalIgnoreCase))
-                next = MotionEdits.SetPenetration(next, layerKey, penetration with { Sound = sound with { Path = path } });
+                next = WithSound(next, layerKey, sound with { Path = path });
         }
         return changed ? next with { Events = events.ToImmutable() } : doc;
     }

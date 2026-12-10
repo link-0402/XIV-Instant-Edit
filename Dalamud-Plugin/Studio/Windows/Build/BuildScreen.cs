@@ -3,6 +3,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Nodes;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Windows.UI;
 
@@ -80,8 +81,10 @@ internal sealed class BuildScreen
         float split = Theme.SplitterWidth;
         float minW  = Theme.S(Theme.MinPaneWidth);
 
-        float leftW      = Math.Clamp(Theme.S(cfg.BrowserWidth),   minW, Math.Max(minW, total * 0.4f));
-        float inspectorW = Math.Clamp(Theme.S(cfg.InspectorWidth), minW, Math.Max(minW, total - leftW - minW - split * 2));
+        // A node view asks for the room of three columns: the inspector is shown narrower by what is
+        // missing, and its saved width stays as it is.
+        float wanted = _page.WantedCanvasWidth;
+        var (leftW, _, inspectorW) = NodeFit.Widths(total, Theme.S(cfg.BrowserWidth), Theme.S(cfg.InspectorWidth), wanted, minW, split);
 
         if (ImGui.BeginChild("##Left", new Vector2(leftW, height), true))
             _page.DrawLeft();
@@ -107,10 +110,13 @@ internal sealed class BuildScreen
         ImGui.EndGroup();
 
         ImGui.SameLine(0, 0);
-        released = Lu.Splitter("##SplitRight", ref inspectorW, minW, total - leftW - minW - split * 2, height, vertical: true, invert: true);
+        // Saved only when the divider really moved: a click on it while the inspector is shown
+        // narrower must not save the narrow width. It stops where three columns would no longer fit.
+        float shownW = inspectorW;
+        released = Lu.Splitter("##SplitRight", ref inspectorW, minW, NodeFit.MaxInspector(total, leftW, wanted, minW, split), height, vertical: true, invert: true);
         ImGui.SameLine(0, 0);
         if (ImGui.IsItemActive() || released)
-            cfg.InspectorWidth = inspectorW / Theme.S(1);
+            cfg.InspectorWidth = NodeFit.SavedInspector(Theme.S(cfg.InspectorWidth), shownW, inspectorW) / Theme.S(1);
         if (released)
             cfg.Save();
 

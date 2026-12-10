@@ -29,13 +29,14 @@ public static class EqpInfo
 
     /// <summary>
     /// <paramref name="entry"/> with the slot's Enabled and every Show flag on and every Hide flag off,
-    /// so the piece hides nothing. Physics, EVP, unlisted bits and other slots' bytes stay as they are.
+    /// so the piece hides nothing, and for a top Disable breast physics off. Hair physics, EVP, unlisted bits
+    /// and other slots' bytes stay as they are.
     /// </summary>
     public static ulong ShowAll(EquipSlot slot, ulong entry)
     {
         var (enabled, hide, show) = slot switch
         {
-            EquipSlot.Body  => (0x0001ul,         0x00FEul,          0x3F00ul),
+            EquipSlot.Body  => (0x0001ul,         0x40FEul,          0x3F00ul),
             EquipSlot.Legs  => (0x01ul << 16,     0x0Eul << 16,      0x60ul << 16),
             EquipSlot.Hands => (0x01ul << 24,     0x06ul << 24,      0x70ul << 24),
             EquipSlot.Feet  => (0x01ul << 32,     0x0Eul << 32,      0ul),

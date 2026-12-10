@@ -100,8 +100,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
                 Lu.HintWrapped($"{TimelineWindowViews.EventLabel(blocker)} stops lip sync once it plays.");
         }
         if (current.Document.FirstLoopOnly(ev, session.Source?.Clip.IsLoop == true))
-            Lu.HintWrapped(TimelineDocument.OwnPace(ev) ? "Plays on the first loop only. Turn on Time control and end it before the last frame."
-                : "Plays on the first loop only. End it before the last frame.");
+            DrawFirstLoopOnly(current, ev, editable);
         if (StrokeHits.LayerOf(current.Document, ev) is { } strokeLayer)
             DrawHitOf(current, strokeLayer);
         if (original != null)
@@ -214,7 +213,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
     private static void DrawHitOf(TimelineEditor current, MotionLayer layer)
     {
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Hint, TimelineWindowViews.StrokeHitPlaced(layer.Name));
+        ImGui.TextColored(Theme.Hint, layer.Kind == MotionLayerKind.Impact ? TimelineWindowViews.ImpactHitPlaced(layer.Name) : TimelineWindowViews.StrokeHitPlaced(layer.Name));
         ImGui.SameLine(0, Theme.Gap);
         if (ImGui.SmallButton("Go to layer"))
             current.SelectLayer(layer.Key);
@@ -255,6 +254,21 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
                 if (ImGui.Button("Clear weight"))
                     current.Commit(LipWeights.Clear(current.Document, lips.Key));
         }
+    }
+
+    /// <summary> A face that shows on the first loop only: why, and Start on frame 1, which plays it on every loop. </summary>
+    private static void DrawFirstLoopOnly(TimelineEditor current, TimelineEvent ev, bool editable)
+    {
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(Theme.Hint, "Plays on the first loop only: a later face takes over.");
+        ImGui.SameLine(0, Theme.Gap);
+        using (ImRaii.Disabled(!editable))
+        {
+            if (ImGui.SmallButton("Start on frame 1"))
+                current.Commit(TimelineEdits.StartOnFrameOne(current.Document, ev.Key, current.MotionFrames));
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip("Plays it on every loop.");
     }
 
     /// <summary> A copy's line: the event it follows, Go to original, and Unlink to edit it on its own. </summary>
@@ -422,8 +436,8 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
             DrawEditFace(current, ev);
     }
 
-    /// <summary>Opens a face event's face on its own (Edit face), which Back returns from; set by the window.</summary>
-    public Action<string, string>? OpenFace { get; set; }
+    /// <summary>Opens a face event's face on its own (Edit face), which Back returns from, with the event it came from; set by the window.</summary>
+    public Action<string, string, FaceOrigin>? OpenFace { get; set; }
 
     /// <summary>Edit face: the face a face event plays, opened on its own for your character's race and face.</summary>
     private void DrawEditFace(TimelineEditor current, TimelineEvent ev)
@@ -442,7 +456,7 @@ internal sealed class PropertiesPanel(TimelineSession session, EffectPlaceEditor
         using (ImRaii.Disabled(reason != null))
         {
             if (ImGui.SmallButton("Edit face") && path != null)
-                OpenFace!(path, ev.Path);
+                OpenFace!(path, ev.Path, new FaceOrigin(ev.Key, ev.Path, ev.Start, texts.LabelOf(current.Document, ev)));
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
             ImGui.SetTooltip(reason ?? "Edit this face's bones on its own. Back returns here.");

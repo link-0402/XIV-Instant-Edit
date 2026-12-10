@@ -66,6 +66,7 @@ internal static class LiveCompileScenarios
         Scenarios.Run(DyeableRecipes);
         Scenarios.Run(DyeableEditRebuildsTheThree);
         Scenarios.Run(PastedCopyOfADyeable);
+        Scenarios.Run(PastedReadMaterial);
     }
 
     // ── Make dyeable ─────────────────────────────────────────────────────────
@@ -955,6 +956,57 @@ internal static class LiveCompileScenarios
         var changed = Compile(Request([], [mat])).Files.Values.SingleOrDefault(r => r.Authored != null);
         Require(changed is { CloneModMaterial: false },
             "live compile: a read material whose shader changed is made like a new one");
+    }
+
+    /// <summary>
+    /// A material read from a mod, pasted onto its item: the copy's own textures are files of its own,
+    /// under its own name, never at the path the mod has the original's at.
+    /// </summary>
+    private static void PastedReadMaterial()
+    {
+        const string was     = "chara/equipment/e6000/material/v0001/mt_c0101e6000_top_a.mtrl";
+        const string texture = "chara/test/texture/own_n.tex";
+        var slot = Slot(TextureType.Normal, "n.png");
+        slot.GamePath = texture;
+        var original = Mat(slot);
+        original.FromMod = was;
+        original.ModShader = original.ShaderType;
+        original.ModPaths["0101"] = was;
+
+        List<string> Textures(MaterialSetup copy)
+            => Compile(Request([Model(HyurM, "top.mdl")], [original, copy])).Files.Values
+                .Where(r => r.Generated?.Kind == GeneratedKind.Texture).Select(r => r.GamePath).Order(StringComparer.Ordinal).ToList();
+        List<string> Both(MaterialSetup copy)
+            => new[] { texture, PathNormalizer.GamePath(Top.TextureGamePath(MaterialNaming.ComposeTextureName(copy.Name, copy.Textures[0].Postfix))) }
+                .Order(StringComparer.Ordinal).ToList();
+
+        var own = MaterialCopy.For(original, Top, Top, [original.Name], shareTextures: false);
+        Require(Textures(own).SequenceEqual(Both(own)),
+            $"live compile: a read material pasted with its own textures writes them under its own name ({string.Join(", ", Textures(own))})");
+
+        var shared = MaterialCopy.For(original, Top, Top, [original.Name], shareTextures: true);
+        Require(shared.Textures[0].SharedGamePath == texture && Textures(shared).SequenceEqual([texture]),
+            "live compile: pasted with Keep texture paths, it reads the original's texture where the mod has it");
+        shared.Textures[0].SharedGamePath = string.Empty;   // Separate
+        shared.Textures[0].SharedFrom = null;
+        Require(Textures(shared).SequenceEqual(Both(shared)),
+            $"live compile: separated, its texture is a file of its own ({string.Join(", ", Textures(shared))})");
+
+        // Onto an item of another set: the copy goes where that item's models look, made from the mod's material.
+        var onCoat = MaterialCopy.For(original, Top, Coat, [], shareTextures: false);
+        var material = Compile(new ItemBuildRequest
+        {
+            Subject             = Coat,
+            Models              = [Model(HyurM, "coat.mdl")],
+            Materials           = [onCoat],
+            ModelMaterialSlots  = [new ModelMaterialSlot { MaterialIndex = 0 }],
+            NativeRaces         = new HashSet<RaceGender>(),
+            MaterialRaces       = [HyurM],
+            MaterialRaceByModel = new Dictionary<string, RaceGender> { [HyurM.RaceCode] = HyurM },
+        }).Files.Values.SingleOrDefault(r => r.Authored != null);
+        Require(material is { CloneModMaterial: true, TemplatePath: was }
+                && material.GamePath == PathNormalizer.GamePath(Coat.MaterialGamePath(Coat.MaterialNameFor(onCoat.Name, HyurM), HyurM)),
+            $"live compile: pasted onto another item, it is written in that item's folder ({material?.GamePath} from {material?.TemplatePath})");
     }
 
     private static void VariantFiles()

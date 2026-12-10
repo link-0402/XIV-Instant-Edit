@@ -34,6 +34,253 @@ internal static partial class TmbFileFixture
         Expressions(check, reject);
         FaceLength(check);
         Props(check, reject);
+        LibraryFaceOnEvent(check);
+        ExpressionUses(check, reject);
+    }
+
+    /// <summary>
+    /// Use for: an expression's game timeline made to play a face saved into a library from a new mod's own pack, kept and looping, the rest
+    /// as the game has it; the expressions offered (those whose timeline plays one face) and the one chosen first (the one playing the face opened).
+    /// </summary>
+    private static void ExpressionUses(Action<bool, string> check, Action<Action, string> reject)
+    {
+        // An expression's game timeline: its face from its own pack, and a blink.
+        var smile = new Tmb().Head(150, "smile", 2).Actor(2, 3, 4).Track(3, 5).Track(4, 6)
+            .Face(5, 0, 150, 0x08000001, 1, "cfxf_smile").Face(6, 40, 10, 1, 1, "cfxb_blink1").Build();
+        var before = TmbFile.Parse(smile);
+        var file = TmbFile.Parse(ExpressionUse.Build(smile, "cfxf_my_face", "ie_0a1b2c3d", 168));
+        var plays = file.Entries.Where(e => e.Magic == "C010" && e.Text == "cfxf_my_face").OrderBy(e => e.Time).ToArray();
+        check(plays.Length == 196 && plays.Select(e => (int)e.Time).SequenceEqual(Enumerable.Range(0, 196).Select(i => i * 168)) &&
+              plays.All(e => e.Int32(12) == 168 && e.Single(24) == 0 && e.Single(28) == 168) &&
+              file.FacePack == "ie_0a1b2c3d" && file.Length == before.Length && !file.Entries.Any(e => e.Text == "cfxf_smile"),
+            "use for: the expression plays the face from the new pack, 196 plays of 168 frames from frame 0, its header as the game has it");
+        var blink = file.Entries.Single(e => e.Text == "cfxb_blink1");
+        var gameBlink = before.Entries.Single(e => e.Text == "cfxb_blink1");
+        check(blink.Time == gameBlink.Time && blink.Int32(12) == gameBlink.Int32(12) && blink.Int32(20) == gameBlink.Int32(20) &&
+              blink.Single(28) == gameBlink.Single(28) && file.Entries.Count(e => e.Magic == "C010") == 197,
+            "use for: the expression's other entries stay as the game has them");
+        var reread = TimelineConvert.Read(file, 150) with { Expression = true };
+        check(reread.Events.Where(e => e.Path == "cfxf_my_face").ToArray() is [var looping] && TimelineDocument.Loops(looping),
+            "use for: the expression reads back as one looping face");
+        check(TmbFile.Parse(ExpressionUse.Build(smile, "cfxf_my_face", "ie_0a1b2c3d", 1)).Entries.Where(e => e.Text == "cfxf_my_face").ToArray()
+                  is [var held] && held.Int32(12) == TimelineDocument.KeptDuration,
+            "use for: a still face is kept, holding");
+        var two = new Tmb().Head(150, null, 2).Actor(2, 3).Track(3, 4, 5).Face(4, 0, 150, 1, 1, "cfxf_a").Face(5, 10, 150, 1, 1, "cfxf_b").Build();
+        var blinkOnly = new Tmb().Head(150, null, 2).Actor(2, 3).Track(3, 4).Face(4, 0, 10, 1, 1, "cfxb_blink1").Build();
+        reject(() => ExpressionUse.Build(two, "cfxf_my_face", "ie_0a1b2c3d", 168), "use for: an expression playing two faces is refused");
+        reject(() => ExpressionUse.Build(blinkOnly, "cfxf_my_face", "ie_0a1b2c3d", 168), "use for: an expression playing no face is refused");
+
+        var angry = new Tmb().Head(150, "angry", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_angry").Build();
+        var files = new Dictionary<string, byte[]>
+        {
+            [ExpressionUse.GamePath("facial/pose/smile")] = smile, [ExpressionUse.GamePath("facial/pose/angry")] = angry,
+            [ExpressionUse.GamePath("facial/pose/both")] = two, [ExpressionUse.GamePath("facial/pose/blink")] = blinkOnly,
+            [ExpressionUse.GamePath("facial/pose/broken")] = [1, 2, 3],
+        };
+        var choices = ExpressionUse.Choices([("facial/pose/angry", "Angry"), ("facial/pose/both", "Both"), ("facial/pose/blink", "Blink"),
+            ("facial/pose/gone", "Gone"), ("facial/pose/broken", "Broken"), ("facial/pose/smile", "Smile")], path => files.GetValueOrDefault(path));
+        check(choices.Select(c => (c.Key, c.Name, c.Motion)).SequenceEqual([("facial/pose/angry", "Angry", "cfxf_angry"), ("facial/pose/smile", "Smile", "cfxf_smile")]),
+            "use for: only expressions whose game timeline plays one face are offered, in order, each with its face");
+        // A file that fails to read (not only one that fails to parse) is left out and heard of; the others are still offered.
+        var skipped = new List<string>();
+        var unread = ExpressionUse.Choices([("facial/pose/locked", "Locked"), ("facial/pose/broken", "Broken"), ("facial/pose/smile", "Smile")],
+            path => path == ExpressionUse.GamePath("facial/pose/locked") ? throw new IOException("locked") : files.GetValueOrDefault(path),
+            (key, _) => skipped.Add(key));
+        check(unread.Select(c => c.Key).SequenceEqual(["facial/pose/smile"]) && skipped.SequenceEqual(["facial/pose/locked", "facial/pose/broken"]),
+            "use for: an expression whose file can't be read or parsed is left out and reported, the rest offered");
+        check(ExpressionUse.Chosen(choices, null, "cfxf_smile")?.Key == "facial/pose/smile" &&
+              ExpressionUse.Chosen(choices, null, "cfxf_my_face")?.Key == "facial/pose/angry" &&
+              ExpressionUse.Chosen(choices, "facial/pose/angry", "cfxf_smile")?.Key == "facial/pose/angry" &&
+              ExpressionUse.Chosen(choices, "facial/pose/gone", "cfxf_smile")?.Key == "facial/pose/smile" &&
+              ExpressionUse.Chosen([], null, "cfxf_smile") == null && ExpressionUse.Chosen(default, null, "cfxf_smile") == null,
+            "use for: the expression chosen, else the one whose game timeline plays the face opened, else the first");
+        check(ExpressionUse.ModName("Smile", "cfxf_my_face") == "Smile my_face", "use for: the new mod is named for the expression and the face");
+        ExpressionUseFolders(check);
+        VanillaExpressionUses(check);
+    }
+
+    /// <summary>Use for's face folders: which it covers, how each gets the face, and the files the mod writes.</summary>
+    private static void ExpressionUseFolders(Action<bool, string> check)
+    {
+        string[] faceFolders = ["f0001", "f0002", "f0003", "f0101", "f0102"];
+        // c0101 players pick faces of f0001 and f0002 (f0003 only an NPC's); c0201's are unknown; c0801 has f0001 and f0101, but the collection lacks f0101.
+        var players = new Dictionary<ushort, IReadOnlySet<ushort>?>
+        {
+            [101] = new HashSet<ushort> { 1, 2 }, [201] = null, [801] = new HashSet<ushort> { 1, 101 },
+        };
+        var folders = ExpressionUse.Folders((801, "f0002"), [101, 201, 801], race => players[race], faceFolders,
+            (race, face) => !(race == 801 && face == "f0101"));
+        check(folders.SequenceEqual([((ushort)801, "f0002"), ((ushort)101, "f0001"), ((ushort)101, "f0002"), ((ushort)801, "f0001")]),
+            "use for: the saver's own folder first, then each race's player face folders the collection has, none for a race whose faces are unknown");
+        var once = ExpressionUse.Folders((101, "f0001"), [101], race => players[race], faceFolders, (_, _) => true);
+        check(once.SequenceEqual([((ushort)101, "f0001"), ((ushort)101, "f0002")]), "use for: the saver's own folder is listed once");
+        check(ExpressionUse.Folders((201, "f0001"), [201], race => players[race], faceFolders, (_, _) => true).SequenceEqual([((ushort)201, "f0001")]),
+            "use for: the saver's own folder always, even while its race's player faces are unknown");
+
+        const string own = "chara/human/c0101/animation/f0001/nonresident/emot/joy.pap";
+        const string game = "chara/human/c0101/animation/f0001/resident/face.pap";
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")
+                .SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: an edited face is baked on the folder's own copy, else the folder takes the expression's own face");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile")
+                .SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", false), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: a face not edited is the folder's own copy as it is, else the expression's own face");
+        check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, "cfxf_smile").SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: a folder without the face the edit was made from takes the expression's own face");
+        check(ExpressionUse.FolderAttempts(game, "cfxf_smile", false, game, "cfxf_smile").SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false)]) &&
+              ExpressionUse.FolderAttempts(game, "cfxf_smile", true, game, "cfxf_smile")
+                  .SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: the expression's own face is tried once when it is the face as it is, after the bake when edited");
+        check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, null, null).IsEmpty && ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, null).IsEmpty,
+            "use for: a folder with neither face gets no file");
+
+        check(ExpressionUse.SourcePack(own) == "emot/joy" && ExpressionUse.SourcePack(game) == null && ExpressionUse.SourcePack("chara/human/c0101/animation/f0001/nonresident/ie_0a1b2c3d.pap") == "ie_0a1b2c3d",
+            "use for: the pack of the face the edit was made from, none for a resident face");
+        var files = ExpressionUse.Files("facial/pose/smile", "ie_0a1b2c3d", folders);
+        check(files.SequenceEqual([
+                "chara/action/facial/pose/smile.tmb",
+                "chara/human/c0801/animation/f0002/nonresident/ie_0a1b2c3d.pap",
+                "chara/human/c0101/animation/f0001/nonresident/ie_0a1b2c3d.pap",
+                "chara/human/c0101/animation/f0002/nonresident/ie_0a1b2c3d.pap",
+                "chara/human/c0801/animation/f0001/nonresident/ie_0a1b2c3d.pap",
+            ]), "use for: the mod writes the expression's timeline and one pack per face folder, the saver's first");
+
+        // c0201's player faces are unknown (above); the others known. Every race has face folders in the game besides the saver's.
+        var known = new Dictionary<ushort, IReadOnlySet<ushort>?> { [101] = new HashSet<ushort> { 1, 2 }, [801] = new HashSet<ushort> { 1, 101 } };
+        check(ExpressionUse.FacelessProblem(0, [101, 801], race => known[race], _ => true) == null,
+            "use for: every face folder made says nothing");
+        check(ExpressionUse.FacelessProblem(1, [101, 801], race => known[race], _ => true) == ExpressionUse.FacelessText,
+            "use for: a face folder that got no face says some races play none");
+        check(ExpressionUse.FacelessProblem(0, [101, 201, 801], race => players[race], _ => true) == ExpressionUse.FacelessText,
+            "use for: a race left out because its player faces are unknown says some races play none");
+        check(ExpressionUse.FacelessProblem(0, [101, 201, 801], _ => null, _ => true) == ExpressionUse.FacelessText,
+            "use for: the sheets unreadable, only the saver's folder made while the game has others, says some races play none");
+        check(ExpressionUse.FacelessProblem(0, [101, 201, 801], _ => null, _ => false) == null,
+            "use for: no face folder in the game besides the saver's says nothing");
+    }
+
+    /// <summary>Use for over the installed game's expressions: how many play one face (offered) and which are left out.</summary>
+    private static void VanillaExpressionUses(Action<bool, string> check)
+    {
+        if (!Directory.Exists(GameFolder))
+        {
+            Console.WriteLine("[SKIP] use for: the game isn't installed where XIVLauncher says, so its expressions aren't read");
+            return;
+        }
+        using var game = new Lumina.GameData(GameFolder, new Lumina.LuminaOptions { PanicOnSheetChecksumMismatch = false });
+        var timelines = game.GetExcelSheet<Lumina.Excel.Sheets.ActionTimeline>()!
+            .Where(row => row.RowId is > 0 and <= ushort.MaxValue)
+            .Select(row => new AnimationLibrary.TimelineRow((ushort)row.RowId, row.Key.ExtractText(), row.LoadType, row.Pause)).ToArray();
+        var emotes = game.GetExcelSheet<Lumina.Excel.Sheets.Emote>()!.Select(row => new AnimationLibrary.EmoteRow(row.RowId, row.Name.ExtractText(),
+            row.TextCommand.IsValid ? row.TextCommand.Value.Command.ExtractText() : string.Empty, string.Empty,
+            [.. row.ActionTimeline.Select(t => t.RowId is > 0 and <= ushort.MaxValue ? (ushort)t.RowId : (ushort)0)])).ToArray();
+        var expressions = ExpressionFaces.Standalone(AnimationLibrary.Build(timelines, emotes));
+        var choices = ExpressionUse.Choices(expressions, path => game.GetFile(path)?.Data);
+        var left = expressions.Where(e => choices.All(c => c.Key != e.Key)).Select(e => $"{e.Name} ({e.Key})").ToArray();
+        Console.WriteLine($"[INFO] use for: {choices.Length} of {expressions.Length} game expressions play one face; left out: {(left.Length == 0 ? "none" : string.Join(", ", left))}");
+        check(choices.Length > 0 && choices.All(c => c.Motion.StartsWith("cfxf_", StringComparison.Ordinal)),
+            "use for: the game's expressions are offered, each with the face it plays");
+        // How many face folders the game has for Use for to fill (before the player-face filter, which needs the sheets the plugin reads), and how
+        // many of them hold each offered expression's face resident, which a folder falls back on.
+        var folders = InstantEdit.Studio.Models.RaceInfo.PlayableCodes.SelectMany(race => Enumerable.Range(1, 10).SelectMany(n => new[] { n, 100 + n, 200 + n })
+                .Select(n => (Race: race, Face: $"f{n:D4}")))
+            .Select(folder => (folder.Race, folder.Face, Bytes: game.GetFile(ExpressionUse.ResidentPath(folder.Race, folder.Face))?.Data)).Where(folder => folder.Bytes != null)
+            .Select(folder => (folder.Race, folder.Face, Names: (IReadOnlySet<string>)new AnimationPap(folder.Bytes!).Entries.Select(e => e.Name).ToHashSet(StringComparer.Ordinal)))
+            .ToArray();
+        var holding = choices.Select(c => folders.Count(folder => folder.Names.Contains(c.Motion))).ToArray();
+        Console.WriteLine($"[INFO] use for: the game has {folders.Length} face folders over {InstantEdit.Studio.Models.RaceInfo.PlayableCodes.Count} races; an offered face is resident in " +
+                          $"{(holding.Length == 0 ? 0 : holding.Min())} to {(holding.Length == 0 ? 0 : holding.Max())} of them");
+        check(folders.Length > InstantEdit.Studio.Models.RaceInfo.PlayableCodes.Count, "use for: the game's races have face folders to fill");
+        // The fallback on game data: each folder's own face for the expression, where the expression's timeline would find it, holding it once.
+        var lacking = new List<string>();
+        foreach (var choice in choices)
+        {
+            var played = ExpressionUse.PlayedFace(game.GetFile(ExpressionUse.GamePath(choice.Key))!.Data);
+            var without = folders.Count(folder =>
+            {
+                if (played is not { } face || TimelineFace.FacePath(new TimelineCatalogKey(folder.Race, folder.Face), face.Motion, face.Pack, folder.Names) is not { } path ||
+                    game.GetFile(path)?.Data is not { } bytes)
+                    return true;
+                return new AnimationPap(bytes).Entries.Count(e => e.Name == face.Motion && e.Type is 17 or 18 or 19) != 1;
+            });
+            if (without > 0)
+                lacking.Add($"{choice.Name} {without}");
+        }
+        Console.WriteLine($"[INFO] use for: folders without the expression's own face to fall back on: {(lacking.Count == 0 ? "none" : string.Join(", ", lacking))}");
+        check(choices.All(c => ExpressionUse.PlayedFace(game.GetFile(ExpressionUse.GamePath(c.Key))!.Data)?.Motion == c.Motion),
+            "use for: the face an expression falls back on is the one its game timeline plays");
+    }
+
+    /// <summary>
+    /// Use on this event: after Edit face saved a face into a library, the body clip's face event it came from is found again (by key,
+    /// else by motion and start) and plays the library's face at its own length, without time control, as one document change.
+    /// </summary>
+    private static void LibraryFaceOnEvent(Action<bool, string> check)
+    {
+        // A 168-frame loop with the smile at frame 0 and a blink, from the smile set.
+        var body = new Tmb().Head(168, "smile", 2).Actor(2, 3, 4, 5).Track(3, 6).Track(4, 7).Track(5, 8)
+            .Motion(6, 168).Face(7, 0, 30, 0x08000001, 1, "cfxf_smile").Face(8, 40, 10, 1, 1, "cfxf_blink").Build();
+        var doc = TimelineConvert.Read(TmbFile.Parse(body), 168);
+        var smile = doc.Events.Single(ev => ev.Path == "cfxf_smile");
+        IReadOnlySet<string> resident = new HashSet<string>(StringComparer.Ordinal) { "cfxf_blink" };
+        var origin = new FaceOrigin(smile.Key, "cfxf_smile", 0, "Smile");
+
+        check(TimelineEdits.FindFaceEvent(doc, origin)?.Key == smile.Key, "use on event: the face event is found by its key");
+        var twin = TimelineEdits.Add(doc, [smile with { Key = "" }], null, out _);
+        var second = twin.Events[^1];
+        check(TimelineEdits.FindFaceEvent(twin, origin with { EventKey = second.Key })?.Key == second.Key,
+            "use on event: of two like faces, the one with the key is found");
+        check(TimelineEdits.FindFaceEvent(doc, origin with { EventKey = "t99" })?.Key == smile.Key,
+            "use on event: a key that's gone finds the face with the same motion and start");
+        check(TimelineEdits.FindFaceEvent(doc, origin with { EventKey = "t99", Start = 12 }) == null &&
+              TimelineEdits.FindFaceEvent(doc, origin with { EventKey = "t99", Motion = "cfxf_angry" }) == null,
+            "use on event: another start or motion isn't the event");
+
+        var frames = new Dictionary<string, int> { ["cfxf_licking"] = 168 };
+        var choice = TimelineEdits.ChoosePack(doc, ["ring_faces"], resident, null, smile.Key);
+        var used = TimelineEdits.UseLibraryFace(doc, smile, "cfxf_licking", "ring_faces", 168, choice, frames);
+        var face = used.Events.Single(ev => ev.Key == smile.Key);
+        check(choice is { Pack: "ring_faces", Switches: false, Mixes: false } && used.FacePack == "ring_faces" &&
+              face is { Path: "cfxf_licking", Duration: 168, Loop: false, Pack: null } && face.Values[TmbEntrySchema.TimeControlField] == 0 &&
+              TimelineDocument.OwnPace(face) && used.PlayedFrames(face, frames) == 168 && used.Events.Length == doc.Events.Length,
+            "use on event: the event plays the library's face at its own 168 frames without time control, the timeline loading the library");
+
+        // A kept face, and one late in the clip, take the face's own length too.
+        var kept = TimelineEdits.Keep(doc, smile.Key, true);
+        var keptUsed = TimelineEdits.UseLibraryFace(kept, kept.Events.Single(ev => ev.Key == smile.Key), "cfxf_licking", "ring_faces", 168,
+            TimelineEdits.ChoosePack(kept, ["ring_faces"], resident, null, smile.Key), frames).Events.Single(ev => ev.Key == smile.Key);
+        var late = TimelineEdits.Replace(doc, smile with { Start = 100 });
+        var lateUsed = TimelineEdits.UseLibraryFace(late, late.Events.Single(ev => ev.Key == smile.Key), "cfxf_licking", "ring_faces", 168,
+            TimelineEdits.ChoosePack(late, ["ring_faces"], resident, null, smile.Key), frames).Events.Single(ev => ev.Key == smile.Key);
+        check(TimelineDocument.Kept(kept.Events.Single(ev => ev.Key == smile.Key)) &&
+              keptUsed is { Duration: 168, Loop: false } && !TimelineDocument.Kept(keptUsed) && keptUsed.Values[TmbEntrySchema.TimeControlField] == 0 &&
+              lateUsed is { Start: 100, Duration: 168, Loop: false } && lateUsed.Values[TmbEntrySchema.TimeControlField] == 0,
+            "use on event: a kept face, or one starting late in the clip, plays the library's face at its own 168 frames");
+
+        var same = TimelineEdits.UseLibraryFace(doc, smile, "cfxf_licking", "SMILE", 168, TimelineEdits.ChoosePack(doc, ["SMILE"], resident, null, smile.Key));
+        check(same.FacePack == "smile" && same.Events.Single(ev => ev.Key == smile.Key).Pack == null,
+            "use on event: a library the timeline already loads names no set on the event");
+
+        // Another face from the smile set stays: the library's face keeps its own set, and a save copies them into one.
+        var other = TimelineEdits.Add(doc, [smile with { Key = "", Start = 90, Path = "cfxf_grin" }], null, out _);
+        var mixChoice = TimelineEdits.ChoosePack(other, ["ring_faces"], resident, null, smile.Key);
+        var mixed = TimelineEdits.UseLibraryFace(other, smile, "cfxf_licking", "ring_faces", 168, mixChoice, frames);
+        check(mixChoice.Mixes && mixed.FacePack == "smile" && mixed.Events.Single(ev => ev.Key == smile.Key).Pack == "ring_faces",
+            "use on event: with another face from the timeline's set, the event keeps the library as its own set");
+        var switchChoice = TimelineEdits.ChoosePack(other, ["ring_faces"], resident,
+            new Dictionary<string, ImmutableArray<string>> { ["cfxf_grin"] = ["smile", "ring_faces"] }, smile.Key);
+        var switched = TimelineEdits.UseLibraryFace(other, smile, "cfxf_licking", "ring_faces", 168, switchChoice, frames);
+        check(switchChoice.Switches && switched.FacePack == "ring_faces" && switched.Events.All(ev => ev.Pack == null),
+            "use on event: a library that has every face takes the timeline over");
+
+        // Saved and read again: no time control, 168 frames, and the range a moving face's save would set left alone.
+        var saved = TimelineConvert.Apply(body, used, frames);
+        var back = TimelineConvert.Read(TmbFile.Parse(saved), 168);
+        var backFace = back.Events.Single(ev => ev.Path == "cfxf_licking");
+        var entry = TmbFile.Parse(saved).Find(7)!;
+        check(back.FacePack == "ring_faces" && backFace.Duration == 168 && backFace.Values[TmbEntrySchema.TimeControlField] == 0 &&
+              (entry.Int32(20) & 1) == 0 && entry.Single(28) == 1,
+            "use on event: saved, the face reads back at 168 frames without time control, its range as it was");
     }
 
     /// <summary>
@@ -326,12 +573,18 @@ internal static partial class TmbFileFixture
               TimelineEdits.Replace(looped, looped.Events[0] with { Start = 30 }).Events[0].Loop,
             "a looping face swapped for a pose stops looping and saves kept; one that keeps its face keeps looping");
 
-        // At most 100 copies: from frame 0, a 328-frame face loops (99 copies), a 300-frame one (109) is too short.
-        var shortFace = new Dictionary<string, int> { ["cfxf_comeon"] = 300 };
-        check(TimelineEdits.CanLoop(doc, face, new Dictionary<string, int> { ["cfxf_comeon"] = 328 }) && !TimelineEdits.TooShortToLoop(doc, face, frames) &&
+        // At most 1000 copies: from frame 0, a 33-frame face loops (992 copies), a 32-frame one (1023) is too short.
+        var shortFace = new Dictionary<string, int> { ["cfxf_comeon"] = 32 };
+        check(TimelineEdits.CanLoop(doc, face, new Dictionary<string, int> { ["cfxf_comeon"] = 33 }) && !TimelineEdits.TooShortToLoop(doc, face, frames) &&
               !TimelineEdits.CanLoop(doc, face, shortFace) && TimelineEdits.TooShortToLoop(doc, face, shortFace) &&
               TimelineEdits.Keep(doc, face.Key, true, shortFace).Events[0] is { Loop: false } heldStill && TimelineDocument.Kept(heldStill),
             "a face too short to loop is kept holding still");
+        var tongue = new Dictionary<string, int> { ["cfxf_comeon"] = 168 };
+        var posed150 = Open(Taunt(150, 1));
+        var plays = Faces(TimelineConvert.Apply(Taunt(150, 1), TimelineEdits.Keep(posed150, posed150.Events[0].Key, true, tongue), tongue));
+        check(TimelineEdits.CanLoop(posed150, posed150.Events[0], tongue) && plays.Length == 196 && plays.All(f => f is { Duration: 168, From: 0, To: 168 }) &&
+              plays[^1].Time == 195 * 168,
+            "a 168-frame face kept from frame 0 loops as 196 plays back to back");
         var pose = Open(Taunt(150, 1));
         reject(() => TimelineConvert.Apply(Taunt(150, 1), TimelineEdits.Keep(pose, pose.Events[0].Key, true, frames), shortFace),
             "a save refuses a loop of a face too short to loop");
@@ -1304,7 +1557,7 @@ internal static partial class TmbFileFixture
 
         public Tmb Actor(short id, params short[] tracks) => Item("TMAC", 0x1C, id).Ids(20, tracks);
         public Tmb Track(short id, params short[] entries) => Item("TMTR", 0x18, id).Ids(12, entries);
-        public Tmb Motion(short id, int length) => Item("C009", 0x18, id).I32(12, length).Text(20, "cbem_test");
+        public Tmb Motion(short id, int length, string motion = "cbem_test") => Item("C009", 0x18, id).I32(12, length).Text(20, motion);
         /// <summary>A sound as the template writes one: loop 1, index 0, 3D range, bind 0.</summary>
         public Tmb Sound(short id, int time) => Item("C063", 0x20, id, time).I32(12, 1).Text(20, "sound/test/se.scd").U8(28, 1);
         public Tmb Face(short id, int time, int duration, int flags, float end, string motion) =>

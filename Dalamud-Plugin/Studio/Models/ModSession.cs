@@ -568,6 +568,53 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
+    /// Makes a texture slot of a material made here read the texture at <paramref name="path"/> (the
+    /// mod's or the game's) instead of writing one: a kept slot pointing there, whatever it was before.
+    /// Its image and settings stay with it. False for a path that is no texture's.
+    /// </summary>
+    public bool KeepTextureAt(TextureSlot slot, string path)
+    {
+        path = PathNormalizer.GamePath(path.Trim());
+        if (!path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+        {
+            Notify("Texture paths must end in .tex.", Severity.Warning);
+            return false;
+        }
+        slot.SharedGamePath = path;
+        slot.SharedFrom     = null;
+        TouchReplacements();
+        return true;
+    }
+
+    /// <summary>
+    /// A wire dragged from a material's texture slot onto a texture: the slot of that role reads the file
+    /// at <paramref name="path"/>. A material not edited here yet is edited first (<see cref="EditMaterial"/>),
+    /// so "Revert to mod's material" takes the wire back. False when nothing was changed: a file of the
+    /// user's own is waiting to take the material's place, or the material has no slot of that role.
+    /// </summary>
+    public bool WireTexture(ResourceNode material, TextureType type, string path)
+    {
+        if (Project == null || material.Kind != ResourceKind.Material)
+            return false;
+        var replacement = FindReplacement(material.GamePath, OptionFor(material));
+        if (replacement is { Authored: null })
+            return false;
+        replacement ??= EditMaterial(material);
+        return replacement?.Authored?.Textures.FirstOrDefault(t => t.Type == type) is { } slot && KeepTextureAt(slot, path);
+    }
+
+    /// <summary>
+    /// A wire dragged from a model's material slot onto a material: each mesh that loaded the slot's
+    /// material gets the name that loads the other one (<see cref="ReassignMaterial"/>, so "Reset mesh
+    /// materials" takes the wire back).
+    /// </summary>
+    public void WireMaterial(ResourceNode model, IReadOnlyList<(int Mesh, string Reference)> meshes)
+    {
+        foreach (var (mesh, reference) in meshes)
+            ReassignMaterial(model, mesh, reference);
+    }
+
+    /// <summary>
     /// Points mesh <paramref name="mesh"/> of a model at <paramref name="material"/> (named the way
     /// a model names one: "/mt_c0201e6114_top_a.mtrl"); an empty name gives the mesh back what its
     /// file has. The model is written into the mod with only those names changed — and a material
@@ -1371,6 +1418,59 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
+    /// Points the file an option has at <paramref name="from"/> at <paramref name="to"/> instead, in one write of meta.json;
+    /// the file itself stays where it is. Refused, with a message, while a file of the user's own still waits to be written
+    /// there, when the option already has a file at <paramref name="to"/>, or when the entry no longer points at
+    /// <paramref name="expectedRel"/>.
+    /// </summary>
+    public bool ChangeGamePath(OptionRef option, string from, string to, string expectedRel)
+    {
+        if (Project is not { } project)
+            return false;
+        to = PathNormalizer.GamePath(to);
+        if (PathNormalizer.SameGamePath(from, to))
+            return false;
+        if (FindReplacement(from, option) != null || FindReplacement(to, option) != null)
+        {
+            Notify("A file of yours is still being written there. Try again once it is saved.", Severity.Warning);
+            return false;
+        }
+
+        string? problem = null;
+        if (!TryEditStructure(project, meta => problem = MoveFileEntry(meta, option, from, to, expectedRel)))
+            return false;
+        if (problem != null)
+        {
+            Notify(problem, Severity.Warning);
+            return false;
+        }
+
+        // The next file put at the new path writes over the copy there, as it would have at the old one.
+        foreach (var copy in project.Sidecar.AdoptedCopies.Where(c => OptionRef.Parse(c.Option) == option && PathNormalizer.SameGamePath(c.GamePath, from)))
+        {
+            copy.GamePath = to;
+            project.MarkLedgerDirty();
+        }
+        Revision++;
+        return true;
+    }
+
+    /// <summary>
+    /// Moves an option's entry from one game path to another, keeping its file; null when it moved, else why not. Nothing
+    /// changes when the entry points elsewhere than <paramref name="expectedRel"/> by now or the option has a file at <paramref name="to"/>.
+    /// </summary>
+    internal static string? MoveFileEntry(PenumbraModMeta meta, OptionRef option, string from, string to, string expectedRel)
+    {
+        if (!meta.TryGetFile(option, from, out var rel) || !PathNormalizer.SameRel(rel, expectedRel))
+            return $"{Path.GetFileName(from)} changed in the mod, so its path stayed. Check it and try again.";
+        if (meta.TryGetFile(option, to, out _))
+            return "This option already has a file at that path.";
+        meta.RemoveFile(option, from);
+        meta.SetFile(option, to, rel);
+        return null;
+    }
+
+    /// <summary>
     /// Puts a copy of files into <paramref name="option"/> as new files of the mod, with the option's
     /// game paths pointed at them in one write of meta.json; the files it used before stay. How the
     /// Material window saves a copy of a material into an option. Null, with <paramref name="error"/>
@@ -1748,6 +1848,9 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     /// <summary>Copies a local file into the mod once, over its file at the game path (see <see cref="ModEditor.ReplaceFile"/>).</summary>
     public bool ReplaceFile(string gamePath, OptionRef option, string source, bool vanilla) => _editor.ReplaceFile(gamePath, option, source, vanilla);
 
+    /// <summary>Copies a local file into the mod once, for the file several options have at the game path (see <see cref="ModEditor.ReplaceFile(string, IReadOnlyList{OptionRef}, string)"/>).</summary>
+    public void ReplaceFile(string gamePath, IReadOnlyList<OptionRef> options, string source) => _editor.ReplaceFile(gamePath, options, source);
+
     /// <summary>Whether a move between the mod's options runs (see <see cref="ModEditor.Move"/>): options and groups stay as they are meanwhile.</summary>
     public bool IsMoving => _editor.IsMoving;
 
@@ -1768,7 +1871,13 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         }
         if (done.Target.Adds)
         {
-            if (!TryEditStructure(project, meta => meta.SetFile(done.Option, PathNormalizer.GamePath(done.GamePath), done.Target.RelPath)))
+            // One write for every option the file is for: all of them get the entry, or none.
+            var path = PathNormalizer.GamePath(done.GamePath);
+            if (!TryEditStructure(project, meta =>
+                {
+                    foreach (var option in done.Entries)
+                        meta.SetFile(option, path, done.Target.RelPath);
+                }))
             {
                 ModPaste.Delete(new[] { done.FullPath });
                 return false;
@@ -1779,14 +1888,19 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
 
         // A set-up still at that path is made again from the new file: a link to a local file set up
         // before goes (the mod's own file has the copy now), materials reassigned stay.
-        if (FindReplacement(done.GamePath, done.Option) is { } record)
+        foreach (var option in done.Entries)
         {
+            if (FindReplacement(done.GamePath, option) is not { } record)
+                continue;
             if (!string.IsNullOrWhiteSpace(record.SourcePath))
-                ClearReplacement(done.GamePath, done.Option);
+                ClearReplacement(done.GamePath, option);
             else
                 TouchReplacements();
         }
-        Notify($"{Path.GetFileName(done.GamePath)} ← {Path.GetFileName(done.Source)}", Severity.Info);
+        Notify(done.Unique ? $"Made {Path.GetFileName(done.GamePath)} unique in {project.Meta.OptionLabel(done.Option)}."
+             : done.Options is { Count: > 1 } several
+                ? $"{Path.GetFileName(done.GamePath)} ← {Path.GetFileName(done.Source)} in {string.Join(", ", several.Select(project.Meta.OptionLabel))}"
+                : $"{Path.GetFileName(done.GamePath)} ← {Path.GetFileName(done.Source)}", Severity.Info);
         return true;
     }
 

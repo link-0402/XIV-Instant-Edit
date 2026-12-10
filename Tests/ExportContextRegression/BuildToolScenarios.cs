@@ -18,6 +18,7 @@ internal static class BuildToolScenarios
         Races();
         Confirm();
         DyeableAnswers();
+        DyeableAnswersPickDiffusesAndMasks();
         NameLookup();
         PmpPath(testRoot);
         PmpWrite(testRoot);
@@ -91,6 +92,49 @@ internal static class BuildToolScenarios
             "build tool: an answer for a material the fit doesn't ask about is refused");
         Require(BuildToolRules.Choices(candidates, names, [new("0", true, true), new("mt_top_a", true, true), new("2", true, true)], out _) == null,
             "build tool: a material answered twice is refused");
+        Require(choices is [{ From: null, Masks: true }, { From: null, Masks: true }],
+            "build tool: an answer without from and masks takes the first diffuse and what the window would tick");
+    }
+
+    private static void DyeableAnswersPickDiffusesAndMasks()
+    {
+        var red = @"C:\made\up\Red\top_diffuse.png";
+        var plain = @"C:\made\up\top_diffuse.png";
+        var blue = @"C:\made\up\top_blue.png";
+        var candidates = new List<DyeableCandidate>
+        {
+            new(0, plain, OnlyDiffuse: true, HasNormal: false, HasVariants: true) { Diffuses = [plain, blue, red], Masks = [@"C:\made\up\Mask_Belt.png"] },
+            new(1, @"C:\made\up\belt.png", OnlyDiffuse: true, HasNormal: false, HasVariants: false),
+        };
+        var names = new List<string> { "mt_top_a", "mt_top_b" };
+
+        var byName = BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "TOP_BLUE.png", Masks: false), new("1", true, false, From: "0")], out var error);
+        Require(error == null && byName is [{ From: var from, Masks: false }, { Masks: true } belt] && from == blue && belt.From == @"C:\made\up\belt.png",
+            $"build tool: from names a diffuse by file name or index, masks is taken as given ({error})");
+        var byIndex = BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "2"), new("1", false, false)], out error);
+        Require(error == null && byIndex is [{ From: var indexed }, { From: null }] && indexed == red, $"build tool: from by index picks that diffuse ({error})");
+        Require(BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "top_green.png"), new("1", false, false)], out error) == null
+                && error!.Contains("top_green.png", StringComparison.Ordinal), "build tool: an unknown from is refused, naming it");
+        Require(BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "3"), new("1", false, false)], out _) == null,
+            "build tool: a from index past the diffuses is refused");
+        Require(BuildToolRules.Choices(candidates, names, [new("0", true, false, From: "top_diffuse.png"), new("1", false, false)], out error) == null
+                && error!.Contains("index", StringComparison.Ordinal), "build tool: a file name two diffuses share asks for the index");
+
+        var json = BuildToolRules.CandidateJson(candidates[0], names, DyeableFit.Defaults(candidates)[0]);
+        Require(json["diffuses"]!.AsArray().Select(n => (string?)n).SequenceEqual(["top_diffuse.png", "top_blue.png", "top_diffuse.png"])
+                && json["masks"]!.AsArray().Select(n => (string?)n).SequenceEqual(["Mask_Belt.png"])
+                && (bool?)json["window_would_tick"]!["masks"] == true && (bool?)json["window_would_tick"]!["dyeable"] == false,
+            $"build tool: a pending candidate lists its diffuses and masks by file name, and the masks tick ({json.ToJsonString()})");
+        var single = BuildToolRules.CandidateJson(candidates[1], names, DyeableFit.Defaults(candidates)[1]);
+        Require(single["diffuses"]!.AsArray().Count == 1 && single["masks"]!.AsArray().Count == 0 && single["window_would_tick"]!["masks"] is null,
+            $"build tool: one without masks lists its one diffuse and no mask tick ({single.ToJsonString()})");
+
+        var slot = new TextureSlot { Type = TextureType.Diffuse };
+        Require(BuildToolRules.MaskStatus(slot) == null, "build tool: a texture without masks shows none");
+        slot.DyeableMasks.Add(new DyeableMask { Path = @"C:\made\up\Mask_Belt.png", Dye = InstantEdit.Services.Materials.DyeablePick.Dye2 });
+        var masks = BuildToolRules.MaskStatus(slot);
+        Require(masks is { Count: 1 } && (string?)masks[0]!["name"] == "Mask_Belt.png" && (string?)masks[0]!["pick"] == "dye2",
+            $"build tool: a texture's masks show by name with their pick ({masks?.ToJsonString()})");
     }
 
     private static void NameLookup()

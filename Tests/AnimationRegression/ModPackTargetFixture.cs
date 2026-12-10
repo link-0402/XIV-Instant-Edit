@@ -115,6 +115,28 @@ internal static class ModPackTargetFixture
         check(Refusal(() => AnimationEditService.ModPackFor(AnimationDestination.NewOption, onOnly, Mod, Race, Face, null, Given(), () => NewPack, modOn: false)) ==
               ModFacePackMeta.RefuseOff,
             "but a group without its On option still is");
+
+        // The refusal as a value (ModPackChoice, FacesOff): a save of faces from one of your libraries alone leaves them there instead.
+        check(AnimationEditService.ModPackChoice(AnimationDestination.NewOption, ModMeta(), Mod, Race, Face, null, Given(), () => NewPack) == (GroupPack, false, true) &&
+              AnimationEditService.ModPackChoice(AnimationDestination.InPlace, ModMeta(), Mod, Race, Face, null, Given((GroupPath, GroupFile)), () => NewPack) ==
+              (GroupPack, false, false),
+            "ModPackChoice says Off where ModPackFor refuses, and not where the group's file plays");
+        check(AnimationEditService.ModPackChoice(AnimationDestination.InPlace, ModMeta(), Mod, Race, Face, OwnPack, Given((OwnPath, OwnFile)), () => NewPack) ==
+              (OwnPack, true, false) &&
+              !AnimationEditService.ModPackChoice(AnimationDestination.InPlace, onOnly, Mod, Race, Face, null, Given(), () => NewPack, preview: true).Off,
+            "the mod's own pack and a preview are never Off");
+        check(AnimationEditService.FacesOff(onOnly, false, _ => false) && AnimationEditService.FacesOff(ModMeta(), true, _ => false) &&
+              !AnimationEditService.FacesOff(ModMeta(), true, path => path == GroupPath) && !AnimationEditService.FacesOff(ModMeta(), false, _ => false) &&
+              !AnimationEditService.FacesOff(ModMeta(group: false), true, _ => false) && !AnimationEditService.FacesOff(null, true, _ => false),
+            "FacesOff: no On option, or the mod on and none of the group's packs playing from it; a mod off, without the group, or new is not");
+        var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Ring Faces" };
+        var faces = new OwnLibraryFaces(own, InPlaceOff: true, OptionMod: Mod, OptionOff: false);
+        var optionOff = new OwnLibraryFaces(own, InPlaceOff: false, OptionMod: Mod, OptionOff: true);
+        check(faces.For(AnimationDestination.InPlace, null).Count == 0 && faces.For(AnimationDestination.NewOption, Mod).Contains("ring faces") &&
+              faces.For(AnimationDestination.NewMod, null).Count == 1 && optionOff.For(AnimationDestination.NewOption, Mod).Count == 0,
+            "faces from your libraries count for a save only where the mod's Expressions and lip sync isn't Off");
+        check(optionOff.For(AnimationDestination.NewOption, "Ring Mod").Count == 1 && optionOff.For(AnimationDestination.InPlace, null).Count == 1,
+            "a new option into another mod than the one read (a later row of a New mod batch) still counts them");
     }
 
     /// <summary>

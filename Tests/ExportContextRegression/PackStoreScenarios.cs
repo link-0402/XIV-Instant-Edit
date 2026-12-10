@@ -14,6 +14,7 @@ internal static class PackStoreScenarios
         SaveWritesItems();
         SaveCopies();
         RestoreRoundTrip();
+        EffectSavedWithTheDraft();
         ResetClears();
         ModIdStable();
         HasSavedWork();
@@ -60,6 +61,36 @@ internal static class PackStoreScenarios
         Require(back.Models.Count == 1 && back.Models[0].SourcePath == "top.mdl"
                 && back.Materials.Count == 1 && back.Materials[0].Name == "mt_c0101e6000_top_a" && unused.Count == 0,
             "draft store: an item read back has the models and materials it was saved with");
+    }
+
+    /// <summary>An item's effect is part of its set-up: saved as a copy, and back from the settings as the plugin's configuration is saved and loaded.</summary>
+    private static void EffectSavedWithTheDraft()
+    {
+        const string texture = "vfx/test/texture/glow_t.atex";
+        var settings = new StudioSettings();
+        var store = new DraftStore(settings, () => { });
+        var top = new PortItem(Top().Subject);   // an effect alone: no model, no material
+        var library = new ItemEffectSetup { File = @"C:\made\up\glow.avfx", Label = "Glow" };
+        library.Files[texture] = @"C:\made\up\glow_t.atex";
+        top.Meta.Effect = library;
+        var ring = new PortItem(new GearSubject(new GameDataService.GameItem { RowId = 9, Name = "Ring", ModelId = 6100, Slot = EquipSlot.RingRight }));
+        ring.Meta.Effect = new ItemEffectSetup { GamePath = "vfx/test/eff/glow.avfx" };
+        store.Save([top, ring], "Ring Mod", string.Empty);
+        Require(settings.MetaByItem.GetValueOrDefault(1u)?.Effect is { } kept && !ReferenceEquals(kept, library) && store.HasSavedWork(1) && store.HasSavedSetup(9),
+            "draft store: an item's effect is saved with its set-up, as a copy, and counts as saved work");
+
+        var how = new Newtonsoft.Json.JsonSerializerSettings
+        {
+            TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = Newtonsoft.Json.TypeNameAssemblyFormatHandling.Simple,
+        };
+        var loaded = Newtonsoft.Json.JsonConvert.DeserializeObject<StudioSettings>(Newtonsoft.Json.JsonConvert.SerializeObject(settings, how), how)!;
+        var back = new DraftStore(loaded, () => { });
+        var effect = back.Restore(top.Subject, out _).Meta.Effect;
+        Require(effect is { File: @"C:\made\up\glow.avfx", GamePath: "", Label: "Glow", Number: 0 } && effect.Files.Count == 1
+                && effect.Files.GetValueOrDefault(texture) == @"C:\made\up\glow_t.atex",
+            $"draft store: an effect file comes back from the saved settings with its name and the files it needs ({effect?.File}, {effect?.Files.Count})");
+        Require(back.Restore(ring.Subject, out _).Meta.Effect is { GamePath: "vfx/test/eff/glow.avfx", File: "", Files.Count: 0 },
+            "draft store: and a game effect with its game path");
     }
 
     private static void ResetClears()

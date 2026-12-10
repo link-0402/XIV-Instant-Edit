@@ -27,6 +27,9 @@ internal sealed class ActiveSettings
     /// <summary>Whether the mod is enabled in that collection; null when not known.</summary>
     public bool? Enabled { get; private set; }
 
+    /// <summary>Goes up whenever the collection, the mod's state in it or the picked options change.</summary>
+    public int Revision { get; private set; }
+
     /// <summary>Asks Penumbra again with the next <see cref="Update"/>, not after the usual wait.</summary>
     public void Refresh() => _next = DateTime.MinValue;
 
@@ -63,9 +66,7 @@ internal sealed class ActiveSettings
             return;
         }
 
-        Collection = collection.Name;
-        Enabled = settings.Value.Enabled;
-        _active = Map(project.Meta, settings.Value.Options);
+        Set(collection.Name, settings.Value.Enabled, Map(project.Meta, settings.Value.Options));
     }
 
     /// <summary>
@@ -79,11 +80,15 @@ internal sealed class ActiveSettings
         return option.IsDefault ? enabled : enabled && _active.Contains(option);
     }
 
-    private void Reset()
+    private void Reset() => Set(null, null, new HashSet<OptionRef>());
+
+    private void Set(string? collection, bool? enabled, HashSet<OptionRef> active)
     {
-        Collection = null;
-        Enabled = null;
-        _active = new HashSet<OptionRef>();
+        if (Collection != collection || Enabled != enabled || !_active.SetEquals(active))
+            Revision++;
+        Collection = collection;
+        Enabled = enabled;
+        _active = active;
     }
 
     /// <summary>Penumbra names groups and options by name; the editor by id (a Combining group by container).</summary>

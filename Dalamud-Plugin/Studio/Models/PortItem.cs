@@ -46,7 +46,10 @@ internal sealed class PortItem
         return withTextures ? $"{text} · {Materials.Sum(m => m.Textures.Count)} texture(s)" : text;
     }
 
+    /// <summary>Whether the item replaces any of the game's files: a model, a material or an animation.</summary>
+    public bool ReplacesFiles => Materials.Count > 0 || Models.Exists(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy)
+                              || Animation is { HasWork: true };
+
     /// <summary>Whether anything would be built for this item.</summary>
-    public bool HasWork => Materials.Count > 0 || Models.Exists(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy)
-                        || Animation is { HasWork: true };
+    public bool HasWork => ReplacesFiles || Meta.Effect != null;
 }

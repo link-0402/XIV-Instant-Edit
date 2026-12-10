@@ -22,6 +22,99 @@ internal static class NaturalJointsFixture
         Review(check, reject);
         Rulings(check);
         Facing(check);
+        Helpers(check);
+        SideElbow(check);
+    }
+
+    /// <summary>
+    /// A clip whose elbow bends sideways: Bends brings the forearm back onto its hinge, as game-made clips keep it, and the hold keeps
+    /// the hand where it was. The elbow helper follows its forearm, with or without Helpers on.
+    /// </summary>
+    private static void SideElbow(Action<bool, string> check)
+    {
+        var plain = Body();
+        var allPlain = Enumerable.Range(0, plain.Bones.Length).ToArray();
+        float SideSwing(MotionClip clip, int i, int forearm) => JointLimits.Angles(clip.Skeleton.Bones[forearm].Reference.Rotation, clip.Get(i, forearm).Rotation).Y;
+        MotionTransform At(MotionClip clip, int i, int bone) => MotionEvaluator.ModelSpace(clip.Skeleton, Pose(clip, i))[bone];
+        const float edge = .5f + 1e-3f;
+
+        void Straightens(MotionClip source, int forearm, int hand, string name, string what)
+        {
+            var fixedClip = source.Clone();
+            var marks = NaturalJoints.Apply(fixedClip, Layer(NaturalChecks.Bends), Enumerable.Range(0, source.Bones).ToArray(), 29, default);
+            var side = Enumerable.Range(0, 30).Max(i => Math.Abs(SideSwing(fixedClip, i, forearm)));
+            var drift = Enumerable.Range(0, 30).Max(i => Vector3.Distance(At(fixedClip, i, hand).Position, At(source, i, hand).Position));
+            var turn = Enumerable.Range(0, 30).Max(i => Degrees(At(fixedClip, i, hand).Rotation, At(source, i, hand).Rotation));
+            check(side <= edge && drift <= NaturalJoints.HeldDistance && turn <= NaturalJoints.HeldDegrees,
+                $"{what} goes back onto its hinge and the hand stays (side swing {side:0.00}°, hand {drift * 1000:0.00} mm, {turn:0.00}°)");
+            check(marks.Spans is [{ Moved: false, First: 0, Last: 29 } span] && span.Bone == name, $"and its frames make one held mark on the forearm ({string.Join("; ", marks.Spans)})");
+        }
+
+        var sideways = Clip(30, (_, pose) => pose[ForearmL] = Turned(ForearmL, new(0, 14, 5)));
+        Straightens(sideways, ForearmL, HandL, "j_ude_b_l", "a nearly straight elbow bent 14° sideways");
+        Straightens(Clip(30, (_, pose) => pose[ForearmR] = Turned(ForearmR, new(0, -14, 5))), ForearmR, HandR, "j_ude_b_r", "the right arm's");
+        Straightens(Clip(30, (_, pose) => pose[ForearmL] = Turned(ForearmL, new(0, 10, -80))), ForearmL, HandL, "j_ude_b_l", "a well bent elbow swung 10° sideways");
+
+        // The side swing coming and going over the clip: the hold turns the upper arm a little each sample, never in a jump.
+        var waving = Clip(30, (i, pose) => pose[ForearmL] = Turned(ForearmL, new(0, 14 * MathF.Sin(2 * MathF.PI * i / 29), 5)));
+        var waved = Applied(waving, Layer(NaturalChecks.Bends));
+        var upperStep = Enumerable.Range(1, 29).Max(i => Degrees(waved.Get(i, UpperArmL).Rotation, waved.Get(i - 1, UpperArmL).Rotation));
+        var handDrift = Enumerable.Range(1, 29).Max(i => Vector3.Distance(At(waved, i, HandL).Position, At(waving, i, HandL).Position));
+        check(upperStep < 3 && handDrift <= NaturalJoints.HeldDistance && Enumerable.Range(0, 30).All(i => Math.Abs(SideSwing(waved, i, ForearmL)) <= edge),
+            $"a side swing that comes and goes straightens with no jump (upper arm at most {upperStep:0.00}° a sample, hand {handDrift * 1000:0.00} mm)");
+
+        check(Applied(sideways, Layer(NaturalChecks.All & ~NaturalChecks.Bends)).Values.SequenceEqual(sideways.Values), "without Bends on, a sideways elbow stays");
+        var hinge = Clip(30, (i, pose) =>
+        {
+            pose[ForearmL] = Turned(ForearmL, new(0, 0, -60 + i));
+            pose[ForearmR] = Turned(ForearmR, new(0, 0, -30));
+        });
+        check(Applied(hinge, Layer(NaturalChecks.All)).Values.SequenceEqual(hinge.Values), "an elbow that only bends on its hinge stays bit for bit");
+        check(NaturalJoints.Limit(plain, ForearmL)!.Value.SwingY == new JointRange(-.5f, .5f) && JointLimits.For(plain, ForearmL)!.Value.SwingY == new JointRange(-55, 40),
+            "only the fix's own range loses the forearm's side swing, not Turn with IK's");
+
+        // The elbow helpers on their forearms, after the body's own bones.
+        var (elbow, elbowR) = (plain.Bones.Length, plain.Bones.Length + 1);
+        var body = plain with
+        {
+            Bones = plain.Bones.AddRange(new SkeletonBone[]
+            {
+                new("n_hhiji_l", ForearmL, 0, new BoneTransform(Vector3.Zero, Q(Vector3.UnitZ, 6.3f), Vector3.One)),
+                new("n_hhiji_r", ForearmR, 0, new BoneTransform(Vector3.Zero, Q(Vector3.UnitZ, 6.3f), Vector3.One)),
+            }),
+        };
+        var all = Enumerable.Range(0, body.Bones.Length).ToArray();
+        Quaternion Halfway(int forearm, int helper, Quaternion turn) => Quaternion.Normalize(
+            Quaternion.Slerp(Quaternion.Identity, Quaternion.Inverse(Quaternion.Inverse(body.Bones[forearm].Reference.Rotation) * turn), .5f) * body.Bones[helper].Reference.Rotation);
+        var bent = Turned(ForearmL, new(0, 14, 5)).Rotation;
+        var bentR = Turned(ForearmR, new(0, -14, 5)).Rotation;
+        // The right helper starts 3° off halfway, about its own Y.
+        var off = Q(Vector3.UnitY, 3);
+        var withHelpers = Clip(30, (_, pose) =>
+        {
+            pose[ForearmL] = pose[ForearmL] with { Rotation = bent };
+            pose[elbow] = pose[elbow] with { Rotation = Halfway(ForearmL, elbow, bent) };
+            pose[ForearmR] = pose[ForearmR] with { Rotation = bentR };
+            pose[elbowR] = pose[elbowR] with { Rotation = Quaternion.Normalize(Halfway(ForearmR, elbowR, bentR) * off) };
+        }, skeleton: body);
+        var followed = withHelpers.Clone();
+        var helperMarks = NaturalJoints.Apply(followed, Layer(NaturalChecks.Bends), all, 29, default);
+        var fromHalfway = Enumerable.Range(0, 30).Max(i => Degrees(followed.Get(i, elbow).Rotation, Halfway(ForearmL, elbow, followed.Get(i, ForearmL).Rotation)));
+        var helperTurned = Enumerable.Range(0, 30).Min(i => Degrees(followed.Get(i, elbow).Rotation, withHelpers.Get(i, elbow).Rotation));
+        check(fromHalfway < .5f && helperTurned > 1,
+            $"with only Bends on, an elbow helper halfway between the upper arm and the forearm stays halfway as the forearm straightens ({fromHalfway:0.000}° off, turned {helperTurned:0.0}°)");
+        var keptOff = Enumerable.Range(0, 30).Max(i =>
+            Degrees(Quaternion.Inverse(Halfway(ForearmR, elbowR, followed.Get(i, ForearmR).Rotation)) * followed.Get(i, elbowR).Rotation, off));
+        check(keptOff < .05f, $"and one that started 3° off halfway keeps that offset ({keptOff:0.000}° from it)");
+        check(helperMarks.Spans is [{ Moved: false, First: 0, Last: 29 } forearmSpan] && forearmSpan.Bone.StartsWith("j_ude_b_", StringComparison.Ordinal),
+            $"the helpers add no marks of their own: one held mark on a forearm ({string.Join("; ", helperMarks.Spans)})");
+        var leftOut = Applied(withHelpers, Layer(NaturalChecks.Bends) with { Bones = ["j_ude_a_l", "j_ude_b_l", "j_te_l"] });
+        check(Enumerable.Range(0, 30).All(i => leftOut.Get(i, elbow) == withHelpers.Get(i, elbow)) && leftOut.Get(15, ForearmL) != withHelpers.Get(15, ForearmL),
+            "an elbow helper the layer leaves out stays");
+
+        var (forearmRest, helperRest) = (body.Bones[ForearmL].Reference.Rotation, body.Bones[elbow].Reference.Rotation);
+        var helperTurn = Q(new Vector3(.3f, -.5f, .8f), 23);
+        check(Degrees(NaturalJoints.ElbowFollow(forearmRest, helperRest, bent, bent, helperTurn), helperTurn) < 1e-3f, "a forearm that didn't turn leaves its elbow helper's turn");
     }
 
     /// <summary>
@@ -276,7 +369,125 @@ internal static class NaturalJointsFixture
         check(Enumerable.Range(0, 30).All(i => Enumerable.Range(0, flat.Bones.Length).All(b => float.IsFinite(folded.Get(i, b).Rotation.W) && float.IsFinite(folded.Get(i, b).Position.X))),
             "zero-length arm bones never put NaN into the clip");
 
-        reject(() => MotionEvaluator.Validate([Layer((NaturalChecks)8)]), "unknown joint checks are refused");
+        reject(() => MotionEvaluator.Validate([Layer((NaturalChecks)16)]), "unknown joint checks are refused");
+    }
+
+    /// <summary>
+    /// The arm's helper bones held to their joints as game-made clips hold them: the shoulder and wrist helpers only roll, and the
+    /// elbow helper sits halfway between the upper arm and the forearm. The wrist helper goes with the wrists: only when listed.
+    /// </summary>
+    private static void Helpers(Action<bool, string> check)
+    {
+        // The body with each arm's shoulder helper on its upper arm and the left elbow helper on the forearm, after its own bones.
+        var plain = Body();
+        var (shoulder, elbow, shoulderR) = (plain.Bones.Length, plain.Bones.Length + 1, plain.Bones.Length + 2);
+        var body = plain with
+        {
+            Bones = plain.Bones.AddRange(new SkeletonBone[]
+            {
+                new("n_hkata_l", UpperArmL, 0, new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)),
+                new("n_hhiji_l", ForearmL, 0, new BoneTransform(Vector3.Zero, Q(Vector3.UnitZ, 6.3f), Vector3.One)),
+                new("n_hkata_r", UpperArmR, 0, new BoneTransform(Vector3.Zero, Quaternion.Identity, Vector3.One)),
+            }),
+        };
+        var all = Enumerable.Range(0, body.Bones.Length).ToArray();
+        const float slack = NaturalJoints.HelperSlack + .01f;
+        MotionTransform At(int bone, Vector3 angles)
+        {
+            var rest = body.Bones[bone].Reference;
+            return new MotionTransform(rest.Position, JointLimits.FromAngles(rest.Rotation, angles), rest.Scale);
+        }
+        Vector3 Read(MotionClip clip, int bone) => JointLimits.Angles(body.Bones[bone].Reference.Rotation, clip.Get(15, bone).Rotation);
+        bool OnlyChanged(MotionClip now, MotionClip before, int bone) => Enumerable.Range(0, now.Samples).All(i =>
+            now.Get(i, bone) != before.Get(i, bone) && all.All(b => b == bone || now.Get(i, b) == before.Get(i, b)));
+
+        // A shoulder helper trailing the arm: swung 18° off it, with a roll of its own.
+        var trailing = Clip(30, (_, pose) => pose[shoulder] = At(shoulder, new(20, -16, 8)), skeleton: body);
+        var held = trailing.Clone();
+        var marks = NaturalJoints.Apply(held, Layer(NaturalChecks.All), all, 29, default);
+        var onArm = Read(held, shoulder);
+        check(Math.Abs(onArm.X - 20) < .05f && Math.Abs(onArm.Y) <= slack && Math.Abs(onArm.Z) <= slack && OnlyChanged(held, trailing, shoulder),
+            $"a shoulder helper swung off the upper arm goes back onto it and keeps its roll ({onArm})");
+        check(marks.Spans is [{ Bone: "n_hkata_l", Moved: false, First: 0, Last: 29 } span] && span.Degrees > 15,
+            $"and its frames are marked on the helper ({string.Join("; ", marks.Spans)})");
+        var mirrored = Clip(30, (_, pose) => pose[shoulderR] = At(shoulderR, new(-25, 12, 9)), skeleton: body);
+        var onRight = Read(Applied(mirrored, Layer(NaturalChecks.All)), shoulderR);
+        check(Math.Abs(onRight.X + 25) < .05f && Math.Abs(onRight.Y) <= slack && Math.Abs(onRight.Z) <= slack, $"the right shoulder helper as well ({onRight})");
+
+        // A joint's own mark stays among a helper's: an elbow bent past straight for five frames while the helper trails all through.
+        var both = Clip(30, (i, pose) =>
+        {
+            pose[shoulder] = At(shoulder, new(20, -16, 8));
+            if (i is >= 10 and <= 14)
+                pose[ForearmL] = Turned(ForearmL, new(0, 0, ElbowStraight + 20));
+        }, skeleton: body);
+        var apart = NaturalJoints.Apply(both, Layer(NaturalChecks.All), all, 29, default);
+        check(apart.Spans is [{ Bone: "n_hkata_l", First: 0 }, { Bone: "j_ude_b_l" } joint, { Bone: "n_hkata_l", Last: 29 }] && joint.First <= 10 && joint.Last >= 14 &&
+            Math.Abs(joint.Degrees - 20) < .5f,
+            $"a joint's mark stays its own among a helper's marks ({string.Join("; ", apart.Spans)})");
+
+        var game = Clip(30, (i, pose) =>
+        {
+            pose[ForearmL] = Turned(ForearmL, new(0, 0, -20 - 2 * i));
+            pose[shoulder] = At(shoulder, new(40, 0, 0));
+            pose[elbow] = At(elbow, new(0, 0, 11 + i));
+            pose[HelperL] = Turned(HelperL, new(30, 0, 0));
+        }, skeleton: body);
+        check(Applied(game, Layer(NaturalChecks.All)).Values.SequenceEqual(game.Values), "helpers rolled and bent as game-made clips hold them stay bit for bit");
+
+        // A forearm bent by a layer that left its elbow helper behind, rolled and off to the side.
+        var behind = Clip(30, (_, pose) =>
+        {
+            pose[ForearmL] = Turned(ForearmL, new(0, 0, -80));
+            pose[elbow] = At(elbow, new(6, -5, 0));
+        }, skeleton: body);
+        var caught = Applied(behind, Layer(NaturalChecks.All));
+        var bent = Read(caught, elbow);
+        check(Math.Abs(bent.X) <= slack && Math.Abs(bent.Y) <= slack && Math.Abs(bent.Z - 40) <= NaturalJoints.HelperBendSlack + .01f && OnlyChanged(caught, behind, elbow),
+            $"an elbow helper left behind bends half the forearm's bend the other way, with no roll or side swing ({bent})");
+
+        // A forearm that rolls as it bends: its elbow helper halfway between the upper arm and the forearm stays, and one that
+        // only bends goes there.
+        var rolled = Turned(ForearmL, new(24, 10, -40)).Rotation;
+        var halfway = Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, Quaternion.Inverse(Quaternion.Inverse(body.Bones[ForearmL].Reference.Rotation) * rolled), .5f) *
+            body.Bones[elbow].Reference.Rotation);
+        var between = JointLimits.Angles(body.Bones[elbow].Reference.Rotation, halfway);
+        var rolling = Clip(30, (_, pose) =>
+        {
+            pose[ForearmL] = pose[ForearmL] with { Rotation = rolled };
+            pose[elbow] = pose[elbow] with { Rotation = halfway };
+        }, skeleton: body);
+        check(Math.Abs(between.X) > 5 && Applied(rolling, Layer(NaturalChecks.Helpers)).Values.SequenceEqual(rolling.Values),
+            $"an elbow helper halfway between the upper arm and a rolled forearm stays bit for bit ({between})");
+        var flat = Clip(30, (_, pose) =>
+        {
+            pose[ForearmL] = pose[ForearmL] with { Rotation = rolled };
+            pose[elbow] = At(elbow, new(0, 0, between.Z));
+        }, skeleton: body);
+        var followed = Read(Applied(flat, Layer(NaturalChecks.Helpers)), elbow);
+        check(Math.Abs(followed.X - between.X) <= slack && Math.Abs(followed.Y - between.Y) <= slack, $"and one that only bends takes half the forearm's roll ({followed})");
+
+        var wrist = Clip(30, (_, pose) => pose[HelperL] = Turned(HelperL, new(30, 4, -3)), skeleton: body);
+        var straight = Read(Applied(wrist, Layer(NaturalChecks.All) with { Bones = ["n_hte_l"] }), HelperL);
+        check(Math.Abs(straight.X - 30) < .05f && Math.Abs(straight.Y) <= slack && Math.Abs(straight.Z) <= slack,
+            $"a wrist helper the layer lists goes back onto the forearm and keeps its roll ({straight})");
+        check(Applied(wrist, Layer(NaturalChecks.All)).Values.SequenceEqual(wrist.Values), "a layer listing no bones leaves the wrist helper, as the wrists");
+
+        check(Applied(trailing, Layer(NaturalChecks.Bends | NaturalChecks.Twist | NaturalChecks.Stretch)).Values.SequenceEqual(trailing.Values),
+            "without Helpers on, the helpers stay");
+        check(Applied(trailing, Layer(NaturalChecks.All) with { Bones = ["j_ude_b_l"] }).Values.SequenceEqual(trailing.Values), "a helper the layer leaves out stays");
+        var half = Read(Applied(trailing, Layer(NaturalChecks.Helpers, .5f)), shoulder);
+        check(Math.Abs(half.Y + 8.25f) < .1f && Math.Abs(half.Z - 4.25f) < .1f, $"at strength 50% a helper goes half way ({half})");
+
+        // A skeleton that hangs the shoulder helper from the clavicle: not the bone its rule was measured on.
+        var hung = body with { Bones = body.Bones.SetItem(shoulder, body.Bones[shoulder] with { Parent = ClavicleL }) };
+        var elsewhere = Clip(30, (_, pose) => pose[shoulder] = At(shoulder, new(20, -16, 8)), skeleton: hung);
+        check(Applied(elsewhere, Layer(NaturalChecks.All)).Values.SequenceEqual(elsewhere.Values), "a helper that hangs from another bone stays");
+
+        check(MotionEvaluator.Active(Layer(NaturalChecks.Helpers)) && NaturalJoints.IsHelper("n_hte_r") && !NaturalJoints.IsHelper("j_te_r"),
+            "a fix with only Helpers on acts, and the helpers are the three n_h bones");
+        check(TimelineWindowViews.NaturalParts.Aggregate(NaturalChecks.None, (ticks, part) => ticks | part.Check) == NaturalChecks.All,
+            "every Natural joints check has a tick");
     }
 
     private static void Marks(Action<bool, string> check)

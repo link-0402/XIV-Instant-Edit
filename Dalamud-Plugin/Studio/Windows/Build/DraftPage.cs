@@ -6,6 +6,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Windows.Nodes;
 using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 using InstantEdit.Ui;
@@ -50,11 +51,12 @@ internal sealed class DraftPage : IScreenPage
 
         var textures = new TextureSlotEditor(_session, thumbnails);
         _editor    = new PortEditor(host, _session);
-        _structure = new PackStructureView(host, _session, thumbnails);
+        var nodes  = new SetupNodes(host, _session, thumbnails, textures, _editor);
+        _structure = new PackStructureView(_session, nodes);
         var contents = new DraftContentsActions(host, _session, _editor, _structure, thumbnails);
         _contents  = new PackContents(contents);
         _overview  = new PackOverview(_session, contents, new DraftDetails(_session, host.Configuration));
-        _setup     = new ItemSetupView(host, _session, thumbnails, textures, _editor);
+        _setup     = new ItemSetupView(host, _session, _editor, nodes);
         _inspector = new ModelInspector(host, _session, textures, _editor);
         _browse    = new BrowsePanel(host, _session);
         _buildView = new BuildView(host, _session, _builds);
@@ -70,7 +72,7 @@ internal sealed class DraftPage : IScreenPage
     private static readonly ScreenView[] ViewList =
     {
         new((int)StageId.ModInfo, "Overview",      FontAwesomeIcon.BoxOpen, "See the mod being built and everything in it at a glance."),
-        new((int)StageId.Details, "Set-up",        FontAwesomeIcon.Sitemap, "Set up the selected item by dropping files onto its tiles."),
+        new((int)StageId.Details, "Set-up",        FontAwesomeIcon.Sitemap, "Set up the selected item by dropping files onto its nodes."),
         new((int)StageId.Browse,  "Add from game", FontAwesomeIcon.Tshirt,  "Find what your files replace, and add it to the modpack."),
         new((int)StageId.Build,   "Build",         FontAwesomeIcon.Hammer,  "Build the mod into Penumbra's mod folder and review the output."),
     };
@@ -198,6 +200,13 @@ internal sealed class DraftPage : IScreenPage
                 break;
         }
     }
+
+    /// <summary>The Set-up view's nodes ask for the room of three columns; the other views take what the panes leave.</summary>
+    public float WantedCanvasWidth
+        => _session.ActiveStage is not (StageId.ModInfo or StageId.Browse or StageId.Build)
+           && (_structure.Shows(_session.Selection) ? _structure.ShowsNodes : AnimationItem == null && _setup.ShowsNodes)
+            ? NodeCanvas.WantedWidth
+            : 0;
 
     public void DrawInspector()
     {

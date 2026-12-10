@@ -41,6 +41,10 @@ internal sealed class ResourceInspector
     private TextureSlot? _pathSlot;
     private string _pathText = string.Empty;
 
+    /// <summary>The mod file (option and game path) whose game path is being typed, and the text so far, until it is taken.</summary>
+    private string? _gamePathFor;
+    private string _gamePathText = string.Empty;
+
     public ResourceInspector(ModEditor editor, ModSession session, TextureThumbnailCache thumbs, ResourceActions actions, TextureSlotEditor textures, HandoffActions handoffs)
     {
         _host   = editor.Host;
@@ -51,6 +55,18 @@ internal sealed class ResourceInspector
         _textures = textures;
         _handoffs = handoffs;
     }
+
+    /// <summary>
+    /// Draws the rows on where a file lives ("Lives in", the places sharing it, Go to and Make unique):
+    /// the centre knows them from the node it shows (<see cref="ResourceTreeView.DrawLivesIn"/>).
+    /// </summary>
+    public Action<ResourceNode>? LivesIn { get; set; }
+
+    /// <summary>
+    /// The options the node picked in the centre stands for, and why what changes one option's entry is refused
+    /// there (<see cref="ResourceTreeView.MergedOf"/>): one node of a group's view can be the file in several.
+    /// </summary>
+    public Func<ResourceNode, (IReadOnlyList<OptionRef> Options, string? OneOnly)>? Merged { get; set; }
 
     /// <summary>An entry of the left pane: what it is, how much is in it, and where its files come from.</summary>
     public void DrawRoot(ResourceRoot root)
@@ -184,7 +200,11 @@ internal sealed class ResourceInspector
             ImGui.Spacing();
         }
 
-        Lu.LabeledValue("Game path", node.GamePath, "Where the game loads it from.");
+        LivesIn?.Invoke(node);
+        if (_actions.CanChangeGamePath(node))
+            DrawGamePath(node);
+        else
+            Lu.LabeledValue("Game path", node.GamePath, "Where the game loads it from.");
         if (node.Origin == OriginKind.ModFile)
         {
             Lu.LabeledValue("Mod path", node.RelPath, "The file inside the mod folder mapped to this game path.");
@@ -217,8 +237,52 @@ internal sealed class ResourceInspector
         DrawChangedElsewhere(node);
 
         var authored = _session.FindReplacement(node.GamePath, _session.OptionFor(node))?.Authored;
+        var (options, oneOnly) = Merged?.Invoke(node) ?? ([node.Option], null);
+        if (oneOnly != null && options.Any(option => _session.FindReplacement(node.GamePath, option) != null))
+        {
+            // One file in several options: Revert goes to each.
+            ImGui.Spacing();
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Revert to mod's file", "Reverts it in each of these options."))
+                _actions.ClearReplacements(node, options);
+        }
+        DrawEdits(node, texture, authored, options, oneOnly);
+        if (node.Origin == OriginKind.ModFile && meta != null)
+            DrawLinkedOptions(node, meta);
+
+        DrawLinks("Uses", node.Children.Select(c => (c.Node, c.Role)).ToList());
+        var parents = _session.Graph.ParentsOf(node)
+            .Select(n => (n, (string?)null))
+            .ToList();
+        DrawLinks("Used by", parents);
+
+        if (node.Origin == OriginKind.ModFile)
+        {
+            ImGui.Spacing();
+            ImGui.Spacing();
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
+            if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from mod", options.Count > 1 ? "Removes this file from each of these options." : "Removes this file from its option."))
+                _actions.AskRemove(node, options);
+            ImGui.PopStyleColor();
+        }
+    }
+
+    /// <summary>
+    /// What changes the file's entry in its option: its source, a model's materials, a material made here. On one file in
+    /// several options (<paramref name="oneOnly"/>) a file replaces it in each of <paramref name="options"/>; what changes
+    /// one option's entry is greyed, with the way to do it.
+    /// </summary>
+    private void DrawEdits(ResourceNode node, bool texture, MaterialSetup? authored, IReadOnlyList<OptionRef> options, string? oneOnly)
+    {
+        bool materials = node.Kind == ResourceKind.Model && node.MaterialSlots.Count > 0;
+        bool authoring = node.Kind == ResourceKind.Material && node.Origin is OriginKind.ModFile or OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared or OriginKind.Added;
         if (node.AuthoredSlot is { } slot)
         {
+            if (oneOnly != null)
+            {
+                ImGui.Spacing();
+                Lu.HintWrapped(oneOnly);
+            }
+            using var greyed = Lu.Disabled(oneOnly != null);
             ImGui.Spacing();
             ImGui.Spacing();
             Lu.SectionHeader("Texture source");
@@ -241,29 +305,19 @@ internal sealed class ResourceInspector
         }
         else if (ResourceActions.CanReplace(node) && authored == null)
         {
-            DrawReplace(node, texture);
+            DrawReplace(node, texture, options, oneOnly);
         }
-        if (node.Kind == ResourceKind.Model && node.MaterialSlots.Count > 0)
-            DrawModelMaterials(node);
-        if (node.Kind == ResourceKind.Material && node.Origin is OriginKind.ModFile or OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared or OriginKind.Added)
-            DrawAuthoring(node);
-        if (node.Origin == OriginKind.ModFile && meta != null)
-            DrawLinkedOptions(node, meta);
-
-        DrawLinks("Uses", node.Children.Select(c => (c.Node, c.Role)).ToList());
-        var parents = _session.Graph.ParentsOf(node)
-            .Select(n => (n, (string?)null))
-            .ToList();
-        DrawLinks("Used by", parents);
-
-        if (node.Origin == OriginKind.ModFile)
+        if (oneOnly != null && node.AuthoredSlot == null && (materials || authoring))
         {
             ImGui.Spacing();
-            ImGui.Spacing();
-            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-            if (Lu.IconTextButton(FontAwesomeIcon.Trash, "Remove from mod", "Removes this file from its option."))
-                _actions.AskRemove(node);
-            ImGui.PopStyleColor();
+            Lu.HintWrapped(oneOnly);
+        }
+        using (Lu.Disabled(oneOnly != null))
+        {
+            if (materials)
+                DrawModelMaterials(node);
+            if (authoring)
+                DrawAuthoring(node);
         }
     }
 
@@ -371,7 +425,8 @@ internal sealed class ResourceInspector
             sync.Resolve(conflict, ConflictChoice.KeepTheirs);
     }
 
-    private void DrawReplace(ResourceNode node, bool texture)
+    /// <summary>The file box. On one file in several options a file goes into each of <paramref name="options"/>; a set-up's own controls are one option's (<paramref name="oneOnly"/>).</summary>
+    private void DrawReplace(ResourceNode node, bool texture, IReadOnlyList<OptionRef> options, string? oneOnly)
     {
         bool provides = node.Origin is OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared;
         ImGui.Spacing();
@@ -379,6 +434,7 @@ internal sealed class ResourceInspector
         Lu.SectionHeader(node.Origin == OriginKind.Added ? "Added from" : provides ? "Provide file" : "Replace file");
         Lu.Tooltip(provides
                 ? "Add your own file at this game path."
+                : options.Count > 1 ? "Replace with your own file in each of these options. You can undo this in the History tab."
                 : "Replace with your own file. You can undo this in the History tab.");
 
         var option = _session.OptionFor(node);
@@ -394,13 +450,13 @@ internal sealed class ResourceInspector
 
         Lu.Label("File");
         if (LocalWidgets.PathPicker("replace", ref _typedSource, "Pick a file or drop one here", PathKind.File,
-                ResourceKinds.DialogFilter(node.GamePath), picked => _actions.Replace(node, picked),
-                drop: _actions.DropRuleFor(node)))
+                ResourceKinds.DialogFilter(node.GamePath), picked => _actions.Replace(node, picked, options),
+                drop: _actions.DropRuleFor(node, options, oneOnly)))
         {
             // Typed: taken once it names a file that can stand in for this one. The box doesn't keep it.
             if (File.Exists(_typedSource) && ResourceKinds.Accepts(node.GamePath, _typedSource))
             {
-                _actions.Replace(node, _typedSource);
+                _actions.Replace(node, _typedSource, options);
                 ImGuiP.ClearActiveID();
                 _typedSource = string.Empty;
             }
@@ -416,6 +472,8 @@ internal sealed class ResourceInspector
             return;
         }
 
+        // What follows changes one option's set-up.
+        using var greyed = Lu.Disabled(oneOnly != null);
         bool image = texture && Path.GetExtension(source).ToLowerInvariant() is not (".tex" or ".atex");
         if (image)
         {
@@ -696,6 +754,29 @@ internal sealed class ResourceInspector
         ImGui.Spacing();
         if (Lu.IconTextButton(FontAwesomeIcon.Undo, node.Origin == OriginKind.ModFile ? "Revert to mod's material" : "Discard custom material"))
             _actions.ClearReplacement(node);
+    }
+
+    /// <summary>A mod file's game path, editable: taken when the field is left or Enter is pressed.</summary>
+    private void DrawGamePath(ResourceNode node)
+    {
+        var key = $"{node.Option.Serialize()}|{node.GamePath}";
+        var path = _gamePathFor == key ? _gamePathText : node.GamePath;
+        Lu.Label("Game path", "Where the game loads it from. Type another path to move it there.");
+        ImGui.SetNextItemWidth(-1);
+        ImGui.InputText("##gamepath", ref path, 512);
+        bool active = ImGui.IsItemActive();
+        bool done = ImGui.IsItemDeactivatedAfterEdit();
+        if (active)
+        {
+            _gamePathFor = key;
+            _gamePathText = path;
+        }
+        else if (_gamePathFor == key)
+        {
+            _gamePathFor = null;
+            if (done)
+                _actions.ChangeGamePath(node, path);
+        }
     }
 
     /// <summary>

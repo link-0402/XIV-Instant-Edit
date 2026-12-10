@@ -68,14 +68,22 @@ def _changed_at(folder: Path) -> float:
         return 0.0
 
 
-def target_folder(source_files, chosen: str | None, name: str) -> Path:
+def target_folder(source_files, chosen: str | None, name: str, source_folders=()) -> Path:
     """The stash folder Save to Stash writes into, the first that applies: the folder the user
-    chose (a folder name; empty means automatic), the stash folder holding one of the model's
-    source files, or a new folder named ``name``. Creates nothing. Raises ValueError for a
-    chosen folder or name that isn't one folder name."""
+    chose (a folder name; empty means automatic), the stash folder the plugin sent one of the
+    model's files from (``source_folders``, full paths, wherever they are) while it is there, the
+    stash folder holding one of the model's source files, or a new folder named ``name``. Creates
+    nothing. Raises ValueError for a chosen folder or name that isn't one folder name."""
     root = stash_root()
     if chosen and chosen.strip():
         return root / _folder_name(chosen)
+    for folder in source_folders or ():
+        try:
+            if isinstance(folder, (str, os.PathLike)) and os.fspath(folder).strip() and Path(folder).is_absolute() \
+                    and Path(folder).is_dir():
+                return Path(folder).resolve()
+        except (OSError, RuntimeError, ValueError):
+            continue
     for source in source_files or ():
         parts = _parts_under(source, root)
         # A file sitting loose in the stash root isn't in any stash folder.
@@ -86,32 +94,39 @@ def target_folder(source_files, chosen: str | None, name: str) -> Path:
 
 def export_sources(source_files) -> list[str]:
     """The files to record as a model's sources: ``source_files`` as full paths with '/', each
-    once and in order. A model Save to Stash wrote, imported back, stands for the files its stash
-    folder's blender-exports.json lists for it, so saving it again keeps the package's own files as
-    the sources. A list that can't be read names nothing."""
-    root = stash_root()
+    once and in order. A model Save to Stash wrote (one in a stash folder's Blender folder, inside
+    the cache or not), imported back, stands for the files its stash folder's blender-exports.json
+    lists for it, so saving it again keeps the package's own files as the sources. A list that
+    can't be read names nothing."""
     lists = {}
     found = []
     for source in source_files or ():
-        listed = _listed_sources(source, root, lists)
+        listed = _listed_sources(source, lists)
         found.extend([source] if listed is None else listed)
     return _full_paths(found)
 
 
-def _listed_sources(source, root: Path, lists: dict) -> list | None:
-    """The sources a stash folder's blender-exports.json lists for ``source``; None when it lists
-    no such file. ``lists`` keeps each folder's entries, read once."""
-    parts = _parts_under(source, root)
-    if parts is None or len(parts) < 2:
+def _listed_sources(source, lists: dict) -> list | None:
+    """The sources the blender-exports.json beside ``source``'s Blender folder lists for it; None
+    when ``source`` isn't in a Blender folder or the list doesn't name it. ``lists`` keeps each
+    folder's entries, read once."""
+    if not isinstance(source, (str, os.PathLike)) or not os.fspath(source).strip():
         return None
-    folder = parts[0].casefold()
-    if folder not in lists:
+    try:
+        full = Path(source).expanduser().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if full.parent.name.casefold() != EXPORTS_FOLDER.casefold():
+        return None
+    folder = full.parent.parent
+    key = os.path.normcase(str(folder))
+    if key not in lists:
         try:
-            lists[folder] = _read_models(root / parts[0] / EXPORTS_FILE)
+            lists[key] = _read_models(folder / EXPORTS_FILE)
         except (OSError, ValueError):
-            lists[folder] = []
-    relative = "/".join(parts[1:]).casefold()
-    for model in lists[folder]:
+            lists[key] = []
+    relative = f"{EXPORTS_FOLDER}/{full.name}".casefold()
+    for model in lists[key]:
         if model["file"].strip().replace("\\", "/").casefold() == relative:
             sources = model.get("sources")
             return [item for item in sources if isinstance(item, str)] if isinstance(sources, list) else []

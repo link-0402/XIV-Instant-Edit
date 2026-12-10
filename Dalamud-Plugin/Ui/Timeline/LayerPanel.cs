@@ -27,7 +27,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     private static string pinFilter = string.Empty;
     private readonly HandShapePanel hands = new(session, posing);
     // The summary line of the layer last drawn, kept while its record, its changed frames and whose character it is on are the same.
-    private (MotionLayer? Layer, int? Frames, bool Own, string? Text) summaryShown;
+    private (MotionLayer? Layer, int? Frames, bool Own, SkeletonDescription? Skeleton, string? Text) summaryShown;
     // The Motion keys summary last drawn, kept while its plan and layer are the same.
     private (MotionKeyPlan? Plan, MotionLayer? Layer, string? Text) keysShown;
 
@@ -126,9 +126,9 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                         DrawChecks(current, layer);
                     else if (layer.Fix?.Kind == MotionFixKind.Clipping)
                         DrawClipFields(current, layer, loaded, readOnly);
-                    // A mix and mouth shapes always turn, move and scale.
+                    // A mix and mouth shapes always turn, move and scale, and a tail only turns.
                     else if (layer.Kind is not (MotionLayerKind.Pin or MotionLayerKind.LookAt or MotionLayerKind.Link or MotionLayerKind.Balance or MotionLayerKind.ExpressionMix or
-                             MotionLayerKind.Penetration or MotionLayerKind.MouthShapes))
+                             MotionLayerKind.Penetration or MotionLayerKind.MouthShapes or MotionLayerKind.Impact or MotionLayerKind.Tail))
                         DrawComponents(current, layer);
                     if (layer.Kind == MotionLayerKind.Swing)
                         SwingFields.Draw(current, layer, skeleton);
@@ -136,6 +136,10 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                         SwingFields.DrawWindow(current, layer);
                     else if (layer.Kind == MotionLayerKind.Noise)
                         SwingFields.DrawNoise(current, layer);
+                    else if (layer.Kind == MotionLayerKind.Jiggle)
+                        SwingFields.DrawJiggle(current, layer, skeleton);
+                    else if (layer.Kind == MotionLayerKind.Tail)
+                        SwingFields.DrawTail(current, layer, skeleton);
                     else if (layer.Kind == MotionLayerKind.LookAt)
                         LookFields.Draw(current, layer, skeleton, session);
                     else if (layer.Kind == MotionLayerKind.Repeat)
@@ -147,7 +151,8 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                     // A look that follows a bone has no keys to go between; mouth shapes ease by their own Blend.
                     if (layer.Kind is not (MotionLayerKind.Amplitude or MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Swing or
                         MotionLayerKind.Smooth or MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or
-                        MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes) &&
+                        MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes or
+                        MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail) &&
                         layer.Look?.Follow == null)
                         DrawInterpolation(current, layer);
                     // The Motion keys layer marks the motion's own poses, and a still face is one frame: neither has frames near a key.
@@ -259,6 +264,17 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             ImGui.Spacing();
             DrawPosing(layer);
         }
+        else if (layer.Kind == MotionLayerKind.Impact)
+        {
+            ImpactFields.Draw(current, layer, skeleton, session, readOnly);
+            ImGui.Spacing();
+            ImGui.Separator();
+            ImGui.Spacing();
+            DrawPosing(layer);
+        }
+        // A jiggle picks its bones by its parts and a tail finds the tail's: its line counts them, and the Bones window shows them.
+        else if (layer.Kind is MotionLayerKind.Jiggle or MotionLayerKind.Tail)
+            DrawPosing(layer, skeleton);
         else if (layer.Kind == MotionLayerKind.Pin)
         {
             DrawPins(current, layer, skeleton, loaded, readOnly);
@@ -314,7 +330,8 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
     /// <paramref name="changedFrames"/> its marks cover, once found; where the workspace isn't on your own character (<paramref name="ownBody"/>
     /// false) it never says it waits for a measure.
     /// </summary>
-    public static string? Summary(MotionLayer layer, Func<Guid?, string?>? nameOf = null, int? changedFrames = null, bool ownBody = true)
+    public static string? Summary(MotionLayer layer, Func<Guid?, string?>? nameOf = null, int? changedFrames = null, bool ownBody = true,
+        SkeletonDescription? skeleton = null)
     {
         // The Motion keys layer's line is its own, under Detail.
         if (layer.Fix?.Kind is MotionFixKind.HandShape or MotionFixKind.ResetRoot || layer.Timing != null)
@@ -339,9 +356,16 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             MotionLayerKind.Repeat => bones == 0 ? "Repeats every bone" : $"Repeats {Count(bones, "bone")}",
             MotionLayerKind.Link => layer.Link is { } link ? TimelineWindowViews.LinkSummary(link, nameOf ?? (_ => null)) : null,
             MotionLayerKind.Penetration => layer.Penetration != null ? TimelineWindowViews.LayerContent(layer, nameOf) : null,
+            MotionLayerKind.Impact => layer.Impact != null ? TimelineWindowViews.LayerContent(layer, nameOf) : null,
+            MotionLayerKind.Jiggle => skeleton != null ? $"Jiggles {Count(MotionJiggles.Moved(skeleton, layer).Length, "bone")}" : null,
+            MotionLayerKind.Tail => skeleton == null ? null : MotionTails.Moved(skeleton, layer).Length is var tail and > 0 ? $"Trails {Count(tail, "tail bone")}"
+                : NoTail,
             _ => null,
         };
     }
+
+    /// <summary> A tail layer's line on a skeleton without tail bones. </summary>
+    public const string NoTail = "This skeleton has no tail.";
 
     /// <summary> How many bones the layer's keys set, each counted once. </summary>
     private static int Keyed(MotionLayer layer) =>
@@ -355,15 +379,18 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         _ => $"{count} {thing}s",
     };
 
-    /// <summary> The summary line in muted text, when the layer has one, and Pose in Bones window, which opens the Bones window or brings it to front. </summary>
-    private void DrawPosing(MotionLayer layer)
+    /// <summary>
+    /// The summary line in muted text, when the layer has one, and Pose in Bones window, which opens the Bones window or brings it to front.
+    /// A jiggle's line counts its bones on <paramref name="skeleton"/>.
+    /// </summary>
+    private void DrawPosing(MotionLayer layer, SkeletonDescription? skeleton = null)
     {
         // A layer's record changes with every edit, so the same one keeps its line; a Fix clipping's count comes with its marks, later.
         var frames = layer.Fix?.Kind == MotionFixKind.Clipping && session.Editor is { } editor
             ? ClipMeasure.SummaryFrames(editor.JointMarks, editor.JointMarksCurrent, layer.Key) : null;
         var own = layer.Fix?.Kind != MotionFixKind.Clipping || session.OwnBody;
-        if (!ReferenceEquals(summaryShown.Layer, layer) || summaryShown.Frames != frames || summaryShown.Own != own)
-            summaryShown = (layer, frames, own, Summary(layer, session.PartnerName, frames, own));
+        if (!ReferenceEquals(summaryShown.Layer, layer) || summaryShown.Frames != frames || summaryShown.Own != own || !ReferenceEquals(summaryShown.Skeleton, skeleton))
+            summaryShown = (layer, frames, own, skeleton, Summary(layer, session.PartnerName, frames, own, skeleton));
         if (summaryShown.Text is { } summary)
         {
             ImGui.AlignTextToFramePadding();
@@ -768,7 +795,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
             MotionLayerKind.Link or MotionLayerKind.Penetration => TimelineWindowViews.LinkPullLabel,
             MotionLayerKind.Offset or MotionLayerKind.Idle or MotionLayerKind.Swing or MotionLayerKind.Smooth or MotionLayerKind.Noise or
                 MotionLayerKind.LookAt or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.ExpressionMix or
-                MotionLayerKind.MouthShapes => "Strength",
+                MotionLayerKind.MouthShapes or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail => "Strength",
             MotionLayerKind.Amplitude => "Movement",
             MotionLayerKind.Pin => "Pull",
             _ => "Blend",
@@ -802,6 +829,9 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
                 MotionLayerKind.Smooth => "How far the bones blend towards the smoothed motion. Ctrl+click to type.",
                 MotionLayerKind.Repeat => "How far the bones blend towards the repeated motion. Ctrl+click to type.",
                 MotionLayerKind.Balance => "How far the hips move to keep the weight over the feet. Ctrl+click to type.",
+                MotionLayerKind.Impact => "How hard hits jiggle the body. Ctrl+click to type.",
+                MotionLayerKind.Jiggle => "How much the parts bounce. Ctrl+click to type.",
+                MotionLayerKind.Tail => "How much the tail bends. Ctrl+click to type.",
                 _ => "How far the bones blend towards the keyed poses. Ctrl+click to type.",
             });
     }
@@ -822,7 +852,7 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         ImGui.Spacing();
     }
 
-    /// <summary> A Natural joints fix's checks (bends, twist, stretch), one checkbox each; a click is one undo step. </summary>
+    /// <summary> A Natural joints fix's checks (bends, twist, stretch, helpers), one checkbox each; a click is one undo step. </summary>
     private static void DrawChecks(TimelineEditor current, MotionLayer layer)
     {
         TimelineUi.Fact("Fixes");
@@ -932,7 +962,8 @@ internal sealed class LayerPanel(TimelineSession session, MotionDecode decode, B
         TimelineUi.Fact("Changes");
         // A swing only turns its bones.
         PoseComponents[] parts = layer.Kind == MotionLayerKind.Swing ? [PoseComponents.Rotation]
-            : layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Smooth or MotionLayerKind.Noise
+            : layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Smooth or MotionLayerKind.Noise or
+                MotionLayerKind.Jiggle
             ? [PoseComponents.Rotation, PoseComponents.Position]
             : [PoseComponents.Rotation, PoseComponents.Position, PoseComponents.Scale];
         var first = true;

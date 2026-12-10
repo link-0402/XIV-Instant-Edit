@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Sims;
 using InstantEdit.Studio.Services.Stash;
@@ -502,12 +504,36 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             // The cache folder is made sure of on disk, so it is looked up here rather than on the render thread.
             var cache = Services.Backups.BackupFolder.TryResolve(() => host.CacheRoot, out _);
             var roots = PackageImportPaths.StashRoots(saved, cache, Path.GetTempPath());
-            return MaterialFitJobs.Run(request, roots, StashFolders.Opened(opened), cancel, StashFolders.Merged(merged));
+            return MaterialFitJobs.Run(request, roots, StashFolders.Opened(opened), cancel, StashFolders.Merged(merged),
+                (ex, message) => StudioServices.Log.Warning(ex, "{0}", message));
         });
         // Whether a dropped model is from the stash is only known once the fit has looked, so only Fit to model says it started.
         if (!onlyFromStash)
             Notify(MaterialFitJobs.Starting(modelPath), Severity.Info);
     }
+
+    /// <summary>
+    /// The part masks the stash has for a dyeable material, found as Fit to model finds them (see
+    /// <see cref="MaterialFitJobs.PartMasksFor"/>), off the render thread, in the stash folders the fit reads.
+    /// </summary>
+    public Task<IReadOnlyList<string>> FindPartMasks(DyeableBuildSource source)
+    {
+        var cfg = _host.Configuration;
+        var saved = cfg.LastSimsOutputDir;
+        var opened = cfg.StashOpenedFolders.ToList();
+        var merged = cfg.StashMergedFolders.Select(g => g.ToList()).ToList();
+        var host = _host;
+        return Task.Run(() =>
+        {
+            var cache = Services.Backups.BackupFolder.TryResolve(() => host.CacheRoot, out _);
+            var roots = PackageImportPaths.StashRoots(saved, cache, Path.GetTempPath());
+            return MaterialFitJobs.PartMasksFor(source, roots, StashFolders.Opened(opened), CancellationToken.None, StashFolders.Merged(merged));
+        });
+    }
+
+    /// <summary>Whether a material of an item of the pack has this very slot (not an equal one).</summary>
+    public bool HoldsSlot(TextureSlot slot)
+        => Items.Any(item => item.Materials.Any(mat => mat.Textures.Any(tex => ReferenceEquals(tex, slot))));
 
     /// <summary>
     /// A finished fit with materials that could be made dyeable from their diffuse, held until the user picks which
@@ -619,16 +645,30 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         Notify(MaterialFitJobs.Message(fit, request.ModelPath, dyeable), Severity.Info);
     }
 
-    private void ApplyFitDefaults(MaterialSetup material) => FitDefaults(material, _host.Configuration.HairBaseMask);
+    private void ApplyFitDefaults(MaterialSetup material)
+        => FitDefaults(material, _host.Configuration.HairBaseMask, _host.Configuration.HairBaseNormal);
 
     /// <summary>
-    /// What a fitted material starts with (see <see cref="TextureDefaults"/>). A hair's made mask
-    /// takes the base mask picked in Settings as its base; one with no diffuse takes the base mask as its file, and
-    /// keeps its placeholder without one. A placeholder keeps an alpha map picked for it (a hair with no diffuse to
-    /// make its normal from) but doesn't use it. A base mask moved or deleted since it was picked is left out.
+    /// What a fitted material starts with (see <see cref="TextureDefaults"/>). A hair's made mask and normal
+    /// take the base mask and base normal picked in Settings as their bases; one with no diffuse takes them as its
+    /// files (the normal with its alpha map added, unless the base is a game .tex), and keeps its placeholders without
+    /// them. A placeholder keeps an alpha map picked for it but doesn't use it. A base moved or deleted since it was
+    /// picked is left out.
     /// </summary>
-    internal static void FitDefaults(MaterialSetup material, string hairBaseMask = "")
+    internal static void FitDefaults(MaterialSetup material, string hairBaseMask = "", string hairBaseNormal = "")
     {
+        if (material.ShaderType == ShaderType.Hair && File.Exists(hairBaseNormal)
+            && material.Textures.FirstOrDefault(t => t.Type == TextureType.Normal) is { UseVariants: false, IsShared: false } normal)
+        {
+            if (normal.UseDiffuseNormal && string.IsNullOrWhiteSpace(normal.NormalSourcePath))
+                normal.NormalSourcePath = hairBaseNormal;
+            else if (normal.UseWhiteDummy && string.IsNullOrWhiteSpace(normal.SourcePath))
+            {
+                normal.UseWhiteDummy   = false;
+                normal.SourcePath      = hairBaseNormal;
+                normal.UseAlphaOverlay = !string.IsNullOrWhiteSpace(normal.AlphaSourcePath) && !TextureSources.IsTex(hairBaseNormal);
+            }
+        }
         if (material.ShaderType == ShaderType.Hair && File.Exists(hairBaseMask)
             && material.Textures.FirstOrDefault(t => t.Type == TextureType.Mask) is { UseVariants: false, IsShared: false } mask)
         {
@@ -640,7 +680,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                 mask.SourcePath    = hairBaseMask;
             }
         }
-        TextureDefaults(material, hairBaseMask);
+        TextureDefaults(material, hairBaseMask, hairBaseNormal);
         foreach (var slot in material.Textures.Where(t => t.UseWhiteDummy))
             slot.UseAlphaOverlay = false;
     }
@@ -657,7 +697,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             _draft.LastStage = (int)stage;
     }
 
-    /// <summary>Selects <paramref name="target"/>, opens its stage, and asks the tree to open its parents and scroll to it.</summary>
+    /// <summary>Selects <paramref name="target"/>, opens its stage, and asks the view that shows it to bring it into view.</summary>
     public void Focus(Target target)
     {
         if (target.Kind != TargetKind.Build)
@@ -670,8 +710,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         _reveal = target;
     }
 
-    /// <summary>Whether a pending reveal lies under <paramref name="node"/>, so the tree should open it.</summary>
-    public bool WantsOpen(Target node) => _reveal is { } r && r != node && r.IsWithin(node);
+    /// <summary>What <see cref="Focus"/> asked to bring into view and no view has shown yet.</summary>
+    public Target? PendingReveal => _reveal;
 
     /// <summary>True once for the row that <see cref="Focus"/> asked to bring into view.</summary>
     public bool TakeScrollRequest(Target row)
@@ -821,12 +861,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// </summary>
     public void ApplyPreset(MaterialSetup mat, MaterialPreset preset)
     {
-        ApplyPresetTo(mat, preset, _host.Configuration.HairBaseMask);
+        ApplyPresetTo(mat, preset, _host.Configuration.HairBaseMask, _host.Configuration.HairBaseNormal);
         MarkDirty();
     }
 
-    /// <summary><see cref="ApplyPreset(MaterialSetup, MaterialPreset)"/> without a session, with the hair base mask picked in Settings given.</summary>
-    internal static void ApplyPresetTo(MaterialSetup mat, MaterialPreset preset, string hairBaseMask = "")
+    /// <summary><see cref="ApplyPreset(MaterialSetup, MaterialPreset)"/> without a session, with the hair bases picked in Settings given.</summary>
+    internal static void ApplyPresetTo(MaterialSetup mat, MaterialPreset preset, string hairBaseMask = "", string hairBaseNormal = "")
     {
         mat.ShaderType = preset.Shader;
         mat.Template   = preset.Template;
@@ -866,7 +906,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
                 slot.UseHairDiffuseMask = false;
             }
         }
-        TextureDefaults(mat, hairBaseMask, added);
+        TextureDefaults(mat, hairBaseMask, hairBaseNormal, added);
     }
 
     // ── Material clipboard ───────────────────────────────────────────────────
@@ -1026,21 +1066,24 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
 
     /// <summary>
     /// What a new material's slots start with: Auto compression (compressed unless the check finds it would change how
-    /// the texture looks), and for hair, the base mask picked in Settings in its empty mask slot.
+    /// the texture looks), and for hair, the base mask and base normal picked in Settings in its empty mask and normal slots.
     /// </summary>
     /// <param name="added">When given, only these slots are new and get the default compression.</param>
     private void ApplyTextureDefaults(MaterialSetup material, ICollection<TextureSlot>? added = null)
-        => TextureDefaults(material, _host.Configuration.HairBaseMask, added);
+        => TextureDefaults(material, _host.Configuration.HairBaseMask, _host.Configuration.HairBaseNormal, added);
 
-    private static void TextureDefaults(MaterialSetup material, string hairBaseMask, ICollection<TextureSlot>? added = null)
+    private static void TextureDefaults(MaterialSetup material, string hairBaseMask, string hairBaseNormal, ICollection<TextureSlot>? added = null)
     {
         foreach (var slot in material.Textures)
         {
             if (added == null || added.Contains(slot))
                 slot.Compression = TextureCompression.Auto;
-            if (material.ShaderType == ShaderType.Hair && slot.Type == TextureType.Mask && File.Exists(hairBaseMask)
-                && string.IsNullOrWhiteSpace(slot.SourcePath) && !slot.UseWhiteDummy && !slot.IsShared && !slot.UseMadeMask)
+            if (material.ShaderType != ShaderType.Hair || !string.IsNullOrWhiteSpace(slot.SourcePath) || slot.UseWhiteDummy || slot.IsShared)
+                continue;
+            if (slot.Type == TextureType.Mask && File.Exists(hairBaseMask) && !slot.UseMadeMask)
                 slot.SourcePath = hairBaseMask;
+            else if (slot.Type == TextureType.Normal && File.Exists(hairBaseNormal) && !slot.UseDiffuseNormal)
+                slot.SourcePath = hairBaseNormal;
         }
     }
 
@@ -1221,12 +1264,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         else if (subject is CreatureSubject creature && materials.Count > 0)
             imc = gameData.GetCreatureImcOverridesForcingV1(creature.Model);
 
+        // The effect set up for a gear item: its number, its file, and the item's rows with the number in
+        // them. A build's worker reads no game data, so a game effect's bytes are read here; an open mod's
+        // writer reads them itself.
+        ItemEffectBuild? effect = null;
+        if (source.Meta.Effect is { } setup && subject is GearSubject effectGear && EffectNumber(source) is { } number)
+            (effect, imc) = SetupEffectPlan.Build(setup, number, effectGear.Item.Slot, materials.Count > 0, imc,
+                ForMod ? null : gameData.VanillaFiles.TryReadBytes);
+
         // Metadata the user set on this item, as manipulations. Both are overrides of what
         // the game ships, so only what differs is carried into the build. The Show-all a new
-        // item starts with goes in only once the item has work.
+        // item starts with goes in only once the item replaces files: an effect alone leaves the
+        // game's model, and what it hides, as it is.
         ModEqpOverride? eqp = null;
         if (subject is GearSubject eqpGear && source.Meta.EqpEntry != null
-            && source.Meta.EqpToBuild(gameData.VanillaEqp(eqpGear.Item.ModelId), source.HasWork) is { } entry)
+            && source.Meta.EqpToBuild(gameData.VanillaEqp(eqpGear.Item.ModelId), source.ReplacesFiles) is { } entry)
             eqp = new ModEqpOverride { Slot = eqpGear.Item.Slot, SetId = eqpGear.Item.ModelId, Entry = entry };
 
         // Every race of a hair port carries its skeleton entry, whether or not it differs from
@@ -1309,6 +1361,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             VanillaEqdp        = vanillaEqdp,
             VanillaTemplates   = templates,
             ImcOverrides       = imc,
+            Effect             = effect,
             EqpOverride        = eqp,
             EstOverrides       = est,
             PartAttributes     = partAttributes,

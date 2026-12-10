@@ -1,4 +1,5 @@
 using InstantEdit.Models;
+using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui.Timeline;
@@ -64,6 +65,13 @@ internal static class LibrarySaveRules
         if (newLibrary && newLibraryProblem != null) return newLibraryProblem;
         return faceProblem;
     }
+
+    /// <summary>
+    /// Whether a library save goes Back and plays the face on the event Edit face opened it from: Use on this event ticked
+    /// (<paramref name="useOnEvent"/>), the session still opened from that event (<paramref name="sameOrigin"/>), and Use for not
+    /// cancelled (<see cref="FaceCopyOutcome.Cancelled"/>): then the face stays open, marked saved. Use for failing otherwise still goes.
+    /// </summary>
+    public static bool OnEvent(bool useOnEvent, bool sameOrigin, FaceCopyOutcome outcome) => useOnEvent && sameOrigin && !outcome.Cancelled;
 
     /// <summary>Save's tooltip for a library: an edited face is saved, an unedited one copied, into <paramref name="library"/> as <paramref name="motion"/>.</summary>
     public static string Tooltip(bool edited, string library, bool created, string motion)

@@ -70,10 +70,14 @@ public class ItemMeta
     /// <summary>Whether the open mod maps this race's hair skeleton of this id.</summary>
     public bool ShipsHairSkeleton(RaceGender race, ushort id) => ModHairSkeletons.Contains((race.RaceCode, id));
 
-    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0;
+    /// <summary>The effect the set-up gives a gear item, written with its IMC rows; null for the game's own.</summary>
+    public ItemEffectSetup? Effect { get; set; }
+
+    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0 && Effect == null;
 
     public ItemMeta Clone() => new()
     {
+        Effect           = Effect?.Clone(),
         EqpEntry         = EqpEntry,
         EqpIsDefault     = EqpIsDefault,
         EstByRace        = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),

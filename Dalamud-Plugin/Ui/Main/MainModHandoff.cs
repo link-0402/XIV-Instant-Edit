@@ -32,7 +32,7 @@ internal sealed class MainModHandoff : IModHandoff
 
     string? IModHandoff.ModelFilesBlock(IReadOnlyList<string> files) => _models.FilesBlock(files);
 
-    void IModHandoff.SendModelFiles(IReadOnlyList<string> files) => _models.SendFiles(files);
+    void IModHandoff.SendModelFiles(IReadOnlyList<string> files, IReadOnlyDictionary<string, string> stashFolders) => _models.SendFiles(files, stashFolders);
 
     string? IModHandoff.TextureBlock(ResourceView row)
     {

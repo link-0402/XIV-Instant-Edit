@@ -11,6 +11,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 using InstantEdit.Studio.Services.Stash;
@@ -92,7 +93,7 @@ internal sealed class ResourceActions
     private bool _removeOptionFiles;
     private bool _openRemoveOption, _openRemoveGroup;
 
-    private (string GamePath, OptionRef Option, string RelPath)? _remove;
+    private (string GamePath, IReadOnlyList<OptionRef> Options, string RelPath)? _remove;
     private bool _removeDeletes;
     private bool _openRemove;
 
@@ -141,12 +142,20 @@ internal sealed class ResourceActions
         => node.Origin is OriginKind.ModFile or OriginKind.Vanilla or OriginKind.Missing or OriginKind.Shared or OriginKind.Added
         && ResourceKinds.AcceptedSources(node.GamePath).Count > 0;
 
-    /// <summary>Puts <paramref name="source"/> where <paramref name="node"/> is.</summary>
-    public void Replace(ResourceNode node, string source)
+    /// <summary>
+    /// Puts <paramref name="source"/> where <paramref name="node"/> is: in each of <paramref name="options"/> where one
+    /// node of a group's view stands for the file in several (<see cref="NodeActions.OptionsOf"/>).
+    /// </summary>
+    public void Replace(ResourceNode node, string source, IReadOnlyList<OptionRef>? options = null)
     {
         if (!ResourceKinds.Accepts(node.GamePath, source))
         {
             _session.Notify($"{Path.GetFileName(source)} can't replace {node.FileName}.", Severity.Warning);
+            return;
+        }
+        if (options is { Count: > 1 })
+        {
+            _session.ReplaceFile(node.GamePath, options, source);
             return;
         }
 
@@ -164,27 +173,31 @@ internal sealed class ResourceActions
             _session.Focus(Target.ForResource(string.Empty, PathNormalizer.GamePath(node.GamePath), option.Serialize()));
     }
 
-    /// <summary>One file dropped on a tile replaces it; several become options at its game path, one each. Neither on a shared blank texture.</summary>
-    public FileDropRule DropRuleFor(ResourceNode node)
+    /// <summary>
+    /// One file dropped on a tile replaces it; several become options at its game path, one each. Neither on a shared blank texture.
+    /// On one file in several options (<paramref name="options"/>) one file replaces it in each, and several are refused
+    /// with <paramref name="oneOnly"/>: they would become options of one.
+    /// </summary>
+    public FileDropRule DropRuleFor(ResourceNode node, IReadOnlyList<OptionRef>? options = null, string? oneOnly = null)
         => new(p => ModFileReplace.Block(node.GamePath, node.Origin == OriginKind.Vanilla) is { Length: > 0 } blocked ? blocked
                 : p.Files.Count > 1 && p.Folders.Count == 0
-                ? p.Files.All(f => ResourceKinds.Accepts(node.GamePath, f)) ? null
-                  : $"Each file must be able to replace {node.FileName}. Drop {string.Join(" / ", ResourceKinds.AcceptedSources(node.GamePath))} files."
+                ? oneOnly ?? (p.Files.All(f => ResourceKinds.Accepts(node.GamePath, f)) ? null
+                  : $"Each file must be able to replace {node.FileName}. Drop {string.Join(" / ", ResourceKinds.AcceptedSources(node.GamePath))} files.")
                 : FileDrop.RejectForResource(p, node.GamePath),
             p =>
             {
                 if (p.Files.Count > 1)
                     BeginAddAsOptions(p.Files, node);
                 else
-                    Replace(node, p.Files[0]);
+                    Replace(node, p.Files[0], options);
             });
 
-    public void BrowseReplacement(ResourceNode node)
+    public void BrowseReplacement(ResourceNode node, IReadOnlyList<OptionRef>? options = null)
     {
         void Done(bool ok, List<string> paths)
         {
             if (ok && paths.Count > 0)
-                Replace(node, paths[0]);
+                Replace(node, paths[0], options);
         }
 
         LocalWidgets.Dialogs.OpenFileDialog($"Replace {node.FileName}", ResourceKinds.DialogFilter(node.GamePath), Done, 1);
@@ -206,18 +219,64 @@ internal sealed class ResourceActions
         Clear(node.GamePath, option, node.FileName, node.Origin == OriginKind.Added);
     }
 
+    /// <summary>
+    /// Revert on one file in several options (a node of a group's view): what is set up for it goes in
+    /// each. A material made here in one of them is thrown away only from that option's own view.
+    /// </summary>
+    public void ClearReplacements(ResourceNode node, IReadOnlyList<OptionRef> options)
+    {
+        var set = options.Where(option => _session.FindReplacement(node.GamePath, option) != null).ToList();
+        foreach (var made in set)
+        {
+            if (_session.FindReplacement(node.GamePath, made) is { Authored: not null })
+            {
+                _session.Notify($"Open {_session.Project?.Meta.OptionLabel(made)} to revert the material made there.", Severity.Warning);
+                return;
+            }
+        }
+        var cleared = set.Where(option => _session.ClearReplacement(node.GamePath, option)).ToList();
+        if (cleared.Count > 0 && _session.Project is { } project)
+            _session.Notify($"Reverted {node.FileName} in {string.Join(", ", cleared.Select(project.Meta.OptionLabel))}.", Severity.Info);
+    }
+
     private void Clear(string gamePath, OptionRef option, string fileName, bool added)
     {
         if (_session.ClearReplacement(gamePath, option))
             _session.Notify(added ? $"Removed {fileName} from the mod." : $"Reverted {fileName} to the mod's file.", Severity.Info);
     }
 
-    /// <summary>Asks before taking a file out of its option.</summary>
-    public void AskRemove(ResourceNode node)
+    /// <summary>Whether a file's game path can be typed anew: a file of the mod's own, not one still being written or made here.</summary>
+    public bool CanChangeGamePath(ResourceNode node)
+        => node.Origin == OriginKind.ModFile && node.IsModContent && !node.Pinned && node.AuthoredSlot == null
+        && _session.FindReplacement(node.GamePath, _session.OptionFor(node)) == null;
+
+    /// <summary>Points a file of the mod at the game path typed for it; the file stays where it is.</summary>
+    public void ChangeGamePath(ResourceNode node, string typed)
+    {
+        var path = PathNormalizer.GamePath(typed);
+        if (PathNormalizer.SameGamePath(path, node.GamePath))
+            return;
+        if (PathProblem(path, node.RelPath) is { } problem)
+        {
+            _session.Notify(problem, Severity.Warning);
+            return;
+        }
+        var option = _session.OptionFor(node);
+        if (!_session.ChangeGamePath(option, node.GamePath, path, node.RelPath))
+            return;
+        _session.Notify($"{node.FileName} now loads at {path}.", Severity.Info);
+        _session.Focus(Target.ForResource(string.Empty, path, option.Serialize()));
+    }
+
+    /// <summary>
+    /// Asks before taking a file out of its option, or out of each of <paramref name="options"/> where one node
+    /// of a group's view stands for the file in several (<see cref="NodeActions.OptionsOf"/>).
+    /// </summary>
+    public void AskRemove(ResourceNode node, IReadOnlyList<OptionRef>? options = null)
     {
         if (node.Origin != OriginKind.ModFile)
             return;
-        _remove = (node.GamePath, node.Option, node.RelPath);
+        _remove = (node.GamePath, options is { Count: > 0 } ? options : [node.Option], node.RelPath);
         _removeDeletes = false;
         _openRemove = true;
     }
@@ -1436,19 +1495,23 @@ internal sealed class ResourceActions
         ImGui.EndPopup();
     }
 
-    /// <summary>The game paths a file could go to, the most used first: those the group's options use, else those of the entry the files were dropped on.</summary>
+    /// <summary>
+    /// The game paths a file could go to: those the group's options use (the most used first), else those of the entry the
+    /// files were dropped on; then the rest of the mod's paths and those its files use (see <see cref="AddPathPattern.MenuPaths"/>).
+    /// </summary>
     private List<(string Path, int Options)> PathSuggestions(PenumbraModMeta meta, ModGroupView? group, PendingAdd? only)
     {
-        var paths = group != null
+        var first = group != null
             ? AddPathPattern.Of(meta, group).Select(p => (Path: p.GamePath, p.Options))
             : (_addContext != null ? ContextPaths(_addContext) : Enumerable.Empty<string>())
                 .GroupBy(p => p)
                 .Select(g => (Path: g.Key, Options: g.Count()))
                 .OrderByDescending(p => p.Options)
                 .ThenBy(p => p.Path, StringComparer.Ordinal);
-        return paths.Where(p => only != null ? ResourceKinds.Accepts(p.Path, only.Source) : _adds.All(a => ResourceKinds.Accepts(p.Path, a.Source)))
-                    .Take(40)
-                    .ToList();
+        var own = meta.FileCarriers().SelectMany(o => meta.FilesOf(o)).Select(f => f.GamePath);
+        var used = _session.Graph.Nodes.Values.Select(n => n.GamePath);
+        return AddPathPattern.MenuPaths(first, own, used,
+            p => only != null ? ResourceKinds.Accepts(p, only.Source) : _adds.All(a => ResourceKinds.Accepts(p, a.Source)), 40);
     }
 
     /// <summary>The game paths of the mod's own files listed under an entry.</summary>
@@ -1602,7 +1665,10 @@ internal sealed class ResourceActions
             return;
 
         var project = _session.Project;
-        if (project == null || _remove is not { } remove || !project.Meta.TryGetFile(remove.Option, remove.GamePath, out _))
+        var options = _remove is { } asked && project != null
+            ? asked.Options.Where(option => project.Meta.TryGetFile(option, asked.GamePath, out _)).ToList()
+            : [];
+        if (project == null || _remove is not { } remove || options.Count == 0)
         {
             _remove = null;
             ImGui.CloseCurrentPopup();
@@ -1610,12 +1676,13 @@ internal sealed class ResourceActions
             return;
         }
 
-        ImGui.TextUnformatted($"Remove {Path.GetFileName(remove.GamePath)} from {project.Meta.OptionLabel(remove.Option)}?");
+        var where = string.Join(", ", options.Select(project.Meta.OptionLabel));
+        ImGui.TextUnformatted($"Remove {Path.GetFileName(remove.GamePath)} from {where}?");
         ImGui.TextColored(Theme.Muted, remove.GamePath);
         ImGui.Spacing();
         ImGui.TextColored(Theme.Muted, "Updates meta.json immediately. The original is backed up on the first edit.");
-        // Another entry may use the same file, or an entry repointed here goes back to it later.
-        bool shared = project.RelKeysInUse(remove.Option, remove.GamePath).Contains(PathNormalizer.RelKey(remove.RelPath));
+        // Another entry may use the same file (the ones removed here aside), or an entry repointed here goes back to it later.
+        bool shared = NodeActions.StillUsedAfterRemoving(project, options, remove.GamePath, remove.RelPath);
         using (Lu.Disabled(shared))
             ImGui.Checkbox("Also delete the file from the mod folder", ref _removeDeletes);
         if (shared)
@@ -1626,11 +1693,32 @@ internal sealed class ResourceActions
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
         bool confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0));
         ImGui.PopStyleColor();
-        bool removed = false;
-        if (confirmed && Wrote(() => removed = _session.RemoveModFile(remove.GamePath, remove.Option, _removeDeletes && !shared, remove.RelPath)))
+        // One write per option; the file goes with the last entry. A write that fails stops there and says which went.
+        var done = new List<OptionRef>();
+        if (confirmed && Wrote(() =>
+            {
+                foreach (var option in options)
+                {
+                    bool last = option == options[^1];
+                    if (_session.RemoveModFile(remove.GamePath, option, last && _removeDeletes && !shared, remove.RelPath))
+                        done.Add(option);
+                    if (_session.StructureFailed)
+                        break;
+                }
+            }))
         {
-            if (removed)
-                _session.Notify($"Removed {Path.GetFileName(remove.GamePath)} from {project.Meta.OptionLabel(remove.Option)}.", Severity.Info);
+            if (done.Count > 0)
+                _session.Notify($"Removed {Path.GetFileName(remove.GamePath)} from {string.Join(", ", done.Select(project.Meta.OptionLabel))}.", Severity.Info);
+            _remove = null;
+            ImGui.CloseCurrentPopup();
+        }
+        else if (confirmed && done.Count > 0)
+        {
+            // Some entries went before a write failed: the dialog's "nothing changed" would be wrong, so the status line says it.
+            var left = options.Where(option => !done.Contains(option)).Select(project.Meta.OptionLabel);
+            _session.Notify($"Removed {Path.GetFileName(remove.GamePath)} from {string.Join(", ", done.Select(project.Meta.OptionLabel))}, not from {string.Join(", ", left)}.",
+                Severity.Warning);
+            _writeFailed = false;
             _remove = null;
             ImGui.CloseCurrentPopup();
         }

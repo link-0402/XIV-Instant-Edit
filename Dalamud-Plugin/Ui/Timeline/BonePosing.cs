@@ -237,7 +237,7 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
         {
             case MotionLayerKind.Symmetry:
                 return new LayerBoneSets(EmptySet, Symmetry(layer, skeleton).Bones);
-            case MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.Penetration:
+            case MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail:
                 if (pinBones is { } cached && ReferenceEquals(cached.Layer, layer) && ReferenceEquals(cached.Skeleton, skeleton))
                     return cached.Bones;
                 var bones = LayerBones(layer, skeleton);
@@ -289,6 +289,12 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
             {
                 // A penetration on a skeleton without its bones marks nothing.
             }
+        if (layer is { Kind: MotionLayerKind.Impact })
+            changed.UnionWith(MotionImpacts.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name));
+        if (layer is { Kind: MotionLayerKind.Jiggle })
+            changed.UnionWith(MotionJiggles.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name));
+        if (layer is { Kind: MotionLayerKind.Tail })
+            changed.UnionWith(MotionTails.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name));
         if (layer is { Kind: MotionLayerKind.Link, Link: { } link })
             try
             {
@@ -360,7 +366,7 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
             if (layer.Kind is not (MotionLayerKind.Amplitude or MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Swing or
                     MotionLayerKind.Smooth or MotionLayerKind.Noise or MotionLayerKind.LookAt or MotionLayerKind.Link or MotionLayerKind.Repeat or
                     MotionLayerKind.Balance or MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or
-                    MotionLayerKind.MouthShapes) &&
+                    MotionLayerKind.MouthShapes or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail) &&
                 PoseEdits.Keyed(layer, bone, frame))
                 return BoneState.Keyed;
             if (layerBones?.Pinned.Contains(bone) == true)
@@ -395,6 +401,9 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
             MotionLayerKind.Repeat => "This layer repeats its motion.",
             MotionLayerKind.Balance => "This layer keeps the weight over the feet.",
             MotionLayerKind.Penetration => layer.Penetration?.Role == PenetrationRole.Receiving ? "Moved to open for a partner." : "Bent to follow a partner.",
+            MotionLayerKind.Impact => "This layer jiggles it when hit.",
+            MotionLayerKind.Jiggle => "This layer bounces it.",
+            MotionLayerKind.Tail => "This layer makes it trail.",
             _ => "This layer changes it.",
         },
         BoneState.Animated => "The animation moves it.",
@@ -573,10 +582,12 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
     /// <summary>
     /// Whether any of <paramref name="layers"/> takes the whole clip, which one pose leaves out: an amplitude, a fix, a smooth motion, a
     /// repeat, a balance, a planted pin, a hand pin holding its fingers, a giving penetration whose hips follow (the depth they keep comes from
-    /// the samples before) or a receiving one (its opening eases shut after the shaft is out). A link never does: it follows its partner frame by frame, so one pose has it (<see cref="MotionEvaluator.ApplyAt"/>).
+    /// the samples before) or a receiving one (its opening eases shut after the shaft is out), an impact (its hits come from the samples
+    /// before), a jiggle or a tail (they trail the motion round the pose). A link never does: it follows its partner frame by frame, so one pose has it (<see cref="MotionEvaluator.ApplyAt"/>).
     /// </summary>
     public static bool TakesWholeClip(IEnumerable<MotionLayer> layers, MotionLinkSet? links = null) => layers.Any(layer => layer.Kind != MotionLayerKind.Link && MotionEvaluator.Active(layer, links) &&
-        (layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Smooth or MotionLayerKind.Repeat or MotionLayerKind.Balance ||
+        (layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Smooth or MotionLayerKind.Repeat or MotionLayerKind.Balance or
+             MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail ||
          layer.Kind == MotionLayerKind.Pin && layer.Pins.Any(pin => pin.Planted || pin is { Fingers: true, Bone: PinChains.HandL or PinChains.HandR }) ||
          layer.Penetration is { Role: PenetrationRole.Giving, Mode: PenetrationMode.Follow } or { Role: PenetrationRole.Receiving }));
 

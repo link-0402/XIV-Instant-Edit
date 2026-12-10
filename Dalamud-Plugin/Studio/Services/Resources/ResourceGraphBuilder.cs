@@ -40,10 +40,18 @@ internal sealed class GraphInput
     /// <summary>What this plugin last wrote into the mod (the sidecar's ledger), by mod-relative path key.</summary>
     public IReadOnlyDictionary<string, LedgerFile> Written { get; init; } = new Dictionary<string, LedgerFile>();
 
+    /// <summary>A copy of meta.json, read on the worker to tell which files of the folder no option uses; null leaves those out of the graph.</summary>
+    public PenumbraModMeta? Meta { get; init; }
+
+    /// <summary>The files this plugin keeps in the folder (see <see cref="Check.UnusedFiles.LedgerKeys"/>): never listed as unused.</summary>
+    public IReadOnlySet<string> Kept { get; init; } = new HashSet<string>(StringComparer.Ordinal);
+
     /// <summary>The input for an open mod, as the editor's window builds it (and the tests do).</summary>
     public static GraphInput ForMod(string folder, PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IReadOnlyList<ResourceReplacement> replacements,
-        IItemNames? names, int revision, IReadOnlyDictionary<string, LedgerFile>? written = null) => new()
+        IItemNames? names, int revision, IReadOnlyDictionary<string, LedgerFile>? written = null, IReadOnlySet<string>? kept = null) => new()
     {
+        Meta          = meta.Clone(),
+        Kept          = kept ?? new HashSet<string>(StringComparer.Ordinal),
         Folder        = folder,
         Files         = meta.AllFiles().ToList(),
         Swaps         = meta.AllSwaps().ToList(),
@@ -79,7 +87,23 @@ internal static class ResourceGraphBuilder
         var clock = Stopwatch.StartNew();
         var context = new Context(input, facts, vanilla, ct);
         context.Run();
-        return new ResourceGraph(context.Roots, context.OptionRoots, context.Nodes, input.Revision, clock.Elapsed) { BuiltAt = input.StartedAt };
+        var unused = FindUnused(input, ct);
+        return new ResourceGraph(context.Roots, context.OptionRoots, context.Nodes, input.Revision, clock.Elapsed) { BuiltAt = input.StartedAt, Unused = unused };
+    }
+
+    /// <summary>The files of the folder no option uses, by the check's rule; none when they are not looked for or the folder can't be listed.</summary>
+    private static IReadOnlyList<UnusedFile> FindUnused(GraphInput input, CancellationToken ct)
+    {
+        if (input.Meta is not { } meta)
+            return Array.Empty<UnusedFile>();
+        try
+        {
+            return Check.UnusedFiles.Find(input.Folder, Check.CheckModel.Build(meta, input.Folder).ReferencedFiles(), input.Kept, ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Array.Empty<UnusedFile>();
+        }
     }
 
     private sealed class Context
@@ -517,13 +541,19 @@ internal static class ResourceGraphBuilder
 
                 node.Children.Clear();
                 var option = node.IsModContent ? node.Option : OptionRef.Default;
+                // One link per slot: two slots that read one texture are two links to it.
+                void Link(ResourceNode child, string role)
+                {
+                    if (child != node && !node.Children.Any(link => link.Node == child && link.Role == role))
+                        node.Children.Add(new ResourceLink(child, role));
+                }
                 foreach (var slot in material.Textures)
                 {
                     if (slot.IsShared)
                     {
                         // Kept as the material has it: the texture it already uses, wherever that is.
                         foreach (var kept in ResolvePath(node, slot.SharedGamePath, new List<ResourceNode>(), missingAllowed: true))
-                            AddChild(node, kept, TextureTypeInfo.DisplayName(slot.Type));
+                            Link(kept, TextureTypeInfo.DisplayName(slot.Type));
                         continue;
                     }
 
@@ -544,7 +574,7 @@ internal static class ResourceGraphBuilder
                         Nodes[id] = child;
                     }
                     child.AuthoredSlot = slot;
-                    AddChild(node, child, TextureTypeInfo.DisplayName(slot.Type));
+                    Link(child, TextureTypeInfo.DisplayName(slot.Type));
                 }
             }
         }

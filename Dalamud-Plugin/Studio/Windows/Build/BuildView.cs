@@ -259,6 +259,7 @@ internal sealed class BuildView
         BuildCategory.Variant  => "Variants",
         BuildCategory.Material  => "Materials",
         BuildCategory.Animation => "Animations",
+        BuildCategory.Effect    => "Effects",
         _                       => "Mod metadata",
     };
 

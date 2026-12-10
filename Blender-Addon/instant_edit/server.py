@@ -739,7 +739,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
                     endpoint=self.path,
                 ))
                 return
-            files = parse_import_files(body)
+            files, stash_folders = parse_import_files(body)
         except (socket.timeout, TimeoutError):
             self._respond(408, _failure(
                 408, "import_files", "request_receipt", "request_body_timeout",
@@ -756,7 +756,7 @@ class _ImportHandler(BaseHTTPRequestHandler):
             return
 
         # Runs with the animations, once no Instant Edit import is pending.
-        job = {"files": files, "done": threading.Event(), "result": None, "failure": None}
+        job = {"files": files, "stash_folders": stash_folders, "done": threading.Event(), "result": None, "failure": None}
         try:
             _animation_queue.put_nowait(job)
         except Full:
@@ -1188,8 +1188,10 @@ def process_animation_queue() -> None:
             job["done"].set()
 
 
-def parse_import_files(body: bytes) -> list[Path]:
-    """The files of a /import/files request: local absolute paths of existing model files."""
+def parse_import_files(body: bytes) -> tuple[list[Path], list[Path | None]]:
+    """The files of a /import/files request (local absolute paths of existing model files) and
+    beside each the stash folder it came from: an existing folder holding it, else None. A plugin
+    from before stashFolders sends none."""
     def refuse(code: str, cause: str) -> BridgeRequestError:
         return BridgeRequestError("request_validation", code, cause, "Update both XIV Instant Edit components and retry.")
 
@@ -1218,7 +1220,28 @@ def parse_import_files(body: bytes) -> list[Path]:
                 "request_validation", "file_not_found", f"{path.name} no longer exists.",
                 "Extract the package again, then send the files.")
         files.append(path)
-    return files
+    listed = data.get("stashFolders")
+    if listed is None:
+        listed = [None] * len(files)
+    if not isinstance(listed, list) or len(listed) != len(files) or any(
+            folder is not None and not isinstance(folder, str) for folder in listed):
+        raise refuse("invalid_stash_folders", "stashFolders must give one folder or null for each file.")
+    return files, [_stash_folder(path, folder) for path, folder in zip(files, listed)]
+
+
+def _stash_folder(file: Path, folder: str | None) -> Path | None:
+    """``folder`` as a full path when it is a local folder that holds ``file``; None otherwise."""
+    if not folder or len(folder) > 4096 or folder.replace("/", "\\").startswith("\\\\"):
+        return None
+    try:
+        path = Path(folder)
+        if not path.is_absolute() or not path.is_dir():
+            return None
+        path = path.resolve()
+        file.resolve().relative_to(path)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return path
 
 
 def _process_import_files(job: dict) -> None:
@@ -1236,6 +1259,7 @@ def _process_import_files(job: dict) -> None:
         messages = []
         warning = False
         imported = False
+        before = set(bpy.data.objects)
         for paths in by_drive.values():
             directory = Path(os.path.commonpath([str(path.parent) for path in paths]))
             XIVIE_OT_simple_import.last_report = ("INFO", "")
@@ -1253,6 +1277,7 @@ def _process_import_files(job: dict) -> None:
             warning = warning or level != "INFO" or result != {"FINISHED"}
             if message:
                 messages.append(message)
+        _record_stash_folders(before, job["files"], job.get("stash_folders") or [])
         message = "; ".join(messages) or "Blender did not import the files."
         if not imported:
             job["failure"] = _failure(
@@ -1272,6 +1297,21 @@ def _process_import_files(job: dict) -> None:
         )
     finally:
         job["done"].set()
+
+
+def _record_stash_folders(before: set, files: list[Path], folders: list) -> None:
+    """Records on each mesh the import made the stash folder its file came from, where Save to
+    Stash saves it back (instant_edit.stash.target_folder)."""
+    by_file = {str(file.resolve()).casefold(): folder for file, folder in zip(files, folders) if folder is not None}
+    if not by_file:
+        return
+    for obj in bpy.data.objects:
+        if obj in before or obj.type != "MESH":
+            continue
+        source = obj.get("instant_edit_source_file")
+        folder = by_file.get(source.casefold()) if isinstance(source, str) else None
+        if folder is not None:
+            obj["instant_edit_stash_folder"] = str(folder)
 
 
 def _process_animation_read(job: dict) -> None:

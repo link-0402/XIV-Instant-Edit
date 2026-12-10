@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using InstantEdit.Services.Materials;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 
@@ -6,8 +7,9 @@ namespace InstantEdit.Studio.Windows.UI;
 
 /// <summary>
 /// Fit to model's question before anything is made dyeable: one row per material with a diffuse and no index
-/// (<see cref="PortSession.PendingDyeableFit"/>), with its Dyeable and Normal from diffuse choices. Fit puts the fit in
-/// with them; the other button, Escape and the window's X keep the diffuses for a model dropped or picked, and
+/// (<see cref="PortSession.PendingDyeableFit"/>), with its Dyeable (of colour variants, from which), Part masks and Normal from
+/// diffuse choices. Fit puts the fit in
+/// with them; the other button, Escape (no dropdown open) and the window's X keep the diffuses for a model dropped or picked, and
 /// cancel Fit to model.
 /// </summary>
 internal sealed class DyeableFitPopup
@@ -19,6 +21,8 @@ internal sealed class DyeableFitPopup
     // The fit the popup was opened for, and whether it has been on screen.
     private PendingFit? _shown;
     private bool _began;
+    // Whether a dropdown of the popup was open at the end of the last frame.
+    private bool _dropdownOpen;
 
     public DyeableFitPopup(PortSession session, TextureThumbnailCache thumbnails)
     {
@@ -33,6 +37,7 @@ internal sealed class DyeableFitPopup
         {
             _shown = waiting;
             _began = false;
+            _dropdownOpen = false;
             ImGui.OpenPopup(Id);
         }
 
@@ -55,13 +60,16 @@ internal sealed class DyeableFitPopup
                 ImGui.CloseCurrentPopup();   // dropped meanwhile: its item changed
                 return;
             }
-            if (ImGui.IsKeyPressed(ImGuiKey.Escape))
+            // Escape that closes a From dropdown closes only that: ImGui may shut the dropdown before this frame's
+            // drawing, so one open at the end of the last frame counts too.
+            if (ImGui.IsKeyPressed(ImGuiKey.Escape) && !_dropdownOpen && ImGui.IsWindowFocused())
             {
                 Dismiss(fit);
                 ImGui.CloseCurrentPopup();
                 return;
             }
             DrawContent(fit);
+            _dropdownOpen = ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId);
         }
         finally
         {
@@ -84,10 +92,11 @@ internal sealed class DyeableFitPopup
         ImGui.Spacing();
 
         var side = Theme.TileThumbSize;
-        if (ImGui.BeginTable("##studio-dyeable-fit-rows", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX))
+        if (ImGui.BeginTable("##studio-dyeable-fit-rows", 4, ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.PadOuterX))
         {
             ImGui.TableSetupColumn("Material");
             ImGui.TableSetupColumn("Dyeable");
+            ImGui.TableSetupColumn("Part masks");
             ImGui.TableSetupColumn("Normal from diffuse");
             ImGui.TableHeadersRow();
             foreach (var candidate in result.Candidates)
@@ -96,21 +105,46 @@ internal sealed class DyeableFitPopup
                 if (at < 0 || candidate.Material < 0 || candidate.Material >= result.Materials.Count)
                     continue;
                 var choice = fit.Choices[at];
+                var diffuses = DyeableFit.DiffusesOf(candidate);
                 ImGui.PushID(candidate.Material);
                 ImGui.TableNextRow();
                 ImGui.TableNextColumn();
-                _thumbnails.DrawFile(candidate.Diffuse, side);
+                _thumbnails.DrawFile(choice.Dyeable ? DyeableFit.FromOf(candidate, choice.From) : candidate.Diffuse, side);
                 ImGui.SameLine();
                 ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (side - ImGui.GetTextLineHeight()) / 2);
                 ImGui.TextUnformatted(result.Materials[candidate.Material].Name);
 
-                // A diffuse of colour variants keeps its variants.
+                // Of colour variants, the diffuse it is made from.
                 ImGui.TableNextColumn();
-                if (!candidate.HasVariants)
+                bool dyeable = choice.Dyeable;
+                if (ImGui.Checkbox("##dyeable", ref dyeable))
+                    fit.Choices[at] = choice = choice with { Dyeable = dyeable };
+                if (choice.Dyeable && diffuses.Count > 1)
                 {
-                    bool dyeable = choice.Dyeable;
-                    if (ImGui.Checkbox("##dyeable", ref dyeable))
-                        fit.Choices[at] = choice = choice with { Dyeable = dyeable };
+                    ImGui.SameLine();
+                    var from = DyeableFit.FromOf(candidate, choice.From);
+                    int picked = Math.Max(0, diffuses.ToList().FindIndex(d => string.Equals(d, from, StringComparison.OrdinalIgnoreCase)));
+                    ImGui.SetNextItemWidth(Theme.S(180));
+                    if (Lu.Combo("##from", ref picked, PortSession.VariantNames(diffuses).ToArray()) && picked >= 0 && picked < diffuses.Count)
+                        fit.Choices[at] = choice = choice with { From = diffuses[picked] };
+                }
+
+                ImGui.TableNextColumn();
+                if (candidate.Masks.Count == 0)
+                {
+                    ImGui.TextColored(Theme.Muted, "none");
+                }
+                else
+                {
+                    using (Lu.Disabled(!choice.Dyeable))
+                    {
+                        bool masks = choice.Masks;
+                        if (ImGui.Checkbox("##masks", ref masks))
+                            fit.Choices[at] = choice = choice with { Masks = masks };
+                    }
+                    ImGui.SameLine();
+                    ImGui.TextUnformatted(DyeablePopupModel.MaskCount(candidate.Masks.Count));
+                    Lu.Tooltip(string.Join("\n", candidate.Masks.Select(Path.GetFileName)));
                 }
 
                 ImGui.TableNextColumn();

@@ -86,6 +86,134 @@ internal static class ModFileReplaceScenarios
         ACancelledCopyWritesNothing(mod.Path);
         ClosedMeanwhile();
         AClearedSetUpRedraws();
+        AnOptionGetsItsOwnCopy();
+        SeveralOptionsTakeOneFile();
+    }
+
+    /// <summary>
+    /// Replace on one node of a group's view that stands for a file in several options: one file for all of
+    /// them. Written over the file they share when no other entry uses it, else into a new file they all get;
+    /// an option with a set-up there, or with a file of its own, is named instead.
+    /// </summary>
+    private static void SeveralOptionsTakeOneFile()
+    {
+        const string Material = "chara/equipment/e0279/material/v0001/mt_c0201e0279_dwn_a.mtrl";
+        using var mod = new TestModFolder();
+        mod.File("files/dwn.mdl", "MDL"u8.ToArray())
+           .File("shared/mt_a.mtrl", "MTRL"u8.ToArray())
+           .File("shared/norm.tex", "TEX"u8.ToArray());
+        mod.Meta(new JObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"]        = "Leg Mod",
+            ["DefaultData"] = new JObject { ["Files"] = new JObject { [Model] = "files/dwn.mdl", [Texture] = "shared/norm.tex" } },
+            ["Groups"]      = new JArray(new JObject
+            {
+                ["Name"] = "Fit", ["Type"] = "Single",
+                ["Options"] = new JArray(
+                    new JObject { ["Name"] = "Loose", ["Files"] = new JObject { [Material] = "shared/mt_a.mtrl", [Texture] = "shared/norm.tex" } },
+                    new JObject { ["Name"] = "Tight", ["Files"] = new JObject { [Material] = "shared/mt_a.mtrl", [Texture] = "shared/norm.tex" } },
+                    new JObject { ["Name"] = "Wide", ["Files"] = new JObject { [Material] = "files/wide.mtrl" } }),
+            }),
+        }.ToString());
+        var meta = PenumbraModMeta.Load(mod.Path);
+        OptionRef Of(string name) => meta.Groups.Single().FileSets.Single(o => o.Name == name).Ref;
+        var (loose, tight, wide) = (Of("Loose"), Of("Tight"), Of("Wide"));
+        var none = new WriteLedger();
+        ReplaceTarget? Shared(IReadOnlyList<OptionRef> options, string gamePath, out OptionRef? odd, WriteLedger? ledger = null,
+            Func<OptionRef, ResourceReplacement?>? record = null, Func<string, bool>? taken = null)
+            => ModFileReplace.SharedTarget(meta, ledger ?? none, record ?? (_ => null), options, gamePath, taken ?? (_ => false), out odd);
+
+        Require(Shared([loose, tight], Material, out var odd) is { Adds: false, RelPath: "shared/mt_a.mtrl" } && odd == null,
+            "several options: a file only they share is replaced where it is");
+        var beside = Shared([loose, tight], Texture, out odd);
+        Require(beside is { Adds: true } && odd == null && !PathNormalizer.SameRel(beside.RelPath, "shared/norm.tex"),
+            "several options: a file another entry uses too is left to it, and they get one new file");
+        Require(beside != null && Shared([loose, tight], Texture, out _, taken: rel => PathNormalizer.SameRel(rel, beside.RelPath)) is { Adds: true } free
+                && !PathNormalizer.SameRel(free.RelPath, beside.RelPath),
+            "several options: a taken name gets a free one beside it");
+
+        Require(Shared([loose, tight, wide], Material, out odd) == null && odd == wide,
+            "several options: one with a file of its own there is named instead");
+        Require(Shared([loose, tight], Material, out odd,
+                    record: option => option == tight ? new ResourceReplacement { Option = tight.Serialize(), GamePath = Material } : null) == null
+                && odd == tight,
+            "several options: one with a set-up there is named instead");
+        var written = new WriteLedger();
+        written.Files.Add(new LedgerFile { Option = loose.Serialize(), GamePath = Material, RelPath = "instant_edit/mt_a.mtrl", OriginalRelPath = "shared/mt_a.mtrl" });
+        Require(Shared([loose, tight], Material, out odd, ledger: written) == null && odd == loose,
+            "several options: so is one whose entry a save here wrote");
+    }
+
+    /// <summary>
+    /// Make unique: an option gets a copy of its own of a file of the mod, always as a new file with an
+    /// entry, byte for byte. Refused where the option has its own file there already, where a set-up
+    /// here makes it, and for a file that is gone or a blank texture.
+    /// </summary>
+    private static void AnOptionGetsItsOwnCopy()
+    {
+        const string Material = "chara/equipment/e0279/material/v0001/mt_c0201e0279_dwn_a.mtrl";
+        const string Blank    = "chara/common/texture/white.tex";
+        using var mod = new TestModFolder();
+        mod.File("files/dwn.mdl", "MDL"u8.ToArray())
+           .File("shared/mt_a.mtrl", "MTRL"u8.ToArray())
+           .File("shared/norm.tex", "not a texture at all"u8.ToArray())
+           .File("shared/white.tex", "WHITE"u8.ToArray());
+        mod.Meta(new JObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"]        = "Leg Mod",
+            ["DefaultData"] = new JObject { ["Files"] = new JObject { [Model] = "files/dwn.mdl", [Blank] = "shared/white.tex" } },
+            ["Groups"]      = new JArray(new JObject
+            {
+                ["Name"] = "Fit", ["Type"] = "Single",
+                ["Options"] = new JArray(
+                    new JObject { ["Name"] = "Loose", ["Files"] = new JObject { [Material] = "shared/mt_a.mtrl", [Texture] = "shared/norm.tex" } },
+                    new JObject { ["Name"] = "Tight", ["Files"] = new JObject { [Material] = "shared/mt_a.mtrl" } }),
+            }),
+        }.ToString());
+        var meta = PenumbraModMeta.Load(mod.Path);
+        var loose = meta.Groups.Single().FileSets.Single(o => o.Name == "Loose").Ref;
+        var tight = meta.Groups.Single().FileSets.Single(o => o.Name == "Tight").Ref;
+        var none = new WriteLedger();
+        ReplaceTarget? Unique(OptionRef option, string gamePath, out string block, WriteLedger? ledger = null, ResourceReplacement? record = null,
+            bool exists = true, Func<string, bool>? taken = null)
+            => ModFileReplace.UniqueTarget(meta, ledger ?? none, record, option, gamePath, exists, taken ?? (_ => false), out block);
+
+        var shared = Unique(loose, Material, out var why);
+        Require(shared is { Adds: true } && why.Length == 0 && !PathNormalizer.SameRel(shared.RelPath, "shared/mt_a.mtrl"),
+            "a file the option shares with another gets a new file of its own");
+        Require(Unique(loose, Material, out _, taken: rel => PathNormalizer.SameRel(rel, shared!.RelPath)) is { Adds: true } beside
+                && !PathNormalizer.SameRel(beside.RelPath, shared!.RelPath),
+            "a taken name gets a free one beside it");
+        var used = Unique(tight, Texture, out why);
+        Require(used is { Adds: true } && why.Length == 0 && Unique(OptionRef.Default, Material, out _) is { Adds: true },
+            "a file the option only uses is copied into it as a new file");
+
+        Require(Unique(loose, Texture, out var hasOwn) == null && hasOwn.Length > 0 && Unique(OptionRef.Default, Model, out _) == null,
+            "an option that has its own file there already is refused: a copy over itself splits nothing");
+        Require(Unique(loose, Material, out var gone, exists: false) == null && gone.Contains(System.IO.Path.GetFileName(Material)),
+            "a file gone from the mod folder is refused by name");
+        Require(Unique(tight, Blank, out var blank) == null && blank.Length > 0, "a blank texture is refused, as for any replace");
+
+        var written = new WriteLedger();
+        written.Files.Add(new LedgerFile { Option = loose.Serialize(), GamePath = Material, RelPath = "instant_edit/mt_a.mtrl", OriginalRelPath = "shared/mt_a.mtrl" });
+        Require(Unique(loose, Material, out var setUp, record: new ResourceReplacement { Option = loose.Serialize(), GamePath = Material }) == null
+                && Unique(loose, Material, out var ledgered, ledger: written) == null && setUp.Length > 0 && setUp == ledgered && setUp != hasOwn,
+            "a file a set-up here replaces stays with that set-up: no copy goes over the mod's original");
+        Require(Unique(tight, Material, out _, ledger: written) is { Adds: true }, "the set-up of one option does not stop another");
+
+        var source = System.IO.Path.Combine(mod.Path, "shared", "norm.tex");
+        var metaBefore = mod.ReadMeta();
+        bool refused = false;
+        try { ModFileReplace.Make(source, Texture, null, default); }
+        catch (InvalidDataException) { refused = true; }
+        var done = ModFileReplace.CopyUnique(mod.Path, Texture, tight, source, used!, () => null);
+        Require(refused && done is { Unique: true, GamePath: Texture, Backup: null } && done.Option == tight && done.Target == used
+                && done.FullPath != source && System.IO.File.ReadAllBytes(done.FullPath).SequenceEqual(System.IO.File.ReadAllBytes(source)),
+            "the copy is the mod's file byte for byte: nothing is converted or checked, where a file of the user's would be");
+        Require(mod.ReadMeta() == metaBefore && System.IO.File.ReadAllText(source) == "not a texture at all",
+            "the worker leaves meta.json and the copied file alone: the entry is set when the copy is finished");
     }
 
     /// <summary>A texture many materials share is refused when the game's own file shows there, or always when it is a blank one.</summary>

@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using InstantEdit.Services;
+using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.Physics;
 using static InstantEdit.TestSupport.Assertions;
@@ -47,6 +48,199 @@ internal static class PhysicsFilesScenarios
         HairModSaveAddsAndRepoints(testRoot);
         HairModSaveRefusesAnUnmappedModel(testRoot);
         HairModUndoWithOldFileGone(testRoot);
+        HistoryRowListsTheNewAndOldFiles(testRoot);
+        HistoryUndoesTwoSavesNewestFirst(testRoot);
+        HistoryRowReadsUndoneAfterTheWindowsUndo(testRoot);
+        HistoryUndoesAHairModSave(testRoot);
+        HistoryUndoerRefusals(testRoot);
+        HistoryUndoesAfterTheOldFilesDelete(testRoot);
+    }
+
+    private static readonly DateTimeOffset At = new(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
+
+    /// <summary> The undoer the plugin wires, with the mod found in <paramref name="root"/> and no Physics window. </summary>
+    private static PhysicsUndoer HistoryUndoer(string root, List<string>? undone = null) => new(
+        // As the plugin's check: only the mod's folder, which nothing undone before it brings back.
+        edit => Task.FromResult(Directory.Exists(Path.Combine(root, edit.ModDirectory)) ? null : (string?)"This mod changed. Read your character again."),
+        edit =>
+        {
+            PhysicsModService.UndoOwnerEdit(Path.Combine(root, edit.ModDirectory), edit);
+            undone?.Add(edit.NewRelative);
+            return Task.FromResult<IReadOnlyList<string>>([]);
+        });
+
+    private static string? HistoryRefusal(Func<Task> call)
+    {
+        try { call().GetAwaiter().GetResult(); }
+        catch (Exception e) { return e.Message; }
+        return null;
+    }
+
+    private static void HistoryRowListsTheNewAndOldFiles(string testRoot)
+    {
+        const string name = "History Row";
+        var folder = OwnerMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var edit = PhysicsModService.WriteIntoOwner(folder, name, HairGame, OldFile, [7, 8, 9, 10]);
+        var row = HistoryEntries.Physics(edit, root, "Hair Mod", HistoryImport.HashFile, At);
+        var added = row.Files[0];
+        var old = row.Files.ElementAtOrDefault(1);
+        Require(row is { Source: HistorySource.Physics, Label: HistoryEntries.PhysicsLabel, ModDirectory: name, ModName: "Hair Mod", Files.Count: 2 } &&
+                added.FullPath == InMod(folder, edit.NewRelative) && added.GamePath == HairGame && added.BeforeHash.Length == 0 &&
+                added.AfterHash == HistoryImport.HashFile(InMod(folder, edit.NewRelative)) && added.AfterHash.Length > 0,
+            "physics save history: a save into a mod lists its new file, made by the save, with the file's hash");
+        Require(old is not null && old.FullPath == InMod(folder, OldFile) && old.BeforeHash.Length > 0 && old.BeforeHash == old.AfterHash,
+            "physics save history: the file the options pointed at before is listed unchanged");
+        Require(HistoryEntries.PhysicsEditOf(row) is { } back && back.ModDirectory == name && back.GamePath == HairGame && back.OldRelative == OldFile &&
+                back.NewRelative == edit.NewRelative && back.CreatedFile && back.Mappings is null &&
+                HistoryEntries.PhysicsRecord(back) == row.Record,
+            "physics save history: the row's record gives back the edit its undo takes");
+        Require(HistoryEntries.PhysicsEditOf(new HistoryEntry { Record = "not json" }) is null,
+            "physics save history: a record that can't be read gives no edit");
+        Require(InstantEdit.Ui.HistoryViews.FilesSummary(row) == "phy_c0801h3918.phyb",
+            $"physics save history: the row names the physics file by its game path (got {InstantEdit.Ui.HistoryViews.FilesSummary(row)})");
+    }
+
+    private static void HistoryUndoesTwoSavesNewestFirst(string testRoot)
+    {
+        const string name = "History Chain";
+        var folder = OwnerMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var log = new HistoryLog(null);
+        var first = PhysicsModService.WriteIntoOwner(folder, name, HairGame, OldFile, [7, 8, 9, 10]);
+        var firstRow = log.Add(HistoryEntries.Physics(first, root, name, HistoryImport.HashFile, At));
+        var second = PhysicsModService.WriteIntoOwner(folder, name, HairGame, first.NewRelative, [11, 12, 13, 14]);
+        var secondRow = log.Add(HistoryEntries.Physics(second, root, name, HistoryImport.HashFile, At.AddMinutes(1)));
+        var undone = new List<string>();
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.Physics] = HistoryUndoer(root, undone) },
+            HistoryImport.HashFile, (_, _) => true);
+        Require(undo.Plan(secondRow.Id).Verdict == HistoryVerdict.Ready,
+            "physics save history: the newest save into a mod undoes on its own");
+        var plan = undo.Plan(firstRow.Id);
+        Require(plan.Verdict == HistoryVerdict.NeedsChain && plan.Operations.Select(op => op.Entry.Id).SequenceEqual([secondRow.Id, firstRow.Id]),
+            $"physics save history: undoing an older save into the same file undoes the newer one first (got {plan.Verdict})");
+        var result = undo.RunAsync(plan, undoChain: true, overwriteChanged: false, CancellationToken.None).GetAwaiter().GetResult();
+        var mapped = Mapped(folder);
+        Require(result.Stopped is null && result.Undone == 2 && undone.SequenceEqual([second.NewRelative, first.NewRelative]) &&
+                log.Entries.All(entry => entry.State == HistoryState.Undone),
+            $"physics save history: both saves are undone, newest first, and marked (got {result.Stopped ?? "no stop"})");
+        Require(mapped.Default == OldFile && mapped.A == OldFile && mapped.B == OtherFile && mapped.C is null &&
+                !File.Exists(InMod(folder, first.NewRelative)) && !File.Exists(InMod(folder, second.NewRelative)) && File.Exists(InMod(folder, OldFile)),
+            $"physics save history: the mod maps its own file again and the saved files are gone (got {mapped})");
+    }
+
+    private static void HistoryRowReadsUndoneAfterTheWindowsUndo(string testRoot)
+    {
+        const string name = "History Window Undo";
+        var folder = OwnerMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var log = new HistoryLog(null);
+        var edit = PhysicsModService.WriteIntoOwner(folder, name, HairGame, OldFile, [7, 8, 9, 10]);
+        var row = log.Add(HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At));
+        PhysicsModService.UndoOwnerEdit(folder, edit);
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.Physics] = HistoryUndoer(root) },
+            HistoryImport.HashFile, (_, _) => true);
+        Require(undo.Plan(row.Id).Verdict == HistoryVerdict.AlreadyUndone,
+            "physics save history: a save the Physics window's Undo took back reads as undone");
+
+        // A save whose file was there already changes nothing the row lists: the window's Undo marks it.
+        const string kept = "History Window Undo Kept";
+        var keptFolder = OwnerMod(testRoot, kept);
+        byte[] bytes = [7, 8, 9, 10];
+        var existing = InMod(keptFolder, HairSkeletonFiles.ContentPath(HairGame, bytes));
+        Directory.CreateDirectory(Path.GetDirectoryName(existing)!);
+        File.WriteAllBytes(existing, bytes);
+        var keptEdit = PhysicsModService.WriteIntoOwner(keptFolder, kept, HairGame, OldFile, bytes);
+        var keptRow = log.Add(HistoryEntries.Physics(keptEdit, root, kept, HistoryImport.HashFile, At.AddMinutes(1)));
+        PhysicsModService.UndoOwnerEdit(keptFolder, keptEdit);
+        var plannedBefore = undo.Plan(keptRow.Id).Verdict;
+        HistoryUndoers.MarkPhysicsUndone(log, keptEdit, At.AddMinutes(2));
+        Require(!keptEdit.CreatedFile && plannedBefore == HistoryVerdict.Ready &&
+                log.Entries.Single(entry => entry.Id == keptRow.Id) is { State: HistoryState.Undone } &&
+                log.Entries.Single(entry => entry.Id == row.Id).State == HistoryState.Done,
+            $"physics save history: the window's Undo marks its own row undone, and only that one (planned {plannedBefore})");
+    }
+
+    private static void HistoryUndoesAHairModSave(string testRoot)
+    {
+        const string name = "History Hair";
+        var folder = HairModelMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var edit = PhysicsModService.WriteIntoHairMod(folder, name, HairGame, ModelFile, [7, 8, 9, 10]);
+        var row = HistoryEntries.Physics(edit, root, "Hair Mod", HistoryImport.HashFile, At);
+        Require(row.Files.Count == 2 && row.Files[0].RelativePath == edit.NewRelative && row.Files[1].RelativePath == OldFile,
+            $"physics save history: a hair mod save lists its new file and the one an option mapped before (got {string.Join(", ", row.Files.Select(file => file.RelativePath))})");
+        Require(HistoryEntries.PhysicsEditOf(row)?.Mappings is { Count: 2 } mappings && mappings.SequenceEqual(edit.Mappings!),
+            "physics save history: the row's record keeps every mapping the save set");
+        HistoryUndoer(root).UndoAsync(row, null, false, CancellationToken.None).GetAwaiter().GetResult();
+        var mapped = Mapped(folder);
+        Require(mapped.Default is null && mapped.A == OldFile && mapped.B is null && mapped.C is null && !File.Exists(InMod(folder, edit.NewRelative)),
+            $"physics save history: the undo removes the added mapping and points the replaced one back (got {mapped})");
+    }
+
+    private static void HistoryUndoerRefusals(string testRoot)
+    {
+        const string name = "History Refusals";
+        var folder = OwnerMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var edit = PhysicsModService.WriteIntoOwner(folder, name, HairGame, OldFile, [7, 8, 9, 10]);
+        var row = HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At);
+        var damaged = HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At);
+        damaged.Record = "{";
+        Require(HistoryRefusal(() => HistoryUndoer(root).CheckAsync(damaged, null, false, CancellationToken.None)) == "The history entry is damaged.",
+            "physics save history: a row whose edit can't be read refuses");
+        var busy = new PhysicsUndoer(_ => Task.FromResult<string?>(null), _ => throw new InvalidOperationException("undid"), () => "Wait for the Physics window to finish.");
+        Require(HistoryRefusal(() => busy.CheckAsync(row, null, false, CancellationToken.None)) == "Wait for the Physics window to finish." &&
+                HistoryRefusal(() => busy.UndoAsync(row, null, false, CancellationToken.None)) == "Wait for the Physics window to finish.",
+            "physics save history: the undo refuses while the Physics window works, at the check and before writing");
+        File.Delete(InMod(folder, OldFile));
+        var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
+        Require(HistoryRefusal(() => HistoryUndoer(root).CheckAsync(row, null, false, CancellationToken.None)) is null &&
+                HistoryRefusal(() => HistoryUndoer(root).UndoAsync(row, null, false, CancellationToken.None)) == "The previous file is missing." &&
+                File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta),
+            "physics save history: with the old file gone the check passes (an earlier step may bring it back) and the undo refuses, writing nothing");
+    }
+
+    /// <summary> Puts one file back with the bytes it had: a stand-in for a Mod Browser restore. </summary>
+    private sealed class RestoreFileUndoer(string path, byte[] bytes) : IHistoryUndoer
+    {
+        public Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token) => Task.CompletedTask;
+
+        public Task UndoAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token, ICollection<string>? warnings = null)
+        {
+            File.WriteAllBytes(path, bytes);
+            return Task.CompletedTask;
+        }
+    }
+
+    private static void HistoryUndoesAfterTheOldFilesDelete(string testRoot)
+    {
+        const string name = "History Old File Deleted";
+        var folder = OwnerMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var old = InMod(folder, OldFile);
+        var oldBytes = File.ReadAllBytes(old);
+        var log = new HistoryLog(null);
+        var edit = PhysicsModService.WriteIntoOwner(folder, name, HairGame, OldFile, [7, 8, 9, 10]);
+        var row = log.Add(HistoryEntries.Physics(edit, root, name, HistoryImport.HashFile, At));
+        // The Mod Browser's check then deletes the old file, unused once the save pointed away from it, as a row of its own.
+        var deleted = log.Add(new HistoryEntry
+        {
+            Source = HistorySource.ModBrowser, Label = "Remove unused files", ModDirectory = name, ModName = name, At = At.AddMinutes(1),
+            LastAt = At.AddMinutes(1), Record = Guid.NewGuid().ToString("N"), State = HistoryState.Done,
+            Files = [new HistoryFile { ModDirectory = name, ModName = name, ModRoot = root, RelativePath = OldFile, BeforeHash = HistoryImport.HashFile(old) }],
+        });
+        File.Delete(old);
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer>
+        {
+            [HistorySource.Physics] = HistoryUndoer(root), [HistorySource.ModBrowser] = new RestoreFileUndoer(old, oldBytes),
+        }, HistoryImport.HashFile, (_, _) => true);
+        var plan = undo.Plan(row.Id);
+        var result = undo.RunAsync(plan, undoChain: true, overwriteChanged: false, CancellationToken.None).GetAwaiter().GetResult();
+        var mapped = Mapped(folder);
+        Require(plan.Verdict == HistoryVerdict.NeedsChain && plan.Operations.Select(op => op.Entry.Id).SequenceEqual([deleted.Id, row.Id]) &&
+                result.Stopped is null && result.Undone == 2 && mapped.Default == OldFile && mapped.A == OldFile,
+            $"physics save history: a delete of the old file since is undone first, then the save (got {plan.Verdict}, {result.Stopped ?? "no stop"})");
     }
 
     private const string HairModelGame = "chara/human/c0801/obj/hair/h0123/model/c0801h0123_hir.mdl";

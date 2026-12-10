@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -14,8 +15,17 @@ namespace InstantEdit.Studio.Services.Project;
 /// <summary>Where a file of the user's own goes: over the mod's file at <see cref="RelPath"/>, or into a new file there (<see cref="Adds"/>).</summary>
 internal sealed record ReplaceTarget(string RelPath, bool Adds);
 
-/// <summary>A file of the user's own copied into the mod: written over the mod's file, or added and still to be pointed at.</summary>
-internal sealed record ReplaceDone(string GamePath, OptionRef Option, string Source, ReplaceTarget Target, string FullPath, BackupOperation? Backup);
+/// <summary>
+/// A file copied into the mod: written over the mod's file, or added and still to be pointed at.
+/// <see cref="Unique"/>: a copy of one of the mod's own files for one option (Make unique), not a file of the user's.
+/// <see cref="Options"/>: every option the file is for, where one node of a group's view stood for it in several.
+/// </summary>
+internal sealed record ReplaceDone(string GamePath, OptionRef Option, string Source, ReplaceTarget Target, string FullPath, BackupOperation? Backup,
+    bool Unique = false, IReadOnlyList<OptionRef>? Options = null)
+{
+    /// <summary>The options whose entry the file is for.</summary>
+    public IReadOnlyList<OptionRef> Entries => Options ?? [Option];
+}
 
 /// <summary>
 /// Replacing one of the mod's files with a local file, once: the file is converted (an image) or
@@ -70,6 +80,95 @@ internal static class ModFileReplace
         if (!PathNormalizer.IsSafeRel(PathNormalizer.GamePath(gamePath)))
             return null;
         return new ReplaceTarget(ModPaste.Free(ModWriter.ReplacementRel(meta, gamePath, option), taken), Adds: true);
+    }
+
+    /// <summary>
+    /// Where one file goes for the entries several options have at <paramref name="gamePath"/> (one node of a
+    /// group's view standing for the file in each): over the file they share when no other entry points at it,
+    /// else into a new file at the game path's own place, which they all get, so the other entries keep theirs.
+    /// Null, with <paramref name="odd"/> naming the option to open instead, when one of them has a set-up there,
+    /// an entry a save here wrote, or a file of its own.
+    /// </summary>
+    public static ReplaceTarget? SharedTarget(PenumbraModMeta meta, WriteLedger ledger, Func<OptionRef, ResourceReplacement?> record,
+        IReadOnlyList<OptionRef> options, string gamePath, Func<string, bool> taken, out OptionRef? odd)
+    {
+        odd = null;
+        var keys = options.Select(option => WriteConflict.KeyFor(option, gamePath)).ToHashSet();
+        string? shared = null;
+        foreach (var option in options)
+        {
+            var key = WriteConflict.KeyFor(option, gamePath);
+            if (record(option) != null || ledger.Files.Any(f => WriteConflict.KeyFor(OptionRef.Parse(f.Option), f.GamePath) == key)
+                || !meta.TryGetFile(option, gamePath, out var rel) || !PathNormalizer.IsSafeRel(rel)
+                || shared != null && !PathNormalizer.SameRel(shared, rel))
+            {
+                odd = option;
+                return null;
+            }
+            shared = rel;
+        }
+        if (shared == null)
+            return null;
+        if (!meta.AllFiles().Any(f => !f.IsAbsolute && PathNormalizer.SameRel(f.RelPath, shared) && !keys.Contains(WriteConflict.KeyFor(f.Option, f.GamePath))))
+            return new ReplaceTarget(shared, Adds: false);
+
+        if (!PathNormalizer.IsSafeRel(PathNormalizer.GamePath(gamePath)))
+        {
+            odd = options[0];
+            return null;
+        }
+        // A file several options share belongs to none of them: it goes where the default files' would.
+        return new ReplaceTarget(ModPaste.Free(ModWriter.ReplacementRel(meta, gamePath, OptionRef.Default), taken), Adds: true);
+    }
+
+    /// <summary>What the save history calls a file copied into the mod.</summary>
+    public static string BackupLabel(string gamePath) => $"Replaced {Path.GetFileName(gamePath)}";
+
+    /// <summary>
+    /// Where <paramref name="option"/> takes a copy of its own of a file of the mod at <paramref name="gamePath"/>
+    /// (Make unique): always a new file with an entry of its own, so the file it only uses, or shares with
+    /// other entries, stays as it is. Null, with <paramref name="block"/> saying why, when the option has
+    /// its own file there already, a set-up here makes it, or the file to copy is gone.
+    /// </summary>
+    public static ReplaceTarget? UniqueTarget(PenumbraModMeta meta, WriteLedger ledger, ResourceReplacement? record, OptionRef option, string gamePath,
+        bool sourceExists, Func<string, bool> taken, out string block)
+    {
+        const string setUp = "A set-up here already replaces this file.";
+        block = string.Empty;
+        if (!sourceExists)
+            block = $"{Path.GetFileName(gamePath)} is missing from the mod folder.";
+        else if (Block(gamePath, vanilla: false) is { Length: > 0 } blocked)
+            block = blocked;
+        else if (record != null)
+            block = setUp;
+        if (block.Length > 0)
+            return null;
+
+        // An entry this plugin wrote is a set-up's file, whether or not its record is still here.
+        var key = WriteConflict.KeyFor(option, gamePath);
+        bool written = ledger.Files.Any(f => WriteConflict.KeyFor(OptionRef.Parse(f.Option), f.GamePath) == key);
+        var target = written ? null : Target(meta, ledger, null, option, gamePath, taken);
+        if (target is { Adds: true })
+            return target;
+        block = written ? setUp
+              : target == null ? "This file can't be copied here."
+              : "This option already has its own copy.";
+        return null;
+    }
+
+    /// <summary>
+    /// What the worker does for Make unique: the mod's own file <paramref name="source"/> goes, byte for
+    /// byte, into the new file <paramref name="target"/> names, with meta.json kept in the backup
+    /// <paramref name="begin"/> opens.
+    /// </summary>
+    public static ReplaceDone CopyUnique(string modFolder, string gamePath, OptionRef option, string source, ReplaceTarget target,
+        Func<BackupOperation?> begin, CancellationToken token = default)
+    {
+        var content = File.ReadAllBytes(source);
+        token.ThrowIfCancellationRequested();
+        var backup = begin();
+        var full = Write(modFolder, target, content, backup, token);
+        return new ReplaceDone(gamePath, option, source, target, full, backup, Unique: true);
     }
 
     /// <summary>

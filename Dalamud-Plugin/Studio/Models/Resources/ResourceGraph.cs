@@ -194,6 +194,9 @@ internal sealed class ResourceRoot
 /// <summary>One of the game's own materials: its path, its shader and the textures it loads, each with what it is for ("Normal" …).</summary>
 internal sealed record GameMaterial(string GamePath, string? ShaderPackage, IReadOnlyList<(string GamePath, string? Role)> Textures);
 
+/// <summary>A file in the mod's folder that no option uses: its path inside the folder (forward slashes), its size and when it was last written.</summary>
+internal sealed record UnusedFile(string RelPath, long Size, DateTime LastWriteUtc);
+
 /// <summary>
 /// Every file of the open mod, linked into trees under their top-level resources: models to their
 /// materials to their textures, animations to the timelines, effects and sounds they play, effects
@@ -281,6 +284,12 @@ internal sealed class ResourceGraph
     /// <summary>When the input this was built from was taken (UTC): what was on disk and set up then is in it.</summary>
     public DateTime BuiltAt { get; init; }
 
+    /// <summary>
+    /// The files in the mod's folder that no option uses, as the check lists them (see
+    /// <see cref="Services.Check.UnusedFiles"/>); empty when they were not looked for or the folder could not be listed.
+    /// </summary>
+    public IReadOnlyList<UnusedFile> Unused { get; init; } = Array.Empty<UnusedFile>();
+
     public int Unresolved => Nodes.Values.Count(n => n.Origin == OriginKind.Missing);
 
     // Answers the views ask every frame, worked out once per graph (on the render thread, which is
@@ -348,35 +357,4 @@ internal sealed class ResourceGraph
         => target.Kind == TargetKind.Resource && !string.IsNullOrEmpty(target.Path)
             ? Find(target.Path, OptionRef.Parse(target.Option))
             : null;
-
-    /// <summary>
-    /// The chain of nodes from a top-level node of <paramref name="root"/> (by default the entry the
-    /// node is listed under) down to <paramref name="node"/>, inclusive, following the first path found.
-    /// </summary>
-    public List<ResourceNode> PathTo(ResourceNode node, ResourceRoot? root = null)
-    {
-        root ??= FindRoot(node.RootId);
-        if (root == null)
-            return new List<ResourceNode> { node };
-        var path = new List<ResourceNode>();
-        var seen = new HashSet<ResourceNode>();
-        foreach (var top in root.Nodes)
-            if (Search(top, node, path, seen))
-                return path;
-        return new List<ResourceNode> { node };
-    }
-
-    private static bool Search(ResourceNode current, ResourceNode wanted, List<ResourceNode> path, HashSet<ResourceNode> seen)
-    {
-        if (!seen.Add(current))
-            return false;
-        path.Add(current);
-        if (current == wanted)
-            return true;
-        foreach (var child in current.Children)
-            if (Search(child.Node, wanted, path, seen))
-                return true;
-        path.RemoveAt(path.Count - 1);
-        return false;
-    }
 }

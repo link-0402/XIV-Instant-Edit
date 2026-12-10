@@ -155,7 +155,7 @@ internal static class MotionFixes
                 var nearMoved = new bool[keys.Count];
                 Untwist(clip, b, keys, [.. keys.Select(i => rotations[i])], [.. keys.Select(i => positions[i])], nearMoved, rotate, move, true, true,
                     _ => Math.Clamp(amount, 0, 1));
-                Rejoin(clip, b, keys, nearMoved, rotate, move, 0, last);
+                Rejoin(clip, b, keys, nearMoved, rotations, positions, rotate, move, 0, last);
                 continue;
             }
             for (var i = 0; i < clip.Samples; i++)
@@ -164,7 +164,7 @@ internal static class MotionFixes
             var moved = new bool[keys.Count];
             Untwist(clip, b, keys, [.. keys.Select(i => rotations[i])], [.. keys.Select(i => positions[i])], moved, rotate, move, true, true,
                 _ => Math.Clamp(amount, 0, 1));
-            Rejoin(clip, b, keys, moved, rotate, move, 0, last);
+            Rejoin(clip, b, keys, moved, rotations, positions, rotate, move, 0, last);
         }
     }
 
@@ -228,7 +228,7 @@ internal static class MotionFixes
     /// neighbours where the samples round it differ from theirs by little (a shake) and stays where one differs by a lot
     /// (a snap or a fast curve), through the layer's fades. The test and the share it gives are taken over neighbours,
     /// not per sample. Game clips decode at about twice their key rate, the samples between keys halfway between their
-    /// neighbours: a track is smoothed on its keys and the samples between are put back on the line between them, since
+    /// neighbours: a track is smoothed on its keys and the samples between go with them (<see cref="Rejoin"/>), since
     /// keys lie farther off the low-pass than the samples between and smoothing both apart left a ripple. A lone twist
     /// goes back between its neighbours before the low-pass, whatever its size (<see cref="Untwist"/>). Bones that
     /// never move are left alone, so no track is made from rounding.
@@ -280,7 +280,7 @@ internal static class MotionFixes
             if (!turns && !moves)
                 continue;
             // The keys are smoothed as a track of their own (the ends always keys, so a loop still wraps by one less than
-            // their count) and the samples between go back on the line. Lone twists go first (Untwist).
+            // their count) and the samples between go with them. Lone twists go first (Untwist).
             KeysOf(rotations, positions, keys);
             var count = keys.Count;
             var keyRotations = new Quaternion[count];
@@ -290,20 +290,30 @@ internal static class MotionFixes
                 (keyRotations[k], keyPositions[k]) = (rotations[keys[k]], positions[keys[k]]);
             Untwist(clip, b, keys, keyRotations, keyPositions, moved, turns, moves, wraps, false,
                 i => i < first || i > last ? 0 : MotionEvaluator.Fade(layer, clip.Frame(i), end));
-            // Every key's low-pass and how far it lies off it, the span's neighbours included.
+            // Every key's low-pass and how far it lies off it, the span's neighbours included: the line the window's weights
+            // fit through the neighbours at their samples, read at the key's own. On evenly spaced keys that's their weighted
+            // mean. Where the gaps change (a sample on a straight stretch read as one between keys) the mean sat off the key's
+            // sample by a fraction of a sample's motion, which bent a clean move at its fastest.
             for (var k = 0; k < count; k++)
             {
                 var q = keyRotations[k];
                 var back = Quaternion.Inverse(q);
-                Vector3 average = Vector3.Zero, mean = Vector3.Zero;
+                var at = KeyPlace(keys, k, wraps, clip.Samples);
+                float weights = 0, spread = 0, square = 0;
+                Vector3 average = Vector3.Zero, turnSlope = Vector3.Zero, mean = Vector3.Zero, moveSlope = Vector3.Zero;
                 for (var d = -2; d <= 2; d++)
                 {
                     var (rotation, position) = Neighbour(keyRotations, keyPositions, k + d, wraps);
-                    average += Window[d + 2] * MotionCutter.Log(MotionEvaluator.Align(rotation, q) * back);
-                    mean += Window[d + 2] * position;
+                    var (w, t) = (Window[d + 2], KeyPlace(keys, k + d, wraps, clip.Samples) - at);
+                    var turn = MotionCutter.Log(MotionEvaluator.Align(rotation, q) * back);
+                    (weights, spread, square) = (weights + w, spread + w * t, square + w * t * t);
+                    (average, turnSlope) = (average + w * turn, turnSlope + w * t * turn);
+                    (mean, moveSlope) = (mean + w * position, moveSlope + w * t * position);
                 }
-                averages[k] = average / 16;
-                means[k] = mean / 16;
+                var fit = weights * square - spread * spread;
+                (averages[k], means[k]) = fit > 1e-6f * weights * square
+                    ? ((square * average - spread * turnSlope) / fit, (square * mean - spread * moveSlope) / fit)
+                    : (average / weights, mean / weights);
                 turnOff[k] = averages[k].Length();
                 moveOff[k] = Vector3.Distance(means[k], keyPositions[k]);
             }
@@ -344,7 +354,7 @@ internal static class MotionFixes
                 clip.Set(i, b, value);
                 moved[k] |= smoothTurn > 0 || smoothMove > 0;
             }
-            Rejoin(clip, b, keys, moved, rotate, move, first, last);
+            Rejoin(clip, b, keys, moved, rotations, positions, rotate, move, first, last);
         }
     }
 
@@ -362,10 +372,14 @@ internal static class MotionFixes
     }
 
     /// <summary>
-    /// Puts the samples from <paramref name="first"/> to <paramref name="last"/> between keys back on the line between
-    /// them, only where a key either side <paramref name="moved"/>: elsewhere they stay as they are, not near halfway made exact.
+    /// Carries the samples from <paramref name="first"/> to <paramref name="last"/> between keys onto the line between the
+    /// keys as they are now, each keeping how far it lay off the line between them as they were (<paramref name="rotations"/>
+    /// and <paramref name="positions"/>), only where a key either side <paramref name="moved"/>. A sample halfway between keys
+    /// stays halfway; one a clip samples every frame that only reads as halfway, on a nearly straight stretch, keeps its
+    /// curve: put on the line, it left a sawtooth.
     /// </summary>
-    private static void Rejoin(MotionClip clip, int b, List<int> keys, bool[] moved, bool rotate, bool move, int first, int last)
+    private static void Rejoin(MotionClip clip, int b, List<int> keys, bool[] moved, Quaternion[] rotations, Vector3[] positions,
+        bool rotate, bool move, int first, int last)
     {
         for (var k = 0; k + 1 < keys.Count; k++)
         {
@@ -377,12 +391,34 @@ internal static class MotionFixes
                 var (before, after, value) = (clip.Get(from, b), clip.Get(to, b), clip.Get(i, b));
                 var t = (float)(i - from) / (to - from);
                 if (rotate)
-                    value = value with { Rotation = MotionEvaluator.Slerp(before.Rotation, after.Rotation, t) };
+                {
+                    var off = Quaternion.Inverse(MotionEvaluator.Slerp(rotations[from], rotations[to], t)) * Quaternion.Normalize(value.Rotation);
+                    value = value with { Rotation = Quaternion.Normalize(MotionEvaluator.Slerp(before.Rotation, after.Rotation, t) * off) };
+                }
                 if (move)
-                    value = value with { Position = Vector3.Lerp(before.Position, after.Position, t) };
+                    value = value with { Position = Vector3.Lerp(before.Position, after.Position, t) + value.Position - Vector3.Lerp(positions[from], positions[to], t) };
                 clip.Set(i, b, value);
             }
         }
+    }
+
+    /// <summary>
+    /// Key <paramref name="k"/>'s sample, counted on round a loop as <see cref="Neighbour"/> wraps; past a clip's ends, the
+    /// sample of the key it mirrors through the end one, as far the other way.
+    /// </summary>
+    private static float KeyPlace(List<int> keys, int k, bool wraps, int samples)
+    {
+        var count = keys.Count;
+        if (wraps)
+        {
+            var period = count - 1;
+            var at = (k % period + period) % period;
+            return keys[at] + (k - at) / period * (samples - 1);
+        }
+        if (k >= 0 && k < count)
+            return keys[k];
+        var end = k < 0 ? 0 : count - 1;
+        return 2 * keys[end] - keys[Math.Clamp(2 * end - k, 0, count - 1)];
     }
 
     /// <summary>
@@ -675,13 +711,7 @@ internal static class MotionFixes
         var count = keys.Count;
         var period = count - 1;
         // A key's sample, counted on round a loop.
-        float Place(int k)
-        {
-            if (!wraps)
-                return keys[k];
-            var at = (k % period + period) % period;
-            return keys[at] + (k - at) / period * (clip.Samples - 1);
-        }
+        float Place(int k) => KeyPlace(keys, k, wraps, clip.Samples);
         // Each run key's place on the line between the keys round the run.
         var lines = new (Quaternion Rotation, Vector3 Position)[TwistKeys];
         for (var run = 1; run <= TwistKeys; run++)

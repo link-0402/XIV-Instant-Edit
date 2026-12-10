@@ -269,6 +269,20 @@ internal sealed class PhysicsModService
         return reload is null ? [] : [reload.Message];
     }
 
+    /// <summary>
+    /// Why <see cref="UndoOwnerAsync"/> would refuse the edit whatever is undone before it: the mod's folder is gone. Null otherwise. Whether
+    /// the files it points back at are there and an option still maps its new file is left to <see cref="UndoOwnerEdit"/>, which refuses
+    /// before writing: undoing a newer save of the same file, or a Mod Browser delete of the old file, first changes both. Writes nothing.
+    /// </summary>
+    internal async Task<string?> UndoOwnerRefusalAsync(PhysicsOwnerEdit edit)
+    {
+        if (!IsSafeModName(edit.ModDirectory))
+            return OwnerChanged;
+        var directory = await _framework.RunOnFrameworkThread(_ipc.GetModDirectory).ConfigureAwait(false);
+        await LeaveFrameworkThread();
+        return Directory.Exists(Path.Combine(CheckedModRoot(directory), edit.ModDirectory)) ? null : OwnerChanged;
+    }
+
     /// <summary> Penumbra's mod directory as a full path, refused as <see cref="SaveFileModAsync"/> refuses it: missing, or a linked folder. </summary>
     private static string CheckedModRoot(string? root)
     {

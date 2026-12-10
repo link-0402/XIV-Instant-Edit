@@ -73,8 +73,8 @@ internal static class HistoryUndoerScenarios
             "history undoers: a heels undo refuses at the check while a fix runs");
 
         var model = new ModelUndoer((_, _) => Task.FromResult<string?>(null), _ => Task.FromResult<string?>(null));
-        Require(HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!, heels)[HistorySource.Heels] == heels &&
-                HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!)[HistorySource.Heels] == preview,
+        Require(HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!, null!, heels)[HistorySource.Heels] == heels &&
+                HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!, null!)[HistorySource.Heels] == preview,
             "history undoers: a heels row goes to the heels undoer whichever button undoes it");
     }
 
@@ -540,7 +540,7 @@ internal static class HistoryUndoerScenarios
         var previews = new List<IReadOnlyList<(PreviewSource Source, ManagedBackup Backup)>>();
         var preview = new PreviewUndoer(_ => Task.CompletedTask, pairs => { previews.Add(pairs); return NoWarnings; }, _ => "BB");
         var model = new ModelUndoer((restore, _) => { models.Add(restore); return Task.FromResult<string?>(null); }, _ => Task.FromResult<string?>(null));
-        var undoers = HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!);
+        var undoers = HistoryUndoers.Build(preview, model, null!, null!, null!, null!, null!, null!, null!);
         var imported = undoers[HistorySource.ImportedBackup];
         var texture = File("Ring Mod", "chara/ring_d.tex", "AA", "BB");
         var mdl = File("Ring Mod", "chara/ring.mdl", "AA", "BB") with { GamePath = "chara/equipment/e0001/model/ring.mdl" };
@@ -1012,7 +1012,8 @@ internal static class HistoryUndoerScenarios
                 (_, _) => null),
             new RefitUndoer((_, _) => Task.FromResult(new CompressionRestore(0, [], [], [])), _ => null),
             new AnimationUndoer(new InlineThread(), _ => null, _ => null, _ => new OpenClipsUndoing(() => true), (_, _) => Task.CompletedTask, _ => true, () => string.Empty),
-            new ModBrowserUndoer(store, () => string.Empty, new FakeReloader(), _ => { }, _ => { }), new SoundLibraryUndoer(_ => null, _ => { }));
+            new ModBrowserUndoer(store, () => string.Empty, new FakeReloader(), _ => { }, _ => { }), new SoundLibraryUndoer(_ => null, _ => { }),
+            new PhysicsUndoer(_ => Task.FromResult<string?>(null), _ => Task.FromResult<IReadOnlyList<string>>([])));
     }
 
     /// <summary> The message a call throws (synchronously or from its task), or null when it doesn't. </summary>

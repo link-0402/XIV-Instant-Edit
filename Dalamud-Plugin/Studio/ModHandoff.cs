@@ -25,8 +25,11 @@ internal interface IModHandoff
     /// <summary>Why model files on disk can't go to Blender now, or null when they can.</summary>
     string? ModelFilesBlock(IReadOnlyList<string> files);
 
-    /// <summary>Has Blender import model files on disk; files with a matching armature share one.</summary>
-    void SendModelFiles(IReadOnlyList<string> files);
+    /// <summary>
+    /// Has Blender import model files on disk; files with a matching armature share one.
+    /// <paramref name="stashFolders"/> names each file's stash folder, where Blender's Save to Stash saves it back.
+    /// </summary>
+    void SendModelFiles(IReadOnlyList<string> files, IReadOnlyDictionary<string, string> stashFolders);
 
     /// <summary>Why the row's texture can't be edited, or null when it can.</summary>
     string? TextureBlock(ResourceView row);

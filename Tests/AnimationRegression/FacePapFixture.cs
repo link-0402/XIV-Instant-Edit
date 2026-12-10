@@ -21,20 +21,42 @@ internal static class FacePapFixture
     /// </summary>
     private static void Sources(Action<bool, string> check, Action<Action, string> reject)
     {
-        var pack = FacePapLayout.Build(1401, 0, [new("cfxf_base", 17, 1, Tmlb(13)), new("cfxf_smile", 18, 0, Tmlb(22))],
+        var pack = FacePapLayout.Build(1401, 0, [new("cfxf_base", 17, 1, Face("cfxf_base", 2)), new("cfxf_smile", 18, 0, Face("cfxf_smile", 2))],
             Enumerable.Repeat((byte)3, 9).ToArray());
-        var library = FacePapLayout.Build(1401, 0, [new("cfxf_a", 17, 1, Tmlb(12)), new("cfxf_b", 19, 1, Tmlb(17))],
+        var library = FacePapLayout.Build(1401, 0, [new("cfxf_a", 17, 1, Face("cbem_test", 2)), new("cfxf_b", 19, 1, Face("cfxf_b", 90))],
             Enumerable.Repeat((byte)5, 8).ToArray());
         // Other tools' PAPs may bind an entry to another index than its own: entry 1 here plays binding 0.
         library[26 + 40 + 34] = 0;
-        var (entries, merge) = FacePapBuilder.Plan([(pack, 1, "cfxf_smile"), (library, 1, "cfxf_mine"), (pack, 0, "cfxf_base_2")]);
-        check(entries.Select(e => (e.Name, e.Type, e.Face)).SequenceEqual([("cfxf_smile", (short)18, 0), ("cfxf_mine", (short)19, 1), ("cfxf_base_2", (short)17, 1)]),
+        var (entries, merge) = FacePapBuilder.Plan([(pack, 1, "cfxf_smile"), (library, 1, "cfxf_mine"), (pack, 0, "cfxf_base_2"), (library, 0, "cfxf_other")]);
+        check(entries.Select(e => (e.Name, e.Type, e.Face)).SequenceEqual([("cfxf_smile", (short)18, 0), ("cfxf_mine", (short)19, 1), ("cfxf_base_2", (short)17, 1), ("cfxf_other", (short)17, 1)]),
             "each face keeps its source entry's type and face flag under its new name");
-        check(entries[0].Timeline.SequenceEqual(new AnimationPap(pack).TimelineBytes(1)) &&
-              entries[1].Timeline.SequenceEqual(new AnimationPap(library).TimelineBytes(1)) &&
-              entries[2].Timeline.SequenceEqual(new AnimationPap(pack).TimelineBytes(0)),
-            "each face carries its source entry's own timeline");
-        check(merge.Select(m => m.Binding).SequenceEqual([1, 0, 0]), "each face merges the binding its entry plays");
+        check(entries[0].Timeline.SequenceEqual(new AnimationPap(pack).TimelineBytes(1)),
+            "a face under its own name carries its source entry's own timeline unchanged");
+        // The game plays the motion the C009 names: a renamed copy still naming its source played the library's face of that name.
+        static (string? Motion, int Frames, int Length, int Entries) Read(byte[] timeline)
+        {
+            var file = TmbFile.Parse(timeline);
+            var motion = file.Entries.Single(e => e.Magic == "C009");
+            return (motion.Text, motion.Int32(12), file.Length, file.Entries.Count());
+        }
+        check(Read(entries[1].Timeline) == ("cfxf_mine", 90, 90, Read(new AnimationPap(library).TimelineBytes(1)).Entries) &&
+              Read(entries[2].Timeline) == ("cfxf_base_2", 2, 2, Read(new AnimationPap(pack).TimelineBytes(0)).Entries),
+            "a face under a new name plays itself: its C009 names it, its lengths stay");
+        check(entries[3].Timeline.SequenceEqual(new AnimationPap(library).TimelineBytes(0)),
+            "a renamed face whose timeline plays another motion keeps it");
+        check(merge.Select(m => m.Binding).SequenceEqual([1, 0, 0, 0]), "each face merges the binding its entry plays");
+        var unread = FacePapLayout.Build(1401, 0, [new("cfxf_c", 17, 1, Tmlb(13))], new byte[8]);
+        check(FacePapBuilder.Plan([(unread, 0, "cfxf_c")]).Entries[0].Timeline.SequenceEqual(new AnimationPap(unread).TimelineBytes(0)),
+            "a face kept under its own name is copied even when its timeline can't be read");
+        reject(() => FacePapBuilder.Plan([(unread, 0, "cfxf_d")]), "a face whose timeline can't be read can't take a new name");
+
+        // A library entry an older save wrote under a new name still names the face it was made from.
+        var held = new AnimationPap(FacePapLayout.Build(801, 0,
+            [new("cfxf_smile", 17, 1, Face("cfxf_smile", 1)), new("cfxf_copy", 17, 1, Face("cfxf_smile", 168)), new("cfxf_alias", 17, 1, Face("cbem_test", 2)),
+             new("cfxf_c", 17, 1, Tmlb(13)), new("cfxf_none", 17, 1, new TmbFileFixture.Tmb().Head(2, null, 2).Actor(2, 3).Track(3).Build())],
+            new byte[8]));
+        check(Enumerable.Range(0, 5).Select(i => FacePapBuilder.PlaysOther(held, i)).SequenceEqual([false, true, true, false, false]),
+            "an entry plays another motion when its C009s name one and never itself; an unread timeline or none counts as its own");
         check(merge[0].Havok.SequenceEqual(new AnimationPap(pack).Havok) && merge[1].Havok.SequenceEqual(new AnimationPap(library).Havok) &&
               ReferenceEquals(merge[0].Havok, merge[2].Havok), "faces of one file merge from its Havok data, read once");
 
@@ -105,6 +127,10 @@ internal static class FacePapFixture
         reject(() => FacePapLayout.Build(801, 0, [new("cfxf_a", 17, 1, half), new("cfxf_b", 17, 1, half)], havok),
             "a library over the PAP size limit is refused");
     }
+
+    /// <summary>A face entry's own timeline as the game has one: a C009 naming <paramref name="motion"/> for <paramref name="frames"/>.</summary>
+    private static byte[] Face(string motion, int frames) =>
+        new TmbFileFixture.Tmb().Head(frames, null, 2).Actor(2, 3).Track(3, 9).Motion(9, frames, motion).Build();
 
     /// <summary>A whole TMLB of <paramref name="size"/> bytes: magic, size, one entry, then filler that isn't zero.</summary>
     private static byte[] Tmlb(int size)

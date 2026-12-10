@@ -103,6 +103,30 @@ internal static class DiffuseNormalScenarios
         Require(AlphaNormal.SourceOf(hairTex, cache, out var missingAlpha, out _, ShaderType.Hair) == null && missingAlpha.Contains("alpha map not found"),
             $"diffuse normal: a missing alpha map fails with why ({missingAlpha})");
 
+        // A hair with a base normal: the base's red, green and blue at the diffuse's size, the same opacity in alpha, no bumps.
+        var baseNormal = Path.Combine(root, "hair_base_n.png");
+        using (var b = new Image<Rgba32>(128, 128, new Rgba32(120, 140, 250, 255)))
+            b.SaveAsPng(baseNormal);
+        static bool Near(byte a, byte b) => Math.Abs(a - b) <= 1;
+        hairTex.AlphaSourcePath  = string.Empty;
+        hairTex.NormalSourcePath = baseNormal;
+        var overBase = AlphaNormal.SourceOf(hairTex, cache, out var baseError, out _, ShaderType.Hair);
+        Require(overBase != null && overBase != hairMade, $"diffuse normal: a hair's base normal makes another normal ({baseError})");
+        using (var h = Image.Load<Rgba32>(overBase!))
+            Require(h.Width == 256 && Near(h[180, 128].R, 120) && Near(h[180, 128].G, 140) && Near(h[180, 128].B, 250) && h[20, 20].A == 0 && h[200, 20].A == 255,
+                $"diffuse normal: a hair's base normal keeps its colours at the diffuse's size, the diffuse's alpha over its own ({h[180, 128]}, {h[20, 20].A})");
+        hairTex.AlphaSourcePath = alphaMap;
+        var overBaseMap = AlphaNormal.SourceOf(hairTex, cache, out _, out _, ShaderType.Hair);
+        using (var h = Image.Load<Rgba32>(overBaseMap!))
+            Require(overBaseMap != overBase && Near(h[100, 20].G, 140) && h[100, 20].A < 10 && h[200, 20].A > 245,
+                $"diffuse normal: with an alpha map, the map is the base normal's alpha ({h[100, 20]}, {h[200, 20].A})");
+        hairTex.NormalSourcePath = Path.Combine(root, "missing_base_n.png");
+        Require(AlphaNormal.SourceOf(hairTex, cache, out var missingBase, out _, ShaderType.Hair) == null && missingBase.Contains("base normal not found"),
+            $"diffuse normal: a missing base normal fails with why ({missingBase})");
+        tex.NormalSourcePath = baseNormal;
+        Require(AlphaNormal.SourceOf(tex, cache, out _) == stronger, "diffuse normal: a gear normal's own file kept aside is no base");
+        tex.NormalSourcePath = string.Empty;
+
         // The same diffuse at 1024 and at 2048 makes the same bumps: the game reads a normal's directions, not its pixels.
         float Relief(int size)
         {

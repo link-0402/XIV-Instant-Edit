@@ -231,6 +231,10 @@ internal static class RaceCopies
                 bones.Add(left);
                 bones.Add(right);
             }
+            // An impact jiggles its areas' bones.
+            if (layer.Impact is { } impact)
+                foreach (var area in MotionImpacts.AreaList.Where(area => (impact.Areas & MotionImpacts.Flag(area)) != 0))
+                    bones.UnionWith(BodyJiggleBones.Bones(area));
         }
         bones.ExceptWith(excluded);
         return [.. bones.Order(StringComparer.Ordinal)];
@@ -242,27 +246,41 @@ internal static class RaceCopies
     /// shaft and with Follow the hips and the legs holding the feet, or the opening and its sides. The partner track a copy's layers run
     /// against was placed for the edited body, so solved again on another race's body the shaft curls toward a spot its hips no longer face
     /// (measured 2026-12-03), and Follow moves the hips by a reach measured on the wrong body (user ruling 2026-12-03: keep them too).
-    /// A layer the skeleton can't hold adds none.
+    /// The bones an impact layer jiggles too (<see cref="MotionImpacts.Moved"/>): its hits were found on the edited body's skin and its
+    /// partner's, and its sounds placed on them, so solved again on another body they could land elsewhere. A layer the skeleton can't
+    /// hold adds none.
     /// </summary>
     public static ImmutableArray<string> KeptBones(IEnumerable<MotionLayer> layers, SkeletonDescription skeleton)
     {
         var bones = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var layer in layers.Where(layer => layer.Enabled && MotionPenetrations.MayChange(layer)))
+        foreach (var layer in layers.Where(layer => layer.Enabled))
         {
-            try { bones.UnionWith(MotionPenetrations.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name)); }
-            catch (InvalidDataException) { }
+            if (MotionImpacts.MayChange(layer))
+                bones.UnionWith(MotionImpacts.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name));
+            else if (MotionPenetrations.MayChange(layer))
+            {
+                try { bones.UnionWith(MotionPenetrations.Moved(skeleton, layer).Select(bone => skeleton.Bones[bone].Name)); }
+                catch (InvalidDataException) { }
+            }
         }
         return [.. bones];
     }
 
     /// <summary>
     /// What a save's message adds for the races (model codes, <paramref name="models"/>) whose copy couldn't keep the edited
-    /// penetration and solved it again; empty for none.
+    /// penetration, or the impact jiggle, and solved it again; empty for none. It names what <paramref name="layers"/> (the edit's)
+    /// had to keep; the penetration without them.
     /// </summary>
-    public static string UnkeptNote(IEnumerable<string> models) =>
-        models.Distinct(StringComparer.Ordinal).Select(AnimationBones.RaceName).ToArray() is { Length: > 0 } races
-            ? " Couldn't keep the penetration for " + string.Join(", ", races) + "."
-            : "";
+    public static string UnkeptNote(IEnumerable<string> models, IEnumerable<MotionLayer>? layers = null)
+    {
+        if (models.Distinct(StringComparer.Ordinal).Select(AnimationBones.RaceName).ToArray() is not { Length: > 0 } races)
+            return "";
+        var on = layers?.Where(layer => layer.Enabled).ToArray();
+        var penetration = on == null || on.Any(MotionPenetrations.MayChange);
+        var impact = on?.Any(MotionImpacts.MayChange) == true;
+        var what = penetration && impact ? "the penetration and impact jiggle" : impact ? "the impact jiggle" : "the penetration";
+        return $" Couldn't keep {what} for {string.Join(", ", races)}.";
+    }
 
     /// <summary>
     /// Sets each of <paramref name="kept"/>'s bones on every sample of <paramref name="clip"/> to its motion in the kept clip at that

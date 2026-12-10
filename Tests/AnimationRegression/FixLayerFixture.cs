@@ -218,6 +218,12 @@ internal static class FixLayerFixture
         var b2 = Index(B2);
         check(MathF.Abs(AboutY(smoothed.Get(30, b2).Rotation) - AboutY(smoothed.Get(29, b2).Rotation)) >= 27, "smooth calms: a 30-degree step survives");
 
+        // A shake in turn only: no move to show that a sample isn't halfway, so some read as between keys.
+        var random = new Random(3);
+        Vector3 Axis() => Vector3.Normalize(new Vector3((float)random.NextDouble() - .5f, (float)random.NextDouble() - .5f, (float)random.NextDouble() - .5f));
+        var shaken = Clip(121, 120, (_, _) => [T(Vector3.Zero), T(Vector3.UnitX, Q(Axis(), .5f) * Q(Vector3.UnitY, 10)), T(Vector3.UnitX)]);
+        check(Roughness(Applied(shaken, SmoothLayer(.5f, 0, 120)), b1) < .1f * Roughness(shaken, b1), "smooth calms: a half-degree shake in turn only drops below a tenth");
+
         // Steady turning and moving: neighbours past a non-looping clip's ends mirror about them, so the ends stay put.
         var steady = Applied(Startup(31, 30));
         var steadied = Applied(Startup(31, 30), SmoothLayer(1, 0, 30));
@@ -263,6 +269,24 @@ internal static class FixLayerFixture
                   MotionEvaluator.Slerp(swung.Get(2 * k, b1).Rotation, swung.Get(2 * k + 2, b1).Rotation, .5f)) < .01f) &&
               Ripples(swung) <= Ripples(swing) && !Bits(swung, swing),
             "smooth on a track keyed at half its rate smooths the keys, keeps the samples between halfway and adds no ripple");
+
+        // A clean swing sampled every frame, turns only. Samples where it runs nearly straight read as halfway between
+        // keys: at its fastest point alone a gap of two among gaps of one, and on a slow swing every other sample. The
+        // low-pass by key count then sat a fraction of a sample's motion off the key there (a 2-degree kink at each
+        // swing's middle), and the samples between went onto the line between keys (a sawtooth that doubled the roughness).
+        // Away from the clip's ends, whose last keys hold still, the change bends at most a quarter as sharply as the swing.
+        foreach (var (samples, degrees, seconds) in new[] { (121, 45f, 1.5f), (121, 20f, 2f), (241, 10f, 1f) })
+        {
+            var rate = (samples - 1) / 4f;
+            var clean = Clip(samples, 120, (i, _) => [T(Vector3.Zero), T(Vector3.UnitX, Q(Vector3.UnitY, degrees * MathF.Sin(2 * MathF.PI * i / rate / seconds))), T(Vector3.UnitX)]);
+            var cleaned = Applied(clean, SmoothLayer(.5f, 0, 120));
+            float Bend(Func<int, float> angle, int i) => MathF.Abs(angle(i + 1) - 2 * angle(i) + angle(i - 1));
+            float Change(int i) => AboutY(cleaned.Get(i, b1).Rotation) - AboutY(clean.Get(i, b1).Rotation);
+            var inside = Enumerable.Range(4, clean.Samples - 8).ToArray();
+            var swingBend = inside.Max(i => Bend(at => AboutY(clean.Get(at, b1).Rotation), i));
+            check(Energy(cleaned, b1) <= 1.02f * Energy(clean, b1) && inside.Max(i => Bend(Change, i)) < .25f * swingBend,
+                $"smooth adds no jitter to a clean swing sampled every frame ({degrees} degrees over {seconds} s, {samples} samples)");
+        }
 
         check(Bits(Applied(noisy, SmoothLayer(0, 0, 60)), Applied(noisy)), "smooth zero: strength 0 changes nothing");
         var still = Clip(61, 60, (_, _) => [T(Vector3.Zero), T(new Vector3(.2f, .1f, 0), Q(Vector3.UnitY, 30)), T(Vector3.UnitX)]);
@@ -987,6 +1011,13 @@ internal static class FixLayerFixture
     /// <summary>The sum of squared second differences of a bone's angle about Y.</summary>
     private static float Energy(MotionClip clip, int bone) => Enumerable.Range(1, clip.Samples - 2).Sum(i =>
         MathF.Pow(AboutY(clip.Get(i + 1, bone).Rotation) - 2 * AboutY(clip.Get(i, bone).Rotation) + AboutY(clip.Get(i - 1, bone).Rotation), 2));
+
+    /// <summary>The sum of squared changes of a bone's turn from one sample to the next, about any axis.</summary>
+    private static float Roughness(MotionClip clip, int bone)
+    {
+        Vector3 Turn(int i) => MotionCutter.Log(MotionEvaluator.Align(clip.Get(i + 1, bone).Rotation, clip.Get(i, bone).Rotation) * Quaternion.Inverse(clip.Get(i, bone).Rotation));
+        return Enumerable.Range(1, clip.Samples - 2).Sum(i => (Turn(i) - Turn(i - 1)).LengthSquared());
+    }
 
     private static float PositionEnergy(MotionClip clip, int bone) => Enumerable.Range(1, clip.Samples - 2).Sum(i =>
         (clip.Get(i + 1, bone).Position - 2 * clip.Get(i, bone).Position + clip.Get(i - 1, bone).Position).LengthSquared());

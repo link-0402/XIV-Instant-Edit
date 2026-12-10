@@ -32,8 +32,10 @@ internal static class ItemEffectModWrite
     /// game's, so a mod's own IMC file for the item would be lost; an IMC group or another option that edits the item's rows and
     /// applies first (a higher or equal group priority, or any group over the default files) would hide the save; and one that applies
     /// after it (a lower priority) would lose its edits under the save's whole rows. Only an option of the same single-choice group passes.
+    /// <paramref name="ownGroup"/> is the id of an IMC group that passes too: the item's part toggle group made here, which a set-up
+    /// rewrites together with the rows.
     /// </summary>
-    public static string? Problem(PenumbraModMeta meta, OptionRef option, ItemEffectTarget target)
+    public static string? Problem(PenumbraModMeta meta, OptionRef option, ItemEffectTarget target, string? ownGroup = null)
     {
         if (meta.FileCarriers().Any(carrier => meta.TryGetFile(carrier, target.ImcPath, out _)))
             return "This mod has its own IMC file for the item.";
@@ -47,7 +49,8 @@ internal static class ItemEffectModWrite
                 continue;
             if (group.Type == ModGroupType.Imc)
             {
-                if (Edits(json["Identifier"], target))
+                bool own = ownGroup != null && Guid.TryParse(group.Id, out var id) && Guid.TryParse(ownGroup, out var made) && id == made;
+                if (!own && Edits(json["Identifier"], target))
                     return $"The {group.Name} group also sets this item's IMC rows.";
                 continue;
             }

@@ -633,6 +633,9 @@ internal static class ModItemReaderScenarios
         /// <summary>The sidecar's replacements the graph is built with.</summary>
         public List<ResourceReplacement> Replacements { get; } = new();
 
+        /// <summary>The files the sidecar's ledger keeps (comparison keys): never listed as unused.</summary>
+        public IReadOnlySet<string>? Kept { get; set; }
+
         /// <summary>Writes a file and lists it in the default files, or in <paramref name="option"/> (in a folder of its name).</summary>
         public TestMod File(string gamePath, byte[] content, JObject? option = null, string? rel = null)
         {
@@ -674,19 +677,21 @@ internal static class ModItemReaderScenarios
 
         public static JObject Option(JObject group, int index) => (JObject)((JArray)group["Options"]!)[index];
 
-        public ModItems Read(IReadOnlyList<AddedItem>? added = null, FakeVanillaFiles? vanilla = null) => Open(added, vanilla).Items;
+        public ModItems Read(IReadOnlyList<AddedItem>? added = null, FakeVanillaFiles? vanilla = null, IItemCatalog? catalog = null)
+            => Open(added, vanilla, catalog).Items;
 
         /// <summary>The mod read as the window reads it: its items, and the graph and meta.json they were read from.</summary>
-        public (ModItems Items, ResourceGraph Graph, PenumbraModMeta Meta) Open(IReadOnlyList<AddedItem>? added = null, FakeVanillaFiles? vanilla = null)
+        public (ModItems Items, ResourceGraph Graph, PenumbraModMeta Meta) Open(IReadOnlyList<AddedItem>? added = null, FakeVanillaFiles? vanilla = null,
+            IItemCatalog? catalog = null)
         {
             added ??= [];
             var meta = PenumbraModMeta.Parse(new JObject
             {
                 ["FileVersion"] = 3, ["Name"] = "Test Mod", ["DefaultData"] = Defaults.DeepClone(), ["Groups"] = _groups.DeepClone(),
             }.ToString());
-            var graph = ResourceGraphBuilder.Build(GraphInput.ForMod(Folder, meta, added, Replacements, null, 1),
+            var graph = ResourceGraphBuilder.Build(GraphInput.ForMod(Folder, meta, added, Replacements, null, 1, kept: Kept),
                 new ModFileFactsCache(), vanilla ?? new FakeVanillaFiles(), CancellationToken.None);
-            return (ModItemReader.Read(graph, meta, added, new FakeCatalog()), graph, meta);
+            return (ModItemReader.Read(graph, meta, added, catalog ?? new FakeCatalog()), graph, meta);
         }
     }
 

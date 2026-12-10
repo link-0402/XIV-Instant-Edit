@@ -6,6 +6,7 @@ using System.Numerics;
 using InstantEdit.Services.Materials;
 using InstantEdit.Services.Previews;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Services.Stash;
 
 namespace InstantEdit.Studio.Services;
 
@@ -88,5 +89,77 @@ internal static class DyeableDomain
             meshes.AddRange(Meshes(model, referenced, reference, materialIndex));
         }
         return meshes.Count > 0 ? UvDomain.Build(meshes, width, height) : null;
+    }
+
+    /// <summary>
+    /// Of <paramref name="masks"/> (image files), the black-and-white ones (see <see cref="PartMasks.IsBlackAndWhite"/>) with a white
+    /// texel the models' meshes of the material draw, read at the size of <paramref name="diffusePath"/> as the build reads them
+    /// (see <see cref="DyeableBuild.MaskInside(DecodedTexture, int, int)"/>), in their order. Each mask is read once.
+    /// </summary>
+    public static List<string> UsedMasks(IReadOnlyList<string> masks, IReadOnlyList<DyeableModelRef> models, int materialIndex, string diffusePath)
+    {
+        if (masks.Count == 0)
+            return [];
+        var size = ImageFileCache.ReadHeader(diffusePath);
+        return size.Ok ? UsedMasks(masks, Build(models, materialIndex, size.Width, size.Height), size.Width, size.Height) : UsedMasks(masks, null, 0, 0);
+    }
+
+    /// <summary>
+    /// <see cref="UsedMasks(IReadOnlyList{string}, IReadOnlyList{DyeableModelRef}, int, string)"/> on a domain at
+    /// <paramref name="width"/> by <paramref name="height"/>. Without one (no mesh draws the material) every black-and-white mask
+    /// is kept; a mask that can't be read is dropped.
+    /// </summary>
+    internal static List<string> UsedMasks(IReadOnlyList<string> masks, int[]? domain, int width, int height)
+    {
+        var used = new List<string>();
+        foreach (var mask in masks)
+        {
+            DecodedTexture image;
+            try
+            {
+                image = DyeableBuild.Decode(mask);
+            }
+            catch (Exception)
+            {
+                continue;   // any image the decoders refuse is no mask
+            }
+            if (!PartMasks.IsBlackAndWhite(image))
+                continue;
+            if (domain == null)
+            {
+                used.Add(mask);
+                continue;
+            }
+            var inside = DyeableBuild.MaskInside(image, width, height);
+            for (var i = 0; i < inside.Length; i++)
+                if (inside[i] && domain[i] >= 0)
+                {
+                    used.Add(mask);
+                    break;
+                }
+        }
+        return used;
+    }
+
+    /// <summary>
+    /// The material name the model's first LOD-0 mesh on the material has in the model file ("/Top.mtrl"), through the
+    /// reference's links as the build resolves them; null when no mesh is on it or the file can't be read.
+    /// </summary>
+    public static string? MaterialNameIn(DyeableModelRef reference, int materialIndex)
+    {
+        IReadOnlyList<string> referenced;
+        try
+        {
+            referenced = ModelMaterialRewriter.ReadMeshMaterials(File.ReadAllBytes(reference.Path));
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        for (var slot = 0; slot < referenced.Count; slot++)
+            if (!string.IsNullOrEmpty(referenced[slot])
+                && ModelMaterialLinks.Resolve(ModelMaterialLinks.Stored(reference.Links, slot), slot, referenced, reference.Written) == materialIndex)
+                return referenced[slot];
+        return null;
     }
 }

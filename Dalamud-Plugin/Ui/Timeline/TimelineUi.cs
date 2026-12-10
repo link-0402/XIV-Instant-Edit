@@ -18,13 +18,13 @@ internal static class TimelineUi
         FontAwesomeIcon.Magic, FontAwesomeIcon.Toolbox, FontAwesomeIcon.EllipsisH,
     ];
     // Offset, amplitude, pose, symmetry, pin, fix, idle, swing, smooth motion, noise, look-at, link, repeat, balance, copy motion, expression mix,
-    // penetration and mouth shapes layers, by kind number; the removed kinds 13 and 15 (MotionLayerKinds.Removed) keep their slots, which nothing shows.
+    // penetration, mouth shapes, jiggle, impact and tail layers, by kind number; the removed kinds 13 and 15 (MotionLayerKinds.Removed) keep their slots, which nothing shows.
     public static readonly FontAwesomeIcon[] LayerIcons =
     [
         FontAwesomeIcon.Bone, FontAwesomeIcon.WaveSquare, FontAwesomeIcon.StreetView, FontAwesomeIcon.ArrowsAltH, FontAwesomeIcon.Thumbtack, FontAwesomeIcon.Wrench,
         FontAwesomeIcon.Wind, FontAwesomeIcon.Sync, FontAwesomeIcon.Feather, FontAwesomeIcon.Random, FontAwesomeIcon.Eye, FontAwesomeIcon.Handshake,
         FontAwesomeIcon.Redo, FontAwesomeIcon.Water, FontAwesomeIcon.BalanceScale, FontAwesomeIcon.Water, FontAwesomeIcon.Clone, FontAwesomeIcon.Smile,
-        FontAwesomeIcon.Bullseye, FontAwesomeIcon.Surprise,
+        FontAwesomeIcon.Bullseye, FontAwesomeIcon.Surprise, FontAwesomeIcon.Heartbeat, FontAwesomeIcon.HandPaper, FontAwesomeIcon.Cat,
     ];
 
     public static FontAwesomeIcon LaneIcon(TimelineLane lane) => LaneIcons[Math.Min((int)lane, LaneIcons.Length - 1)];

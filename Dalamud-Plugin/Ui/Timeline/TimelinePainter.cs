@@ -259,11 +259,12 @@ internal static class TimelinePainter
     /// and falling over the fade out; its keys as diamonds (the Motion keys layer's key poses, see
     /// <see cref="TimelineGeometry.KeyFrames"/>); and, when it is selected or under the pointer, handles where
     /// the fades end. A layer turned off is dimmed. <paramref name="loop"/> is the motion's loop length as the evaluator wraps keys
-    /// round it (<see cref="BonePosing.LoopFrames"/>), 0 for a clip that plays once.
+    /// round it (<see cref="BonePosing.LoopFrames"/>), 0 for a clip that plays once. An impact layer has a thin tick at each hit it
+    /// found (<paramref name="ticks"/>, by layer key).
     /// </summary>
     public static void DrawLayers(ImDrawListPtr drawList, TimelineEditor current, TimelineDocument doc, TimelineLayout layout,
         TimelineGeometry geometry, TimelineView view, Vector2 min, Vector2 max, float trackLeft, float rowsTop, float loop, TimelineHit hit,
-        IReadOnlySet<string>? synced = null)
+        IReadOnlySet<string>? synced = null, Func<string, ImmutableArray<int>>? ticks = null)
     {
         var pad = Theme.Scaled(2);
         var rounding = Theme.Scaled(3);
@@ -304,6 +305,13 @@ internal static class TimelinePainter
                 drawList.AddRect(new Vector2(x0 - 1, y0 - 1), new Vector2(x1 + 1, y1 + 1), TimelineUi.U32(Theme.Accent), rounding, ImDrawFlags.None, Theme.Scaled(2));
             if (layer.Fix?.Kind is MotionFixKind.NaturalJoints or MotionFixKind.Clipping && current.JointMarks is { } jointMarks && jointMarks.TryGetValue(layer.Key, out var marks))
                 DrawJointMarks(drawList, layer.Fix.Kind, marks, view, trackLeft, x0, x1, y0, y1, alpha);
+            if (layer.Kind == MotionLayerKind.Impact && ticks?.Invoke(layer.Key) is { IsDefaultOrEmpty: false } hits)
+                foreach (var frame in hits)
+                {
+                    var x = TimelineUi.Crisp(trackLeft + view.X(frame));
+                    if (x >= x0 && x <= x1 && x >= trackLeft && x <= max.X)
+                        drawList.AddLine(new Vector2(x, y0 + Theme.Scaled(2)), new Vector2(x, y1 - Theme.Scaled(2)), TimelineUi.U32(Theme.WithAlpha(Theme.Text, .7f * alpha)), line);
+                }
             var labelLeft = Math.Max(x0, trackLeft) + Theme.Scaled(4);
             var labelRight = x1 - Theme.Scaled(4);
             if (labelRight - labelLeft > Theme.Scaled(18))

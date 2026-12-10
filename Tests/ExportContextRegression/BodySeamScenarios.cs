@@ -40,7 +40,34 @@ internal static class BodySeamScenarios
         CheckKeepUnchanged();
         CheckBackups(testRoot);
         CheckCapture(testRoot);
+        CheckSecondClanMaterials();
         CheckViews();
+    }
+
+    /// <summary> Second-clan faces and Au Ra's b0101 skin load materials 100 ids past the ones the model names. </summary>
+    private static void CheckSecondClanMaterials()
+    {
+        const string faceModel = "chara/human/c1301/obj/face/f0001/model/c1301f0001_fac.mdl";
+        const string clanFace = "chara/human/c1301/obj/face/f0101/material/mt_c1301f0101_fac_a.mtrl";
+        const string raenFace = "chara/human/c1301/obj/face/f0001/material/mt_c1301f0001_fac_a.mtrl";
+        const string clanBody = "chara/human/c1301/obj/body/b0101/material/v0001/mt_c1301b0101_b.mtrl";
+        static NeckSeamMaterialInput Material(string path) => new(path, [], new Dictionary<string, byte[]>());
+        static NeckSeamModelInput Model(string path, params string[] materials) => new(path, [], materials.Select(Material).ToList());
+
+        Require(NeckSeamAnalyzer.MaterialFor(Model(faceModel, clanFace), "/mt_c1301f0001_fac_a.mtrl")?.GamePath == clanFace,
+            "skin seams: a second-clan face finds its f0101 material from the f0001 name the model gives");
+        Require(NeckSeamAnalyzer.MaterialFor(Model(TopPath, clanBody), "/mt_c0101b0001_b.mtrl")?.GamePath == clanBody,
+            "skin seams: a body part finds the race's b0101 skin from another race's b0001 name");
+        Require(NeckSeamAnalyzer.MaterialFor(Model(faceModel, clanFace, raenFace), "/mt_c1301f0001_fac_a.mtrl")?.GamePath == raenFace,
+            "skin seams: the exact material name wins over a shifted id");
+        Require(NeckSeamAnalyzer.MaterialFor(Model(faceModel, clanFace, "chara/human/c1301/obj/face/f0201/material/mt_c1301f0201_fac_a.mtrl"),
+                "/mt_c1301f0001_fac_a.mtrl") is null,
+            "skin seams: two shifted ids match neither");
+        Require(NeckSeamAnalyzer.MaterialFor(Model(faceModel, "chara/human/c1301/obj/face/f0102/material/mt_c1301f0102_fac_a.mtrl"),
+                "/mt_c1301f0001_fac_a.mtrl") is null &&
+                NeckSeamAnalyzer.MaterialFor(Model(faceModel, "chara/human/c1301/obj/face/f0101/material/mt_c1301f0101_fac_b.mtrl"),
+                "/mt_c1301f0001_fac_a.mtrl") is null,
+            "skin seams: a shifted id still needs the same face number and suffix");
     }
 
     // ---- Textures ------------------------------------------------------------------------------------

@@ -105,8 +105,8 @@ internal sealed class TimelineLayout
 
     /// <summary>Whether the layer can unfold into bone rows: an offset or pose with keys, or the Motion keys layer. Amplitudes, fixes, swings, smooth motions, noises, links, repeats, balances and penetrations have none.</summary>
     public static bool Unfolds(MotionLayer layer) => layer.Kind is not (MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Swing or MotionLayerKind.Smooth or
-        MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.Penetration) &&
-        (MotionEdits.IsMotionKeys(layer) || layer.Keys.Any(key => !key.Bones.IsEmpty));
+        MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.Penetration or MotionLayerKind.Impact or
+        MotionLayerKind.Jiggle or MotionLayerKind.Tail) && (MotionEdits.IsMotionKeys(layer) || layer.Keys.Any(key => !key.Bones.IsEmpty));
 
     /// <summary>
     /// Lays out <paramref name="doc"/>. <paramref name="visibleLength"/> gives the frames an event

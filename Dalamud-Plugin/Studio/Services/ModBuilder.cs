@@ -133,11 +133,11 @@ internal sealed class ModBuilder
                 report.CurrentItemName   = item.Subject.DisplayName;
 
                 RunItem(item, modPath, report, writtenMaterials, ct);
+                RunEffect(item, modPath, report);
 
                 // An item's metadata goes where the item goes.
                 var carrier = Carrier(item.Option);
-                if (item.Materials.Count > 0 && item.ImcOverrides != null)
-                    carrier.Imc.AddRange(item.ImcOverrides);
+                carrier.Imc.AddRange(item.ImcRows);
                 if (item.EqpOverride != null)
                     carrier.Eqp.Add(item.EqpOverride);
                 if (item.EstOverrides != null)
@@ -348,15 +348,16 @@ internal sealed class ModBuilder
             report.CurrentSubjectKey = first.Subject.Key;
             report.CurrentItemName   = first.Subject.DisplayName;
             var target = new Target(TargetKind.Item, first.Subject.Key);
-            // Variants written for this model point at v0001, which the group's entry has to say too.
-            bool forcesMaterial = items.Any(i => i.Materials.Count > 0 && i.ImcOverrides != null);
-            // Only an item whose materials force v0001 matters: the group would show them with its option off.
-            bool inOption = items.Any(i => i.Materials.Count > 0 && i.ImcOverrides != null && Known(i.Option).Length != 0);
+            // Variants written for this model point at v0001 or name an effect, which the group's entry has to say too.
+            bool forcesMaterial = items.Any(i => i.WritesImc);
+            // Only an item that writes its variants matters: the group would show them with its option off.
+            bool inOption = items.Any(i => i.WritesImc && Known(i.Option).Length != 0);
             var name = $"{first.Subject.DisplayName} Parts";
             for (int n = 2; names.Contains(name); n++)
                 name = $"{first.Subject.DisplayName} Parts ({n})";
             var plan = PartToggleGroups.Plan(name, slot, setId, attributes,
-                items.Select(i => i.ImcOverrides).FirstOrDefault(v => v != null), forcesMaterial, priority, inOption);
+                (items.FirstOrDefault(i => i.WritesImc) ?? items.FirstOrDefault(i => i.ImcOverrides != null))?.ImcOverrides,
+                forcesMaterial, priority, inOption);
 
             foreach (var tag in plan.OtherSlotTags)
                 report.Add(BuildOutcome.Skipped, BuildCategory.Meta, $"Part toggle {tag}", null,
@@ -691,6 +692,59 @@ internal sealed class ModBuilder
             Place(item.Option, gamePath, rel);
     }
 
+    /// <summary>
+    /// The effect set up for a gear item: its file under the set's effect number, and the other files a
+    /// library effect needs, where the item goes. The item's IMC rows name the number (see
+    /// <see cref="ItemBuildRequest.ImcRows"/>); an effect with a problem writes nothing.
+    /// </summary>
+    private void RunEffect(ItemBuildRequest item, string modPath, BuildReport report)
+    {
+        if (item.Effect is not { } effect)
+            return;
+        var target = new Target(TargetKind.Effect, item.Subject.Key);
+        var label  = effect.Label.Length > 0 ? effect.Label : "Effect";
+        Step(label);
+        if (effect.Problem is { } problem)
+        {
+            report.Add(BuildOutcome.Failed, BuildCategory.Effect, label, effect.GamePath.Length > 0 ? effect.GamePath : null, problem, target);
+            return;
+        }
+
+        var files = new List<(string GamePath, string Source, byte[]? Content, string Label)>
+        {
+            (effect.GamePath, effect.SourcePath, effect.Content, label),
+        };
+        files.AddRange(effect.Files.Select(file => (Services.Project.PathNormalizer.GamePath(file.Key), file.Value, (byte[]?)null, Path.GetFileName(file.Key))));
+        foreach (var (gamePath, source, content, name) in files)
+        {
+            if (!Services.Project.PathNormalizer.IsSafeRel(gamePath))
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.Effect, name, gamePath, "invalid game path: would write outside the mod folder", target);
+                continue;
+            }
+            if (content == null && !File.Exists(source))
+            {
+                report.Add(BuildOutcome.Failed, BuildCategory.Effect, name, gamePath,
+                    string.IsNullOrWhiteSpace(source) ? "no file set" : $"file not found ({source})", target);
+                continue;
+            }
+            // Two items using one library effect copy its other files once.
+            if (gamePath != effect.GamePath && Carrier(item.Option).Files.Exists(f => string.Equals(f.Key, gamePath, StringComparison.OrdinalIgnoreCase)))
+                continue;
+
+            var rel = RelFor(item.Option, gamePath);
+            var local = LocalPath(modPath, rel);
+            if (content != null)
+                File.WriteAllBytes(local, content);
+            else
+                File.Copy(source, local, true);
+            Place(item.Option, gamePath, rel);
+            var from = content != null ? $"the game's {Path.GetFileName(effect.GameSource)}" : Path.GetFileName(source);
+            report.Add(BuildOutcome.Ok, BuildCategory.Effect, name, gamePath,
+                gamePath == effect.GamePath ? $"from {from}, as effect {effect.Number} of the set" : $"from {from}", target);
+        }
+    }
+
     private void Step(string current)
     {
         _job.Report(new BuildProgress(_done, _total, current));
@@ -704,6 +758,7 @@ internal sealed class ModBuilder
         foreach (var item in _req.Items)
         {
             steps += item.AnimationFiles?.Count ?? 0;
+            steps += item.Effect != null ? 1 : 0;
             steps += item.ModelMaterialSlots.Count * item.MaterialRaces.Count;
             foreach (var model in item.Models)
                 steps += model.UseVariants && !model.UseDummy ? Math.Max(1, model.VariantPaths.Count) : 1;
@@ -1057,16 +1112,22 @@ internal sealed class ModBuilder
                 ? $"{Path.GetFileName(tex.SourcePath)} with opacity from {Path.GetFileName(tex.AlphaSourcePath)} in its blue channel{(note.Length > 0 ? $" ({note})" : string.Empty)}: {detail}"
                 : $"{Path.GetFileName(tex.SourcePath)} with alpha from {Path.GetFileName(tex.AlphaSourcePath)}: {detail}";
         else if (tex.UseDiffuseNormal)
-            detail = $"normal made from {Path.GetFileName(tex.SourcePath)}{HairAlphaNote(tex, mat.ShaderType)}: {detail}";
+            detail = $"{MadeNormalNote(tex, mat.ShaderType)}: {detail}";
         else if (note.Length > 0)
             detail = $"{note}: {detail}";
 
         return WriteTexture(texData, tex.Option, textureName, gamePath, rel, modPath, detail, report, source);
     }
 
-    /// <summary>" with the alpha of …" for a hair normal made from a diffuse with an alpha map, else nothing.</summary>
-    internal static string HairAlphaNote(TextureSlot tex, ShaderType shader)
-        => shader == ShaderType.Hair && !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? $" with the alpha of {Path.GetFileName(tex.AlphaSourcePath)}" : string.Empty;
+    /// <summary>What a normal made from a diffuse was made of: a hair's base normal with its alpha, else the diffuse (and a hair's alpha map).</summary>
+    internal static string MadeNormalNote(TextureSlot tex, ShaderType shader)
+    {
+        bool hair = shader == ShaderType.Hair;
+        var alpha = hair && !string.IsNullOrWhiteSpace(tex.AlphaSourcePath) ? Path.GetFileName(tex.AlphaSourcePath) : null;
+        if (hair && !string.IsNullOrWhiteSpace(tex.NormalSourcePath))
+            return $"{Path.GetFileName(tex.NormalSourcePath)} with the alpha of {alpha ?? Path.GetFileName(tex.SourcePath)}";
+        return $"normal made from {Path.GetFileName(tex.SourcePath)}{(alpha == null ? string.Empty : $" with the alpha of {alpha}")}";
+    }
 
     /// <summary>
     /// The textures written so far, by their bytes: the file of the first, its place, game path and name. A

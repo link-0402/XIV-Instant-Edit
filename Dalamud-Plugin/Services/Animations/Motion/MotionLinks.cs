@@ -165,10 +165,10 @@ internal static class MotionLinks
 
     /// <summary>
     /// Whether <paramref name="layer"/> follows a partner track: a link layer, a look-at layer that follows a partner, a pin layer with a pin
-    /// on a partner's bone, or a penetration layer.
+    /// on a partner's bone, a penetration layer, or an impact layer a partner hits.
     /// </summary>
     public static bool Tracked(MotionLayer layer) => layer.Kind == MotionLayerKind.Link || MotionLooks.FollowsPartner(layer) || MotionPins.FollowsPartner(layer) ||
-                                                     MotionPenetrations.FollowsPartner(layer);
+                                                     MotionPenetrations.FollowsPartner(layer) || MotionImpacts.FollowsPartner(layer);
 
     /// <summary>
     /// The keys of the partner tracks <paramref name="layer"/> follows: a link's, a look's or a penetration's own key, a pin layer's
@@ -188,7 +188,9 @@ internal static class MotionLinks
             yield break;
         if (layer.Kind != MotionLayerKind.Pin)
         {
-            yield return (layer.Key, links.For(layer.Key)!);
+            // An impact layer also hit by its own hands is on without its partner's track.
+            if (links.For(layer.Key) is { } track)
+                yield return (layer.Key, track);
             yield break;
         }
         foreach (var pin in PinChains.Acting(layer))
@@ -300,7 +302,8 @@ internal static class MotionLinks
         {
             if (linkBack != null && ReferenceEquals(layer, linkBack))
                 break;
-            if (layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration) && !MotionLooks.FollowsPartner(layer))
+            // An impact may read a partner too, and only jiggles soft bones no partner reads.
+            if (layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact) && !MotionLooks.FollowsPartner(layer))
                 own.Add(layer);
         }
         return MotionPins.WithoutPartnerPins(own);

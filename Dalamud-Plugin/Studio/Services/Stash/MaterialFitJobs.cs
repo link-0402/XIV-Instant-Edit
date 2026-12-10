@@ -197,8 +197,9 @@ internal sealed class MaterialFitJobs
     /// <param name="stashRoots">The folders extractions sit in (see <see cref="PackageImportPaths.StashRoots"/>).</param>
     /// <param name="openedFolders">The folders of loose files the user opened in the stash that are still there.</param>
     /// <param name="mergedFolders">The stash folders the user merged, by group.</param>
+    /// <param name="warn">Told why the part masks were left out, when finding them failed.</param>
     public static MaterialFitOutcome Run(MaterialFitRequest request, IReadOnlyList<string> stashRoots, IReadOnlyList<string> openedFolders,
-        CancellationToken cancel, IReadOnlyList<IReadOnlyList<string>>? mergedFolders = null)
+        CancellationToken cancel, IReadOnlyList<IReadOnlyList<string>>? mergedFolders = null, Action<Exception, string>? warn = null)
     {
         var path = request.ModelPath;
         var stamp = ModelStamp.Of(path);
@@ -211,9 +212,72 @@ internal sealed class MaterialFitJobs
 
         var fit = MaterialFit.Fit(facts.Materials, lookup.Find, request.Subject, request.NamingRace, request.OtherPreset, lookup.HairAlphaFor);
         cancel.ThrowIfCancellationRequested();
+        fit = WithPartMasks(fit, request, cancel, warn);
+        cancel.ThrowIfCancellationRequested();
         return ModelStamp.Of(path) == stamp
             ? new MaterialFitOutcome(fit, null, stamp)
             : new MaterialFitOutcome(null, BeingWritten(path), stamp);
+    }
+
+    /// <summary>
+    /// The fit with each candidate's part masks cut to those its meshes draw on, as the fit's model resolves them on Auto links
+    /// (see <see cref="DyeableDomain.UsedMasks(IReadOnlyList{string}, IReadOnlyList{DyeableModelRef}, int, string)"/>), and put
+    /// on its diffuse slot, each on Auto: a material kept as it is, or made dyeable later, still has them. A step the fit
+    /// doesn't need: when it fails, the fit is kept with no masks and <paramref name="warn"/> is told why.
+    /// </summary>
+    internal static MaterialFitResult WithPartMasks(MaterialFitResult fit, MaterialFitRequest request, CancellationToken cancel = default,
+        Action<Exception, string>? warn = null)
+    {
+        if (!fit.Candidates.Any(c => c.Masks.Count > 0))
+            return fit;
+        List<IReadOnlyList<string>> used;
+        try
+        {
+            // Gear ignores the race in its material names.
+            var model = new DyeableModelRef(request.ModelPath, [],
+                ModelMaterialLinks.WrittenNames(request.Subject, fit.Materials, request.NamingRace ?? default).ToArray());
+            used = new List<IReadOnlyList<string>>();
+            foreach (var candidate in fit.Candidates)
+            {
+                cancel.ThrowIfCancellationRequested();
+                used.Add(candidate.Masks.Count == 0 || candidate.Material < 0 || candidate.Material >= fit.Materials.Count
+                    ? candidate.Masks
+                    : DyeableDomain.UsedMasks(candidate.Masks, [model], candidate.Material, candidate.Diffuse));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            warn?.Invoke(ex, $"[Studio] Could not find the part masks for {Path.GetFileName(request.ModelPath)}");
+            return fit with { Candidates = fit.Candidates.Select(c => c.Masks.Count == 0 ? c : c with { Masks = [] }).ToList() };
+        }
+
+        // Put on the slots only once every candidate's are known, so a failure leaves none half written.
+        var candidates = new List<DyeableCandidate>();
+        for (var c = 0; c < fit.Candidates.Count; c++)
+        {
+            var candidate = fit.Candidates[c];
+            if (candidate.Masks.Count > 0 && candidate.Material >= 0 && candidate.Material < fit.Materials.Count
+                && fit.Materials[candidate.Material].Textures.FirstOrDefault(t => t.Type == TextureType.Diffuse) is { } diffuse)
+                diffuse.DyeableMasks = used[c].Select(path => new DyeableMask { Path = path }).ToList();
+            candidates.Add(candidate with { Masks = used[c] });
+        }
+        return fit with { Candidates = candidates };
+    }
+
+    /// <summary>
+    /// The part masks the stash has for a dyeable material, as Fit to model finds them: the material's name in the item's first
+    /// model (see <see cref="DyeableDomain.MaterialNameIn"/>), its set's masks there (see <see cref="FoundTextures.PartMasks"/>), and
+    /// of those the ones the build's models draw on. Empty for a model in no stash folder. Reads images: off the draw thread.
+    /// </summary>
+    public static IReadOnlyList<string> PartMasksFor(DyeableBuildSource source, IReadOnlyList<string> stashRoots, IReadOnlyList<string> openedFolders,
+        CancellationToken cancel, IReadOnlyList<IReadOnlyList<string>>? mergedFolders = null)
+    {
+        if (source.Models.Count == 0 || DyeableDomain.MaterialNameIn(source.Models[0], source.MaterialIndex) is not { } name)
+            return [];
+        var lookup = ModelTextureLookup.Open(source.Models[0].Path, stashRoots, openedFolders, cancel, mergedFolders);
+        var masks = lookup.Find(name).PartMasks;
+        cancel.ThrowIfCancellationRequested();
+        return DyeableDomain.UsedMasks(masks, source.Models, source.MaterialIndex, source.DiffusePath);
     }
 
     /// <summary>Whether another program holds the file open to write it (Blender saving it, say), so it can't be read.</summary>

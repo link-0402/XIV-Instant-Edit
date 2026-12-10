@@ -51,7 +51,8 @@ internal sealed record LinkView(WorkspaceKey Key, string Name, string GamePath, 
 
 /// <summary>
 /// What follows a partner track: a link layer, a look-at layer (<see cref="MotionLooks.AsLink"/>), a pin on a partner's bone
-/// (<see cref="MotionPins.AsLink"/>), or a penetration layer's giving or receiving side (<see cref="MotionPenetrations.AsLink"/>).
+/// (<see cref="MotionPins.AsLink"/>), a penetration layer's giving or receiving side (<see cref="MotionPenetrations.AsLink"/>), or an
+/// impact layer a partner hits (<see cref="MotionImpacts.AsLink"/>).
 /// </summary>
 internal enum LinkFollow : byte
 {
@@ -60,6 +61,7 @@ internal enum LinkFollow : byte
     Pin,
     Giving,
     Receiving,
+    Impact,
 }
 
 /// <summary>
@@ -191,7 +193,8 @@ internal sealed class PartnerLinks : IDisposable
     /// so a missing view won't come. This side's states come before the partner's. A look-at layer that follows a partner plans
     /// as its link (<see cref="MotionLooks.AsLink"/>) with the same states and size ratio, its inputs marked as a look: the
     /// partner's bone sits at its model position times the partner's size over this actor's, in this character's space. A penetration
-    /// layer plans as its link (<see cref="MotionPenetrations.AsLink"/>) too, marked by its role. Pure.
+    /// layer plans as its link (<see cref="MotionPenetrations.AsLink"/>) too, marked by its role, and an impact layer a partner hits as
+    /// its (<see cref="MotionImpacts.AsLink"/>), sized as a look. Pure.
     /// </summary>
     public static (LinkState State, LinkInputs? Inputs) Plan(WorkspaceKey self, MotionLayer layer, LinkView? me, LinkView? partner, bool gposing,
         bool presetExists, bool selfFailed = false, bool partnerFailed = false)
@@ -199,6 +202,8 @@ internal sealed class PartnerLinks : IDisposable
         if (layer.Link == null && layer.Penetration is { } penetration && MotionPenetrations.FollowsPartner(layer))
             return Plan(self, MotionPenetrations.AsLink(layer), penetration.Role == PenetrationRole.Giving ? LinkFollow.Giving : LinkFollow.Receiving, me, partner,
                 gposing, presetExists, selfFailed, partnerFailed, penetration.Target);
+        if (layer.Link == null && MotionImpacts.FollowsPartner(layer))
+            return Plan(self, MotionImpacts.AsLink(layer), LinkFollow.Impact, me, partner, gposing, presetExists, selfFailed, partnerFailed);
         var look = layer.Link == null && MotionLooks.FollowsPartner(layer);
         if ((layer.Link ?? (look ? MotionLooks.AsLink(layer) : null)) is not { } link)
             return (LinkState.NotOpen, null);
@@ -246,8 +251,8 @@ internal sealed class PartnerLinks : IDisposable
 
     /// <summary>
     /// The partner tracks a layer that may change the motion follows, by track key: a link layer's own link, a look at a partner's or a
-    /// penetration's as a link (<see cref="MotionLooks.AsLink"/>, <see cref="MotionPenetrations.AsLink"/>, with its opening), all under the
-    /// layer's key, and each pin on a partner's bone (<see cref="MotionPins.Followed"/>). None for every other layer, and for one that is off itself.
+    /// penetration's as a link (<see cref="MotionLooks.AsLink"/>, <see cref="MotionPenetrations.AsLink"/>, with its opening) or an impact's a
+    /// partner hits (<see cref="MotionImpacts.AsLink"/>), all under the layer's key, and each pin on a partner's bone (<see cref="MotionPins.Followed"/>). None for every other layer, and for one that is off itself.
     /// </summary>
     private static IEnumerable<(string Key, MotionLink Link, LinkFollow Follow, PenetrationTarget Target)> Followed(MotionLayer layer)
     {
@@ -258,6 +263,8 @@ internal sealed class PartnerLinks : IDisposable
         else if (MotionPenetrations.MayChange(layer) || MotionPenetrations.Sounds(layer))
             yield return (layer.Key, MotionPenetrations.AsLink(layer), layer.Penetration!.Role == PenetrationRole.Giving ? LinkFollow.Giving : LinkFollow.Receiving,
                 layer.Penetration.Target);
+        else if (MotionImpacts.Searches(layer) && MotionImpacts.FollowsPartner(layer))
+            yield return (layer.Key, MotionImpacts.AsLink(layer), LinkFollow.Impact, default);
         else
             foreach (var (key, link) in MotionPins.Followed(layer))
                 yield return (key, link, LinkFollow.Pin, default);
@@ -463,7 +470,8 @@ internal sealed class PartnerLinks : IDisposable
     /// Builds the track of <paramref name="inputs"/> on a worker, at the partner's bone: for a link the partner's own edits above its
     /// link back, for a look, a pin or a giving side every partner layer but links, looks at a partner, penetrations and pins on one.
     /// A giving side's is the partner's skin opening (<see cref="MotionPenetrations.OpeningTrack"/>). A receiving side's is the partner's
-    /// shaft (<see cref="MotionPenetrations.ShaftTrack"/>), its giving layer run against this side's skin opening.
+    /// shaft (<see cref="MotionPenetrations.ShaftTrack"/>), its giving layer run against this side's skin opening. An impact layer's is the
+    /// partner's hitters (<see cref="MotionImpacts.HitterTrack"/>), from the partner's edits as a look's.
     /// </summary>
     private static void Start(Entry entry, LinkInputs inputs)
     {
@@ -483,6 +491,11 @@ internal sealed class PartnerLinks : IDisposable
         {
             entry.Task = Task.Run(() => MotionPenetrations.OpeningTrack(inputs.Played, MotionLooks.PartnerOwn(layers), inputs.Target, inputs.Skin, inputs.Ratio,
                 token, buffer), token);
+            return;
+        }
+        if (inputs.Follow == LinkFollow.Impact)
+        {
+            entry.Task = Task.Run(() => MotionImpacts.HitterTrack(inputs.Played, MotionLooks.PartnerOwn(layers), inputs.Ratio, token, buffer), token);
             return;
         }
         var own = inputs.Follow is LinkFollow.Look or LinkFollow.Pin ? MotionLooks.PartnerOwn(layers)

@@ -135,6 +135,15 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     private Task<FaceCopyOutcome>? libraryTask;
     private FaceLibrarySave? librarySave;
     private (FaceLibrarySave Save, string Text)? libraryAsk;
+    // Use on this event: ticked again each time this actor's Save opens the save popup, which draws it only for that actor; unticked
+    // for every other actor. A library save that worked, for the workspace to take.
+    private bool useOnEvent;
+    private LibraryFaceUse? libraryUse;
+    // Use for: unticked again each time the save popup opens, and the expression chosen (null: the one that plays the face, else the first).
+    private bool useFor;
+    private string? useForKey;
+    // The face session a library save started from (its clip key) and the event it was opened from: Back may change both before it ends.
+    private (string Clip, FaceOrigin? Origin)? libraryFrom;
     // The undo running is a library save's, which leaves the open clip as it is.
     private bool undoLibrary;
     // The undo running is a batch's that wrote nothing of the open clip: this row only says how it ended, and the clip stays as it is.
@@ -170,6 +179,43 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
 
     /// <summary>A clip's turn in Save every actor's <see cref="Batch"/>, saving to <see cref="Target"/>.</summary>
     private sealed record BatchTurn(Guid Batch, SaveBatchRun.Target Target, BatchStep Step, string? Text = null);
+
+    /// <summary>The face event the open face session came from (Edit face), null for none; set by the workspace.</summary>
+    public Func<FaceOrigin?>? EditedFrom { get; set; }
+
+    /// <summary>
+    /// The save popup opened: Use on this event is ticked again for the actor whose Save opened it (<paramref name="pressed"/>), the one
+    /// actor it shows, and unticked for the others; Use for unticked, its expression the face's own again, and a failed read of the
+    /// expressions tried again.
+    /// </summary>
+    internal void PopupOpened(bool pressed)
+    {
+        useOnEvent = pressed;
+        useFor = false;
+        useForKey = null;
+        session.RetryExpressionChoices();
+    }
+
+    /// <summary>The library save that worked since the last call (<see cref="LibraryFaceUse"/>), once; null for none.</summary>
+    internal LibraryFaceUse? TakeLibraryUse()
+    {
+        var use = libraryUse;
+        libraryUse = null;
+        return use;
+    }
+
+    /// <summary>
+    /// After Back from a library save with Use on this event: the status says the face went into <paramref name="use"/>'s library, and when the
+    /// event wasn't <paramref name="found"/>, that the face is to be chosen on it; and how Use for went.
+    /// </summary>
+    internal void UsedLibraryFace(LibraryFaceUse use, bool found)
+    {
+        saveMessage = Joined(found ? $"Saved into {use.LibraryName}. Save the animation to keep it." : $"Saved into {use.LibraryName}.", use.Expression);
+        saveError = Joined(found ? null : "The face event wasn't found. Choose the face on it.", use.ExpressionError);
+    }
+
+    /// <summary>Two status sentences as one line; either may be missing.</summary>
+    private static string? Joined(string? first, string? second) => first == null ? second : second == null ? first : $"{first} {second}";
 
     /// <summary>A library's name as the settings keep it, by mod folder; for when Penumbra's isn't known.</summary>
     public Func<string, string?>? StoredLibraryName { get; set; }
@@ -278,12 +324,13 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// <summary>
     /// A clip was read: another clip starts over with a new mod of its own name; one opened again with a
     /// saved edit's layers (Edit again) saves over that edit's file when it can. Those choices are every workspace's
-    /// (<see cref="TimelineSaveSettings"/>): only a clip read in the shown workspace changes them.
+    /// (<see cref="TimelineSaveSettings"/>): only a clip read in the shown workspace changes them. <paramref name="libraryBack"/>: the timeline
+    /// a library save went Back to by itself (Use on this event), which takes over that save's Live.
     /// </summary>
-    public void Loaded(AnimationTimelineSource loaded, bool sameClip, bool editAgain)
+    public void Loaded(AnimationTimelineSource loaded, bool sameClip, bool editAgain, bool libraryBack = false)
     {
         // Another clip forgets a save's Live, judged by the key: the save's own re-read keeps it, as a reopen of the same clip does.
-        liveClip = WorkspaceChoice.SaveLiveAfterRead(liveClip, TimelineSession.ClipKey(loaded));
+        liveClip = WorkspaceChoice.SaveLiveAfterRead(liveClip, TimelineSession.ClipKey(loaded), libraryBack);
         canReplace = CanReplace(loaded, loaded.Document);
         session.BakedClip = BakedAfterRead(session.BakedClip, bakedClip, retimedClip == TimelineSession.ClipKey(loaded), loaded, sameClip, editAgain);
         bakedClip = null;
@@ -611,17 +658,19 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var column = ImGui.GetCursorPosX() + Theme.Scaled(110);
         DrawDestination(loaded, doc.Face != null, column);
         if (settings.Destination == AnimationDestination.Library)
-            DrawLibrary(column);
+            DrawLibrary(column, loaded);
         else
             DrawAllRaces(loaded, doc, showRaces);
     }
 
     /// <summary>
-    /// The faces and lips this clip's save copies (<see cref="SaveResourceRows.ExpressionCounts"/>); none without an open document
-    /// or for a face session.
+    /// The faces and lips this clip's save copies (<see cref="SaveResourceRows.ExpressionCounts"/>, into the saved mod with
+    /// <paramref name="intoMod"/>, its sets from your libraries <paramref name="ownPacks"/>, <see cref="OwnLibrarySets"/>); none without an open
+    /// document or for a face session.
     /// </summary>
-    internal (int Faces, int Lips) ExpressionCounts() =>
-        session.Editor?.Document is { Face: null } doc ? SaveResourceRows.ExpressionCounts(doc, session.Catalog.Data.ResidentMotions) : (0, 0);
+    internal (int Faces, int Lips) ExpressionCounts(bool intoMod = false, IReadOnlySet<string>? ownPacks = null) =>
+        session.Editor?.Document is { Face: null } doc
+            ? SaveResourceRows.ExpressionCounts(doc, session.Catalog.Data.ResidentMotions, intoMod, ownPacks) : (0, 0);
 
     /// <summary>The save popup's Expressions to row for this clip's save to <paramref name="d"/>, or null.</summary>
     internal SaveResourceRow? ExpressionsRow(AnimationDestination d) => ExpressionsRow(d, ExpressionCounts());
@@ -655,14 +704,59 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// </summary>
     internal string? SaveLibraryPack { get; set; }
 
+    // The face sets of the open clip from your libraries, read when the save popup opens (ReadOwnLibraryFaces), with the clip they were read for.
+    private (string Clip, Task<OwnLibraryFaces> Read)? ownFaces;
+
+    /// <summary>
+    /// The save popup opened: reads which face sets the open clip's timeline names its collection gives for its face folder from one of your
+    /// Instant Edit libraries, as its save reads them, and whether a save in place or into a new option of <paramref name="optionMod"/> leaves
+    /// them there (<see cref="AnimationEditService.OwnLibraryFacesAsync"/>), off the framework thread. Nothing for a timeline that names no set.
+    /// </summary>
+    internal void ReadOwnLibraryFaces(string? optionMod)
+    {
+        ownFaces = null;
+        if (session.Animations is not { } service || session.Source is not { } loaded || session.Editor?.Document is not { Face: null } doc ||
+            session.CatalogKey is not { } key)
+            return;
+        var sets = new[] { doc.FacePack }
+            .Concat(doc.Events.IsDefault ? [] : doc.Events.Where(ev => ev.Lane is TimelineLane.Expression or TimelineLane.LipSync).Select(ev => ev.Pack))
+            .OfType<string>().Where(set => set.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (sets.Length == 0)
+            return;
+        var log = session.Log;
+        ownFaces = (TimelineSession.ClipKey(loaded), Task.Run(async () =>
+        {
+            try
+            {
+                return await service.OwnLibraryFacesAsync(loaded, key.RaceCode, key.Face, sets, optionMod);
+            }
+            catch (Exception e)
+            {
+                log.Warning(e, "Couldn't read which faces come from your expression libraries.");
+                return new OwnLibraryFaces(new HashSet<string>(), false, optionMod, false);
+            }
+        }));
+    }
+
+    /// <summary>
+    /// The face sets of the open clip a save to <paramref name="d"/> copies into the mod as from your libraries (<see cref="ReadOwnLibraryFaces"/>,
+    /// <see cref="OwnLibraryFaces.For"/>), a new option's into <paramref name="optionMod"/> (null: the popup's, the mod read); null until read.
+    /// </summary>
+    internal IReadOnlySet<string>? OwnLibrarySets(AnimationDestination d, string? optionMod = null) =>
+        ownFaces is { Read.IsCompletedSuccessfully: true } read && session.Source is { } shown && TimelineSession.ClipKey(shown) == read.Clip
+            ? read.Read.Result.For(d, optionMod ?? read.Read.Result.OptionMod) : null;
+
+    /// <summary>The read of <see cref="ReadOwnLibraryFaces"/> still runs: the save popup's Save waits for it.</summary>
+    internal bool OwnLibraryFacesReading => ownFaces is { Read.IsCompleted: false };
+
     /// <summary>
     /// Why this clip's save to <paramref name="d"/> builds its faces and lips again (<see cref="SaveResourceRows.KeepExpressionsProblem"/>), with
-    /// the expression library playing as <paramref name="libraryPack"/>.
+    /// the expression library playing as <paramref name="libraryPack"/> and the clip's faces from your libraries as read (<see cref="OwnLibrarySets"/>).
     /// </summary>
     internal string? KeepExpressionsProblem(AnimationDestination d, bool intoMod, string? libraryPack) =>
         session.Editor is { } editor
-            ? SaveResourceRows.KeepExpressionsProblem(d, intoMod, editor.History.Saved, editor.Document, AllRacesOn, RacesBuilt, ExpressionCounts().Faces,
-                KeptInLibrary(editor.History.Saved, libraryPack))
+            ? SaveResourceRows.KeepExpressionsProblem(d, intoMod, editor.History.Saved, editor.Document, AllRacesOn, RacesBuilt,
+                ExpressionCounts(intoMod, OwnLibrarySets(d)).Faces, KeptInLibrary(editor.History.Saved, libraryPack))
             : "No clip is open.";
 
     /// <summary>Whether the faces and lips <paramref name="saved"/> plays come from the expression library's pack, lips' pack included.</summary>
@@ -808,9 +902,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     }
 
     /// <summary>
-    /// Save to Library's own lines: Library (your expression libraries, then New library with a name field) and Face name.
+    /// Save to Library's own lines: Library (your expression libraries, then New library with a name field) and Face name; Use on this event
+    /// for a face opened from one, and Use for with its expression.
     /// </summary>
-    private void DrawLibrary(float column)
+    private void DrawLibrary(float column, AnimationTimelineSource loaded)
     {
         var list = libraries ?? [];
         var chosen = LibrarySaveRules.Choice([.. list.Select(l => l.ModDirectory)], libraryChoice);
@@ -847,7 +942,48 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         ImGui.InputTextWithHint("##timeline-face-name", "Name", ref faceStem, 32);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(LibrarySaveRules.Motion(faceStem) is { } motion ? $"The face's name in the library: {motion}." : "The face's name in the library.");
+        // A face opened from an animation's face event (Edit face): that event can play the saved face.
+        if (EditedFrom?.Invoke() is { } origin)
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.Checkbox("Use on this event##timeline-library-use", ref useOnEvent);
+            if (ImGui.IsItemHovered())
+                ImGui.SetTooltip($"{origin.Label} at {origin.Start} plays it at its own length.");
+        }
+        DrawUseFor(loaded);
     }
+
+    /// <summary>Use for: a tick and the expression that plays the saved face from a new mod, the one that plays the face opened first.</summary>
+    private void DrawUseFor(AnimationTimelineSource loaded)
+    {
+        var choices = session.ExpressionChoices();
+        var chosen = ChosenExpression(choices, loaded);
+        ImGui.AlignTextToFramePadding();
+        using (ImRaii.Disabled(chosen == null))
+            ImGui.Checkbox("Use for##timeline-library-use-for", ref useFor);
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+            ImGui.SetTooltip(choices.IsDefault ? "Reading the expressions." : chosen == null ? "No expression can play it." : $"{chosen.Name} plays it from a new mod.");
+        ImGui.SameLine(0, Theme.Gap);
+        ImGui.SetNextItemWidth(Theme.Scaled(150));
+        using (ImRaii.Disabled(!useFor || chosen == null))
+        using (var combo = ImRaii.Combo("##timeline-library-expression", chosen?.Name ?? ""))
+        {
+            if (combo.Success)
+            {
+                foreach (var choice in choices)
+                    if (ImGui.Selectable($"{choice.Name}##{choice.Key}", choice == chosen))
+                        useForKey = choice.Key;
+            }
+            else if (chosen != null && LinkUi.ComboWheel.Steps() is var steps and not 0)
+                useForKey = LinkUi.ComboWheel.Pick([.. choices.Select(c => c.Key)], chosen.Key, steps);
+        }
+        if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled) && chosen != null)
+            ImGui.SetTooltip("The expression that plays it.");
+    }
+
+    /// <summary>The expression Use for plays (<see cref="ExpressionUse.Chosen"/>): the one chosen, else the one that plays the face opened.</summary>
+    private ExpressionChoice? ChosenExpression(ImmutableArray<ExpressionChoice> choices, AnimationTimelineSource loaded) =>
+        ExpressionUse.Chosen(choices, useForKey, loaded.MotionTarget.Clip.Name);
 
     /// <summary>The library the next save goes into, or null for a new one; with its name either way.</summary>
     private (InstantEditLibrary? Library, string Name) ChosenLibrary()
@@ -916,8 +1052,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             return;
         }
         // Save waits for the game's faces when they matter (LibrarySaveRules.FaceNameProblem): an unedited face under its own name needs none.
+        // Use for goes with the save, also through a yes to replace a face of the same name.
+        var expression = useFor && ChosenExpression(session.ExpressionChoices(), loaded) is { } use ? new ExpressionUseTarget(use.Key, use.Name) : null;
         var save = new FaceLibrarySave(session.Fresh(loaded), current.Document, new FaceCopyTarget(library, library == null ? name : null), motion,
-            GameFaceNames() ?? new HashSet<string>(StringComparer.Ordinal), false);
+            GameFaceNames() ?? new HashSet<string>(StringComparer.Ordinal), false, expression);
         saveError = null;
         saveMessage = null;
         KeepLive(loaded);
@@ -926,6 +1064,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var modGone = timelinePreview.ModGone(take: true);
         var service = session.Animations!;
         librarySave = save;
+        libraryFrom = (TimelineSession.ClipKey(loaded), EditedFrom?.Invoke());
         libraryTask = Task.Run(async () =>
         {
             await modGone();
@@ -1035,6 +1174,23 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         }
         else
             saveMessage = $"{outcome.LibraryName} already has this face.";
+        // Use for: the expression's new mod, or why there is none; the library save stands either way.
+        if (outcome.Asks.IsEmpty)
+        {
+            saveMessage = Joined(saveMessage, outcome.Expression);
+            saveError = outcome.ExpressionError;
+        }
+        // The library holds the face now: the face session's edits count as saved, so Back goes, and the event it came from may play it.
+        // Only while that face session is still open (Back can leave it during the save), opened from the same event; a cancelled Use for
+        // leaves the face open.
+        if (outcome.Asks.IsEmpty && save is { Document.Face: { } face } && libraryFrom is { } from && session.Source is { } open &&
+            TimelineSession.ClipKey(open) == from.Clip)
+        {
+            session.Editor?.MarkSaved();
+            libraryUse = new LibraryFaceUse(save.Name, outcome.Pack, face.Frames, outcome.LibraryName,
+                LibrarySaveRules.OnEvent(useOnEvent, from.Origin != null && from.Origin == EditedFrom?.Invoke(), outcome), outcome.Expression,
+                outcome.ExpressionError);
+        }
     }
 
     /// <summary>The question when the library has another face of the save's name: replace it, or leave the library as it is.</summary>
@@ -1543,7 +1699,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         // The Expressions tick off: faces and lips stay as last saved, where nothing about them changed since. Without the face folder the
         // save copies no face and makes no lips; the timeline plays them as it already does.
         if (SaveKeepsExpressions && SaveResourceRows.KeepExpressionsProblem(place, facesIntoMod, current.History.Saved, document, races, RacesBuilt,
-                ExpressionCounts().Faces, KeptInLibrary(current.History.Saved, SaveLibraryPack)) == null)
+                ExpressionCounts(facesIntoMod, OwnLibrarySets(place, option?.ModDirectory)).Faces, KeptInLibrary(current.History.Saved, SaveLibraryPack)) == null)
             faces = null;
         jobBuilds = faces == null ? null : (TimelineSession.ClipKey(loaded), races, SkippedKey());
         saveTask = Task.Run(async () =>

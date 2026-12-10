@@ -435,6 +435,8 @@ public sealed class Plugin : IDalamudPlugin
             _physics = new Services.Physics.PhysicsBuilderService(pi, _penumbra.Ipc, _penumbra.Physics, _penumbra.Previews, data, framework, objects, clientState, skeletons,
                 hairSkeletons, log, _config, SaveConfiguration,
                 configDirectory, () => TextureFiles.EnsureCacheRoot(_config.TextureCacheDirectory));
+            // A save into another mod adds a save history row, which undoes it.
+            _physics.History = _history;
             // Hair skeleton exports fit chest and butt shapes to your body when the hair is for your race.
             _penumbra.HairSkeletons.PlayerRace = () => framework.RunOnFrameworkThread(
                 () => (int?)Services.Physics.PhysicsLiveReader.ReadLocalPlayer(objects, clientState.IsGPosing).Character?.Race);
@@ -451,6 +453,7 @@ public sealed class Plugin : IDalamudPlugin
             _timelineWindow.MeasureClipBody = _physics.MeasureClipBodyAsync;
             // Penetration layers aim at the skin opening, read from each actor's drawn body with its Customize+ profile.
             _timelineWindow.ReadOpenings = _physics.Openings.ReadAsync;
+            _timelineWindow.ReadImpactBody = _physics.Openings.ReadImpactAsync;
             // A redraw can load other physics files (a physics mod switched on): the Timeline reads them again.
             _penumbra.Ipc.ObjectRedrawn += _ => Ui.Timeline.TimelineSession.PhysicsMayHaveChanged();
             // A redraw can change a body without a new draw object: a penetration layer reads that actor's body again.
@@ -637,6 +640,8 @@ public sealed class Plugin : IDalamudPlugin
                 _penumbra.ExportGate, () => _studio.CacheRoot, () => _config.Studio.ModAuthor,
                 () => _config.SoundEffectLibraries);
             _itemEffects = new Ui.ItemEffects.ItemEffectsWindow(itemEffectService, framework, objects, log);
+            // The Mod Browser's set-ups pick an item's effect from the same list.
+            _studio.ItemEffects = itemEffectService;
             _window.AttachItemEffects((row, actor, copies) =>
             {
                 if (copies != null)
@@ -1046,8 +1051,19 @@ public sealed class Plugin : IDalamudPlugin
             _ => InStore(mainBackups, file),
         };
 
+        // A physics save into another mod through the builder's own undo of its edit; refused while the Physics window works (asked on the
+        // framework thread, the window is made after this), and that window drops its own Undo for it after.
+        var physics = _physics;
+        var physicsUndo = new Services.History.PhysicsUndoer(physics.UndoOwnerRefusalAsync, async edit =>
+            {
+                var warnings = await physics.UndoOwnerFromHistoryAsync(edit).ConfigureAwait(false);
+                await framework.RunOnFrameworkThread(() => _physicsWindow?.HistoryUndone(edit)).ConfigureAwait(false);
+                return warnings;
+            },
+            () => framework.RunOnFrameworkThread(() => _physicsWindow?.HistoryUndoBlock).GetAwaiter().GetResult());
+
         return new Services.History.HistoryUndo(_history,
-            Services.History.HistoryUndoers.Build(preview, model, texture, compressionUndo, refit, animation, modBrowser, soundLibrary, heelsUndo),
+            Services.History.HistoryUndoers.Build(preview, model, texture, compressionUndo, refit, animation, modBrowser, soundLibrary, physicsUndo, heelsUndo),
             Services.History.HistoryImport.HashFile, BackupExists, ModFolderOf);
     }
 

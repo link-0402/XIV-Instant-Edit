@@ -448,11 +448,7 @@ internal sealed partial class ModCheck
     }
 
     /// <summary>Files this plugin or Penumbra keep for themselves: temporary files and backups.</summary>
-    private static bool IsHousekeeping(string relPath)
-        => relPath.EndsWith(".bak", StringComparison.OrdinalIgnoreCase)
-        || relPath.EndsWith(".instant-edit-tmp", StringComparison.OrdinalIgnoreCase)
-        || relPath.EndsWith(PenumbraModMeta.BackupSuffix, StringComparison.OrdinalIgnoreCase)
-        || relPath.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+    private static bool IsHousekeeping(string relPath) => UnusedFiles.IsHousekeeping(relPath);
 
     private string? FileAt(string relPath)
     {

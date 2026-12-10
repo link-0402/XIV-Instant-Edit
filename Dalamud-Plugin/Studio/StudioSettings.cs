@@ -117,9 +117,6 @@ public sealed class StudioSettings
     /// <summary>The build window's stage tab last shown (Browse, Details, Mod Info, Build).</summary>
     public int LastStage { get; set; } = (int)StageId.ModInfo;
 
-    /// <summary>Height of the metadata section under the Details tree, at 100% UI scale.</summary>
-    public float MetaPaneHeight { get; set; } = 220;
-
     // ── Defaults for new content ─────────────────────────────────────────────
     // New texture slots always start on Auto (see TextureCompression.Auto).
 
@@ -128,9 +125,15 @@ public sealed class StudioSettings
 
     /// <summary>
     /// The mask hair materials in the build window start from: a made hair mask takes its red, green and blue, and
-    /// its alpha when it has one (see <see cref="Services.HairMask"/>). Empty makes the mask with bands of its own.
+    /// its alpha from the hair's diffuse (see <see cref="Services.HairMask"/>). Empty makes the mask with bands of its own.
     /// </summary>
     public string HairBaseMask { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The normal hair materials in the build window start from: a hair normal made from its diffuse takes its red, green
+    /// and blue, and the hair's opacity as its alpha (see <see cref="Services.DiffuseNormal"/>). Empty makes the normal's bumps from the diffuse.
+    /// </summary>
+    public string HairBaseNormal { get; set; } = string.Empty;
 
     /// <summary>Last .package file opened in the Sims 4 importer.</summary>
     public string LastSimsPackagePath { get; set; } = string.Empty;
@@ -195,11 +198,12 @@ public sealed class StudioSettings
     /// <summary>Replaced whole, never changed in place (see <see cref="Services.CleanUp.PendingCleanup"/>), so a save reading it while a worker adds a file sees one list or the other.</summary>
     public List<PendingFile> PendingCleanup { get; set; } = new();
 
-    /// <summary>Whether an item has any saved models or materials, regardless of modpack membership.</summary>
+    /// <summary>Whether an item has any saved models, materials or effect, regardless of modpack membership.</summary>
     public bool HasWork(uint key)
         => (MaterialsByItem.TryGetValue(key, out var m) && m.Count > 0)
         || (ModelsByItem.TryGetValue(key, out var r) && r.Any(x => !string.IsNullOrWhiteSpace(x.SourcePath) || x.UseVariants || x.UseDummy))
-        || (AnimationsByItem.TryGetValue(key, out var a) && a.HasWork);
+        || (AnimationsByItem.TryGetValue(key, out var a) && a.HasWork)
+        || (MetaByItem.TryGetValue(key, out var meta) && meta.Effect != null);
 
     /// <summary>Puts a folder at the top of the recent list.</summary>
     public void TouchRecent(string folder)

@@ -14,16 +14,24 @@ using SixLabors.ImageSharp.PixelFormats;
 
 namespace InstantEdit.Studio.Services;
 
-/// <summary> What a builder material's Make dyeable reads: its diffuse file, its settings and the models that draw it. </summary>
-internal sealed record DyeableBuildSource(string DiffusePath, float Grouping, bool KeepShading, int MaterialIndex, IReadOnlyList<DyeableModelRef> Models)
+/// <summary> A black-and-white image whose white texels become one dye part of a dyeable diffuse, and the dye it takes. </summary>
+internal sealed record DyeableMaskSource(string Path, DyeablePick Dye);
+
+/// <summary>
+/// What a builder material's Make dyeable reads: its diffuse file, its settings, the models that draw it and its region
+/// masks (null: none).
+/// </summary>
+internal sealed record DyeableBuildSource(string DiffusePath, float Grouping, bool KeepShading, int MaterialIndex, IReadOnlyList<DyeableModelRef> Models,
+    IReadOnlyList<DyeableMaskSource>? Masks = null)
 {
     /// <summary> Every field as text, the models' links and written names included; compare sources by it, since the lists break record equality. </summary>
     public string Key() => $"{AnalysisKey()}|{KeepShading}";
 
-    /// <summary> <see cref="Key"/> without Keep shading, which the analysis does not read. </summary>
+    /// <summary> <see cref="Key"/> without Keep shading, which the analysis does not read. Masks add to it only when there are any. </summary>
     internal string AnalysisKey()
         => string.Join("|", new[] { DyeableBuild.AnalysisVersion, DiffusePath, Grouping.ToString("R", CultureInfo.InvariantCulture), MaterialIndex.ToString(CultureInfo.InvariantCulture) }
-            .Concat(Models.Select(m => $"{m.Path};{string.Join(",", m.Links)};{string.Join(",", m.Written)}")));
+            .Concat(Models.Select(m => $"{m.Path};{string.Join(",", m.Links)};{string.Join(",", m.Written)}"))
+            .Concat((Masks ?? []).Select(m => $"mask;{m.Path};{m.Dye}")));
 }
 
 /// <summary> One diffuse's analysis: its parts, the mask factor per texel and its alpha per texel (null when every texel is opaque). </summary>
@@ -60,8 +68,8 @@ internal static class DyeableBuild
     internal static long Budget { get; set; } = 512L << 20;
 
     /// <summary>
-    /// The diffuse's analysis, from the cache while the source and the write time and length of the diffuse and of every model
-    /// file stay the same, so a model saved again with new UVs is analysed again. Null with why.
+    /// The diffuse's analysis, from the cache while the source and the write time and length of the diffuse, of every model
+    /// file and of every mask file stay the same, so a model saved again with new UVs is analysed again. Null with why.
     /// </summary>
     public static DyeableResult? Analyze(DyeableBuildSource source, out string error)
     {
@@ -89,8 +97,16 @@ internal static class DyeableBuild
             return null;
         }
 
+        var masks = new List<DyeablePartMask>();
+        foreach (var mask in source.Masks ?? [])
+        {
+            if (MaskInside(mask.Path, diffuse.Width, diffuse.Height, out error) is not { } inside)
+                return null;
+            masks.Add(new DyeablePartMask(Path.GetFileNameWithoutExtension(mask.Path), inside, mask.Dye));
+        }
+
         var domain = DyeableDomain.Build(source.Models, source.MaterialIndex, diffuse.Width, diffuse.Height);
-        var analysis = DyeableParts.Find(diffuse, domain, DyeableParts.Tolerance(source.Grouping));
+        var analysis = DyeableParts.Find(diffuse, domain, DyeableParts.Tolerance(source.Grouping), masks);
         if (analysis.Parts.Count == 0)
         {
             error = "the diffuse has no colour parts";
@@ -124,7 +140,7 @@ internal static class DyeableBuild
     }
 
     /// <summary>
-    /// The source with the write time and length of its diffuse and of every model file: what the index, the mask and
+    /// The source with the write time and length of its diffuse, of every model file and of every mask file: what the index, the mask and
     /// the material are made from, so a file saved again makes them again.
     /// </summary>
     public static string StampedKey(DyeableBuildSource source) => $"{source.Key()}|{Stamps(source)}";
@@ -331,6 +347,45 @@ internal static class DyeableBuild
         return new DecodedTexture(bgra, image.Width, image.Height, image.Width, image.Height, 0, 1);
     }
 
+    /// <summary>
+    /// Which texels of a black-and-white mask image are inside, at the diffuse's size (resized to it when it differs): luma times
+    /// alpha / 255 at least 128, as an alpha map is read. Null with why when the file is missing or can't be read.
+    /// </summary>
+    internal static bool[]? MaskInside(string path, int width, int height, out string error)
+    {
+        error = string.Empty;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            error = $"mask not found ({path})";
+            return null;
+        }
+        DecodedTexture image;
+        try
+        {
+            image = Decode(path);
+        }
+        catch (Exception ex)
+        {
+            error = $"could not read the mask {Path.GetFileName(path)}: {ex.Message}";
+            return null;
+        }
+        return MaskInside(image, width, height);
+    }
+
+    /// <summary> <see cref="MaskInside(string, int, int, out string)"/> of a mask image already read. </summary>
+    internal static bool[] MaskInside(DecodedTexture image, int width, int height)
+    {
+        if (image.Width != width || image.Height != height)
+            image = DyeableTextures.Enlarged(image, width, height);
+        var inside = new bool[width * height];
+        for (var i = 0; i < inside.Length; i++)
+        {
+            var luma = 0.299f * image.Bgra[i * 4 + 2] + 0.587f * image.Bgra[i * 4 + 1] + 0.114f * image.Bgra[i * 4];
+            inside[i] = luma * image.Bgra[i * 4 + 3] / 255f >= 128f;
+        }
+        return inside;
+    }
+
     private static bool IsPlaceholder(DecodedTexture texture) => texture.Width <= PlaceholderSide || texture.Height <= PlaceholderSide;
 
     private static DecodedTexture FlatNormal(int width, int height)
@@ -342,7 +397,7 @@ internal static class DyeableBuild
     }
 
     private static string Stamps(DyeableBuildSource source)
-        => string.Join("|", new[] { Stamp(source.DiffusePath) }.Concat(source.Models.Select(m => Stamp(m.Path))));
+        => string.Join("|", new[] { Stamp(source.DiffusePath) }.Concat(source.Models.Select(m => Stamp(m.Path))).Concat((source.Masks ?? []).Select(m => Stamp(m.Path))));
 
     private static string Stamp(string path) => ModelStamp.Of(path) is { } stamp
         ? $"{stamp.WrittenUtc.Ticks.ToString(CultureInfo.InvariantCulture)}:{stamp.Length.ToString(CultureInfo.InvariantCulture)}"

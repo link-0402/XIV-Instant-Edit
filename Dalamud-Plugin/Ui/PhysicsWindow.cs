@@ -892,6 +892,31 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         });
     }
 
+    /// <summary> Why the save history can't undo a physics save now: the window is saving, previewing or undoing. Null when it can. Framework thread. </summary>
+    // A closed window keeps its last task until it draws again: only one still running counts.
+    internal string? HistoryUndoBlock => working is { IsCompleted: false } ? "Wait for the Physics window to finish." : null;
+
+    /// <summary>
+    /// The save history undid an into-mod save. When it is this window's last one, its Undo goes and the document's edits are unsaved
+    /// again, as after the window's own Undo. Framework thread.
+    /// </summary>
+    internal void HistoryUndone(Services.PenumbraMods.PhysicsOwnerEdit edit)
+    {
+        if (lastOwnerEdit is not { } last || !string.Equals(last.ModDirectory, edit.ModDirectory, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(last.GamePath, edit.GamePath, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(last.NewRelative, edit.NewRelative, StringComparison.OrdinalIgnoreCase))
+            return;
+        if (beforeOwnerEdit is { } state)
+            state.Document.MarkSaved(state.Source, state.Saved);
+        lastOwnerEdit = null;
+        beforeOwnerEdit = null;
+        Say(FeedbackSeverity.Success, $"Restored {lastOwnerName}'s previous physics.");
+        // The undo redrew your character, as the window's own does.
+        motionCheckDue = Environment.TickCount64 + MotionCheckDelayMs;
+        if (IsOpen)
+            Find();
+    }
+
     // ---- Shared helpers ----
 
     private IReadOnlyList<PhysicsIssue> Issues(PhysicsDocument current)

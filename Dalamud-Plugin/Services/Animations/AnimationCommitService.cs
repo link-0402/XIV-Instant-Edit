@@ -804,9 +804,13 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// </summary>
     internal static JsonObject NewModMetadata(AnimationEditJournal journal, string manipulationsJson, string? author)
     {
-        var description = journal.Request.Operation == AnimationOperation.EditTimeline
-            ? "Animation timeline edited by XIV Instant Edit."
-            : "Animation offsets baked by XIV Instant Edit.";
+        var description = journal.Request.Operation switch
+        {
+            AnimationOperation.EditTimeline => "Animation timeline edited by XIV Instant Edit.",
+            // Use for: an expression playing a face from an expression library, made by a library save.
+            AnimationOperation.CopyFaces => "Expression made by XIV Instant Edit.",
+            _ => "Animation offsets baked by XIV Instant Edit.",
+        };
         var added = journal.Manipulations?.Added;
         return journal.Request.Option is { } option
             ? AnimationOptionMeta.NewModWithOption(journal.ModDirectory, author, description, option, MappedFiles(journal.Files),

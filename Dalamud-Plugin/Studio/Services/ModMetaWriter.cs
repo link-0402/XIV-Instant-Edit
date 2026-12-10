@@ -106,6 +106,9 @@ public sealed class ModImcOverride
     public required ushort    SetId                { get; init; }
     public ushort             SecondaryId          { get; init; }
     public required byte      Variant              { get; init; }
+
+    /// <summary>The material folder the variant reads: v0001, where this tool writes its materials, unless an item without materials keeps its own.</summary>
+    public byte               MaterialId           { get; init; } = 1;
     public required byte      DecalId              { get; init; }
     public required byte      VfxId                { get; init; }
     public required byte      MaterialAnimationId  { get; init; }
@@ -260,7 +263,7 @@ public static class ModMetaWriter
         j.WriteString("BodySlot", "Unknown");
         j.WriteEndObject();
         j.WriteStartObject("DefaultEntry");
-        j.WriteNumber("MaterialId", 1); // the v0001 folder this tool writes to
+        j.WriteNumber("MaterialId", imc.Entry.MaterialId); // 1, the v0001 folder this tool writes to, unless the item has no materials
         j.WriteNumber("DecalId", imc.Entry.DecalId);
         j.WriteNumber("VfxId", imc.Entry.VfxId);
         j.WriteNumber("MaterialAnimationId", imc.Entry.MaterialAnimationId);
@@ -418,7 +421,7 @@ public static class ModMetaWriter
         j.WriteString("EquipSlot", bodied ? "Unknown" : SlotInfo.LabelMap[o.Slot]);
         j.WriteString("BodySlot", bodied ? "Body" : "Unknown");
         j.WriteStartObject("Entry");
-        j.WriteNumber("MaterialId", 1); // always force the v0001 folder this tool writes to
+        j.WriteNumber("MaterialId", o.MaterialId); // 1, the v0001 folder this tool writes to, unless the item has no materials
         j.WriteNumber("DecalId", o.DecalId);
         j.WriteNumber("VfxId", o.VfxId);
         j.WriteNumber("MaterialAnimationId", o.MaterialAnimationId);

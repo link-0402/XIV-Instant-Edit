@@ -1000,7 +1000,6 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
             studio.ContentsWidth = Theme.DefaultContentsWidth;
             studio.InspectorWidth = Theme.DefaultInspectorWidth;
             studio.BrowserWidth = Theme.DefaultBrowserWidth;
-            studio.MetaPaneHeight = 220;
             studio.TileScale = 1f;
             Save();
         }
@@ -1090,10 +1089,12 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
 
         Divider();
         Lu.SectionHeader("New hair materials");
-        Lu.HintWrapped("A new hair's mask takes its red, green and blue from this file, and its alpha when the file has one. Without a file, the mask is made with highlight bands and strands.");
+        Lu.HintWrapped("A new hair's mask and normal take their red, green and blue from these files and their alpha from the hair. Without them, both are made from the diffuse.");
         ImGui.Spacing();
         var studio = _config.Studio;
         if (ImagePath("Base mask", "##hair-base-mask", studio.HairBaseMask, path => studio.HairBaseMask = path))
+            Save();
+        if (ImagePath("Base normal", "##hair-base-normal", studio.HairBaseNormal, path => studio.HairBaseNormal = path))
             Save();
     }
 

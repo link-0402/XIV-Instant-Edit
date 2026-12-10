@@ -517,7 +517,13 @@ internal sealed class StashView
         {
             if (Lu.IconTextButton(FontAwesomeIcon.Share, label) && handoff != null)
             {
-                handoff.SendModelFiles(files);
+                // Blender's Save to Stash saves each model back into the folder it came from, wherever that is.
+                var shown = _folder == null ? _partners : _partners.Prepend(_folder).ToList();
+                var stashFolders = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var file in files)
+                    if (StashFolders.Holding(shown, file) is { } holding)
+                        stashFolders[file] = holding;
+                handoff.SendModelFiles(files, stashFolders);
                 _sendStarted = DateTimeOffset.Now;
             }
         }
@@ -553,13 +559,13 @@ internal sealed class StashView
         {
             "unity" => manifest.Sources.Count > 1 ? $"from {manifest.Sources.Count} Unity packages" : "from a Unity package",
             "sims"  => manifest.Sources.Count > 1 ? $"from {manifest.Sources.Count} Sims 4 packages" : "from a Sims 4 package",
-            _       => IsOpened(folder) ? "an opened folder; nothing is written into it" : _fromBlender ? "from Blender" : "files in this folder",
+            _       => IsOpened(folder) ? "an opened folder" :_fromBlender ? "from Blender" : "files in this folder",
         });
         Lu.AlignRight(ImGui.GetFrameHeight());
         if (Lu.IconButton("StashReveal", FontAwesomeIcon.FolderOpen, "Show in Explorer"))
             Reveal(folder);
 
-        ImGui.TextColored(Theme.Accent, "Drag any row onto a texture or model tile in the build window or a mod window.");
+        ImGui.TextColored(Theme.Accent, "Drag any row onto a texture or model node in the build window or a mod window.");
         if (_marked.Count > 1)
         {
             ImGui.TextColored(Theme.Muted, $"{_marked.Count} files marked. Drag one to drag all.");
@@ -817,7 +823,7 @@ internal sealed class StashView
                 FileDrop.Source(paths, label);
         }
         if (ImGui.IsItemHovered() && !ImGui.IsMouseDragging(ImGuiMouseButton.Left))
-            ImGui.SetTooltip(exists ? $"{target}\n\nDrag onto a tile in the build window or a mod window." : $"{target}\n\nThis file is missing.");
+            ImGui.SetTooltip(exists ? $"{target}\n\nDrag onto a node in the build window or a mod window." : $"{target}\n\nThis file is missing.");
         ImGui.SameLine();
         if (Lu.IconButton("reveal", FontAwesomeIcon.FolderOpen, "Show in Explorer"))
             Reveal(target);

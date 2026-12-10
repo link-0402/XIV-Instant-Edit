@@ -77,8 +77,8 @@ internal sealed class LiveCompileInputs
 /// <summary>
 /// Plans what <see cref="ModBuilder"/> plans for one item, at the same paths and in the same places,
 /// as recipes for the mod editor: a model with its materials renamed, a dummy model, each texture slot,
-/// and each material per mesh slot and race, pointed at those textures; for an animation, its files.
-/// A part the reader took from the mod keeps the path the mod has it at.
+/// and each material per mesh slot and race, pointed at those textures; an effect's file; for an
+/// animation, its files. A part the reader took from the mod keeps the path the mod has it at.
 /// </summary>
 internal static class LiveCompiler
 {
@@ -340,10 +340,29 @@ internal static class LiveCompiler
         foreach (var (place, eqdp) in ItemEqdp.Overrides(item, claims))
             AddManipulations(compile, inputs.OptionOf(place), subject.DisplayName, ModMetaWriter.ManipulationJsons([eqdp], [], [], []));
 
-        var imc = item.Materials.Count > 0 && item.ImcOverrides != null ? item.ImcOverrides : [];
+        // ── Effect: its file under the set's effect number, where the item goes; its rows name the number ──
+        if (item.Effect is { Problem: null } effect)
+        {
+            var effectTarget = new Target(TargetKind.Effect, subject.Key);
+            var files = new List<(string GamePath, ResourceReplacement Recipe)>
+            {
+                (effect.GamePath, effect.SourcePath.Length > 0
+                    ? new ResourceReplacement { SourcePath = effect.SourcePath }
+                    : new ResourceReplacement { GameSource = PathNormalizer.GamePath(effect.GameSource) }),
+            };
+            files.AddRange(effect.Files.Select(file => (file.Key, new ResourceReplacement { SourcePath = file.Value })));
+            foreach (var (gamePath, recipe) in files)
+            {
+                if (held.ContainsKey(effectTarget))
+                    Hold(effectTarget, gamePath);
+                else
+                    Put(inputs.OptionOf(item.Option), gamePath, recipe);
+            }
+        }
+
         var eqp = item.EqpOverride is { } entry ? [entry] : new List<ModEqpOverride>();
         AddManipulations(compile, inputs.OptionOf(item.Option), subject.DisplayName,
-            ModMetaWriter.ManipulationJsons([], imc, eqp, item.EstOverrides ?? []));
+            ModMetaWriter.ManipulationJsons([], item.ImcRows, eqp, item.EstOverrides ?? []));
 
         if (PartToggleGroup(item, inputs) is { } group)
             compile.Groups.Add(group);
@@ -362,7 +381,7 @@ internal static class LiveCompiler
         var key = item.Subject.Key;
         var held = new Dictionary<Target, string>();
         foreach (var (target, why) in problems)
-            if (target.Item == key && target.Kind is TargetKind.Item or TargetKind.Model or TargetKind.Material or TargetKind.Texture)
+            if (target.Item == key && target.Kind is TargetKind.Item or TargetKind.Model or TargetKind.Material or TargetKind.Texture or TargetKind.Effect)
                 held.TryAdd(target, why);
         if (held.Count == 0)
             return held;
@@ -453,7 +472,7 @@ internal static class LiveCompiler
     {
         if (item.Subject is not GearSubject gear || item.PartAttributes.Count == 0)
             return null;
-        bool forcesMaterial = item.Materials.Count > 0 && item.ImcOverrides != null;
+        bool forcesMaterial = item.WritesImc;
         bool inOption = inputs.OptionOf(item.Option) is { IsDefault: false };
         var names = inputs.Groups.Select(g => g.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var name = $"{gear.DisplayName} Parts";

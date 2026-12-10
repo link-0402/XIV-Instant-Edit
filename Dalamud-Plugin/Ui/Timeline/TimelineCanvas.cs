@@ -49,6 +49,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
     private TimelineLayout? groupLayout;
     private readonly List<GroupSpan> groupSpans = [];
     private readonly Dictionary<long, string> tickLabels = [];
+    private readonly LayerPresetMenu presets = new(session);
 
     /// <summary> Scrolls the lanes back to the top, for another clip. </summary>
     public void ResetScroll() => scrollY = 0;
@@ -117,6 +118,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
             ImGui.SetTooltip("Drag to trim the sound.");
         DrawCanvasMenu(current, readOnly);
         DrawMatchMenu(current, readOnly);
+        presets.DrawPopups(current);
         using var addLayer = ImRaii.Popup(AddLayerMenu);
         if (addLayer.Success)
             layerMenu.Draw(current);
@@ -436,7 +438,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         // A Near keys band wraps where the evaluator wraps the keys: the motion's own end, which may be a frame off the timeline's.
         var loop = session.Source is { } loaded ? BonePosing.LoopFrames(session.Fresh(loaded), doc) : 0;
         TimelinePainter.DrawLayers(drawList, current, doc, layout, geometry, view, min, max, trackLeft, rowsTop, loop, hovered ? hit : TimelineHit.None(),
-            session.LayerShare?.SyncIds());
+            session.LayerShare?.SyncIds(), session.HitTicksOf);
         if (doc.LengthChanged)
         {
             var ghost = TimelineUi.Crisp(trackLeft + view.X(doc.SourceLength));
@@ -971,6 +973,8 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
                 ImGui.SetTooltip("Copy all bone layers to paste into another animation.");
             DrawPasteLayers(current, readOnly);
             ImGui.Separator();
+            presets.DrawLaneItems(current, readOnly);
+            ImGui.Separator();
             if (ImGui.MenuItem("Fit", "Shift+F"))
                 current.Fit();
             return;
@@ -1109,6 +1113,7 @@ internal sealed class TimelineCanvas(TimelineSession session, BonePosing posing,
         if (ImGui.MenuItem("Copy all layers"))
             current.CopyLayers();
         DrawPasteLayers(current, readOnly);
+        presets.DrawLayerItem(layer);
         if (ImGui.MenuItem("Apply earlier", "", false, !readOnly && index > 0))
             current.Commit(MotionEdits.Reorder(doc, layer.Key, -1));
         if (ImGui.IsItemHovered())

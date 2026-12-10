@@ -36,6 +36,7 @@ internal static class ModEditingScenarios
         CombiningGroupsDefaultToTheFirstContainer(root);        // glue-5
         GroupIdsWithSlashesRoundTrip();                         // resources-8
         RemoveTakesOnlyTheConfirmedFile(root);                  // resui-5
+        AFileMovesToAnotherGamePath(root);
         ACopyKeepsTmpFilesTheModUses();
         IntoFollowsTheOptionThatMovedUp();
     }
@@ -561,6 +562,30 @@ internal static class ModEditingScenarios
 
         var removed = ModSession.RemoveFileIfStill(meta, red, Texture, current.Replace('\\', '/'), out changed);
         Require(removed == current && !changed && !meta.TryGetFile(red, Texture, out _), "the confirmed file is taken out");
+    }
+
+    private static void AFileMovesToAnotherGamePath(string root)
+    {
+        var mod = WriteMod(Path.Combine(root, "repath"));
+        var meta = PenumbraModMeta.Load(mod);
+        var red = new OptionRef(GroupId, RedId);
+        Require(meta.TryGetFile(red, Texture, out var current), "the fixture's option has the texture");
+        const string Typo = "chara/equipment/e0001/texture/mt_c0101e0001_top_a_mask.tex";
+        const string Fixed = "chara/equipment/e0001/texture/mt_c0201e0001_top_a_mask.tex";
+
+        Require(ModSession.MoveFileEntry(meta, red, Texture, Typo, @"textures\elsewhere.tex") != null && meta.TryGetFile(red, Texture, out _)
+                && !meta.TryGetFile(red, Typo, out _),
+            "an entry that points at another file than the one shown stays where it is");
+        Require(ModSession.MoveFileEntry(meta, red, Texture, Typo, current) == null && !meta.TryGetFile(red, Texture, out _)
+                && meta.TryGetFile(red, Typo, out var moved) && moved == current,
+            "a file's entry moves to the typed game path and keeps its file");
+        Require(ModSession.MoveFileEntry(meta, red, Typo, Fixed, current) == null && meta.TryGetFile(red, Fixed, out _) && !meta.TryGetFile(red, Typo, out _),
+            "and can be moved again afterwards");
+
+        meta.SetFile(red, Typo, @"textures\other.tex");
+        Require(ModSession.MoveFileEntry(meta, red, Fixed, Typo, current) != null && meta.TryGetFile(red, Fixed, out var kept) && kept == current
+                && meta.TryGetFile(red, Typo, out var other) && other == @"textures\other.tex",
+            "a path the option already has a file at is refused, and neither entry changes");
     }
 
     /// <summary>A v4 mod: a Single group "Look" (Red, Blue) and a Combining group "Combo" (A, B).</summary>

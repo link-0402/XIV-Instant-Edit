@@ -45,7 +45,9 @@ internal sealed partial class BridgeTools
               "choices": { "type": "array", "description": "answer_dyeable fit: one entry for every material the pending fit asks about, as the user chose.", "items": { "type": "object", "properties": {
                 "material": { "type": ["string", "integer"], "description": "The material's name or its index in the pending fit." },
                 "dyeable": { "type": "boolean" },
-                "normal": { "type": "boolean", "description": "Make its normal from the diffuse." } }, "required": ["material", "dyeable", "normal"] } },
+                "normal": { "type": "boolean", "description": "Make its normal from the diffuse." },
+                "from": { "type": ["string", "integer"], "description": "Of colour variants, the diffuse it is made dyeable from: a file name or index of the candidate's diffuses. Default the first." },
+                "masks": { "type": "boolean", "description": "Take the part masks found for it (candidate masks). Default what the window would tick." } }, "required": ["material", "dyeable", "normal"] } },
               "description": { "type": "string", "description": "set_details: the mod's description." },
               "author": { "type": "string", "description": "set_details: the mod's author (this draft only)." },
               "version": { "type": "string", "description": "set_details: the mod's version (this draft only)." },
@@ -292,7 +294,10 @@ internal sealed partial class BridgeTools
                         choice["material"] is JsonValue m && m.TryGetValue<int>(out var index) ? index.ToString(System.Globalization.CultureInfo.InvariantCulture)
                             : String(choice, "material") ?? throw new ArgumentException("Each choice names its material."),
                         Bool(choice, "dyeable") ?? throw new ArgumentException("Each choice says dyeable."),
-                        Bool(choice, "normal") ?? throw new ArgumentException("Each choice says normal.")))
+                        Bool(choice, "normal") ?? throw new ArgumentException("Each choice says normal."),
+                        choice["from"] is JsonValue f && f.TryGetValue<int>(out var fromIndex) ? fromIndex.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                            : String(choice, "from"),
+                        Bool(choice, "masks")))
                     .ToList();
                 var choices = BuildToolRules.Choices(fit.Candidates, fit.Materials.Select(m => m.Name).ToList(), answers, out var error)
                               ?? throw new ArgumentException(error);
@@ -453,22 +458,31 @@ internal sealed partial class BridgeTools
             ["index"]    = index,
             ["name"]     = material.Name,
             ["shader"]   = material.ShaderType.ToString(),
-            ["textures"] = new JsonArray(material.Textures.Select(texture => (JsonNode)new JsonObject
-            {
-                ["role"]         = texture.Type.ToString(),
-                ["file"]         = texture.UseWhiteDummy ? null : texture.SourcePath,
-                ["placeholder"]  = texture.UseWhiteDummy,
-                ["variants"]     = texture.UseVariants,
-                ["dyeable"]      = texture.UseDyeable,
-                ["from_diffuse"] = texture.UseDiffuseNormal || texture.UseHairDiffuseMask,
-            }).ToArray()),
+            ["textures"] = new JsonArray(material.Textures.Select(TextureJson).ToArray()),
         }).ToArray()),
     };
+
+    private static JsonNode TextureJson(TextureSlot texture)
+    {
+        var json = new JsonObject
+        {
+            ["role"]         = texture.Type.ToString(),
+            ["file"]         = texture.UseWhiteDummy ? null : texture.SourcePath,
+            ["placeholder"]  = texture.UseWhiteDummy,
+            ["variants"]     = texture.UseVariants,
+            ["dyeable"]      = texture.UseDyeable,
+            ["from_diffuse"] = texture.UseDiffuseNormal || texture.UseHairDiffuseMask,
+        };
+        if (BuildToolRules.MaskStatus(texture) is { } masks)
+            json["masks"] = masks;
+        return json;
+    }
 
     private static JsonNode PendingJson(PendingFit pending)
     {
         var fit = pending.Done.Outcome!.Fit!;
         var suggested = DyeableFit.Defaults(fit.Candidates);
+        var names = fit.Materials.Select(m => m.Name).ToList();
         return new JsonObject
         {
             ["key"]       = pending.Done.Request.Item,
@@ -476,19 +490,7 @@ internal sealed partial class BridgeTools
             ["from_drop"] = pending.FromDrop,
             ["materials"] = new JsonArray(fit.Materials.Select(m => (JsonNode)m.Name).ToArray()),
             ["candidates"] = new JsonArray(fit.Candidates.Select(candidate =>
-            {
-                var suggestion = suggested.FirstOrDefault(c => c.Material == candidate.Material);
-                return (JsonNode)new JsonObject
-                {
-                    ["index"]             = candidate.Material,
-                    ["material"]          = candidate.Material >= 0 && candidate.Material < fit.Materials.Count ? fit.Materials[candidate.Material].Name : null,
-                    ["diffuse"]           = candidate.Diffuse,
-                    ["only_diffuse"]      = candidate.OnlyDiffuse,
-                    ["has_normal"]        = candidate.HasNormal,
-                    ["has_variants"]      = candidate.HasVariants,
-                    ["window_would_tick"] = new JsonObject { ["dyeable"] = suggestion?.Dyeable, ["normal"] = suggestion?.Normal },
-                };
-            }).ToArray()),
+                (JsonNode)BuildToolRules.CandidateJson(candidate, names, suggested.FirstOrDefault(c => c.Material == candidate.Material))).ToArray()),
         };
     }
 

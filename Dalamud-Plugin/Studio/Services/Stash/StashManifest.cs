@@ -35,6 +35,13 @@ internal sealed class StashEntry
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Dictionary<string, string>? MaterialNames { get; set; }
+
+    /// <summary>
+    /// The merged stash folder the file was absorbed from, empty for the manifest's own.
+    /// Only <see cref="StashManifest.Absorb"/> sets it, so it isn't written.
+    /// </summary>
+    [JsonIgnore]
+    public string From { get; set; } = string.Empty;
 }
 
 /// <summary>A material of the source (a Unity material, a Sims CAS part) and its textures by purpose.</summary>
@@ -44,6 +51,20 @@ internal sealed class StashMaterial
 
     /// <summary>Purpose → path relative to the extraction folder.</summary>
     public Dictionary<TexturePurpose, string> Textures { get; set; } = new();
+
+    /// <summary>
+    /// The .dae files that name the material, relative like <see cref="Textures"/>: those of a Second Life rip's material.
+    /// Only a folder scan fills it, so it isn't written.
+    /// </summary>
+    [JsonIgnore]
+    public List<string> NamedIn { get; set; } = new();
+
+    /// <summary>
+    /// The merged stash folder the material was absorbed from, empty for the manifest's own.
+    /// Only <see cref="StashManifest.Absorb"/> sets it, so it isn't written.
+    /// </summary>
+    [JsonIgnore]
+    public string From { get; set; } = string.Empty;
 }
 
 /// <summary>
@@ -145,7 +166,8 @@ internal sealed class StashManifest
     /// <summary>
     /// Adds the files and materials of <paramref name="other"/>, the manifest of <paramref name="otherFolder"/>, a stash
     /// folder merged with this one. Their paths become full ('/'-separated), so joined to this folder they still name
-    /// them, and each file's detail says which folder it is from. A manifest that absorbed another is never written.
+    /// them, each file's detail says which folder it is from, and each file and material keeps that folder in its From.
+    /// A manifest that absorbed another is never written.
     /// </summary>
     public void Absorb(StashManifest other, string otherFolder)
     {
@@ -162,9 +184,14 @@ internal sealed class StashManifest
                 Detail          = entry.Detail.Length > 0 ? $"{entry.Detail} · {from}" : from,
                 NeedsConversion = entry.NeedsConversion,
                 MaterialNames   = entry.MaterialNames,
+                From            = otherFolder,
             });
         foreach (var material in other.Materials)
-            Materials.Add(new StashMaterial { Name = material.Name, Textures = material.Textures.ToDictionary(t => t.Key, t => Full(t.Value)) });
+            Materials.Add(new StashMaterial
+            {
+                Name = material.Name, Textures = material.Textures.ToDictionary(t => t.Key, t => Full(t.Value)), NamedIn = material.NamedIn.Select(Full).ToList(),
+                From = otherFolder,
+            });
         Truncated |= other.Truncated;
         _mixedFolders = null;
     }
@@ -349,9 +376,10 @@ internal sealed class StashManifest
     }
 
     /// <summary>
-    /// The Collada side of a folder scan (a Second Life rip): the diffuse each .dae material's effect samples. Of
-    /// materials of the same name in several files of one folder, the first whose diffuse is one of the scan's files
-    /// is kept; another folder (another rip, whose materials are named alike) lists its own.
+    /// The Collada side of a folder scan (a Second Life rip): the diffuse each .dae material's effect samples. Second Life
+    /// names every rip's materials alike (Material0-material), so a material is listed once for each diffuse of its name,
+    /// with the .dae files that name it; the lookup tells them apart. An image not beside its .dae is the scan's file of
+    /// its name, as when the user sorted a folder of rips' textures into a folder per piece.
     /// </summary>
     private sealed class ColladaFolder
     {
@@ -359,7 +387,7 @@ internal sealed class StashManifest
         private const int MaxDepth = 64;
         private const long MaxCharacters = 256L * 1024 * 1024;
 
-        private readonly List<(string Name, string File)> _materials = new();
+        private readonly List<(string Name, string File, List<string> NamedIn)> _materials = new();
         private readonly HashSet<string> _diffuses = new(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>The folder's .dae files read, or null when it has none.</summary>
@@ -369,17 +397,24 @@ internal sealed class StashManifest
             if (daes.Count == 0)
                 return null;
             var listed = files.Select(f => System.IO.Path.GetFullPath(f)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // Of several files of a name (Second Life names a texture by its asset id), the first in the scan's order.
+            var byName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var file in files)
+                byName.TryAdd(System.IO.Path.GetFileName(file), System.IO.Path.GetFullPath(file));
             var collada = new ColladaFolder();
-            var named = new HashSet<(string Folder, string Material)>();
             foreach (var dae in daes)
                 foreach (var (material, image) in DiffusesOf(dae))
                 {
                     // An image whose file isn't here (one a .dae for another body uses) is skipped.
-                    if (FileOf(dae, image) is not { } file || !listed.Contains(file))
+                    if (FileOf(dae, image) is not { } beside
+                        || (listed.Contains(beside) ? beside : byName.GetValueOrDefault(System.IO.Path.GetFileName(beside))) is not { } file)
                         continue;
                     collada._diffuses.Add(file);
-                    if (named.Add((System.IO.Path.GetDirectoryName(dae) ?? string.Empty, material)))
-                        collada._materials.Add((material, file));
+                    var known = collada._materials.FindIndex(m => m.Name == material && string.Equals(m.File, file, StringComparison.OrdinalIgnoreCase));
+                    if (known < 0)
+                        collada._materials.Add((material, file, new List<string> { dae }));
+                    else if (!collada._materials[known].NamedIn.Contains(dae, StringComparer.OrdinalIgnoreCase))
+                        collada._materials[known].NamedIn.Add(dae);
                 }
             return collada;
         }
@@ -387,7 +422,10 @@ internal sealed class StashManifest
         public bool IsDiffuse(string file) => _diffuses.Contains(System.IO.Path.GetFullPath(file));
 
         public IEnumerable<StashMaterial> Materials(string root)
-            => _materials.Select(m => new StashMaterial { Name = m.Name, Textures = { [TexturePurpose.Diffuse] = Relative(root, m.File) } });
+            => _materials.Select(m => new StashMaterial
+            {
+                Name = m.Name, Textures = { [TexturePurpose.Diffuse] = Relative(root, m.File) }, NamedIn = m.NamedIn.Select(d => Relative(root, d)).ToList(),
+            });
 
         /// <summary>
         /// Each material of the .dae with the image its diffuse samples, as the image names its file: the material's

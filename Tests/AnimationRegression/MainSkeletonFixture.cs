@@ -78,18 +78,18 @@ internal static unsafe class MainSkeletonFixture
         check(AnimationSkeletonIndex.Rank(predictive, [otherMod, live], described, GamePath) is
               { State: SkeletonResolutionState.Matched, Selected.Source.Kind: SkeletonSourceKind.Collection },
             "among first bones that fit equally well, the character's own skeleton file is chosen");
-        var renamedLive = live with { Skeleton = described with { Name = "nflb rig" } };
+        var renamedLive = live with { Skeleton = described with { Name = "nf rig" } };
         check(AnimationSkeletonIndex.Rank(predictive, [otherMod, candidate, renamedLive], described, GamePath) is
               { State: SkeletonResolutionState.Matched, Selected.Source.Kind: SkeletonSourceKind.Collection },
             "the character's own skeleton file wins over other files' first bones whose skeleton name matches the animation's");
 
-        // NFLB keeps IVCS's first bones but puts its own where IVCS has physics bones.
-        var nflbLive = live with { Skeleton = described with { Name = "c0801", Bones = described.Bones.SetItem(100, described.Bones[100] with { Name = "nf_bone100" }) } };
-        check(AnimationSkeletonIndex.Rank(predictive, [nflbLive, candidate], described, GamePath) is
+        // nf_ keeps IVCS's first bones but puts its own where IVCS has physics bones.
+        var nfLive = live with { Skeleton = described with { Name = "c0801", Bones = described.Bones.SetItem(100, described.Bones[100] with { Name = "nf_bone100" }) } };
+        check(AnimationSkeletonIndex.Rank(predictive, [nfLive, candidate], described, GamePath) is
               { State: SkeletonResolutionState.Matched, Selected.Source.Kind: SkeletonSourceKind.Mod },
             "the character's own file loses to first bones that name the animated bones as the skeleton the animation names does");
-        var nflbUnanimated = live with { Skeleton = described with { Name = "c0801", Bones = described.Bones.SetItem(160, described.Bones[160] with { Name = "nf_bone160" }) } };
-        check(AnimationSkeletonIndex.Rank(predictive, [nflbUnanimated, candidate], described, GamePath) is
+        var nfUnanimated = live with { Skeleton = described with { Name = "c0801", Bones = described.Bones.SetItem(160, described.Bones[160] with { Name = "nf_bone160" }) } };
+        check(AnimationSkeletonIndex.Rank(predictive, [nfUnanimated, candidate], described, GamePath) is
               { State: SkeletonResolutionState.Matched, Selected.Source.Kind: SkeletonSourceKind.Collection },
             "the character's own file still wins when only bones the animation leaves alone are named differently");
         // YAS appended five bones to the older IVCS where IVCS 2.3 appended one, and rests a few bones differently.

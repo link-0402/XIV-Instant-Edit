@@ -214,7 +214,7 @@ internal static class SkeletonRepairFixture
         SkeletonCandidate Mapped(SkeletonDescription s, string file, string path = live) =>
             new(new(SkeletonSourceKind.Mod, new(path, file, file, file, "root", file)), s, 0, "");
         var standards = AnimationSkeletonIndex.Standards(rigs.Game, [
-            Mapped(rigs.AllInOne, "nflb.sklb"),
+            Mapped(rigs.AllInOne, "nf.sklb"),
             Mapped(rigs.Yas, "yas.sklb"),
             Mapped(rigs.Ivcs with { Fingerprint = "ivcs-before-late-bone", Bones = rigs.Ivcs.Bones.RemoveAt(9) }, "ivcs-old.sklb"),
             Mapped(rigs.Ivcs, "ivcs.sklb"),

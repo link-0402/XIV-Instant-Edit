@@ -101,6 +101,15 @@ def assert_stash(base: Path) -> None:
     assert not (stash_root / "Top").exists()
     for chosen, name in (("../escape", "Top"), ("", "a/b"), ("", "a\\b"), ("", ""), ("", "..")):
         _expect_value_error(lambda: stash.target_folder([], chosen, name), f"stash folder {chosen!r}/{name!r}")
+    # The stash folder the plugin sent a file from wins over the cache's, wherever it is, while it is
+    # there; a chosen folder still wins over it.
+    picked = base / "picked output" / "Avatar"
+    (picked / "Models").mkdir(parents=True)
+    assert stash.target_folder([str(source)], "", "Top", [str(picked)]) == picked.resolve()
+    assert stash.target_folder([str(outside)], None, "Top", ["", None, "relative", str(base / "gone"), picked]) \
+        == picked.resolve()
+    assert stash.target_folder([str(source)], None, "Top", [str(base / "gone")]).name.casefold() == "earring mod"
+    assert stash.target_folder([str(source)], "Unity", "Top", [str(picked)]) == stash_root / "Unity"
 
     # record_export: creates the list, the entry's file is relative with '/', sources are full paths, once each.
     sidecar = earring / "blender-exports.json"
@@ -296,6 +305,17 @@ def assert_stash_sources(base: Path) -> None:
         else:
             del Path.read_text
     assert stash.export_sources([str(top)]) == [full(fbx)]
+
+    # A model saved into a stash folder outside the cache stands for its sources the same way.
+    avatar = base / "picked output" / "Avatar"
+    (avatar / "Blender").mkdir(parents=True)
+    (avatar / "Blender" / "Shirt.mdl").write_bytes(b"mdl")
+    (avatar / "Shirt.fbx").write_bytes(b"fbx")
+    (avatar / "blender-exports.json").write_text(json.dumps({
+        "schema": "instant-edit.blender-exports", "version": 1,
+        "models": [{"file": "Blender/Shirt.mdl", "sources": [full(avatar / "Shirt.fbx")]}]}), encoding="utf-8")
+    assert stash.export_sources([str(avatar / "Blender" / "Shirt.mdl")]) == [full(avatar / "Shirt.fbx")]
+    assert stash.export_sources([str(avatar / "Shirt.fbx")]) == [full(avatar / "Shirt.fbx")]
     print("[PASS] Save to Stash records the files a model saved to the stash was made from")
 
 

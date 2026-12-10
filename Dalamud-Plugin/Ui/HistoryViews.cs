@@ -86,6 +86,9 @@ internal static class HistoryViews
     {
         if (entry.Source == HistorySource.AnimationBatch)
             return $"{entry.Files.Count} actors";
+        // The files it lists beside the new one are only what it pointed away from.
+        if (entry.Source == HistorySource.Physics && entry.Files.Count > 0)
+            return Path.GetFileName(entry.Files[0].GamePath.Length > 0 ? entry.Files[0].GamePath : entry.Files[0].RelativePath);
         if (entry.Files.Count == 1)
         {
             var name = Path.GetFileName(entry.Files[0].RelativePath);
@@ -97,6 +100,7 @@ internal static class HistoryViews
     public static string UndoLine(HistoryEntry entry)
         => entry.Source == HistorySource.AnimationBatch ? $"Undo restores all {entry.Files.Count}."
             : entry.Source == HistorySource.TextureSession ? "Undo restores the original."
+            : entry.Source == HistorySource.Physics ? "Undo restores the previous physics and reloads the mod."
             : entry.Files.Count == 1 ? "Undo restores 1 file and reloads the mod."
             : $"Undo restores {entry.Files.Count} files and reloads the mod.";
 

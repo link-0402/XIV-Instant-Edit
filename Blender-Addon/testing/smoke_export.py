@@ -671,9 +671,12 @@ def assert_import_files_endpoint(addon):
     listener = ThreadingHTTPServer(("127.0.0.1", 0), server._ImportHandler)
     threading.Thread(target=listener.serve_forever, daemon=True).start()
 
-    def post(files):
+    def post(files, stash_folders=None):
         outcome = {}
-        body = json.dumps({"schema": "instant-edit.import-files", "version": 1, "files": files}).encode()
+        request_data = {"schema": "instant-edit.import-files", "version": 1, "files": files}
+        if stash_folders is not None:
+            request_data["stashFolders"] = stash_folders
+        body = json.dumps(request_data).encode()
 
         def send():
             request = urllib.request.Request(
@@ -714,6 +717,20 @@ def assert_import_files_endpoint(addon):
             recorded = {item.get("instant_edit_source_file") for item in new if item.type == "MESH"}
             if recorded != {str((folder / "hair_a.glb").resolve()), str((folder / "parts" / "hair_b.glb").resolve())}:
                 raise AssertionError(f"/import/files did not record each mesh's source file: {recorded}")
+            if any("instant_edit_stash_folder" in item for item in new):
+                raise AssertionError("/import/files without stash folders recorded one")
+            # Each file's stash folder, where Save to Stash saves it back; one that doesn't hold the file is dropped.
+            before = set(bpy.data.objects)
+            done = post([str(folder / "hair_a.glb"), str(folder / "parts" / "hair_b.glb")],
+                        [str(folder), str(folder / "elsewhere")])
+            new = [item for item in bpy.data.objects if item not in before and item.type == "MESH"]
+            stamped = {Path(item["instant_edit_source_file"]).name: item.get("instant_edit_stash_folder") for item in new}
+            if done.get("status") != 200 or stamped != {"hair_a.glb": str(folder.resolve()), "hair_b.glb": None}:
+                raise AssertionError(f"/import/files did not record each mesh's stash folder: {done} {stamped}")
+            for bad in (["one", "two"], "folder", [7]):
+                refused = post([str(folder / "hair_a.glb")], bad)
+                if refused.get("status") != 400 or refused["body"]["code"] != "invalid_stash_folders":
+                    raise AssertionError(f"/import/files accepted stashFolders {bad!r}: {refused}")
             relative = post(["hair_a.glb"])
             unsupported = post([str(folder / "notes.txt")])
             missing = post([str(folder / "gone.glb")])
@@ -2490,6 +2507,24 @@ def assert_save_to_stash(addon, meshes):
                     not all((earring / file).is_file() for file, _sources in sized):
                 raise AssertionError(f"Sizes saved to the stash were not listed one each: {listed(earring)}")
             print("[PASS] Magic Fit sizes saved to the stash are written and listed one each")
+
+            # Sent from a stash folder outside the cache (a picked output folder, an opened folder):
+            # saved back into it, not into a new folder in the cache.
+            avatar = Path(base) / "picked output" / "Avatar"
+            avatar.mkdir(parents=True)
+            shirt = avatar / "Shirt.fbx"
+            shirt.write_bytes(b"fbx")
+            for mesh in meshes:
+                mesh["instant_edit_source_file"] = str(shirt)
+                mesh["instant_edit_stash_folder"] = str(avatar)
+            settings.export_name = "Shirt"
+            if operators.automatic_stash_folder(bpy.context) != "Avatar":
+                raise AssertionError(f"From Model named {operators.automatic_stash_folder(bpy.context)!r}")
+            export()
+            if listed(avatar) != [("Blender/Shirt.mdl", [shirt.resolve().as_posix()])] or \
+                    not (avatar / "Blender" / "Shirt.mdl").is_file() or (root / "Shirt").exists():
+                raise AssertionError(f"A model sent from outside the cache was not saved back: {listed(avatar)}")
+            print("[PASS] A model sent from a stash folder outside the cache is saved back into it")
         finally:
             scene_handler.__init__ = own_init
             for name, value in saved.items():
@@ -2498,6 +2533,7 @@ def assert_save_to_stash(addon, meshes):
                 setattr(props, name, value)
             for mesh in meshes:
                 mesh.pop("instant_edit_source_file", None)
+                mesh.pop("instant_edit_stash_folder", None)
             cache.configure_cache(*cache_before)
 
 

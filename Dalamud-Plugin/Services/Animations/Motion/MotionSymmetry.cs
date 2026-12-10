@@ -124,7 +124,7 @@ internal static class MotionSymmetry
             var layer = layers[i];
             // A link, a look at a partner, a pin on one or a penetration, counts while it may move its bones, track or not: a hand it follows with while off just copies the hand's own motion.
             if (!MotionEvaluator.Active(layer) && !MotionLinks.MayChange(layer) && !MotionLooks.MayChange(layer) && !MotionPins.MayChange(layer) &&
-                !MotionPenetrations.MayChange(layer))
+                !MotionPenetrations.MayChange(layer) && !MotionImpacts.MayChange(layer))
                 continue;
             switch (layer.Kind)
             {
@@ -220,6 +220,18 @@ internal static class MotionSymmetry
                     {
                         // Applying the layers reports the missing bone.
                     }
+                    break;
+                case MotionLayerKind.Impact:
+                    foreach (var jiggled in MotionImpacts.Moved(skeleton, layer))
+                        Add(jiggled);
+                    break;
+                case MotionLayerKind.Jiggle:
+                    foreach (var bounced in MotionJiggles.Moved(skeleton, layer))
+                        Add(bounced);
+                    break;
+                case MotionLayerKind.Tail:
+                    foreach (var trailed in MotionTails.Moved(skeleton, layer))
+                        Add(trailed);
                     break;
             }
         }

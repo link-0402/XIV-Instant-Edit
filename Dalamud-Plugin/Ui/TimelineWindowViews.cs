@@ -79,7 +79,7 @@ internal static partial class TimelineWindowViews
     {
         var frames = span.First == span.Last ? $"Frame {span.First}" : $"Frames {span.First}-{span.Last}";
         var bone = AnimationPresentation.BoneName(span.Bone);
-        var what = span.Degrees > 0 ? $"{bone} {span.Degrees:0}° past its range."
+        var what = span.Degrees > 0 ? $"{bone} {span.Degrees:0}° {(NaturalJoints.IsHelper(span.Bone) ? "off its joint" : "past its range")}."
             : span.Stretch > 0 ? $"{bone} {span.Stretch * 100:0}% off its length." : "eased next to a fix.";
         return $"{frames}: {what}" + (span.Moved ? " A hand or foot moved." : "");
     }
@@ -115,6 +115,7 @@ internal static partial class TimelineWindowViews
         (NaturalChecks.Bends, "Bends", "Elbows, knees and other joints that bend too far or the wrong way."),
         (NaturalChecks.Twist, "Twist", "Joints twisted past their range along the bone."),
         (NaturalChecks.Stretch, "Stretch", "Bones moved away from their rest length."),
+        (NaturalChecks.Helpers, "Helpers", "Shoulder and elbow helper bones that don't follow their joint."),
     ];
 
     /// <summary>A Fix clipping fix's ticks (<see cref="LayerPanel"/>): what each moves out.</summary>
@@ -276,6 +277,96 @@ internal static partial class TimelineWindowViews
     /// <summary>Why a skeleton can't take a penetration layer.</summary>
     public const string PenetrationNoBones = "This skeleton has no IVCS bones.";
 
+    /// <summary>Why a skeleton can't take an impact layer.</summary>
+    public const string ImpactNoBones = "This skeleton has no breast or butt bones.";
+
+    /// <summary>Why an impact layer's area is greyed: the skeleton has none of its bones.</summary>
+    public static string ImpactAreaMissing(JiggleArea area) => $"This skeleton has no {(area == JiggleArea.Breasts ? "breast" : "butt")} bones.";
+
+    /// <summary>Why the Impact picker's Add is greyed: nothing would jiggle, or nothing would hit it.</summary>
+    public const string ImpactNothing = "Tick an area and something that hits it.";
+
+    /// <summary>An impact area's name.</summary>
+    public static string ImpactAreaName(JiggleArea area) => area switch
+    {
+        JiggleArea.Breasts => "Breasts",
+        JiggleArea.Butt => "Butt",
+        JiggleArea.Thighs => "Thighs",
+        _ => "Belly",
+    };
+
+    /// <summary>The areas an impact jiggles, for its content line: "Breasts and butt", "No areas" for none.</summary>
+    public static string ImpactAreasText(ImpactAreas areas)
+    {
+        var names = MotionImpacts.AreaList.Where(area => (areas & MotionImpacts.Flag(area)) != 0).Select(ImpactAreaName).ToArray();
+        return names.Length == 0 ? "No areas" : names[0] + string.Concat(names.Skip(1).Select(name => " and " + name.ToLowerInvariant()));
+    }
+
+    /// <summary>The parts a jiggle bounces, for its content line: "Breasts, butt and belly", "No parts" for none.</summary>
+    public static string JiggleText(MotionJiggle jiggle)
+    {
+        var names = MotionJiggles.Areas.Where(area => MotionJiggles.Part(jiggle, area) is { On: true, Strength: > 0 })
+            .Select(SwingFields.JigglePartName).ToArray();
+        return names.Length switch
+        {
+            0 => "No parts",
+            1 => names[0],
+            _ => string.Join(", ", names[..^1].Select((name, i) => i == 0 ? name : name.ToLowerInvariant())) + " and " + names[^1].ToLowerInvariant(),
+        };
+    }
+
+    /// <summary>A tail's trail and settle, for its content line: "Trail 50%, settle 50%".</summary>
+    public static string TailText(MotionTail tail) =>
+        $"Trail {Math.Round(tail.Trail * 100, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)}%, " +
+        $"settle {Math.Round(tail.Settle * 100, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)}%";
+
+    /// <summary>What hits an impact layer: "own hands", <paramref name="partner"/>'s name, both, or "nothing".</summary>
+    public static string ImpactHitBy(MotionImpact impact, string? partner)
+    {
+        var partnerHits = MotionImpacts.HasPartner(impact) && impact.PartnerHits != ImpactHitters.None;
+        var who = partnerHits ? partner ?? "a partner" : null;
+        return impact.OwnHands ? who != null ? $"own hands and {who}" : "own hands" : who ?? "nothing";
+    }
+
+    /// <summary>An impact layer's state line: what hits it, or that nothing does.</summary>
+    public static string ImpactStateText(MotionImpact impact, string? partner) =>
+        ImpactHitBy(impact, partner) is var who && who == "nothing" ? "Nothing hits it." : $"Hit by {who}.";
+
+    /// <summary>
+    /// Why impact layer <paramref name="layer"/>'s partner doesn't hit it now: a link's line for its link (<see cref="MotionImpacts.AsLink"/>,
+    /// <see cref="LinkStateText"/>) while its <paramref name="state"/> isn't On. Null while the partner hits, or the layer names none or is off itself.
+    /// </summary>
+    public static string? ImpactPartnerText(LinkState? state, MotionLayer layer, Func<Guid?, string?> nameOf, string ownName) =>
+        MotionImpacts.FollowsPartner(layer) && state is { } known && known != LinkState.On
+            ? LinkStateText(known, MotionImpacts.AsLink(layer), nameOf, ownName)
+            : null;
+
+    /// <summary>The impact Partner combo's entry for no partner.</summary>
+    public const string ImpactNoPartner = "None";
+
+    /// <summary>The impact Partner combo while the partner's preset is gone.</summary>
+    public const string ImpactPartnerGone = "A partner";
+
+    /// <summary>The name of a partner's part that hits an impact layer, for its tick.</summary>
+    public static string ImpactHitterName(ImpactHitters part) => part switch
+    {
+        ImpactHitters.Hands => "Hands",
+        ImpactHitters.Hips => "Hips and thighs",
+        _ => "Genitals",
+    };
+
+    /// <summary>The Tilt row's hover.</summary>
+    public const string ImpactTiltTip = "How far each hit tips the area.";
+
+    /// <summary>The Push row's hover.</summary>
+    public const string ImpactPushTip = "How far each hit pushes the area.";
+
+    /// <summary>The Wobble row's hover.</summary>
+    public const string ImpactWobbleTip = "How fast the area wobbles back.";
+
+    /// <summary>The Settle row's hover.</summary>
+    public const string ImpactSettleTip = "How long the wobble takes to die down.";
+
     /// <summary>Why the partner, <paramref name="name"/>, can't take the other side: its skeleton has none of those bones.</summary>
     public static string PenetrationNoBonesFor(string name) => $"{Possessive(name, true)} skeleton has no IVCS bones.";
 
@@ -308,6 +399,25 @@ internal static partial class TimelineWindowViews
 
     /// <summary>A stroke hit's line: the penetration layer <paramref name="layerName"/> that placed it.</summary>
     public static string StrokeHitPlaced(string layerName) => $"Placed by {(layerName.Length > 0 ? layerName : "its Penetration layer")}, one per stroke.";
+
+    /// <summary>An impact layer's hit sound: which layer placed it.</summary>
+    public static string ImpactHitPlaced(string layerName) => $"Placed by {(layerName.Length > 0 ? layerName : "its Impact layer")}, one per hit.";
+
+    /// <summary>The impact Sound row's hover.</summary>
+    public const string ImpactSoundTip = "Plays at each hit.";
+
+    /// <summary>
+    /// An impact layer's line under its settings: how many hits it found, one sound each with <paramref name="sound"/>, that it found none,
+    /// that it is finding them, or that they stay as they are while it waits (<paramref name="placed"/> hit sounds stand now). Null with nothing to tell.
+    /// </summary>
+    public static string? ImpactHitsText(StrokeHitState state, int count, bool sound, int placed) => state switch
+    {
+        StrokeHitState.Placed when count == 0 => "No hits found.",
+        StrokeHitState.Placed => (count == 1 ? "1 hit" : $"{count} hits") + (sound ? ", one sound each." : "."),
+        StrokeHitState.Finding => "Finding hits",
+        StrokeHitState.Failed => "The hits couldn't be read.",
+        _ => placed > 0 ? "The hits stay where they are." : null,
+    };
 
     /// <summary>How many of a penetration layer's hits play the same sound.</summary>
     public static string StrokeHitsShare(int count) => count == 1 ? "The only hit with this sound." : $"{count} hits share this sound.";
@@ -360,7 +470,8 @@ internal static partial class TimelineWindowViews
     /// <paramref name="states"/> isn't On): the save leaves that partner's edits out. It names the first such partner, one with a
     /// name before one whose preset is gone. Then, when only a look-at that follows a partner is off, that one's line; then, for an
     /// acting pin on a partner's bone that is off, its line, named as a link's is; then, for a penetration layer that is off, its line,
-    /// named the same way. Null when every link, look, pin and penetration at a partner is on or off itself.
+    /// named the same way; then, for an impact layer whose partner's hits are off, its line, named the same way. Null when every link,
+    /// look, pin, penetration and impact at a partner is on or off itself.
     /// </summary>
     public static string? LinkOffWarning(TimelineDocument doc, IReadOnlyDictionary<string, LinkState> states, Func<Guid?, string?> nameOf)
     {
@@ -370,6 +481,8 @@ internal static partial class TimelineWindowViews
         string? pinNamed = null;
         var penetrationOff = false;
         string? penetrationNamed = null;
+        var impactOff = false;
+        string? impactNamed = null;
         foreach (var layer in doc.Motion)
             if (MotionLinks.MayChange(layer) && states.TryGetValue(layer.Key, out var state) && state is not (LinkState.On or LinkState.Frozen))
             {
@@ -392,11 +505,18 @@ internal static partial class TimelineWindowViews
                     penetrationOff = true;
                     penetrationNamed ??= PartnerName(MotionPenetrations.AsLink(layer), nameOf);
                 }
+                if (MotionImpacts.MayChange(layer) && MotionImpacts.FollowsPartner(layer) && states.TryGetValue(layer.Key, out var hitting) &&
+                    hitting != LinkState.On)
+                {
+                    impactOff = true;
+                    impactNamed ??= PartnerName(MotionImpacts.AsLink(layer), nameOf);
+                }
             }
         return off ? "The link to a partner is off. Their edits aren't in this save."
             : lookOff ? LookOffWarning
             : pinOff ? pinNamed is { } named ? PinOffNamed(named) : PinOffWarning
             : penetrationOff ? penetrationNamed is { } partner ? PenetrationOffNamed(partner) : PenetrationOffWarning
+            : impactOff ? impactNamed is { } hitter ? ImpactOffNamed(hitter) : ImpactOffWarning
             : null;
     }
 
@@ -410,6 +530,12 @@ internal static partial class TimelineWindowViews
 
     public static string PenetrationOffNamed(string name) =>
         name == You ? "Penetration with you is off. It isn't in this save." : $"Penetration with {name} is off. It isn't in this save.";
+
+    /// <summary>The save footer's line for an impact layer whose partner's hits are off, without a name, and named (<see cref="You"/> for the player).</summary>
+    public const string ImpactOffWarning = "Hits from a partner are off. They aren't in this save.";
+
+    public static string ImpactOffNamed(string name) =>
+        name == You ? "Hits from you are off. They aren't in this save." : $"Hits from {name} are off. They aren't in this save.";
 
     /// <summary> The save footer's line for a look-at that follows a partner clip that isn't open. </summary>
     public const string LookOffWarning = "A look-at layer follows a partner clip that isn't open.";
@@ -433,8 +559,8 @@ internal static partial class TimelineWindowViews
         : null;
 
     /// <summary>
-    /// The partners a save that bakes <paramref name="doc"/>'s layers in ends a link with: those of its own link layers, looks, pins and
-    /// penetrations at a partner that may change the motion, named by <paramref name="nameOf"/> (a deleted preset's left out), then <paramref name="linkedBy"/>, the other
+    /// The partners a save that bakes <paramref name="doc"/>'s layers in ends a link with: those of its own link layers, looks, pins,
+    /// penetrations and impacts at a partner that may change the motion, named by <paramref name="nameOf"/> (a deleted preset's left out), then <paramref name="linkedBy"/>, the other
     /// workspaces linking to this clip (<see cref="LinkedBy"/>); each once, in that order.
     /// </summary>
     public static IReadOnlyList<string> LinkBakeNames(TimelineDocument doc, Func<Guid?, string?> nameOf, IEnumerable<string> linkedBy)
@@ -446,6 +572,7 @@ internal static partial class TimelineWindowViews
                 : MotionLooks.MayChange(layer) ? [MotionLooks.AsLink(layer)]
                 : MotionPins.MayChange(layer) ? PinChains.Acting(layer).Where(MotionPins.FollowsPartner).Select(MotionPins.AsLink)
                 : MotionPenetrations.MayChange(layer) ? [MotionPenetrations.AsLink(layer)]
+                : MotionImpacts.MayChange(layer) && MotionImpacts.FollowsPartner(layer) ? [MotionImpacts.AsLink(layer)]
                 : [];
             foreach (var link in links)
                 if (PartnerName(link, nameOf) is { } name && !names.Contains(name, StringComparer.Ordinal))
@@ -533,7 +660,7 @@ internal static partial class TimelineWindowViews
         var ikEnabled = layer.Kind is MotionLayerKind.Offset or MotionLayerKind.Pose && turns && (why == null || skeleton == null || !PoseEdits.FaceSkeleton(skeleton));
         var withIk = ik && ikEnabled;
         var ikTip = !ikEnabled ? why ?? "This layer doesn't turn bones."
-            : why == null ? primary == PinChains.Hips ? "The gizmo moves the hips. Ticked bones stay put."
+            : why == null ? primary == PinChains.Hips ? "The gizmo moves the hips, the ball turns them. Ticked bones stay put."
                 : HeadDrag(layer, primary, skeleton) ? primary == PinChains.Head ? "The gizmo moves the head. Ticked bones stay put." : "The back leans to follow. Ticked bones stay put."
                 : "The gizmo drags the bone; the limb above bends to follow."
             : moves ? why : "Joints stay in a natural range; the limb follows the turn.";
@@ -622,6 +749,9 @@ internal static partial class TimelineWindowViews
         MotionLayerKind.ExpressionMix => Theme.ExpressionLayer,
         MotionLayerKind.Penetration => Theme.PenetrationLayer,
         MotionLayerKind.MouthShapes => Theme.MouthLayer,
+        MotionLayerKind.Impact => Theme.ImpactLayer,
+        MotionLayerKind.Jiggle => Theme.JiggleLayer,
+        MotionLayerKind.Tail => Theme.TailLayer,
         _ => Theme.Important,
     };
 
@@ -645,6 +775,9 @@ internal static partial class TimelineWindowViews
         MotionLayerKind.Repeat => "Repeat a section of the motion.",
         MotionLayerKind.Balance => "Keep the body's weight over the feet.",
         MotionLayerKind.Penetration => "Aim at a partner's opening, or open for a partner.",
+        MotionLayerKind.Impact => "Jiggle breasts or butt when they're hit.",
+        MotionLayerKind.Jiggle => "Make breasts, butt and belly bounce as the body moves.",
+        MotionLayerKind.Tail => "Make the tail trail the body's motion.",
         _ => "Blend bones towards poses you key.",
     };
 
@@ -691,8 +824,9 @@ internal static partial class TimelineWindowViews
         var moved = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var layer in doc.Motion.Where(MayChange))
         {
-            // A link or a penetration gives tracks to the bones its solve may turn, as a pin does.
-            if (layer.Kind is MotionLayerKind.Link or MotionLayerKind.Penetration)
+            // A link or a penetration gives tracks to the bones its solve may turn, as a pin does; an impact or a jiggle to the bones it jiggles,
+            // a tail to the tail's.
+            if (layer.Kind is MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail)
             {
                 moved.UnionWith(LinkedBones(layer, skeleton));
                 continue;
@@ -777,6 +911,12 @@ internal static partial class TimelineWindowViews
             return $"Follows {Possessive(PartnerName(link, nameOf), false)} {link.PartnerBone}";
         if (layer is { Kind: MotionLayerKind.Penetration, Penetration: { } penetration })
             return PenetrationText(penetration, PartnerName(MotionPenetrations.AsLink(layer), nameOf));
+        if (layer is { Kind: MotionLayerKind.Impact, Impact: { } impact })
+            return $"{ImpactAreasText(impact.Areas)}, hit by {ImpactHitBy(impact, MotionImpacts.HasPartner(impact) ? nameOf?.Invoke(impact.Partner) : null)}";
+        if (layer is { Kind: MotionLayerKind.Jiggle, Jiggle: { } jiggle })
+            return JiggleText(jiggle);
+        if (layer is { Kind: MotionLayerKind.Tail, Tail: { } tail })
+            return TailText(tail);
         if (layer.Kind == MotionLayerKind.Pin)
         {
             if (layer.Pins.IsEmpty)
@@ -1153,7 +1293,14 @@ internal static partial class TimelineWindowViews
             return [];
         try
         {
-            var moved = layer.Kind == MotionLayerKind.Penetration ? MotionPenetrations.Moved(skeleton, layer) : MotionLinks.Moved(skeleton, layer);
+            var moved = layer.Kind switch
+            {
+                MotionLayerKind.Penetration => MotionPenetrations.Moved(skeleton, layer),
+                MotionLayerKind.Impact => MotionImpacts.Moved(skeleton, layer),
+                MotionLayerKind.Jiggle => MotionJiggles.Moved(skeleton, layer),
+                MotionLayerKind.Tail => MotionTails.Moved(skeleton, layer),
+                _ => MotionLinks.Moved(skeleton, layer),
+            };
             return moved.Select(bone => skeleton.Bones[bone].Name).ToArray();
         }
         catch (InvalidDataException)
@@ -1169,7 +1316,8 @@ internal static partial class TimelineWindowViews
     /// </summary>
     private static bool MayChange(MotionLayer layer) =>
         layer.Kind == MotionLayerKind.Link ? MotionLinks.MayChange(layer)
-        : MotionEvaluator.Active(layer) || MotionLooks.MayChange(layer) || MotionPins.MayChange(layer) || MotionPenetrations.MayChange(layer);
+        : MotionEvaluator.Active(layer) || MotionLooks.MayChange(layer) || MotionPins.MayChange(layer) || MotionPenetrations.MayChange(layer) ||
+          MotionImpacts.MayChange(layer);
 
     /// <summary>
     /// What stops saving with <paramref name="doc"/>'s bones left out and a repair onto <paramref name="repair"/>,
@@ -1188,7 +1336,8 @@ internal static partial class TimelineWindowViews
             var moved = doc.Motion.Where(MayChange)
                 .SelectMany(layer => layer.Kind switch
                 {
-                    MotionLayerKind.Link or MotionLayerKind.Penetration => LinkedBones(layer, editing),
+                    MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail =>
+                        LinkedBones(layer, editing),
                     MotionLayerKind.Fix when layer.Fix is { Kind: MotionFixKind.HandShape, Hand: { } hand } => HandBones(hand, editing),
                     MotionLayerKind.Fix when layer.Fix?.Kind == MotionFixKind.ResetRoot =>
                         editing?.Bones.Where(bone => bone.Parent < 0).Select(bone => bone.Name) ?? Enumerable.Empty<string>(),

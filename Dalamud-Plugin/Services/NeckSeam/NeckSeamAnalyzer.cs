@@ -454,7 +454,10 @@ internal static class NeckSeamAnalyzer
         return null;
     }
 
-    /// <summary> The loaded material for a mesh's material name: by file name, then with the racial remapping the material preview uses. </summary>
+    /// <summary>
+    /// The loaded material for a mesh's material name: by file name, then with the racial remapping the material preview uses,
+    /// then with the face or body id shifted by hundreds (second-clan faces and Au Ra's b0101 skin).
+    /// </summary>
     internal static NeckSeamMaterialInput? MaterialFor(NeckSeamModelInput model, string meshMaterial)
     {
         var name = PathRules.NormalizeGamePath(meshMaterial).Split('/').Last();
@@ -465,8 +468,29 @@ internal static class NeckSeamAnalyzer
         var resources = model.Materials.GroupBy(m => PathRules.NormalizeGamePath(m.GamePath), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.Select(m => m.GamePath).ToList(), StringComparer.OrdinalIgnoreCase);
         var resolved = MaterialPreviewBundleBuilder.ResolveMaterialPath(model.GamePath, meshMaterial, resources, new List<string>());
-        return resolved is null ? null : model.Materials.FirstOrDefault(m => string.Equals(PathRules.NormalizeGamePath(m.GamePath), resolved,
+        var material = resolved is null ? null : model.Materials.FirstOrDefault(m => string.Equals(PathRules.NormalizeGamePath(m.GamePath), resolved,
             StringComparison.OrdinalIgnoreCase));
+        return material ?? VariantShifted(model.Materials, name);
+    }
+
+    private static readonly Regex SkinMaterialId = new(@"^mt_c\d{4}(?<slot>[bf])\d{2}(?<id>\d{2})(?<rest>_[a-z0-9_]+\.mtrl)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>
+    /// The one loaded face or body material whose id differs from the named one by hundreds, with the same suffix, race left out:
+    /// a Xaela, Lost or Veena face model names f0001 and the game loads f0101; an Au Ra body loads b0101 for a b0001 name.
+    /// </summary>
+    private static NeckSeamMaterialInput? VariantShifted(IReadOnlyList<NeckSeamMaterialInput> materials, string name)
+    {
+        var wanted = SkinMaterialId.Match(name);
+        if (!wanted.Success)
+            return null;
+        var matches = materials.Where(m => SkinMaterialId.Match(PathRules.NormalizeGamePath(m.GamePath).Split('/').Last()) is { Success: true } loaded &&
+                Same(loaded, wanted, "slot") && Same(loaded, wanted, "id") && Same(loaded, wanted, "rest"))
+            .Take(2).ToList();
+        return matches.Count == 1 ? matches[0] : null;
+
+        static bool Same(Match a, Match b, string group) => string.Equals(a.Groups[group].Value, b.Groups[group].Value, StringComparison.OrdinalIgnoreCase);
     }
 
     private static (string Path, byte[] Bytes)? TextureBytes(NeckSeamMaterialInput input, SkinMaterial material, uint sampler)

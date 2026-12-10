@@ -31,6 +31,26 @@ internal static class AddPathPatternScenarios
         LooksFillWhatNamesLeaveOpen();
         LooksAreReadFromTheModsFiles(root);
         AnAddedFileIsWaitedForInItsOption(root);
+        AnEmptyGroupStillOffersTheModsPaths();
+    }
+
+    private static void AnEmptyGroupStillOffersTheModsPaths()
+    {
+        var meta = PenumbraModMeta.Parse($$"""
+            { "FileVersion": 4, "Name": "Top",
+              "DefaultData": { "Files": { "{{ModelPath}}": "top.mdl", "{{MaskPath}}": "m.tex", "{{NormalPath}}": "n.tex" } },
+              "Groups": [ { "Name": "Colour", "Type": "Single", "Options": [ { "Name": "Plain" }, { "Name": "Shiny" } ] } ] }
+            """);
+        var own = meta.FileCarriers().SelectMany(o => meta.FilesOf(o)).Select(f => f.GamePath);
+        const string Shared = "chara/common/texture/dummy.tex";
+        bool Texture(string path) => ResourceKinds.Accepts(path, @"C:\new\top_shiny_mask.png");
+
+        var empty = AddPathPattern.Of(meta, meta.Groups[0]).Select(p => (Path: p.GamePath, p.Options));
+        Require(AddPathPattern.MenuPaths(empty, own, [Shared, MaskPath], Texture, 40) is [(MaskPath, 0), (NormalPath, 0), (Shared, 0)],
+            "a group with no files yet offers the mod's own texture paths, then those its files use, each once and no model");
+        Require(AddPathPattern.MenuPaths([(NormalPath, 2)], own, [], Texture, 40) is [(NormalPath, 2), (MaskPath, 0)],
+            "the group's own paths come first");
+        Require(AddPathPattern.MenuPaths(empty, own, [Shared], Texture, 1) is [(MaskPath, 0)], "the menu stops at its length");
     }
 
     private static void AnAddedFileIsWaitedForInItsOption(string root)

@@ -28,7 +28,82 @@ internal static class ClippingFixture
         Arm(check);
         Fixing(check);
         Fixing2(check);
+        ElbowHelper(check);
+        HingeKept(check);
         Timing();
+    }
+
+    /// <summary>A whole pass on a clip whose forearms are pure hinges: the swings that clear a forearm keep the elbow a hinge (user ruling 2026-12-09).</summary>
+    private static void HingeKept(Action<bool, string> check)
+    {
+        var skeleton = TurnIkFixture.Body();
+        var body = Human();
+        var rig = ClipRig.For(skeleton, body)!;
+        Vector3 Angles(MotionClip clip, int i) => JointLimits.Angles(skeleton.Bones[TurnIkFixture.ForearmL].Reference.Rotation, clip.Get(i, TurnIkFixture.ForearmL).Rotation);
+
+        // A well bent forearm through the torso, the hand outside.
+        var through = ClipOf(skeleton, 6, i => Crossed(skeleton, .003f * i));
+        var fixedClip = Fixed(through, Fixer(body, ClipChecks.All, 6));
+        var source = Enumerable.Range(0, 6).Max(i => MathF.Max(MathF.Abs(Angles(through, i).X), MathF.Abs(Angles(through, i).Y)));
+        var changed = Changed(through, fixedClip);
+        var off = changed.Count == 0 ? 0 : changed.Max(i => MathF.Max(MathF.Abs(Angles(fixedClip, i).X), MathF.Abs(Angles(fixedClip, i).Y)));
+        var (before, after) = (Enumerable.Range(0, 6).Select(i => Depth(rig, through, i, ClipPart.ForearmL)).ToArray(),
+            Enumerable.Range(0, 6).Select(i => Depth(rig, fixedClip, i, ClipPart.ForearmL)).ToArray());
+        var swung = Enumerable.Range(0, 6).Select(i => Swung(Model(through, i), Model(fixedClip, i), Wrist(through, i, true))).ToArray();
+        check(source < .01f && changed.Count == 6 && off < .01f && Enumerable.Range(0, 6).All(i => after[i] < before[i]),
+            $"a pass on pure-hinge forearms keeps them hinges (twist and side swing at most {off:0.0000}°, {source:0.0000}° before) and still lessens the touch " +
+            $"({string.Join(", ", before.Select(Mm))} to {string.Join(", ", after.Select(Mm))} mm; swung " +
+            $"{string.Join(", ", swung.Select(angle => angle.ToString("0.0", Invariant)))}°)");
+
+        // A forearm bent 20° touching a ball beside it at samples 6 to 8, too deep for the little its bend lets it swing; the samples
+        // round it bent 60° and clear. The swing eased onto them is the contact's own in degrees, not more because they are bent more.
+        var plain = ClipOf(skeleton, 15, i => Straightish(skeleton, true, i is >= 6 and <= 8 ? 20 : 60, 0).Local);
+        var contact = Straightish(skeleton, true, 20, 0).Model;
+        var (elbowAt, wristAt) = (contact[TurnIkFixture.ForearmL].Position, contact[TurnIkFixture.HandL].Position);
+        var aside = Vector3.Normalize(Vector3.Cross(elbowAt - contact[TurnIkFixture.UpperArmL].Position, wristAt - elbowAt));
+        const float ballRadius = .04f, inside = .006f;
+        var (ballAt, ballNormals) = Ball((elbowAt + wristAt) / 2 + aside * (.025f + ballRadius - inside), ballRadius, 600);
+        var walled = body with
+        {
+            Points = ClipBody.Pack([.. ClipBodies.Points(body), .. ballAt.Select((at, i) =>
+                new ClipPoint(at, ballNormals[i], ClipPart.Body, ClipBodies.Points(body)[0].B0, 0, 0, 0, 255, 0, 0, 0))]),
+        };
+        var walledRig = ClipRig.For(skeleton, walled)!;
+        var eased = Fixed(plain, Fixer(walled, ClipChecks.Forearms, 15));
+        float Upper(int i) => TurnIkFixture.Degrees(eased.Get(i, TurnIkFixture.UpperArmL).Rotation, plain.Get(i, TurnIkFixture.UpperArmL).Rotation);
+        var (own, given) = (new[] { 6, 7, 8 }.Max(Upper), Enumerable.Range(0, 15).Where(i => i is < 6 or > 8).Max(Upper));
+        check(Depth(walledRig, plain, 7, ClipPart.ForearmL) > .004f && own > .5f && given <= own + .5f,
+            $"a swing eased from a slightly bent elbow onto well bent ones turns them no further than it turned the contact (contact {own:0.0}°, " +
+            $"neighbours at most {given:0.0}°; {Mm(Depth(walledRig, plain, 7, ClipPart.ForearmL))} mm in, after {Mm(Depth(walledRig, eased, 7, ClipPart.ForearmL))} mm)");
+    }
+
+    /// <summary>A corrected sample turns the elbow helper with its forearm: halfway between the upper arm and the forearm before, halfway after.</summary>
+    private static void ElbowHelper(Action<bool, string> check)
+    {
+        // The body with the left elbow helper on its forearm, after its own bones.
+        var plain = TurnIkFixture.Body();
+        var helper = plain.Bones.Length;
+        var skeleton = plain with
+        {
+            Bones = plain.Bones.Add(new SkeletonBone("n_hhiji_l", TurnIkFixture.ForearmL, 0,
+                new BoneTransform(Vector3.Zero, TurnIkFixture.Q(Vector3.UnitZ, 6.3f), Vector3.One))),
+        };
+        var (forearmRest, helperRest) = (skeleton.Bones[TurnIkFixture.ForearmL].Reference.Rotation, skeleton.Bones[helper].Reference.Rotation);
+        Quaternion Halfway(Quaternion forearm) => Quaternion.Normalize(
+            Quaternion.Slerp(Quaternion.Identity, Quaternion.Inverse(Quaternion.Inverse(forearmRest) * forearm), .5f) * helperRest);
+        MotionTransform[] Seated(MotionTransform[] pose)
+        {
+            pose[helper] = pose[helper] with { Rotation = Halfway(pose[TurnIkFixture.ForearmL].Rotation) };
+            return pose;
+        }
+
+        // A palm 4 cm into the torso, sliding up: the push shortens the arm's reach, so the elbow bends.
+        var deep = ClipOf(skeleton, 8, i => Seated(Reaching(skeleton, (true, IntoChest(.04f, y: 1.36f + .005f * i), IntoBody))));
+        var deepFixed = Fixed(deep, Fixer(Human(), ClipChecks.Hands, 8));
+        var forearmTurned = Enumerable.Range(0, 8).Max(i => TurnIkFixture.Degrees(deepFixed.Get(i, TurnIkFixture.ForearmL).Rotation, deep.Get(i, TurnIkFixture.ForearmL).Rotation));
+        var fromHalfway = Enumerable.Range(0, 8).Max(i => TurnIkFixture.Degrees(deepFixed.Get(i, helper).Rotation, Halfway(deepFixed.Get(i, TurnIkFixture.ForearmL).Rotation)));
+        check(forearmTurned > .1f && fromHalfway < .05f,
+            $"a pushed hand's elbow helper stays halfway between the upper arm and the forearm ({fromHalfway:0.000}° off, forearm turned up to {forearmTurned:0.0}°)");
     }
 
     private static void Parts(Action<bool, string> check)
@@ -414,14 +489,16 @@ internal static class ClippingFixture
               Degrees(Plane(model), Plane(before)) < 6,
             "a wrist aimed 3 cm off the arm's plane lands there, the hand keeps its turn and the plane tilts little");
 
-        // A swing of 20° with the wrist where it is.
+        // A swing of 20° with the wrist where it is: the elbow, bent about 73°, may swing about 82°, so it goes round all 20°.
         local = BentArm(skeleton);
         model = MotionEvaluator.ModelSpace(skeleton, local);
         before = model.ToArray();
+        var bentForearm = local[elbow];
         ClipArm.Solve(skeleton, local, model, chain!, before[hand].Position, 20);
         check(MathF.Abs(Swung(before, model, before[hand].Position) - 20) < .5f && Vector3.Distance(model[hand].Position, before[hand].Position) < .001f &&
-              TurnIkFixture.Degrees(model[hand].Rotation, before[hand].Rotation) < .5f && Matches(MotionEvaluator.ModelSpace(skeleton, local), model),
-            "a swing of 20° turns the elbow 20° about the shoulder-to-wrist line, the hand staying put");
+              TurnIkFixture.Degrees(model[hand].Rotation, before[hand].Rotation) < .5f && Matches(MotionEvaluator.ModelSpace(skeleton, local), model) &&
+              TurnIkFixture.Degrees(local[elbow].Rotation, bentForearm.Rotation) < .01f && ClipFix.MaxSwing * Spun(before) > 20,
+            $"a swing of 20° turns the elbow 20° about the shoulder-to-wrist line, the hand staying put, the forearm's turn kept (most {ClipFix.MaxSwing * Spun(before):0.0}°)");
         local = BentArm(skeleton);
         model = MotionEvaluator.ModelSpace(skeleton, local);
         before = model.ToArray();
@@ -429,17 +506,56 @@ internal static class ClippingFixture
         check(MathF.Abs(Swung(before, model, before[hand].Position) + 20) < .5f && Vector3.Distance(model[hand].Position, before[hand].Position) < .001f,
             "a swing of -20° turns the elbow the other way");
 
-        // A swing on a slight bend carries the elbow round without spinning the upper arm about its length.
+        // A swing on a slight bend would be nearly all spin about the upper arm's length: the arm turns only that little, whole, the
+        // elbow staying a hinge (user rulings 2026-11-18, 2026-12-09).
         var slight = Straightish(skeleton, true, 5, 0);
         before = slight.Model.ToArray();
+        var slightForearm = slight.Local[elbow];
+        var slightMost = ClipFix.MaxSwing * Spun(before);
         ClipArm.Solve(skeleton, slight.Local, slight.Model, chain!, before[hand].Position, 60);
         var upperAxis = Vector3.Normalize(slight.Model[elbow].Position - slight.Model[shoulder].Position);
         var upperTurn = Quaternion.Normalize(slight.Model[shoulder].Rotation * Quaternion.Inverse(before[shoulder].Rotation));
         var spin = MathF.Abs(2 * MathF.Atan2(Vector3.Dot(new Vector3(upperTurn.X, upperTurn.Y, upperTurn.Z), upperAxis), upperTurn.W) * 180 / MathF.PI);
-        check(MathF.Abs(Swung(before, slight.Model, before[hand].Position) - 60) < 1 && Vector3.Distance(slight.Model[hand].Position, before[hand].Position) < .001f &&
-              TurnIkFixture.Degrees(slight.Model[hand].Rotation, before[hand].Rotation) < .5f && spin < 3 &&
+        var slightMoved = Vector3.Distance(slight.Model[elbow].Position, before[elbow].Position);
+        check(MathF.Abs(Swung(before, slight.Model, before[hand].Position) - slightMost) < .1f && slightMoved < .001f &&
+              Vector3.Distance(slight.Model[hand].Position, before[hand].Position) < .001f && TurnIkFixture.Degrees(slight.Model[hand].Rotation, before[hand].Rotation) < .5f &&
+              spin <= slightMost + .1f && TurnIkFixture.Degrees(slight.Local[elbow].Rotation, slightForearm.Rotation) < .01f &&
               Matches(MotionEvaluator.ModelSpace(skeleton, slight.Local), slight.Model),
-            $"a swing of 60° on an elbow bent 5° carries it round, the hand staying, the upper arm spinning {spin:0.0}° about its length");
+            $"a swing of 60° on an elbow bent 5° turns the arm only its most, {slightMost:0.00}°, the elbow moving {slightMoved * 1000:0.00} mm, the hand staying, " +
+            $"the upper arm spinning {spin:0.00}° about its length, the forearm's turn kept");
+
+        // A pure hinge bent 15°, 45° and 90° swung 30°, and 45° swung 60°: the forearm's turn on the upper arm stays bit for bit, and
+        // the elbow goes round the swing, up to 90° by sin² of its bend.
+        var hinges = new[] { (15f, 30f), (45f, 30f), (45f, 60f), (90f, 30f) }.Select(asked =>
+        {
+            var (degrees, swing) = asked;
+            var hinged = Straightish(skeleton, true, degrees, 0);
+            var was = hinged.Model.ToArray();
+            var forearmWas = hinged.Local[elbow];
+            ClipArm.Solve(skeleton, hinged.Local, hinged.Model, chain!, was[hand].Position, swing);
+            var angles = JointLimits.Angles(skeleton.Bones[elbow].Reference.Rotation, hinged.Local[elbow].Rotation);
+            var round = Swung(was, hinged.Model, was[hand].Position);
+            var want = MathF.Min(swing, 90 * MathF.Pow(MathF.Sin(MathF.Min(degrees, 90) * MathF.PI / 180), 2));
+            var ok = hinged.Local[elbow] == forearmWas && MathF.Abs(angles.X) < .01f && MathF.Abs(angles.Y) < .01f &&
+                     Vector3.Distance(hinged.Model[hand].Position, was[hand].Position) <= NaturalJoints.HeldDistance &&
+                     TurnIkFixture.Degrees(hinged.Model[hand].Rotation, was[hand].Rotation) < .01f && MathF.Abs(round - want) < .1f;
+            return (ok, Text: $"{degrees:0}° swung {swing:0}°: round {round:0.00}° for {want:0.00}°, forearm ({angles.X:0.000}, {angles.Y:0.000})");
+        }).ToArray();
+        check(hinges.All(result => result.ok),
+            $"a pure-hinge elbow keeps the forearm's turn, the wrist and the hand's turn, and goes round the swing up to the most its bend allows ({string.Join("; ", hinges.Select(result => result.Text))})");
+
+        // The search's prediction of a swing (ClipFix.Carried) is where the solve then takes the arm: the forearm's turn and the
+        // elbow's place, on an arm bent 45° (its most 45°) swung under and past its most.
+        var predictions = new[] { 40f, 60f, -60f }.Select(swing =>
+        {
+            var hinged = Straightish(skeleton, true, 45, 0);
+            var was = hinged.Model.ToArray();
+            var predicted = ClipFix.Carried(was[shoulder].Position, was[elbow].Position, was[hand].Position, swing)!.Value;
+            ClipArm.Solve(skeleton, hinged.Local, hinged.Model, chain!, was[hand].Position, swing);
+            return (Place: Vector3.Distance(hinged.Model[elbow].Position, predicted.To), Turn: TurnIkFixture.Degrees(hinged.Model[elbow].Rotation, predicted.Turn * was[elbow].Rotation));
+        }).ToArray();
+        check(predictions.All(p => p.Place < 1e-4f && p.Turn < .01f),
+            $"the search's prediction of a swing is where the solve takes the arm ({string.Join("; ", predictions.Select(p => $"{p.Place * 1000:0.000} mm, {p.Turn:0.000}°"))})");
 
         // On a well bent arm the swing turns the whole arm about the line, so the elbow stays a hinge.
         var bent = Straightish(skeleton, true, 100, 0);
@@ -1198,6 +1314,14 @@ internal static class ClippingFixture
         }
         var (from, to) = (Across(before), Across(after));
         return MathF.Atan2(Vector3.Dot(Vector3.Cross(from, to), line), Vector3.Dot(from, to)) * 180 / MathF.PI;
+    }
+
+    /// <summary>The share of a swing the left elbow goes round by: the square of its bend's sine, all of it from 90°.</summary>
+    private static float Spun(MotionTransform[] model)
+    {
+        var bend = Degrees(model[TurnIkFixture.ForearmL].Position - model[TurnIkFixture.UpperArmL].Position,
+            model[TurnIkFixture.HandL].Position - model[TurnIkFixture.ForearmL].Position);
+        return bend >= 90 ? 1 : MathF.Pow(MathF.Sin(bend * MathF.PI / 180), 2);
     }
 
     /// <summary>An aim on the line from the shoulder to the wrist, <paramref name="by"/> nearer the shoulder than the wrist.</summary>

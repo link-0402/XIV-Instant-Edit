@@ -51,6 +51,7 @@ internal static class ReplacementValidator
 
             if (replacement.Authored is { } material)
             {
+                ValidateDyeableMasks(replacement, target, who, issues);
                 ValidateAuthored(replacement, material, path, target, who, images, issues);
                 continue;
             }
@@ -61,6 +62,9 @@ internal static class ReplacementValidator
                 if (string.IsNullOrWhiteSpace(replacement.SourcePath))
                     continue;
             }
+
+            if (!string.IsNullOrWhiteSpace(replacement.GameSource))
+                continue;   // a copy of a game file: nothing of the user's to check
 
             var source = replacement.SourcePath;
             if (string.IsNullOrWhiteSpace(source))
@@ -200,6 +204,17 @@ internal static class ReplacementValidator
             else if (tex.UseAlphaOverlay && !File.Exists(tex.AlphaSourcePath))
                 issues.Add(new(Severity.Error, target, $"{slot}: {Path.GetFileName(tex.AlphaSourcePath)} does not exist."));
         }
+    }
+
+    /// <summary>
+    /// A material made dyeable: an error for each of its region masks whose file is missing. Only the material's recipe is
+    /// checked; its index and mask are made from the same source.
+    /// </summary>
+    internal static void ValidateDyeableMasks(Models.Project.ResourceReplacement replacement, Target target, string who, List<PortIssue> issues)
+    {
+        foreach (var mask in replacement.Dyeable?.Masks ?? [])
+            if (!File.Exists(mask.Path))
+                issues.Add(new(Severity.Error, target, $"{who}: dyeable mask {Path.GetFileName(mask.Path)} does not exist."));
     }
 
     private static bool IsInside(string path, string folder)

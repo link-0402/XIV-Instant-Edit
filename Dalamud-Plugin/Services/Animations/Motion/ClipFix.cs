@@ -25,7 +25,10 @@ internal static class ClipFix
     /// <summary>Rounds of testing again after the smoothing and the ease.</summary>
     public const int Reprojects = 2;
 
-    /// <summary>The most an elbow swings either way, and the step its search takes, in degrees.</summary>
+    /// <summary>
+    /// The most an elbow swings either way, reached from 90° of bend and less on a straighter arm (<see cref="ClipArm.MostSwing"/>),
+    /// and the step its search takes there, in degrees; a straighter arm's search takes the same share of its own most.
+    /// </summary>
     public const float MaxSwing = 90f, SwingStep = 5f;
 
     /// <summary>How often the step that clears is halved toward the one before it: to a 32nd of <see cref="SwingStep"/>.</summary>
@@ -69,7 +72,8 @@ internal static class ClipFix
 
     /// <summary>
     /// The fix on <paramref name="clip"/> by <paramref name="layer"/>'s weight (<see cref="MotionEvaluator.Weight"/>). A sample
-    /// with no correction is left bit for bit; a corrected one changes its arms' upper arm, forearm, hand and wrist helper only.
+    /// with no correction is left bit for bit; a corrected one changes its arms' upper arm, forearm, hand, wrist helper and elbow
+    /// helper only.
     /// Returns the frames it changed, each run with the bone of the deepest touch and its depth in centimetres (as
     /// <see cref="NaturalSpan.Degrees"/>), moved where a check still found a touch after its last round. Nothing on a skeleton
     /// without both arms. The last <see cref="Kept"/> passes are kept: the same layer on the same skeleton, with the motion coming in
@@ -117,6 +121,13 @@ internal static class ClipFix
         Interlocked.Increment(ref version);
         return marks;
     }
+
+    /// <summary>
+    /// Where a swing of <paramref name="degrees"/> takes an arm, as <see cref="ClipArm.Solve"/> turns it: the forearm's model turn
+    /// and the elbow's new place. Null on a line too short to turn about.
+    /// </summary>
+    internal static (Quaternion Turn, Vector3 To)? Carried(Vector3 shoulder, Vector3 elbow, Vector3 wrist, float degrees) =>
+        ClipArm.Swing(shoulder, elbow, wrist, degrees) is { } whole ? (whole, shoulder + Vector3.Transform(elbow - shoulder, whole)) : null;
 
     /// <summary>Two hashes of every value of <paramref name="clip"/>, one seeded apart from the other.</summary>
     private static (int, int) Hash(MotionClip clip)
@@ -226,7 +237,7 @@ internal static class ClipFix
 
         var settled = 0;
         // Through a contact each elbow keeps the way it swings: the way its deepest sample's smallest swing took, held from there out
-        // to both ends while that way can clear the forearm within MaxSwing; it turns only where it can't.
+        // to both ends while that way can clear the forearm within the most its bend lets it swing; it turns only where it can't.
         for (var side = 0; side < 2; side++)
             foreach (var run in Runs(p => Active(side, p)))
             {
@@ -474,7 +485,7 @@ internal static class ClipFix
         private readonly SkeletonDescription skeleton;
         private readonly ClipRig rig;
         private readonly PinChain[] chains;
-        private readonly int[] helpers;
+        private readonly int[] helpers, elbows;
         private readonly bool hands, forearms, together;
         private readonly float gap;
         // Where a forearm counts as touching: inside, or nearer the surface than the gap.
@@ -553,6 +564,9 @@ internal static class ClipFix
             // The wrist helpers that follow their hand's roll, as the Bones window's posing keys them (PoseEdits.WristFollow).
             helpers = [.. new[] { "n_hte_l", "n_hte_r" }.Select((name, side) => index.TryGetValue(name, out var helper) &&
                                                                                 skeleton.Bones[helper].Parent == skeleton.Bones[chains[side].End].Parent ? helper : -1)];
+            // The elbow helpers that keep their place halfway between the upper arm and the forearm (NaturalJoints.ElbowFollow).
+            elbows = [.. new[] { "n_hhiji_l", "n_hhiji_r" }.Select((name, side) => index.TryGetValue(name, out var helper) &&
+                                                                                   skeleton.Bones[helper].Parent == chains[side].Mid ? helper : -1)];
             var count = skeleton.Bones.Length;
             source = new MotionTransform[count];
             shapedSource = new MotionTransform[count];
@@ -588,7 +602,7 @@ internal static class ClipFix
         // The obstacles from the other arm for a side: its forearm, then its upper arm.
         private int ArmCount(int side) => rig.Count(Forearm(1 - side)) + rig.Count(Upper(1 - side));
 
-        /// <summary>The bones a side's correction changes: its chain, its hand and its wrist helper.</summary>
+        /// <summary>The bones a side's correction changes: its chain, its hand, its wrist helper and its elbow helper.</summary>
         public IEnumerable<int> Moves(int side)
         {
             foreach (var bone in chains[side].Bones)
@@ -596,6 +610,8 @@ internal static class ClipFix
             yield return chains[side].End;
             if (helpers[side] >= 0)
                 yield return helpers[side];
+            if (elbows[side] >= 0)
+                yield return elbows[side];
         }
 
         /// <summary>Reads sample <paramref name="sample"/> as the clip has it, shaped, with no correction.</summary>
@@ -663,9 +679,10 @@ internal static class ClipFix
 
         /// <summary>
         /// The loaded sample (<see cref="Load"/>) with each side's wrist brought <paramref name="push"/> (model space) further and its
-        /// elbow swung <paramref name="swing"/> degrees, each from the clip's own pose (<see cref="ClipArm.Solve"/>): the solved turns
-        /// taken back to the clip's local pose (<see cref="ClipRig.Unshape"/>), the wrist helper following the hand's roll, then shaped
-        /// again. A side with neither isn't solved.
+        /// arm turned <paramref name="swing"/> degrees about its shoulder-to-wrist line (as far as its bend lets it), each from the
+        /// clip's own pose (<see cref="ClipArm.Solve"/>): the solved turns
+        /// taken back to the clip's local pose (<see cref="ClipRig.Unshape"/>), the wrist helper following the hand's roll and the elbow
+        /// helper its forearm (<see cref="NaturalJoints.ElbowFollow"/>), then shaped again. A side with neither isn't solved.
         /// </summary>
         public void Pose(ReadOnlySpan<Vector3> push, ReadOnlySpan<float> swing, bool arms = true)
         {
@@ -693,6 +710,12 @@ internal static class ClipFix
                         Local[helper] = Local[helper] with
                         {
                             Rotation = PoseEdits.HelperTurn(skeleton, chain.End, source[chain.End].Rotation, Local[chain.End].Rotation, source[helper].Rotation),
+                        };
+                    if (elbows[side] is var elbow and >= 0 && Local[chain.Mid].Rotation != source[chain.Mid].Rotation)
+                        Local[elbow] = Local[elbow] with
+                        {
+                            Rotation = NaturalJoints.ElbowFollow(skeleton.Bones[chain.Mid].Reference.Rotation, skeleton.Bones[elbow].Reference.Rotation,
+                                source[chain.Mid].Rotation, Local[chain.Mid].Rotation, source[elbow].Rotation),
                         };
                 }
                 rig.Shape(Local, shaped);
@@ -802,9 +825,9 @@ internal static class ClipFix
 
         /// <summary>
         /// With Forearms, each forearm inside the body or the other arm, or nearer it than the gap, swung about its shoulder-to-wrist
-        /// line: the smallest swing in <see cref="SwingStep"/> steps up to <see cref="MaxSwing"/> either way that clears it by the gap,
-        /// halved back toward the step before (<see cref="Halvings"/>), each read as the solve turns the forearm
-        /// (<see cref="ClipArm.Swing"/>), the preferred way first (with a <see cref="Lock"/>, every swing its way first, the other way only to clear); none clearing, the one leaving it least deep
+        /// line: the smallest swing either way, up to the most its bend allows (<see cref="ClipArm.MostSwing"/>) in steps of the same
+        /// share of <see cref="SwingStep"/>, that clears it by the gap, halved back toward the step before (<see cref="Halvings"/>), each
+        /// read as the solve turns the arm whole about the line (<see cref="Carried"/>), the preferred way first (with a <see cref="Lock"/>, every swing its way first, the other way only to clear); none clearing, the one leaving it least deep
         /// (its way only, when locked), if shallower than none by <see cref="Better"/>. Only the sides in <paramref name="test"/>, each
         /// marked in <paramref name="touching"/> when its forearm touched. Solves again when a swing changed.
         /// </summary>
@@ -831,14 +854,19 @@ internal static class ClipFix
                 var line = model[chain.End].Position - pivot;
                 if (line.LengthSquared() < 1e-12f)
                     continue;
-                line = Vector3.Normalize(line);
-                // A swing read as ClipArm.Solve turns the forearm: on a slight bend carried round without the spin about its length, as
-                // its skin turning round the bone is no way out, only a twist that changes from sample to sample.
+                // A swing read as ClipArm.Solve turns the arm (Carried): whole about the shoulder-to-wrist line, the elbow staying a hinge
+                // (user ruling 2026-12-09). Swings are real degrees of that turn, each sample's no more than its bend lets it
+                // (ClipArm.MostSwing): its search steps the same share of its most, so a nearly straight forearm's candidates all do
+                // next to nothing, and a straight one has none.
                 var elbow = model[chain.Mid].Position;
                 var wrist = model[chain.End].Position;
-                (Quaternion Turn, Vector3 To) Carried(float degrees) =>
-                    (ClipArm.Swing(pivot, elbow, wrist, degrees)!.Value.Forearm,
-                        pivot + Vector3.Transform(elbow - pivot, Quaternion.CreateFromAxisAngle(line, degrees * MathF.PI / 180)));
+                var most = ClipArm.MostSwing(pivot, elbow, wrist);
+                // A swing offered by a better bent sample, or kept from before a push straightened the arm: the pose has only this much.
+                swing[side] = Math.Clamp(swing[side], -most, most);
+                if (most < 1e-3f)
+                    continue;
+                var step = SwingStep * most / MaxSwing;
+                (Quaternion Turn, Vector3 To) Turned(float degrees) => Carried(pivot, elbow, wrist, degrees)!.Value;
                 var (best, deepest) = (0f, now);
                 // Unlocked, both ways by size, the preferred way first. Locked, every swing its way, then the other way's only if one clears.
                 var locked = Lock[side];
@@ -848,23 +876,23 @@ internal static class ClipFix
                         for (var way = 0; way < (locked != 0 ? 1 : 2) && !cleared; way++)
                         {
                             var sign = locked != 0 ? (pass == 0 ? locked : -locked) : way == 0 ? Prefer[side] : -Prefer[side];
-                            var angle = sign * k * SwingStep;
-                            if (MathF.Abs(swing[side] + angle) > MaxSwing + 1e-3f)
+                            var angle = sign * k * step;
+                            if (MathF.Abs(swing[side] + angle) > most + 1e-3f)
                                 continue;
                             // A candidate stops being read once it can't beat the best so far; one that clears is read whole.
                             var fallback = locked == 0 || pass == 0;
                             var stop = fallback ? MathF.Max(deepest - Better, Edge) : Edge;
-                            var carried = Carried(angle);
+                            var carried = Turned(angle);
                             var (depth, _) = ForearmDepth(side, carried.Turn, elbow, carried.To, stop);
                             if (depth <= Edge)
                             {
                                 // The smallest swing that clears, between the step before (which didn't) and this one: a forearm a little
                                 // deeper swings a little further, rather than a whole step more on some samples.
-                                var (misses, clears) = (sign * (k - 1) * SwingStep, angle);
+                                var (misses, clears) = (sign * (k - 1) * step, angle);
                                 for (var halve = 0; halve < Halvings; halve++)
                                 {
                                     var mid = (misses + clears) / 2;
-                                    var halfway = Carried(mid);
+                                    var halfway = Turned(mid);
                                     if (ForearmDepth(side, halfway.Turn, elbow, halfway.To, Edge).Depth <= Edge)
                                         clears = mid;
                                     else

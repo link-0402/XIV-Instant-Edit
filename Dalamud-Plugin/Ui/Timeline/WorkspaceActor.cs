@@ -108,9 +108,10 @@ internal static class WorkspaceChoice
 
     /// <summary>
     /// The clip a save turned Live off on (<see cref="SaveFooter.LiveAfterSave"/>) once a clip with the key <paramref name="read"/> was read:
-    /// kept while it is that clip (the save's own re-read keeps the key), forgotten when another opened.
+    /// kept while it is that clip (the save's own re-read keeps the key), forgotten when another opened. The timeline a library save went
+    /// Back to by itself (<paramref name="back"/>, Use on this event) takes it over: Live comes on there once it is read.
     /// </summary>
-    public static string? SaveLiveAfterRead(string? kept, string read) => kept == read ? kept : null;
+    public static string? SaveLiveAfterRead(string? kept, string read, bool back = false) => kept != null && (kept == read || back) ? read : null;
 
     /// <summary>
     /// Whether a save's Live had its chance right after the save and didn't come on, so it is forgotten: the window from the save's start

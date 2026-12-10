@@ -123,7 +123,8 @@ internal sealed class ResourceGraphService : IDisposable
             gameData.IsItemCacheReady ? gameData : null, _wanted,
             ledger.Files
                 .GroupBy(f => PathNormalizer.RelKey(f.RelPath))
-                .ToDictionary(g => g.Key, g => g.First().Clone(), StringComparer.Ordinal));
+                .ToDictionary(g => g.Key, g => g.First().Clone(), StringComparer.Ordinal),
+            Check.UnusedFiles.LedgerKeys(ledger.Files));
 
         _cts?.Cancel();
         _cts = new CancellationTokenSource();

@@ -863,10 +863,11 @@ internal sealed partial class AnimationEditService
                 : null;
             if (lips != null)
                 document = lips.Document;
-            // Faces from several sets play from the automatic library, or the saved mod's pack, as a save would leave it, from the preview's own mod.
+            // Faces from several sets play from the automatic library, or the saved mod's pack, as a save would leave it, from the preview's own mod;
+            // into the mod's pack, faces from one of your libraries too.
             ModPackTarget? intoMod = null;
             if (facesIntoMod && faces is { } packFolder && document.Face == null &&
-                (lips != null || await FacesMixAsync(source.Capture.CollectionId, packFolder.Race, packFolder.Face, document, token)))
+                (lips != null || (await FacesCopyIntoModAsync(source.Capture.CollectionId, packFolder.Race, packFolder.Face, document, token)).Copies))
                 intoMod = (await ModPackTargetAsync(source, saveTo, "", null, packFolder, document.FacePack, [], [], true, true, token)).Target;
             var mixed = faces is { } folder && document.Face == null && (!facesIntoMod || intoMod != null)
                 ? await MixFacesAsync(source.Capture, folder.Race, folder.Face, document, work, true, token, lips, intoMod)
@@ -1028,9 +1029,11 @@ internal sealed partial class AnimationEditService
             ImmutableArray<ModLipRecord> heldRecords = [];
             if (intoModSave && faces is { } packFolder)
             {
-                var copiesFaces = lips != null || raceLips || await FacesMixAsync(capture.CollectionId, packFolder.Race, packFolder.Face, document, token);
+                // Faces copied only because they come from one of your libraries stay there when the mod's group is Off (ModPackTargetAsync).
+                var (copiesFaces, ownOnly) = lips != null || raceLips ? (true, false)
+                    : await FacesCopyIntoModAsync(capture.CollectionId, packFolder.Race, packFolder.Face, document, token);
                 (intoMod, recordsRead, heldRecords, mergeRecords) = await ModPackTargetAsync(source, destination, request.ModName, option, packFolder, document.FacePack,
-                    timelines, lips == null ? [] : lips.Records.Select(lip => lip.Name), copiesFaces, false, token);
+                    timelines, lips == null ? [] : lips.Records.Select(lip => lip.Name), copiesFaces, false, token, ownOnly);
             }
             string[] raceReads = [.. racePlan == null ? [] : RaceCopies.ManifestPaths(racePlan, destination), .. halfPlan == null ? [] : RaceCopies.ManifestPaths(halfPlan, destination)];
             var manifest = await resources.ManifestAsync(capture,
@@ -1070,7 +1073,8 @@ internal sealed partial class AnimationEditService
                     LipSyncRaces.Groups(plan, (race, face) => given.Contains(ResidentFace(race, face)), GameFaceFolders),
                     lipSounds, journals.DirectoryFor(request.Id), token, intoMod);
             }
-            // Faces from several sets play from the automatic library, or the saved mod's pack, which this save writes too.
+            // Faces from several sets play from the automatic library, or the saved mod's pack, which this save writes too; into the mod's pack,
+            // faces from one of your libraries too.
             var mixed = raceBuild != null ? raceBuild.Own
                 : faces is { } folder && document.Face == null && (!intoModSave || intoMod != null)
                 ? await MixFacesAsync(capture, folder.Race, folder.Face, document, journals.DirectoryFor(request.Id), false, token, lips, intoMod)
@@ -1117,7 +1121,7 @@ internal sealed partial class AnimationEditService
                 raceOwners = raceBuilds.Owners.SetItems(halfBuilds?.Owners ?? ImmutableDictionary<string, (string, string)>.Empty);
                 files = files.Concat(raceBuilds.Added).Concat(halfBuilds?.Added ?? ImmutableDictionary<string, byte[]>.Empty).ToDictionary(StringComparer.Ordinal);
                 attachOverrides = [.. attachOverrides.Concat(raceBuilds.Manipulations).Distinct()];
-                unkeptNote = RaceCopies.UnkeptNote(raceBuilds.Unkept);
+                unkeptNote = RaceCopies.UnkeptNote(raceBuilds.Unkept, copyRequest.Timeline?.Motion);
                 foreach (var (path, bytes) in bends ? raceBuilds.Rebuilt : ImmutableDictionary<string, byte[]>.Empty)
                     if (RaceOfPath(path) is { } race)
                         racePaps.TryAdd(race, (bytes, new AnimationPap(bytes).Entries[source.EntryIndex].Binding));

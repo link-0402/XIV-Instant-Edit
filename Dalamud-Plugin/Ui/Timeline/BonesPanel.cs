@@ -132,6 +132,7 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         // The link picker this window's Add layer menu asked for, at the window's own level.
         session.LinkPicker?.Draw(current, true);
         session.PenetrationPicker?.Draw(current, true);
+        session.ImpactPicker?.Draw(current, true);
     }
 
     /// <summary>While a prop's skeleton and motion are read: the spinner and its line, or why it can't be read.</summary>
@@ -708,6 +709,9 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
         // A mix picks its bones by face part and side in the layer panel: nothing to pick or key here.
         else if (layer.Kind is MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes)
             Lu.HintWrapped(TimelineWindowViews.LayerKindHint(layer.Kind));
+        // A jiggle picks its bones by its parts in the layer panel, and a tail finds the tail's bones itself: nothing to pick or key here.
+        else if (layer.Kind is MotionLayerKind.Jiggle or MotionLayerKind.Tail)
+            Lu.HintWrapped(TimelineWindowViews.LayerKindHint(layer.Kind));
         else if (layer.Kind == MotionLayerKind.LookAt)
         {
             LookFields.DrawBones(current, layer, readOnly);
@@ -741,6 +745,9 @@ internal sealed class BonesPanel(TimelineSession session, string? animationError
             PenetrationFields.DrawState(layer, session);
             boneEditor.DrawGizmoWaits(layer, current.Playhead, skeleton);
         }
+        else if (layer.Kind == MotionLayerKind.Impact)
+            // An impact finds its own hits: its state line, no keys.
+            ImpactFields.DrawState(layer, session);
         else
             boneEditor.Draw(current, layer, skeleton, loaded, readOnly);
         if (BoneEditor.ShowsBreakdown(layer.Kind))

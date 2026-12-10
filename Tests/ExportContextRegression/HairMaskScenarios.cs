@@ -5,9 +5,8 @@ using SixLabors.ImageSharp.PixelFormats;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
-/// The build window's Generated source for hair masks: highlight bands in red and green, a flat blue and fine
-/// strands in the alpha, none of it following the hair's own diffuse, as hair mods build theirs. A base mask (the
-/// slot's own file, kept aside) gives its red, green and blue, and its alpha when it has one.
+/// The build window's Generated source for hair masks: the hair's diffuse, levels lifted, in the alpha; highlight
+/// bands in red and green and a flat blue, or a base mask's (the slot's own file, kept aside) red, green and blue.
 /// </summary>
 internal static class HairMaskScenarios
 {
@@ -58,31 +57,22 @@ internal static class HairMaskScenarios
         {
             Require(m.Width == 512 && m.Height == 512, "hair mask: the mask keeps the diffuse's size");
 
-            // The alpha: bright, even strands that don't follow the diffuse (its see-through left, its waves).
-            var all = Level(m, p => p.A, 0, 512);
-            var clear = Level(m, p => p.A, 0, 128);
+            // The alpha: the diffuse's brightness, its levels lifted from black to Floor, so lighter and softer.
+            static double Lifted(double shade) => HairMask.Floor + shade * (255 - HairMask.Floor) / 255;
+            bool follows = true;
+            for (int x = 136; x < 512; x += 7)
+                follows &= Math.Abs(m[x, 200].A - Lifted(Wave(x))) <= 1;
+            Require(follows, $"hair mask: the alpha is the diffuse's brightness, lifted ({m[160, 200].A} for {Wave(160)}, {m[176, 200].A} for {Wave(176)})");
             var top = Level(m, p => p.A, 136, 512);
-            Require(Math.Abs(all.Mean - HairMask.Alpha) < 4 && all.Spread is > 10 and < 22,
-                $"hair mask: the alpha is bright strands at the kit's level ({all.Mean:0.0} ± {all.Spread:0.0})");
-            Require(Math.Abs(clear.Mean - top.Mean) < 6 && clear.Spread > 8,
-                $"hair mask: the alpha is the same strands under the see-through part ({clear.Mean:0.0} ± {clear.Spread:0.0} against {top.Mean:0.0})");
-            double waveTop = 0, waveBottom = 0;
-            for (int x = 136; x < 512; x += 32)   // x = 136 + 32n is a wave's top (160), 16 further its bottom (40)
-            {
-                waveTop    += Level(m, p => p.A, x, x + 1).Mean;
-                waveBottom += Level(m, p => p.A, x + 16, x + 17).Mean;
-            }
-            Require(Math.Abs(waveTop - waveBottom) / 12 < 6, $"hair mask: the alpha doesn't follow the diffuse's brightness ({(waveTop - waveBottom) / 12:0.0})");
-
-            // Strands run down the sheet: neighbours differ far more across than down.
-            double across = 0, down = 0;
-            for (int y = 0; y < 511; y++)
-                for (int x = 0; x < 511; x++)
-                {
-                    across += Math.Abs(m[x + 1, y].A - m[x, y].A);
-                    down   += Math.Abs(m[x, y + 1].A - m[x, y].A);
-                }
-            Require(across > 4 * down, $"hair mask: the alpha's strands run down the sheet ({across / down:0.0} times more change across)");
+            int lowest = 255;
+            for (int y = 0; y < 512; y++)
+                for (int x = 0; x < 512; x++)
+                    lowest = Math.Min(lowest, m[x, y].A);
+            Require(lowest >= HairMask.Floor && top.Spread < 60 / Math.Sqrt(2) * 0.7,
+                $"hair mask: the alpha is lighter and less contrasted than the diffuse (lowest {lowest}, {top.Mean:0.0} ± {top.Spread:0.0})");
+            var clear = Level(m, p => p.A, 0, 128);
+            Require(Math.Abs(clear.Mean - top.Mean) < 15,
+                $"hair mask: the see-through part takes the strands' brightness ({clear.Mean:0.0} against {top.Mean:0.0})");
 
             // Red and green: six bands down a square sheet (one per 85 rows here), green the reverse of red; blue flat.
             double redLow = 255, redHigh = 0, product = 0, redSquares = 0, greenSquares = 0;
@@ -110,7 +100,7 @@ internal static class HairMaskScenarios
             Require(Level(m, p => p.B, 0, 512) is { Mean: HairMask.Blue, Spread: 0 }, "hair mask: without a base, blue is flat");
         }
 
-        // A base mask with a flat alpha: its red, green and blue are taken as they are (brought to the diffuse's size), the alpha is strands.
+        // A base mask with a flat alpha: its red, green and blue are taken as they are (brought to the diffuse's size), the alpha is the diffuse.
         var basePath = Path.Combine(root, "base.png");
         using (var b = new Image<Rgba32>(128, 128, new Rgba32(200, 30, 77, 255)))
             b.SaveAsPng(basePath);
@@ -120,9 +110,9 @@ internal static class HairMaskScenarios
         using (var m = Image.Load<Rgba32>(withBase!))
         using (var plain = Image.Load<Rgba32>(made!))
             Require(m.Width == 512 && m[300, 100] is { R: 200, G: 30, B: 77 } && m[300, 100].A == plain[300, 100].A && m[40, 400].A == plain[40, 400].A,
-                $"hair mask: red, green and blue are the base mask's, the alpha the same strands ({m[300, 100]})");
+                $"hair mask: red, green and blue are the base mask's, the alpha the same diffuse ({m[300, 100]})");
 
-        // A base mask with strands of its own in the alpha keeps them.
+        // A base mask with strands of its own in the alpha: the diffuse replaces them.
         var fullBase = Path.Combine(root, "full_base.png");
         using (var b = new Image<Rgba32>(512, 512))
         {
@@ -135,8 +125,9 @@ internal static class HairMaskScenarios
         var withFull = AlphaNormal.SourceOf(tex, cache, out error);
         Require(withFull != null && withFull != withBase, $"hair mask: a base mask with an alpha makes its own mask ({error})");
         using (var m = Image.Load<Rgba32>(withFull!))
-            Require(m[300, 100] is { R: 200, G: 30, B: 77, A: 150 + 300 % 64 } && m[40, 400].A == 150 + 40,
-                $"hair mask: a base mask's own alpha is kept ({m[300, 100]})");
+        using (var plain = Image.Load<Rgba32>(made!))
+            Require(m[300, 100] is { R: 200, G: 30, B: 77 } && m[300, 100].A == plain[300, 100].A && m[40, 400].A == plain[40, 400].A,
+                $"hair mask: a base mask's own alpha is replaced by the diffuse ({m[300, 100]})");
 
         tex.NormalSourcePath = Path.Combine(root, "missing_base.png");
         Require(AlphaNormal.SourceOf(tex, cache, out var noBase) == null && noBase.Contains("base mask not found"),

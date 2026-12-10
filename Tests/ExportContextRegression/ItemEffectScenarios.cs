@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using InstantEdit.Services.ItemEffects;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using static InstantEdit.TestSupport.Assertions;
 
@@ -22,7 +23,7 @@ internal static class ItemEffectScenarios
     }
 
     /// <summary>An IMC file of five parts: <paramref name="rows"/>[variant][part] as (material, vfx, sound).</summary>
-    private static byte[] Imc(params (byte Material, byte Vfx, byte Sound)[][] rows)
+    internal static byte[] Imc(params (byte Material, byte Vfx, byte Sound)[][] rows)
     {
         var bytes = new byte[4 + rows.Length * 5 * 6];
         BinaryPrimitives.WriteUInt16LittleEndian(bytes, (ushort)(rows.Length - 1));
@@ -46,7 +47,7 @@ internal static class ItemEffectScenarios
         return false;
     }
 
-    private static (byte, byte, byte)[] Row(params (byte, byte, byte)[] parts) => parts;
+    internal static (byte, byte, byte)[] Row(params (byte, byte, byte)[] parts) => parts;
 
     private static void CheckTargets()
     {
@@ -220,6 +221,22 @@ internal static class ItemEffectScenarios
                     overrides) is { Ids: [1], Sound: 3, OtherIds.Count: 1 } &&
                 ItemEffectModWrite.MappedFile(root, meta, OptionRef.Default, effect) is { } mapped && File.Exists(mapped),
             "item effect: a mod's edits and effect file read back as the item's rows and effect");
+
+        // The item's set-up shows that effect as a node: the file the rows name, the mod's own or only the game's.
+        const string topModel = "chara/equipment/e0002/model/c0101e0002_top.mdl";
+        Require(SetupEffects.OfMod(meta, OptionRef.Default, topModel, _ => gameImc) is { FromGame: false } shown && shown.GamePath == effect,
+            "item effect: a set-up shows the effect file the mod's rows name as the mod's own");
+        var plain = PenumbraModMeta.Parse("""
+            {"FileVersion":4,"Name":"Ring Mod","DefaultData":{"Files":{},"FileSwaps":{},"Manipulations":[]},"Groups":[]}
+            """);
+        var glowing = Imc(Row((1, 0, 0), (1, 3, 0), (1, 0, 0), (1, 0, 0), (1, 0, 0)));
+        Require(SetupEffects.OfMod(plain, OptionRef.Default, topModel, _ => glowing) is { FromGame: true } games && games.GamePath == body.EffectPath(3),
+            "item effect: an effect only the game has is shown as the game's");
+        Require(SetupEffects.OfMod(plain, OptionRef.Default, topModel, _ => gameImc) == null
+                && SetupEffects.OfMod(meta, OptionRef.Default, topModel, _ => null) == null
+                && SetupEffects.OfMod(meta, OptionRef.Default, "chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl", _ => gameImc) == null,
+            "item effect: an item without an effect, without an IMC file, or a weapon shows none");
+
         Require(Throws<InvalidOperationException>(() => ItemEffectModWrite.Apply(root, meta, OptionRef.Parse("option:7d5c1e2a-3b4f-4c6d-8e9f-0a1b2c3d4e5f:1f2e3d4c-5b6a-4978-8695-a4b3c2d1e0f9"),
                 save, new HashSet<string>())),
             "item effect: a save into an option the mod no longer has is refused");

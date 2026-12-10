@@ -69,14 +69,7 @@ internal sealed class CheckInput
     public static CheckInput From(ModProject project, IVanillaFiles game, IItemVariants? items, ushort? player, ICollectionView? collection,
         Func<IReadOnlyDictionary<int, IReadOnlyList<string>>>? hairSkeletonUsers = null)
     {
-        var ledger = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var file in project.Sidecar.Ledger.Files)
-        {
-            ledger.Add(PathNormalizer.RelKey(file.RelPath));
-            // The file an entry goes back to once its replacement is removed is still needed.
-            if (!string.IsNullOrWhiteSpace(file.OriginalRelPath))
-                ledger.Add(PathNormalizer.RelKey(file.OriginalRelPath));
-        }
+        var ledger = UnusedFiles.LedgerKeys(project.Sidecar.Ledger.Files);
         return new CheckInput
         {
             Folder        = project.FolderPath,

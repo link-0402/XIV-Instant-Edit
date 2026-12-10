@@ -129,9 +129,9 @@ internal sealed class BuildWindow : LinkUi.ToolWindow, IDisposable
         Theme.TileScale = Math.Clamp(_host.Configuration.TileScale, 0.75f, 1.6f);
         FileDrop.BeginExternalSource();
         _screen.Draw();
-        // Escape answers the Fit to model popup; it must not also close the window, also once the popup has closed
-        // on that press: the close key stays off until Escape is let go.
-        if (_page is DraftPage { Session.PendingDyeableFit: not null })
+        // Escape answers the Fit to model popup and drops a wire held on a node view; it must not also close the window,
+        // also once the popup has closed on that press: the close key stays off until Escape is let go.
+        if (_page is DraftPage { Session.PendingDyeableFit: not null } || Nodes.NodeCanvas.WireHeldFrame == ImGui.GetFrameCount())
             _fitHoldsEscape = true;
         else if (!ImGui.IsKeyDown(ImGuiKey.Escape))
             _fitHoldsEscape = false;

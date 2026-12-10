@@ -45,6 +45,12 @@ internal enum MotionLayerKind : byte
     Penetration = 18,
     /// <summary>Blends a face's mouth from shape key to shape key, for speech (<see cref="MotionMouth"/>).</summary>
     MouthShapes = 19,
+    /// <summary>Makes breasts, butt and belly trail the body's motion on a spring (<see cref="MotionJiggle"/>).</summary>
+    Jiggle = 20,
+    /// <summary>Jiggles breasts or butt when a hand or a partner hits them (<see cref="MotionImpact"/>).</summary>
+    Impact = 21,
+    /// <summary>Makes the tail trail the body's motion, each bone behind the one above it (<see cref="MotionTail"/>).</summary>
+    Tail = 22,
 }
 
 /// <summary>Layer kinds that are gone: saved edits that still hold them open without them.</summary>
@@ -94,7 +100,10 @@ internal enum MotionAxes : byte
     All = X | Y | Z,
 }
 
-/// <summary>What a Natural joints fix corrects: swing past range, twist past range, and bones away from their rest length. Saved as numbers.</summary>
+/// <summary>
+/// What a Natural joints fix corrects: swing past range, twist past range, bones away from their rest length, and the arm's helper
+/// bones off their joint. Saved as numbers.
+/// </summary>
 [Flags]
 internal enum NaturalChecks : byte
 {
@@ -102,7 +111,8 @@ internal enum NaturalChecks : byte
     Bends = 1,
     Twist = 2,
     Stretch = 4,
-    All = Bends | Twist | Stretch,
+    Helpers = 8,
+    All = Bends | Twist | Stretch | Helpers,
 }
 
 /// <summary>What a Fix clipping layer moves out: a hand out of the body, a forearm out of the body, and the hands out of each other. Saved as numbers.</summary>
@@ -376,6 +386,12 @@ internal sealed record MotionWeight(int Frame, float Value);
 /// no keys, pins or bones. Other kinds have none, and journals written before it load with none.</param>
 /// <param name="Mouth">For a mouth shapes layer, its shape keys, blend, side and its face's bases; its amount is the shapes' strength and it
 /// has no keys of its own. Other kinds have none, and journals written before it load with none.</param>
+/// <param name="Impact">For an impact layer, its areas, hitters, swing and skin; its amount is the jiggle's strength and it has no keys, pins
+/// or bones. Other kinds have none, and journals written before it load with none.</param>
+/// <param name="Jiggle">For a jiggle layer, its parts, their strengths and its settle; its amount is the jiggle's strength and it has no
+/// keys, pins or bones. Other kinds have none, and journals written before it load with none.</param>
+/// <param name="Tail">For a tail layer, its trail and settle; its amount is how much the tail bends and it has no keys, pins or bones, and
+/// always only turns. Other kinds have none, and journals written before it load with none.</param>
 /// <param name="Key">"m" + a number, unique in its document.</param>
 internal sealed record MotionLayer(
     string Key,
@@ -409,7 +425,10 @@ internal sealed record MotionLayer(
     int Reach = 0,
     string? Sync = null,
     MotionPenetration? Penetration = null,
-    MotionMouth? Mouth = null)
+    MotionMouth? Mouth = null,
+    MotionImpact? Impact = null,
+    MotionJiggle? Jiggle = null,
+    MotionTail? Tail = null)
 {
     public ImmutableArray<string> Bones { get; init; } = Bones.IsDefault ? [] : Bones;
     public ImmutableArray<MotionKey> Keys { get; init; } = Keys.IsDefault ? [] : Keys;

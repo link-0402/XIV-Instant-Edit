@@ -42,6 +42,23 @@ internal static class AddPathPattern
             .ThenBy(p => p.GamePath, StringComparer.Ordinal)
             .ToList();
 
+    /// <summary>
+    /// The game paths a path menu offers, each once and only those <paramref name="fits"/> takes: <paramref name="first"/> (the
+    /// group's pattern, or the entry's paths), then the paths the mod's options point at, then those its files use, each set
+    /// in name order. So an option of a group with no files yet still offers the mod's texture paths.
+    /// </summary>
+    public static List<(string Path, int Options)> MenuPaths(IEnumerable<(string Path, int Options)> first, IEnumerable<string> own,
+        IEnumerable<string> used, Func<string, bool> fits, int max)
+    {
+        IEnumerable<(string Path, int Options)> Rest(IEnumerable<string> paths)
+            => paths.Select(PathNormalizer.GamePath).Where(p => p.Length > 0).Order(StringComparer.Ordinal).Select(p => (p, 0));
+        return first.Concat(Rest(own)).Concat(Rest(used))
+                    .DistinctBy(p => p.Path)
+                    .Where(p => fits(p.Path))
+                    .Take(max)
+                    .ToList();
+    }
+
     /// <summary>Whether a new file could go to the path: a file of its kind, not named as another texture role.</summary>
     public static bool Fits(string source, PatternPath path)
     {

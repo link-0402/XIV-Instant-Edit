@@ -40,9 +40,12 @@ internal sealed class TextureSlotEditor
 
     // The part count of the dyeable diffuse on show, found off the draw thread, by its source's analysis key.
     private string _countKey = string.Empty;
-    private Task<(int Parts, string Error)>? _counting;
-    private (int Parts, string Error)? _counted;
+    private Task<(int Parts, int FromMasks, string Error)>? _counting;
+    private (int Parts, int FromMasks, string Error)? _counted;
     private readonly Stopwatch _sinceCounted = new();
+
+    // Find masks under way, for the slot it was asked on, with whether the session still holds that slot.
+    private (TextureSlot Slot, Task<IReadOnlyList<string>> Work, Func<TextureSlot, bool> Holds)? _findingMasks;
 
     public TextureSlotEditor(ISetUpSession session, TextureThumbnailCache thumbnails)
     {
@@ -65,6 +68,8 @@ internal sealed class TextureSlotEditor
             (tex.NormalSourcePath, tex.SourcePath) = (tex.SourcePath, string.Empty);
         else if (mode != SourceMode.Diffuse && fromDiffuse)
             (tex.SourcePath, tex.NormalSourcePath) = (tex.NormalSourcePath, string.Empty);
+        if (mode == SourceMode.Dyeable)
+            DyeableSetup.PickVariantSource(tex);
 
         tex.UseVariants        = mode == SourceMode.Variants;
         tex.UseWhiteDummy      = mode == SourceMode.Dummy;
@@ -114,10 +119,9 @@ internal sealed class TextureSlotEditor
         {
             SourceMode.File     => "A png, jpeg, tga or dds image (converted to .tex), or a .tex file used as is.",
             SourceMode.Variants => "Several images, each becoming an option in one Penumbra option group.",
-            SourceMode.Dyeable when tex.UseVariants => "Dyeable only works with a single diffuse image.",
             SourceMode.Dyeable  => "Makes the index and colour rows from this diffuse, so the item takes dyes.",
             SourceMode.Alpha    => "A normal map with an opacity map added.",
-            SourceMode.Diffuse when tex.Type == TextureType.Mask => "A hair mask with highlight bands and strands, made at the diffuse's size.",
+            SourceMode.Diffuse when tex.Type == TextureType.Mask => "A hair mask with the diffuse, lightened, as its alpha.",
             SourceMode.Diffuse  => "A normal map made from a diffuse texture's shading, for ports without a usable normal.",
             SourceMode.Maps     => "A mask made from another game's maps: roughness in green, ambient occlusion in red and blue.",
             _ => options.Count > 1
@@ -313,12 +317,16 @@ internal sealed class TextureSlotEditor
     /// The inspector card for a texture. <paramref name="gamePath"/> is shown as where it is written
     /// (null leaves that to the caller); without <paramref name="variants"/> a slot takes one image or
     /// a placeholder only. <paramref name="dyeable"/> gives what the material is made dyeable from; without it (Edit mode's
-    /// own materials, whose writers make nothing dyeable) Dyeable is not offered. Returns true when something was edited.
+    /// own materials, whose writers make nothing dyeable) Dyeable is not offered. <paramref name="findMasks"/> looks for the
+    /// stash's part masks of a dyeable diffuse off the draw thread, and <paramref name="holdsSlot"/> tells whether the session
+    /// still holds a slot once they are found; without both there is no Find masks. Returns true when something was edited.
     /// </summary>
     public bool DrawFull(MaterialSetup mat, TextureSlot tex, bool showThumbnail, string? gamePath, bool variants = true,
-        Func<DyeableBuildSource?>? dyeable = null)
+        Func<DyeableBuildSource?>? dyeable = null, Func<DyeableBuildSource, Task<IReadOnlyList<string>>>? findMasks = null,
+        Func<TextureSlot, bool>? holdsSlot = null)
     {
         bool edited = false;
+        TakeFoundMasks();
 
         if (showThumbnail)
         {
@@ -385,18 +393,15 @@ internal sealed class TextureSlotEditor
             if (!variants && (SourceMode)m == SourceMode.Variants && mode != SourceMode.Variants || !Offers(mat, tex, (SourceMode)m, builds))
                 continue;
             if (m > 0) ImGui.SameLine();
-            using (Lu.Disabled((SourceMode)m == SourceMode.Dyeable && DyeableSetup.OfferOf(mat, tex, builds) == DyeableOffer.OneDiffuseOnly))
+            if (ImGui.RadioButton($"{ModeLabel(tex, (SourceMode)m)}##fullmode", !madeIndex && (int)mode == m))
             {
-                if (ImGui.RadioButton($"{ModeLabel(tex, (SourceMode)m)}##fullmode", !madeIndex && (int)mode == m))
-                {
-                    DyeableSetup.ReleaseIndex(mat, tex);
-                    madeIndex = false;
-                    mode = (SourceMode)m;
-                    SetMode(tex, mode, mat);
-                    if (mode == SourceMode.Diffuse)
-                        StartFromDiffuse(mat, tex);
-                    edited = true;
-                }
+                DyeableSetup.ReleaseIndex(mat, tex);
+                madeIndex = false;
+                mode = (SourceMode)m;
+                SetMode(tex, mode, mat);
+                if (mode == SourceMode.Diffuse)
+                    StartFromDiffuse(mat, tex);
+                edited = true;
             }
             Lu.Tooltip(ModeTooltip(tex, (SourceMode)m));
         }
@@ -472,29 +477,35 @@ internal sealed class TextureSlotEditor
             {
                 if (mat.ShaderType == ShaderType.Hair)
                 {
+                    Lu.Label("Base normal", "Provides the normal's red, green and blue. Without it, the bumps are made from the diffuse. New hair materials use the one set in Settings.");
+                    edited |= DrawMapPicker(tex.NormalSourcePath, p => tex.NormalSourcePath = p, "hairbasenormal");
                     Lu.Label("Alpha", "Black where there is no hair, white where there is. Without one, uses the diffuse's alpha.");
                     edited |= DrawAlphaPicker(tex, "fullalpha", "the diffuse's alpha", 0);
                 }
-                Lu.Label("Strength", "How deep the bumps are. 1 suits most Sims clothing.");
-                // Applied on release, so the normal is not remade on every step of a drag.
-                float strength = _strengthDrag.Slot == tex ? _strengthDrag.Value : tex.DiffuseNormalStrength;
-                ImGui.SetNextItemWidth(Theme.S(140));
-                ImGui.SliderFloat("##diffusestrength", ref strength, 0.1f, 3f, "%.2f");
-                _strengthDrag = ImGui.IsItemActive() ? (tex, strength) : (null, 0f);
-                if (ImGui.IsItemDeactivatedAfterEdit())
+                // A hair's base normal is taken as it is: no bumps to set the depth of.
+                if (mat.ShaderType != ShaderType.Hair || string.IsNullOrWhiteSpace(tex.NormalSourcePath))
                 {
-                    tex.DiffuseNormalStrength = MathF.Round(Math.Clamp(strength, 0.1f, 3f), 2);
-                    edited = true;
+                    Lu.Label("Strength", "How deep the bumps are. 1 suits most Sims clothing.");
+                    // Applied on release, so the normal is not remade on every step of a drag.
+                    float strength = _strengthDrag.Slot == tex ? _strengthDrag.Value : tex.DiffuseNormalStrength;
+                    ImGui.SetNextItemWidth(Theme.S(140));
+                    ImGui.SliderFloat("##diffusestrength", ref strength, 0.1f, 3f, "%.2f");
+                    _strengthDrag = ImGui.IsItemActive() ? (tex, strength) : (null, 0f);
+                    if (ImGui.IsItemDeactivatedAfterEdit())
+                    {
+                        tex.DiffuseNormalStrength = MathF.Round(Math.Clamp(strength, 0.1f, 3f), 2);
+                        edited = true;
+                    }
                 }
             }
             else if (mode == SourceMode.Diffuse && tex.UseHairDiffuseMask)
             {
-                Lu.Label("Base mask", "Provides the mask's red, green and blue channels, and its alpha when it has one. Without it, the mask is made with highlight bands. New hair materials use the one set in Settings.");
+                Lu.Label("Base mask", "Provides the mask's red, green and blue channels. Without it, the mask is made with highlight bands. New hair materials use the one set in Settings.");
                 edited |= DrawMapPicker(tex.NormalSourcePath, p => tex.NormalSourcePath = p, "hairbasemask");
             }
             else if (mode == SourceMode.Dyeable)
             {
-                DrawDyeableParts(tex, dyeable?.Invoke());
+                edited |= DrawDyeableParts(tex, dyeable?.Invoke(), findMasks, holdsSlot);
             }
         }
         if (ReferenceEquals(_parts.Slot, tex))
@@ -522,9 +533,27 @@ internal sealed class TextureSlotEditor
         return edited;
     }
 
-    /// <summary>A Dyeable diffuse's parts line with its Edit parts button, and what becomes of the diffuse.</summary>
-    private void DrawDyeableParts(TextureSlot tex, DyeableBuildSource? source)
+    /// <summary>
+    /// A Dyeable diffuse's settings: which of its variants it is made from, the parts line with its Edit parts button, its part
+    /// masks with their dyes, and what becomes of the diffuse. Returns true when something was edited.
+    /// </summary>
+    private bool DrawDyeableParts(TextureSlot tex, DyeableBuildSource? source, Func<DyeableBuildSource, Task<IReadOnlyList<string>>>? findMasks,
+        Func<TextureSlot, bool>? holdsSlot)
     {
+        bool edited = false;
+        // The variants stay on the slot for going back to Variants; one of them is the diffuse, unless a file of its own was browsed.
+        int at = DyeableSetup.VariantIndexOf(tex);
+        if (tex.VariantPaths.Count > 1 && at >= 0)
+        {
+            Lu.Label("Made from");
+            ImGui.SetNextItemWidth(Theme.S(220));
+            if (Lu.Combo("##dyeable-made-from", ref at, PortSession.VariantNames(tex.VariantPaths).ToArray()) && at >= 0 && at < tex.VariantPaths.Count)
+            {
+                tex.SourcePath = tex.VariantPaths[at];
+                edited = true;
+            }
+        }
+
         if (source != null)
         {
             Lu.Label("Parts");
@@ -533,20 +562,124 @@ internal sealed class TextureSlotEditor
                 ImGui.TextColored(Theme.Warn, failed.Error);
             else
                 ImGui.TextColored(Theme.Muted, parts is { } found
-                    ? DyeablePopupModel.PartCount(found.Parts) + (tex.DyeableKeepShading ? " · shading kept" : string.Empty)
+                    ? DyeablePopupModel.PartsLine(found.Parts, found.FromMasks, tex.DyeableKeepShading)
                     : "Finding parts");
             ImGui.SameLine();
             if (ImGui.Button("Edit parts##dyeable-edit-parts"))
                 _parts.Open(tex, source);
         }
+
+        Lu.Label("Part masks");
+        edited |= DrawPartMasks(tex, source, findMasks, holdsSlot);
         Lu.HintWrapped("Not written. Its colours go into the index and the colour rows.");
+        return edited;
     }
 
     /// <summary>
-    /// The part count of a dyeable diffuse, or why there is none; null while it is first found. <see cref="DyeableBuild.Analyze"/>
-    /// runs off the draw thread, again every few seconds once found, which its cache answers until a file is saved again.
+    /// A row per part mask with its dye and Remove (a missing file shows "not found"), then Find masks while there are none
+    /// and Add mask. Returns true when something was edited.
     /// </summary>
-    private (int Parts, string Error)? PartsOf(DyeableBuildSource source)
+    private bool DrawPartMasks(TextureSlot tex, DyeableBuildSource? source, Func<DyeableBuildSource, Task<IReadOnlyList<string>>>? findMasks,
+        Func<TextureSlot, bool>? holdsSlot)
+    {
+        bool edited = false;
+        var rows = DyeablePopupModel.MaskRows(tex.DyeableMasks.Select(m => m.Path), System.IO.File.Exists);
+        float nameWidth = rows.Count == 0 ? 0 : rows.Max(r => ImGui.CalcTextSize(r.Name).X);
+        int remove = -1;
+        for (int i = 0; i < rows.Count; i++)
+        {
+            var mask = tex.DyeableMasks[i];
+            ImGui.PushID($"dyeable-mask-{i}");
+            ImGui.AlignTextToFramePadding();
+            if (rows[i].Found)
+            {
+                ImGui.TextColored(Theme.Text, rows[i].Name);
+                Lu.Tooltip(mask.Path);
+                ImGui.SameLine(0, 0);
+                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + nameWidth - ImGui.CalcTextSize(rows[i].Name).X + Theme.Gap);
+                int pick = (int)mask.Dye;
+                ImGui.SetNextItemWidth(Theme.S(90));
+                if (Lu.Combo("##dye", ref pick, DyeablePopupModel.PickLabels) && pick >= 0 && pick < DyeablePopupModel.PickLabels.Length)
+                {
+                    mask.Dye = (DyeablePick)pick;
+                    edited = true;
+                }
+            }
+            else
+            {
+                ImGui.TextColored(Theme.Warn, rows[i].Name);
+                Lu.Tooltip(mask.Path);
+                ImGui.SameLine(0, Theme.Gap);
+                ImGui.TextColored(Theme.Warn, "not found");
+            }
+            ImGui.SameLine();
+            if (Lu.IconButton("Remove", FontAwesomeIcon.Trash, "Remove this mask", danger: true))
+                remove = i;
+            ImGui.PopID();
+        }
+        if (remove >= 0)
+        {
+            tex.DyeableMasks.RemoveAt(remove);
+            edited = true;
+        }
+
+        if (tex.DyeableMasks.Count == 0 && findMasks != null && holdsSlot != null && source != null)
+        {
+            bool finding = _findingMasks != null;
+            using (Lu.Disabled(finding))
+            {
+                if (ImGui.Button("Find masks##dyeable-find-masks"))
+                    _findingMasks = (tex, findMasks(source), holdsSlot);
+            }
+            Lu.Tooltip("Looks for this material's masks in the stash.");
+            ImGui.SameLine();
+        }
+        var startFrom = tex.DyeableMasks.Count > 0 ? tex.DyeableMasks[^1].Path : tex.SourcePath;
+        LocalWidgets.PickMultipleFiles("AddDyeableMask", "Add mask", ImageFilter, picked =>
+        {
+            if (DyeableSetup.AddMasks(tex, picked) > 0)
+                _session.MarkDirty();
+        }, startFrom);
+        Lu.Tooltip("White areas become parts of their own.");
+        return edited;
+    }
+
+    /// <summary>
+    /// Puts the masks a finished Find masks found on its slot, if the session still holds it, still Dyeable and still without
+    /// masks, and says what came of it. A slot removed or set to another source meanwhile drops them unsaid.
+    /// </summary>
+    private void TakeFoundMasks()
+    {
+        if (_findingMasks is not { } finding || !finding.Work.IsCompleted)
+            return;
+        var (slot, work, holds) = finding;
+        _findingMasks = null;
+        if (!holds(slot) || slot is not { UseDyeable: true, Type: TextureType.Diffuse } || slot.UseVariants)
+            return;
+        if (!work.IsCompletedSuccessfully)
+        {
+            StudioServices.Log.Warning(work.Exception!, "[Studio] Find masks could not look for masks.");
+            _session.Notify("Could not look for masks.", Severity.Warning);
+            return;
+        }
+        if (slot.DyeableMasks.Count > 0)
+            return;   // added by hand meanwhile
+        int added = DyeableSetup.AddMasks(slot, work.Result);
+        if (added == 0)
+        {
+            _session.Notify("No masks found.", Severity.Info);
+            return;
+        }
+        _session.MarkDirty();
+        _session.Notify($"Found {DyeablePopupModel.MaskCount(added)}.", Severity.Info);
+    }
+
+    /// <summary>
+    /// The part count of a dyeable diffuse and how many parts come from masks, or why there is none; null while it is first found.
+    /// <see cref="DyeableBuild.Analyze"/> runs off the draw thread, again every few seconds once found, which its cache answers
+    /// until a file is saved again.
+    /// </summary>
+    private (int Parts, int FromMasks, string Error)? PartsOf(DyeableBuildSource source)
     {
         var key = source.AnalysisKey();
         if (key != _countKey)
@@ -558,12 +691,14 @@ internal sealed class TextureSlotEditor
         if (_counting is { IsCompleted: true } done)
         {
             _counting = null;
-            _counted  = done.IsCompletedSuccessfully ? done.Result : (0, done.Exception?.InnerException?.Message ?? "could not find the parts");
+            _counted  = done.IsCompletedSuccessfully ? done.Result : (0, 0, done.Exception?.InnerException?.Message ?? "could not find the parts");
             _sinceCounted.Restart();
         }
         // A count that failed is not tried again until the source changes: it would read the whole diffuse each time.
         if (_counting == null && (_counted == null || _counted is { Error: "" } && _sinceCounted.Elapsed > RecountEvery))
-            _counting = Task.Run(() => DyeableBuild.Analyze(source, out var error) is { } found ? (found.Analysis.Parts.Count, string.Empty) : (0, error));
+            _counting = Task.Run(() => DyeableBuild.Analyze(source, out var error) is { } found
+                ? (found.Analysis.Parts.Count, found.Analysis.Parts.Count(p => p.Mask != null), string.Empty)
+                : (0, 0, error));
         return _counted;
     }
 

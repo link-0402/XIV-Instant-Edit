@@ -16,8 +16,10 @@ namespace InstantEdit.Studio.Services;
 /// broad shading and colour taken out, becomes a height whose slopes are the normal (OpenGL, green
 /// up, as the Painter round trip writes them). Blue is the diffuse's alpha, the opacity
 /// character.shpk reads from the normal. A hair's normal (hair.shpk) has blue 0 and its opacity in
-/// alpha instead: the slot's alpha map when it has one, else the diffuse's alpha. Made once per
-/// diffuse and strength, like <see cref="AlphaNormal"/>.
+/// alpha instead: the slot's alpha map when it has one, else the diffuse's alpha. A hair with a base
+/// normal (the slot's own file, kept aside while it is on Generated) takes that normal's red, green
+/// and blue as they are, at the diffuse's size, with the same opacity in alpha: no bumps are made.
+/// Made once per diffuse and strength, like <see cref="AlphaNormal"/>.
 /// </summary>
 internal static class DiffuseNormal
 {
@@ -38,12 +40,19 @@ internal static class DiffuseNormal
             error = $"alpha map not found ({alpha})";
             return null;
         }
+        var basePath = hair && !string.IsNullOrWhiteSpace(tex.NormalSourcePath) ? tex.NormalSourcePath : null;
+        if (basePath != null && !File.Exists(basePath))
+        {
+            error = $"base normal not found ({basePath})";
+            return null;
+        }
 
         var folder = Path.Combine(string.IsNullOrWhiteSpace(cacheDirectory) ? Path.GetTempPath() : cacheDirectory, "diffuse-normals");
         var strength = tex.DiffuseNormalStrength.ToString("0.00", CultureInfo.InvariantCulture);
-        var key = hair
-            ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version, "hair", alpha == null ? string.Empty : TextureCache.KeyFor(alpha))
-            : TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version);
+        var alphaKey = alpha == null ? string.Empty : TextureCache.KeyFor(alpha);
+        var key = basePath != null ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), Version, "hairbase", alphaKey, TextureCache.KeyFor(basePath))
+                : hair ? TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version, "hair", alphaKey)
+                : TextureCache.KeyForGenerated(TextureCache.KeyFor(tex.SourcePath), strength, Version);
         var path = Path.Combine(folder, $"{key}.png");
         if (File.Exists(path))
             return AlphaNormal.Reused(path);
@@ -51,7 +60,7 @@ internal static class DiffuseNormal
         try
         {
             Directory.CreateDirectory(folder);
-            using var image = Make(tex.SourcePath, tex.DiffuseNormalStrength, hair, alpha);
+            using var image = Make(tex.SourcePath, tex.DiffuseNormalStrength, hair, alpha, basePath);
             AlphaNormal.Save(image, path);
             AlphaNormal.Prune(folder);
             return path;
@@ -64,8 +73,12 @@ internal static class DiffuseNormal
     }
 
     /// <param name="hair">The hair layout: blue 0, the opacity in alpha (<paramref name="alphaPath"/>'s brightness, else the diffuse's alpha).</param>
-    public static Image<Rgba32> Make(string diffusePath, float strength, bool hair = false, string? alphaPath = null)
+    /// <param name="basePath">For a hair, a base normal whose red, green and blue are taken instead of making bumps.</param>
+    public static Image<Rgba32> Make(string diffusePath, float strength, bool hair = false, string? alphaPath = null, string? basePath = null)
     {
+        if (hair && basePath != null)
+            return OverBase(diffusePath, basePath, alphaPath);
+
         using var diffuse = AlphaNormal.Load(diffusePath);
         int w = diffuse.Width, h = diffuse.Height, n = w * h;
         var height = new float[n];
@@ -183,6 +196,54 @@ internal static class DiffuseNormal
     }
 
     private static byte ToByte(float v) => (byte)Math.Clamp((int)MathF.Round(v * 127.5f + 127.5f), 0, 255);
+
+    /// <summary>The base normal at the diffuse's size, its red, green and blue as they are, the hair's opacity in alpha.</summary>
+    private static Image<Rgba32> OverBase(string diffusePath, string basePath, string? alphaPath)
+    {
+        int w, h;
+        byte[] alpha;
+        using (var diffuse = AlphaNormal.Load(diffusePath))
+        {
+            w = diffuse.Width;
+            h = diffuse.Height;
+            alpha = new byte[w * h];
+            diffuse.ProcessPixelRows(rows =>
+            {
+                for (int y = 0; y < h; y++)
+                {
+                    var row = rows.GetRowSpan(y);
+                    for (int x = 0; x < w; x++)
+                        alpha[y * w + x] = row[x].A;
+                }
+            });
+        }
+        if (alphaPath != null)
+            OpacityOf(alphaPath, w, h, alpha);
+
+        var image = AlphaNormal.Load(basePath);
+        try
+        {
+            if (image.Width != w || image.Height != h)
+                image.Mutate(x => x.Resize(w, h, KnownResamplers.Bicubic));
+            image.ProcessPixelRows(rows =>
+            {
+                for (int y = 0; y < h; y++)
+                {
+                    var row = rows.GetRowSpan(y);
+                    for (int x = 0; x < w; x++)
+                        row[x].A = alpha[y * w + x];
+                }
+            });
+            image.Metadata.GetPngMetadata().ColorType = PngColorType.RgbWithAlpha;
+            image.Metadata.GetPngMetadata().BitDepth  = PngBitDepth.Bit8;
+            return image;
+        }
+        catch
+        {
+            image.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>An alpha map's opacity at the diffuse's size: its brightness, darkened by any transparency of its own (as <see cref="AlphaNormal.Combine"/> reads it).</summary>
     private static void OpacityOf(string alphaPath, int w, int h, byte[] opacity)

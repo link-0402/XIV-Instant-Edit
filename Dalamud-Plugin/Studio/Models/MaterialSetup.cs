@@ -253,6 +253,9 @@ public class TextureSlot
     /// <summary>Whether the mask keeps the diffuse's shading once its colours move into the colortable.</summary>
     public bool DyeableKeepShading { get; set; } = true;
 
+    /// <summary>Black-and-white images whose white texels each become one dye part; the rest of the diffuse is split by colour.</summary>
+    public List<DyeableMask> DyeableMasks { get; set; } = new();
+
     /// <summary>
     /// Which way the green of a normal file points. Auto reads it from the image (and its name when
     /// the image does not say); a DirectX normal has its green flipped, as the game's point up.
@@ -316,6 +319,18 @@ public class TextureSlot
         UseDyeable            = UseDyeable,
         DyeableGrouping       = DyeableGrouping,
         DyeableKeepShading    = DyeableKeepShading,
+        DyeableMasks          = DyeableMasks.Select(m => m.Clone()).ToList(),
         GreenDirection        = GreenDirection,
     };
+}
+
+/// <summary>A region mask of a dyeable diffuse slot: the image and the dye its part takes.</summary>
+[Serializable]
+public class DyeableMask
+{
+    public string Path { get; set; } = string.Empty;
+
+    public DyeablePick Dye { get; set; }
+
+    public DyeableMask Clone() => new() { Path = Path, Dye = Dye };
 }

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Models;
 
@@ -14,22 +15,35 @@ internal static class MaterialCopy
     /// A copy of <paramref name="source"/> for <paramref name="to"/>, renamed to its naming stem
     /// (mt_c0201e0039_top_b → mt_c0201e0039_dwn_b) and unique among <paramref name="taken"/>. With
     /// <paramref name="shareTextures"/>, every texture points at the game path the original writes, so
-    /// both share one set of texture files; otherwise they are written again from the same sources.
+    /// both share one set of texture files; otherwise they are written again from the same sources,
+    /// under the copy's own name.
     /// </summary>
     public static MaterialSetup For(MaterialSetup source, PortSubject from, PortSubject to, IEnumerable<string> taken, bool shareTextures)
     {
         var copy = source.Clone();
         copy.Id   = Guid.NewGuid();
         copy.Name = UniqueName(taken.ToList(), RetargetName(source.Name, from, to));
+        // The paths an open mod has the original at say which folder its item's models look in: a copy on
+        // that item is written beside them under its new name, one on another item in that item's own folder.
+        if (from.Key != to.Key)
+            copy.ModPaths.Clear();
         foreach (var tex in copy.Textures)
         {
             tex.SharedFrom = !shareTextures ? null : tex.IsShared ? tex.SharedFrom : source.Id;
             tex.SharedGamePath = !shareTextures ? string.Empty
                 : tex.IsShared ? tex.SharedGamePath   // already shared: keep pointing at the original
-                : from.TextureGamePath(MaterialNaming.ComposeTextureName(source.Name, tex.Postfix));
+                : WrittenPath(from, source, tex);
+            // The path an open mod has the original's texture at is the original's: a texture of the copy's own goes under the copy's name.
+            tex.GamePath = string.Empty;
         }
         return copy;
     }
+
+    /// <summary>The game path a slot's own texture is written at: the one an open mod has it at, else the one composed from its material's name.</summary>
+    private static string WrittenPath(PortSubject subject, MaterialSetup material, TextureSlot slot)
+        => string.IsNullOrWhiteSpace(slot.GamePath)
+            ? subject.TextureGamePath(MaterialNaming.ComposeTextureName(material.Name, slot.Postfix))
+            : PathNormalizer.GamePath(slot.GamePath);
 
     /// <summary>
     /// A copy of <paramref name="source"/> under the same name, going into <paramref name="place"/>:
@@ -65,7 +79,7 @@ internal static class MaterialCopy
                 || original.Material.Textures.Find(t => t.Type == type) is not { } slot)
                 return null;
             if (!slot.IsShared)
-                return original.Subject.TextureGamePath(MaterialNaming.ComposeTextureName(original.Material.Name, slot.Postfix));
+                return WrittenPath(original.Subject, original.Material, slot);
             return slot.SharedFrom is { } further ? Written(further, type, depth + 1) ?? slot.SharedGamePath : slot.SharedGamePath;
         }
 

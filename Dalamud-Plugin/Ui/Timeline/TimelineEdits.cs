@@ -456,25 +456,8 @@ internal static class TimelineEdits
         int Inside(int frame) => frame < old ? Math.Min(Map(frame), length - 1) : Map(frame);
         if (scaleEvents && old > 0)
         {
-            // Bone layers stretch with the motion: start, end, fades, keys and weight points keep their place in it, and what
-            // started before the end still does. A fade keeps a frame at least.
-            int Fade(int frames) => frames > 0 ? Math.Max(1, Map(frames)) : frames;
-            ImmutableArray<MotionLayer> Scaled(ImmutableArray<MotionLayer> from, MotionKeyPlan? plan)
-            {
-                var layers = from.ToBuilder();
-                for (var i = 0; i < layers.Count; i++)
-                {
-                    var layer = layers[i];
-                    if (MotionEdits.IsAnchored(layer))
-                        continue;
-                    // Retimed fits the fades into the new span.
-                    var scaled = CutEdits.Retimed(layer with { FadeIn = Fade(layer.FadeIn), FadeOut = Fade(layer.FadeOut) }, Map, Inside, out _, plan);
-                    layers[i] = MotionEvaluator.ReachesEnd(layer, old) && scaled.Start < length ? scaled with { End = length } : scaled;
-                }
-                return layers.ToImmutable();
-            }
             // A bending prop's own layers stretch as the character's do; its Motion keys layer has no plan here, so nothing of it is pinned.
-            return PropMotions.MapLayers(next with { Motion = Scaled(doc.Motion, keys) }, layers => Scaled(layers, null));
+            return PropMotions.MapLayers(next with { Motion = ScaledLayers(doc.Motion, old, length, keys) }, layers => ScaledLayers(layers, old, length, null));
         }
         // Bone layers that lasted to the end (a still pose, an idle) last to the new one, keys where they were. A match or a
         // close loop follows the end by itself. The Motion keys layer is part of the motion: it stretches with it, changes and values too.
@@ -490,6 +473,33 @@ internal static class TimelineEdits
         // A bending prop's own layers, each list standing in for the document's.
         var resized = next;
         return PropMotions.MapLayers(Extended(next, doc.Motion, keys), layers => Extended(resized with { Motion = layers }, layers, null).Motion);
+    }
+
+    /// <summary>
+    /// <paramref name="from"/>, bone layers of a motion <paramref name="old"/> frames long, stretched with it to <paramref name="length"/> frames:
+    /// start, end, fades, keys and weight points keep their place in it, and what started before the end still does. A fade keeps a frame
+    /// at least; a layer that reached the end reaches the new one. An anchored layer stays as it is: it follows the end by itself. The Motion keys
+    /// layer pins its valued found keys first through <paramref name="plan"/>. The same array when the length doesn't change.
+    /// </summary>
+    internal static ImmutableArray<MotionLayer> ScaledLayers(ImmutableArray<MotionLayer> from, int old, int length, MotionKeyPlan? plan = null)
+    {
+        if (old <= 0 || old == length)
+            return from;
+        var ratio = (double)length / old;
+        int Map(int frame) => TimelineSnap.Round(frame * ratio);
+        int Inside(int frame) => frame < old ? Math.Min(Map(frame), length - 1) : Map(frame);
+        int Fade(int frames) => frames > 0 ? Math.Max(1, Map(frames)) : frames;
+        var layers = from.ToBuilder();
+        for (var i = 0; i < layers.Count; i++)
+        {
+            var layer = layers[i];
+            if (MotionEdits.IsAnchored(layer))
+                continue;
+            // Retimed fits the fades into the new span.
+            var scaled = CutEdits.Retimed(layer with { FadeIn = Fade(layer.FadeIn), FadeOut = Fade(layer.FadeOut) }, Map, Inside, out _, plan);
+            layers[i] = MotionEvaluator.ReachesEnd(layer, old) && scaled.Start < length ? scaled with { End = length } : scaled;
+        }
+        return layers.ToImmutable();
     }
 
     /// <summary>Events that start at or after the end of the clip's motion. Vanilla has none.</summary>
@@ -783,6 +793,16 @@ internal static class TimelineEdits
         doc.Expression && TimelineDocument.CanKeep(ev) && TimelineDocument.Moves(ev, motionFrames) is { } own &&
         TimelineDocument.LoopCopies(ev.Start, own) is >= 1 and <= TimelineDocument.MaxLoopCopies;
 
+    /// <summary>
+    /// The face <paramref name="key"/>, which shows on the first loop only (<see cref="TimelineDocument.FirstLoopOnly"/>), started on frame 1
+    /// with its end where it was: the game then plays it on every pass (measured in game 2026-12-10). Its time control and speed stay; a
+    /// save keeps a timed moving face's speed, so it starts its motion a frame later. Returns <paramref name="doc"/> for any other event.
+    /// </summary>
+    public static TimelineDocument StartOnFrameOne(TimelineDocument doc, string key, IReadOnlyDictionary<string, int>? motionFrames = null) =>
+        Find(doc, key) is { } ev && doc.FirstLoopOnly(ev, true)
+            ? Replace(doc, ev with { Start = 1, Duration = ev.Start + ev.Duration - 1 }, motionFrames)
+            : doc;
+
     /// <summary>Whether <paramref name="ev"/> would loop (<see cref="CanLoop"/>) but is too short: it needs more than <see cref="TimelineDocument.MaxLoopCopies"/> copies.</summary>
     public static bool TooShortToLoop(TimelineDocument doc, TimelineEvent ev, IReadOnlyDictionary<string, int>? motionFrames) =>
         doc.Expression && TimelineDocument.CanKeep(ev) && TimelineDocument.Moves(ev, motionFrames) is { } own &&
@@ -821,6 +841,40 @@ internal static class TimelineEdits
             if (faces.All(face => Holds(face.Face, face.Set!, pack)))
                 return new(pack, true);
         return new(packs.FirstOrDefault(pack => faces.Any(f => string.Equals(f.Set, pack, StringComparison.OrdinalIgnoreCase))) ?? packs[0], false, true);
+    }
+
+    /// <summary>
+    /// The face event Edit face was opened from (<paramref name="origin"/>) in <paramref name="doc"/>: the editable C010 face on the
+    /// Expression lane with its key that still plays its motion, else one that plays that motion from the same start; null when none does.
+    /// </summary>
+    public static TimelineEvent? FindFaceEvent(TimelineDocument doc, FaceOrigin origin)
+    {
+        static bool Face(TimelineEvent ev) => ev.Magic == "C010" && ev.Lane == TimelineLane.Expression && ev.Access == TimelineAccess.Editable;
+        var events = Events(doc);
+        return events.FirstOrDefault(ev => ev.Key == origin.EventKey && Face(ev) && ev.Path == origin.Motion)
+            ?? events.FirstOrDefault(ev => Face(ev) && ev.Path == origin.Motion && ev.Start == origin.Start);
+    }
+
+    /// <summary>
+    /// <paramref name="doc"/> with the face event <paramref name="ev"/> playing <paramref name="motion"/> from the library that plays as
+    /// <paramref name="pack"/>, at its own length: <paramref name="frames"/> long, without time control and not looping. The library comes
+    /// with it as <see cref="TimelineEditor.ReplaceFace"/> takes one (<paramref name="choice"/>, <see cref="ChoosePack"/> for <paramref name="pack"/>).
+    /// </summary>
+    public static TimelineDocument UseLibraryFace(TimelineDocument doc, TimelineEvent ev, string motion, string pack, int frames,
+        TimelinePackChoice choice, IReadOnlyDictionary<string, int>? motionFrames = null)
+    {
+        var used = ev with
+        {
+            Path = motion,
+            Duration = Math.Clamp(frames, 1, TimelineDocument.MaxFrames),
+            Values = (ev.Values ?? ImmutableDictionary<string, double>.Empty).SetItem(TmbEntrySchema.TimeControlField, 0),
+            Loop = false,
+        };
+        var chosen = choice.Pack ?? pack;
+        if (string.Equals(chosen, doc.FacePack, StringComparison.OrdinalIgnoreCase))
+            return Replace(doc, used with { Pack = null }, motionFrames);
+        var next = choice.Switches ? SwitchPack(doc, chosen) : choice.Mixes ? doc : doc with { FacePack = chosen };
+        return Replace(next, used with { Pack = choice.Mixes ? chosen : null }, motionFrames);
     }
 
     /// <summary>The note after a face brought the timeline over to <paramref name="pack"/> (<see cref="TimelinePackChoice.Switches"/>).</summary>
@@ -919,3 +973,16 @@ internal static class TimelineEdits
 /// face keeps it as a set of its own beside the timeline's (<see cref="TimelineEvent.Pack"/>).
 /// </summary>
 internal sealed record TimelinePackChoice(string? Pack, bool Switches, bool Mixes = false);
+
+/// <summary>
+/// The face event Edit face opened a face from: its key, the motion it played, its start in frames and its name as the timeline shows it.
+/// </summary>
+internal sealed record FaceOrigin(string EventKey, string Motion, int Start, string Label);
+
+/// <summary>
+/// A face saved into an expression library from a face session: its motion there, the pack the library plays as, its own length in frames,
+/// the library's name, and whether the event Edit face came from (<see cref="FaceOrigin"/>) plays it now. <paramref name="Expression"/> and
+/// <paramref name="ExpressionError"/> say how Use for went (<see cref="Services.Animations.FaceCopyOutcome.Expression"/>), so Back's status says it too.
+/// </summary>
+internal sealed record LibraryFaceUse(string Motion, string Pack, int Frames, string LibraryName, bool OnEvent, string? Expression = null,
+    string? ExpressionError = null);

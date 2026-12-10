@@ -106,7 +106,7 @@ internal sealed partial class ModCheck
     /// Whether Penumbra takes <paramref name="a"/>'s redirection of a path over <paramref name="b"/>'s when both are on:
     /// the higher group priority wins, then the later group; inside a group the higher option priority, then the earlier option; the default files lose.
     /// </summary>
-    private static bool Outranks(CheckContainer a, CheckContainer b)
+    internal static bool Outranks(CheckContainer a, CheckContainer b)
     {
         if (a.IsDefault || b.IsDefault)
             return !a.IsDefault && b.IsDefault;

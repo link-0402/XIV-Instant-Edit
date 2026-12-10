@@ -103,15 +103,18 @@ internal static class MotionEdits
         MotionLayerKind.ExpressionMix => "Expression mix",
         MotionLayerKind.Penetration => "Penetration",
         MotionLayerKind.MouthShapes => "Mouth shapes",
+        MotionLayerKind.Impact => "Impact",
+        MotionLayerKind.Jiggle => "Jiggle",
+        MotionLayerKind.Tail => "Tail",
         _ => "Pose",
     };
 
     /// <summary>
-    /// The largest amount a kind takes: a pose, a symmetry or a pin blends at most fully, an expression mix or mouth shapes go up to
+    /// The largest amount a kind takes: a pose, a symmetry or a pin blends at most fully, an expression mix, mouth shapes or a tail go up to
     /// 200%, the others up to 400%.
     /// </summary>
     public static float MaxAmount(MotionLayerKind kind) =>
-        kind is MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes ? 2 : MotionEvaluator.BlendsAtMostFully(kind) ? 1 : MotionEvaluator.MaxAmount;
+        kind is MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes or MotionLayerKind.Tail ? 2 : MotionEvaluator.BlendsAtMostFully(kind) ? 1 : MotionEvaluator.MaxAmount;
 
     /// <summary>
     /// Adds a layer of <paramref name="kind"/> from <paramref name="start"/> to <paramref name="end"/> after
@@ -119,8 +122,8 @@ internal static class MotionEdits
     /// stays seamless. An amplitude starts at 150%, every other kind at full strength; a swing starts with the
     /// default swing, a smooth motion with the default window, a noise with the default noise, a look turning the
     /// head, neck and upper back with the default limit, a repeat playing the 30 frames before it,
-    /// a balance with the default balance, and mouth shapes with no keys yet. A link or a penetration needs its partner, so it is refused here (see <see cref="AddLink"/>
-    /// and <see cref="AddPenetration"/>).
+    /// a balance with the default balance, a jiggle bouncing every part, a tail with the default trail, only turning, and mouth shapes with no keys yet. A link or a penetration needs its partner, so it is
+    /// refused here (see <see cref="AddLink"/> and <see cref="AddPenetration"/>).
     /// </summary>
     public static TimelineDocument Add(TimelineDocument doc, MotionLayerKind kind, int start, int end, out string key, out string? error)
     {
@@ -134,6 +137,11 @@ internal static class MotionEdits
         if (kind == MotionLayerKind.Penetration)
         {
             error = "Add this layer from the Penetration layer menu.";
+            return doc;
+        }
+        if (kind == MotionLayerKind.Impact)
+        {
+            error = "Add this layer from the Impact layer menu.";
             return doc;
         }
         if (doc.Motion.Length >= MotionEvaluator.MaxLayers)
@@ -160,7 +168,7 @@ internal static class MotionEdits
             kind switch
             {
                 MotionLayerKind.Offset or MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes => PoseComponents.All,
-                MotionLayerKind.Symmetry or MotionLayerKind.LookAt or MotionLayerKind.CopyMotion or MotionLayerKind.Swing => PoseComponents.Rotation,
+                MotionLayerKind.Symmetry or MotionLayerKind.LookAt or MotionLayerKind.CopyMotion or MotionLayerKind.Swing or MotionLayerKind.Tail => PoseComponents.Rotation,
                 _ => PoseComponents.Rotation | PoseComponents.Position,
             },
             MotionInterpolation.Smooth,
@@ -173,7 +181,9 @@ internal static class MotionEdits
             Repeat: kind == MotionLayerKind.Repeat ? MotionRepeats.Fit(Math.Max(doc.Face?.Anchor ?? 0, start - 30), Math.Max(doc.Face?.Anchor ?? 0, start - 30) + 30, MotionRepeats.DefaultBlend) : null,
             Balance: kind == MotionLayerKind.Balance ? new MotionBalance() : null,
             Mix: kind == MotionLayerKind.ExpressionMix ? MotionExpressionMixes.Default : null,
-            Mouth: kind == MotionLayerKind.MouthShapes ? MotionMouths.Default : null);
+            Mouth: kind == MotionLayerKind.MouthShapes ? MotionMouths.Default : null,
+            Jiggle: kind == MotionLayerKind.Jiggle ? new MotionJiggle() : null,
+            Tail: kind == MotionLayerKind.Tail ? new MotionTail() : null);
         return doc with { Motion = doc.Motion.Add(added), NextMotionKey = next };
     }
 
@@ -276,6 +286,35 @@ internal static class MotionEdits
             layer.Penetration is not { Role: PenetrationRole.Giving, Mode: PenetrationMode.Follow })
             penetration = penetration with { Holds = [PinChains.FootL, PinChains.FootR] };
         var next = Normalize(layer with { Penetration = penetration });
+        return Same(layer, next) ? doc : doc with { Motion = doc.Motion.SetItem(index, next) };
+    }
+
+    /// <summary>
+    /// Adds an impact layer named <paramref name="name"/> over the whole clip after the others, at full strength, playing
+    /// <paramref name="impact"/>. Its key is this document's own next one. Unchanged, with an empty key, on a face or when the document
+    /// has no room for another layer.
+    /// </summary>
+    public static TimelineDocument AddImpact(TimelineDocument doc, MotionImpact impact, string name, out string key)
+    {
+        key = string.Empty;
+        if (doc.Motion.Length >= MotionEvaluator.MaxLayers || doc.Face != null)
+            return doc;
+        var keys = doc.Motion.Select(layer => layer.Key).ToHashSet(StringComparer.Ordinal);
+        var next = Math.Max(1, doc.NextMotionKey);
+        do key = "m" + (next++).ToString(CultureInfo.InvariantCulture);
+        while (!keys.Add(key));
+        var added = new MotionLayer(key, MotionLayerKind.Impact, name.Length > MaxName ? name[..MaxName] : name,
+            0, Math.Max(TimelineDocument.MinLength, doc.Length), 0, 0, 1, PoseComponents.None, MotionInterpolation.Smooth, Impact: impact);
+        return doc with { Motion = doc.Motion.Add(Normalize(added)), NextMotionKey = next };
+    }
+
+    /// <summary>Replaces the record of the impact layer <paramref name="key"/> by <paramref name="impact"/>, kept valid. Unchanged for another kind or the same record.</summary>
+    public static TimelineDocument SetImpact(TimelineDocument doc, string key, MotionImpact impact)
+    {
+        var index = IndexOf(doc, key);
+        if (index < 0 || doc.Motion[index] is not { Kind: MotionLayerKind.Impact } layer)
+            return doc;
+        var next = Normalize(layer with { Impact = impact });
         return Same(layer, next) ? doc : doc with { Motion = doc.Motion.SetItem(index, next) };
     }
 
@@ -1386,7 +1425,8 @@ internal static class MotionEdits
         if (index < 0 || string.IsNullOrEmpty(bone) ||
             doc.Motion[index].Kind is MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Swing or MotionLayerKind.Smooth or
                 MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.CopyMotion or
-                MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes ||
+                MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes or MotionLayerKind.Impact or MotionLayerKind.Jiggle or
+                MotionLayerKind.Tail ||
             doc.Motion[index].Kind == MotionLayerKind.Pin && !doc.Motion[index].Pins.Any(pin => pin.Bone == bone && !pin.Planted) ||
             doc.Motion[index].Kind == MotionLayerKind.LookAt && (bone != MotionLooks.KeyBone || doc.Motion[index].Look?.Follow != null))
             return doc;
@@ -1451,8 +1491,9 @@ internal static class MotionEdits
         if (index < 0 || IsMotionKeys(doc.Motion[index]))
             return doc;
         var layer = doc.Motion[index];
-        // A look turns only the head chain, and a balance or a penetration takes no bones (MotionEvaluator.Validate refuses them).
-        ImmutableArray<string> limited = [.. bones.Where(bone => !string.IsNullOrEmpty(bone) && layer.Kind is not (MotionLayerKind.Balance or MotionLayerKind.Penetration) &&
+        // A look turns only the head chain, and a balance, a penetration, an impact, a jiggle or a tail takes no bones (MotionEvaluator.Validate refuses them).
+        ImmutableArray<string> limited = [.. bones.Where(bone => !string.IsNullOrEmpty(bone) &&
+                layer.Kind is not (MotionLayerKind.Balance or MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail) &&
                 (layer.Kind != MotionLayerKind.LookAt || MotionLooks.Chain.Contains(bone)))
             .Distinct(StringComparer.Ordinal)];
         return layer.Bones.SequenceEqual(limited, StringComparer.Ordinal) ? doc : doc with { Motion = doc.Motion.SetItem(index, layer with { Bones = limited }) };
@@ -1623,6 +1664,13 @@ internal static class MotionEdits
         layer.Fix is { Kind: MotionFixKind.Clipping, Body: not null } fix ? layer with { Fix = fix with { Body = null } } : layer;
 
     /// <summary>
+    /// <paramref name="layer"/> as it lands on another actor's clip: an impact without the skin read from its own actor's body and the hit
+    /// sound chosen for its clip; any other layer as it is.
+    /// </summary>
+    public static MotionLayer ForOtherActor(MotionLayer layer) =>
+        layer.Impact is { } impact && (impact.Body != null || impact.Sound != null) ? layer with { Impact = impact with { Body = null, Sound = null } } : layer;
+
+    /// <summary>
     /// <paramref name="doc"/> as it may land in a workspace: in your own (<paramref name="self"/>) as it is, in a partner's with every
     /// Fix clipping layer unmeasured, since a measured body is always yours. The same instance when nothing changes.
     /// </summary>
@@ -1671,8 +1719,9 @@ internal static class MotionEdits
     /// The layer kept valid: on the timeline, a frame long or more, fades that fit, an amount in range, a short name, only the
     /// weight points inside it, a look's limit in range, its keyed spots dropped once it follows a bone, a link's bend within a
     /// half turn, with holds and no top only on the hips, a repeat's source at least two frames long with a blend that fits it, a
-    /// penetration's spread in range with holds, the feet only, on a giving follow alone, and mouth shapes keys by frame, one per frame,
-    /// with Amounts and a blend in range (<see cref="MotionMouths.Fitted"/>).
+    /// penetration's spread in range with holds, the feet only, on a giving follow alone, mouth shapes keys by frame, one per frame,
+    /// with Amounts and a blend in range (<see cref="MotionMouths.Fitted"/>), a jiggle's parts and settle (<see cref="MotionJiggles.Fitted"/>), and a
+    /// tail's trail and settle (<see cref="MotionTails.Fitted"/>).
     /// </summary>
     private static MotionLayer Normalize(MotionLayer layer)
     {
@@ -1692,6 +1741,33 @@ internal static class MotionEdits
                         : null,
                 },
             };
+        if (layer.Impact is { } impact)
+        {
+            static float Fit(float value, float min, float max, float fallback) => float.IsFinite(value) ? Math.Clamp(value, min, max) : fallback;
+            var partnered = MotionImpacts.HasPartner(impact);
+            layer = layer with
+            {
+                Impact = impact with
+                {
+                    Areas = impact.Areas & ImpactAreas.All,
+                    PartnerHits = impact.PartnerHits & ImpactHitters.All,
+                    Partner = partnered ? impact.Partner : null,
+                    PartnerClip = partnered ? impact.PartnerClip : null,
+                    PartnerBinding = partnered ? Math.Max(0, impact.PartnerBinding) : 0,
+                    Tilt = Fit(impact.Tilt, 0, MotionImpacts.MaxTilt, MotionImpacts.DefaultTilt),
+                    Push = Fit(impact.Push, 0, MotionImpacts.MaxPush, MotionImpacts.DefaultPush),
+                    Wobble = Fit(impact.Wobble, MotionImpacts.MinWobble, MotionImpacts.MaxWobble, MotionImpacts.DefaultWobble),
+                    Settle = Fit(impact.Settle, MotionImpacts.MinSettle, MotionImpacts.MaxSettle, MotionImpacts.DefaultSettle),
+                    Sound = impact.Sound is { Path.Length: > 0 } sound
+                        ? sound with { Entry = Math.Max(0, sound.Entry), Timing = Math.Clamp(sound.Timing, -PenetrationStrokes.MaxTiming, PenetrationStrokes.MaxTiming) }
+                        : null,
+                },
+            };
+        }
+        if (layer.Jiggle is { } jiggle)
+            layer = layer with { Jiggle = MotionJiggles.Fitted(jiggle) };
+        if (layer.Tail is { } tail)
+            layer = layer with { Tail = MotionTails.Fitted(tail) };
         if (layer.Link is { } link)
         {
             var hips = link.Bone == PinChains.Hips;
@@ -1742,7 +1818,8 @@ internal static class MotionEdits
     public static bool Same(MotionLayer a, MotionLayer b) =>
         ReferenceEquals(a, b) ||
         a.Key == b.Key && a.Kind == b.Kind && a.Name == b.Name && a.Start == b.Start && a.End == b.End && a.FadeIn == b.FadeIn && SameLink(a.Link, b.Link) &&
-        SamePenetration(a.Penetration, b.Penetration) &&
+        SamePenetration(a.Penetration, b.Penetration) && MotionImpacts.Same(a.Impact, b.Impact) && MotionJiggles.Same(a.Jiggle, b.Jiggle) &&
+        MotionTails.Same(a.Tail, b.Tail) &&
         a.FadeOut == b.FadeOut && a.Amount.Equals(b.Amount) && a.Components == b.Components && a.Interpolation == b.Interpolation &&
         a.Enabled == b.Enabled && a.From == b.From && a.Sync == b.Sync && a.Bones.SequenceEqual(b.Bones, StringComparer.Ordinal) && a.Pins.SequenceEqual(b.Pins) &&
         a.Weights.SequenceEqual(b.Weights) &&

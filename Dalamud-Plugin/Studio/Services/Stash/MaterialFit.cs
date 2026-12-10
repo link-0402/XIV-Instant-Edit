@@ -48,12 +48,15 @@ internal static class MaterialFit
     /// <paramref name="texturesFor"/> (a model's material name to the stash's textures, see
     /// <see cref="ModelTextureLookup.Find"/>), and every slot left empty gets its role's
     /// placeholder: a flat normal, a white mask, a white index. A material with several diffuses on disk
-    /// (colour variants) gets them all in its diffuse slot as variants, the one found first first. A hair never
+    /// (colour variants) gets them all in its diffuse slot as variants, the one found first first. The set's maps the
+    /// game has no slot for come from the stash's picks, then the set's files in its diffuse's folder, then the maps its
+    /// stash material uses elsewhere (see <see cref="SetMaps.Find"/>). A hair never
     /// takes the stash's normal: with a diffuse, its normal is made from it (see <see cref="DiffuseNormal"/>), with
-    /// the hair's alpha map as its opacity: the one beside its textures, else the stash material's own, else the one
-    /// <paramref name="hairAlphaFor"/> finds for the material's name (the diffuse's own alpha without one). A hair's mask the stash has
+    /// the hair's alpha map as its opacity: the set's opacity map found that way, else the stash material's own texture
+    /// named as one, else the one <paramref name="hairAlphaFor"/> finds for the material's name (the diffuse's own alpha without one). A hair's mask the stash has
     /// nothing for is made at its diffuse's size (see <see cref="HairMask"/>). Gear and weapon materials with a diffuse are
-    /// listed as candidates to be made dyeable from it (see <see cref="DyeableFit"/>); none is made dyeable here.
+    /// listed as candidates to be made dyeable from it, with the part masks the stash found for them (see <see cref="DyeableFit"/>);
+    /// none is made dyeable here.
     /// </summary>
     public static MaterialFitResult Fit(IReadOnlyList<string> meshMaterials, Func<string, FoundTextures> texturesFor,
         PortSubject subject, RaceGender? namingRace, MaterialPreset? otherPreset, Func<string, string?>? hairAlphaFor = null)
@@ -83,7 +86,7 @@ internal static class MaterialFit
                 diffuse.UseVariants  = true;   // the source stays the first, for when the slot is set back to one file
                 diffuse.VariantPaths = variants;
             }
-            var maps = SetMaps.Find(found);
+            var maps = SetMaps.Find(found, all.Used);
             if (material.ShaderType == ShaderType.Hair && maps.Opacity == null)
             {
                 if (found.GetValueOrDefault(TexturePurpose.Other) is { } own && SetMaps.NamesOpacity(own))
@@ -116,7 +119,11 @@ internal static class MaterialFit
             {
                 withDiffuse++;
                 if (gear)
-                    candidates.Add(new DyeableCandidate(i, fitted.SourcePath, found.Count == 1, found.ContainsKey(TexturePurpose.Normal), fitted.UseVariants));
+                    candidates.Add(new DyeableCandidate(i, fitted.SourcePath, found.Count == 1, found.ContainsKey(TexturePurpose.Normal), fitted.UseVariants)
+                    {
+                        Diffuses = fitted.UseVariants ? fitted.VariantPaths.ToList() : [fitted.SourcePath],
+                        Masks    = all.PartMasks.Where(File.Exists).ToList(),
+                    });
             }
             if (applied.Count > 0)
                 withTextures++;

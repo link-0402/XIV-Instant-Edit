@@ -27,8 +27,8 @@ internal static class FacePapBuilder
     }
 
     /// <summary>
-    /// The library's entries (each source entry's type, face flag and timeline under its new name) and what to merge (the
-    /// source PAP's Havok and the entry's binding). Each PAP is read once and its faces share one Havok buffer.
+    /// The library's entries (each source entry's type, face flag and timeline under its new name, <see cref="Renamed"/>) and
+    /// what to merge (the source PAP's Havok and the entry's binding). Each PAP is read once and its faces share one Havok buffer.
     /// Duplicate names are refused here, before any Havok work.
     /// </summary>
     internal static (IReadOnlyList<FacePapLayout.Entry> Entries, IReadOnlyList<(byte[] Havok, int Binding)> Merge) Plan(
@@ -52,9 +52,44 @@ internal static class FacePapBuilder
             if (index < 0 || index >= file.Pap.Entries.Length)
                 throw new InvalidDataException($"The file does not contain the entry for face '{name}'.");
             var entry = file.Pap.Entries[index];
-            entries.Add(new FacePapLayout.Entry(name, entry.Type, entry.Face, file.Pap.TimelineBytes(index)));
+            var timeline = file.Pap.TimelineBytes(index);
+            entries.Add(new FacePapLayout.Entry(name, entry.Type, entry.Face, name == entry.Name ? timeline : Renamed(timeline, entry.Name, name)));
             merge.Add((file.Havok, entry.Binding));
         }
         return (entries, merge);
+    }
+
+    /// <summary>
+    /// An entry's own timeline for its copy named <paramref name="name"/>. The game plays the motion the timeline's C009
+    /// names, so a C009 naming the source entry (<paramref name="source"/>) names the copy instead. Without it the copy
+    /// plays the library's face of the source's name: a face saved to a library under a new name played the still face
+    /// it was made from (2026-12-09), as renamed lips did (2026-11-21).
+    /// </summary>
+    internal static byte[] Renamed(byte[] timeline, string source, string name)
+    {
+        TmbFile file;
+        try { file = TmbFile.Parse(timeline); }
+        catch (InvalidDataException) { throw new InvalidDataException($"The timeline of face '{name}' could not be read."); }
+        foreach (var motion in file.Entries.Where(e => e.Magic == "C009" && e.Text == source).ToArray())
+            file.SetString(motion.Id, name);
+        if (!file.Edited) return timeline;
+        var output = file.ToArray(out _);
+        _ = TmbFile.Parse(output);
+        return output;
+    }
+
+    /// <summary>
+    /// Whether entry <paramref name="index"/> of <paramref name="pap"/> plays another motion than its own: its timeline
+    /// names motions in C009s and none of them is the entry's name, as library saves before <see cref="Renamed"/> wrote a
+    /// face under a new name. A timeline that can't be read counts as playing its own.
+    /// </summary>
+    internal static bool PlaysOther(AnimationPap pap, int index)
+    {
+        try
+        {
+            var motions = TmbFile.Parse(pap.TimelineBytes(index)).Entries.Where(e => e.Magic == "C009").Select(e => e.Text).ToList();
+            return motions.Count > 0 && !motions.Contains(pap.Entries[index].Name);
+        }
+        catch (InvalidDataException) { return false; }
     }
 }

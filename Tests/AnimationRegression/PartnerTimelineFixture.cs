@@ -245,6 +245,9 @@ internal static class PartnerTimelineFixture
             "save's Live: the save's own re-read keeps it [Live after save]");
         check(WorkspaceChoice.SaveLiveAfterRead("clip|False|a.pap", "other|False|b.pap") == null,
             "save's Live: another clip opened forgets it [Live after save]");
+        check(WorkspaceChoice.SaveLiveAfterRead("face|False|f.pap", "clip|False|a.pap", back: true) == "clip|False|a.pap" &&
+              WorkspaceChoice.SaveLiveAfterRead(null, "clip|False|a.pap", back: true) == null,
+            "save's Live: a library save's own Back takes it to the timeline it went back to; without one there is none [Live after save]");
         check(WorkspaceChoice.SaveLiveLapsed(saving: false, held: false, back: true, matching: false, liveOn: false),
             "save's Live: once the save and its re-read ended and the character is back, Live still off, it is forgotten [Live after save]");
         check(!WorkspaceChoice.SaveLiveLapsed(saving: true, held: false, back: true, matching: false, liveOn: false) &&

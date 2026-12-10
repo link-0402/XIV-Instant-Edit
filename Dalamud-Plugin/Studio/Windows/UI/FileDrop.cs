@@ -83,7 +83,7 @@ internal static class FileDrop
     }
 
     /// <summary>Makes the last drawn item draggable, carrying <paramref name="paths"/>; <paramref name="hint"/> says where it can go.</summary>
-    public static void Source(DroppedPaths paths, string label, string hint = "Drop onto a texture or model tile.")
+    public static void Source(DroppedPaths paths, string label, string hint = "Drop onto a texture or model node.")
     {
         if (!ImGui.BeginDragDropSource(ImGuiDragDropFlags.None))
             return;

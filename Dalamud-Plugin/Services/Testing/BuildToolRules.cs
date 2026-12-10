@@ -1,12 +1,16 @@
 using System.Globalization;
 using System.IO.Compression;
+using System.Text.Json.Nodes;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 
 namespace InstantEdit.Services.Testing;
 
-/// <summary>A material's answer the build tool's caller gave: the material by name or by its index in the fit.</summary>
-internal sealed record DyeableAnswer(string Material, bool Dyeable, bool Normal);
+/// <summary>
+/// A material's answer the build tool's caller gave: the material by name or by its index in the fit; of colour variants, the
+/// diffuse it is made dyeable from by file name or index (null: the first); whether it takes its part masks (null: as the window would tick).
+/// </summary>
+internal sealed record DyeableAnswer(string Material, bool Dyeable, bool Normal, string? From = null, bool? Masks = null);
 
 /// <summary>
 /// The checks of XIV Bridge's build tool that need no game: race codes, the build's confirmation, the caller's dyeable
@@ -29,24 +33,28 @@ internal static class BuildToolRules
 
     /// <summary>
     /// The choices for every candidate of a pending fit, as the caller gave them; null with <paramref name="error"/> when one is
-    /// missing, named twice or names no candidate. Nothing is taken from the fit's own defaults.
+    /// missing, named twice, names no candidate or a diffuse it doesn't have. Dyeable and normal are never taken from the fit's own
+    /// defaults; an answer that leaves out the part masks gets what the window would tick.
     /// </summary>
     public static List<DyeableChoice>? Choices(IReadOnlyList<DyeableCandidate> candidates, IReadOnlyList<string> materialNames,
         IReadOnlyList<DyeableAnswer> answers, out string? error)
     {
         error = null;
-        var byMaterial = new Dictionary<int, DyeableAnswer>();
+        var byMaterial = new Dictionary<int, (DyeableAnswer Answer, string? From)>();
         foreach (var answer in answers)
         {
             var index = int.TryParse(answer.Material, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
                 ? number
                 : IndexOf(materialNames, answer.Material);
-            if (index < 0 || !candidates.Any(c => c.Material == index))
+            if (index < 0 || candidates.FirstOrDefault(c => c.Material == index) is not { } candidate)
             {
                 error = $"\"{answer.Material}\" is not one of the materials the fit asks about.";
                 return null;
             }
-            if (!byMaterial.TryAdd(index, answer))
+            string? from = null;
+            if (answer.From != null && (from = DiffuseNamed(candidate, answer.From, out error)) == null)
+                return null;
+            if (!byMaterial.TryAdd(index, (answer, from)))
             {
                 error = $"\"{answer.Material}\" is answered twice.";
                 return null;
@@ -58,8 +66,73 @@ internal static class BuildToolRules
             error = $"Answer every material the fit asks about; missing: {string.Join(", ", missing)}.";
             return null;
         }
-        return candidates.Select(c => new DyeableChoice(c.Material, byMaterial[c.Material].Dyeable, byMaterial[c.Material].Normal)).ToList();
+        var window = DyeableFit.Defaults(candidates);
+        return candidates.Select(c =>
+        {
+            var (answer, from) = byMaterial[c.Material];
+            return new DyeableChoice(c.Material, answer.Dyeable, answer.Normal, from, answer.Masks ?? window.First(w => w.Material == c.Material).Masks);
+        }).ToList();
     }
+
+    /// <summary>
+    /// The candidate's diffuse <paramref name="from"/> names: its index among the candidate's diffuses, or its file name (or full path);
+    /// null with why for none, or for a file name two of them share.
+    /// </summary>
+    private static string? DiffuseNamed(DyeableCandidate candidate, string from, out string? error)
+    {
+        error = null;
+        var diffuses = DyeableFit.DiffusesOf(candidate);
+        if (int.TryParse(from, NumberStyles.None, CultureInfo.InvariantCulture, out var index))
+        {
+            if (index < diffuses.Count)
+                return diffuses[index];
+        }
+        else
+        {
+            var named = diffuses.Where(d => string.Equals(d, from, StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(Path.GetFileName(d), from, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (named.Count == 1)
+                return named[0];
+            if (named.Count > 1)
+            {
+                error = $"\"{from}\" names {named.Count} diffuses; pass its index instead.";
+                return null;
+            }
+        }
+        error = $"\"{from}\" is not one of the diffuses the fit found for that material.";
+        return null;
+    }
+
+    /// <summary>
+    /// A pending fit's candidate as the build tool's status shows it: its material, diffuses and part masks (file names), what the
+    /// stash had for it, and what the window would tick (<paramref name="suggestion"/>; masks only when it found any).
+    /// </summary>
+    public static JsonObject CandidateJson(DyeableCandidate candidate, IReadOnlyList<string> materialNames, DyeableChoice? suggestion) => new()
+    {
+        ["index"]             = candidate.Material,
+        ["material"]          = candidate.Material >= 0 && candidate.Material < materialNames.Count ? materialNames[candidate.Material] : null,
+        ["diffuse"]           = candidate.Diffuse,
+        ["diffuses"]          = new JsonArray(DyeableFit.DiffusesOf(candidate).Select(d => (JsonNode?)Path.GetFileName(d)).ToArray()),
+        ["masks"]             = new JsonArray(candidate.Masks.Select(m => (JsonNode?)Path.GetFileName(m)).ToArray()),
+        ["only_diffuse"]      = candidate.OnlyDiffuse,
+        ["has_normal"]        = candidate.HasNormal,
+        ["has_variants"]      = candidate.HasVariants,
+        ["window_would_tick"] = new JsonObject
+        {
+            ["dyeable"] = suggestion?.Dyeable,
+            ["normal"]  = suggestion?.Normal,
+            ["masks"]   = candidate.Masks.Count > 0 ? suggestion?.Masks : null,
+        },
+    };
+
+    /// <summary>A texture's part masks as the build tool's status shows them, each by file name with its dye ("auto", "dye1", "dye2", "none"); null for none.</summary>
+    public static JsonArray? MaskStatus(TextureSlot texture)
+        => texture.DyeableMasks.Count == 0 ? null
+         : new JsonArray(texture.DyeableMasks.Select(m => (JsonNode?)new JsonObject
+         {
+             ["name"] = Path.GetFileName(m.Path),
+             ["pick"] = m.Dye.ToString().ToLowerInvariant(),
+         }).ToArray());
 
     private static int IndexOf(IReadOnlyList<string> names, string name)
     {

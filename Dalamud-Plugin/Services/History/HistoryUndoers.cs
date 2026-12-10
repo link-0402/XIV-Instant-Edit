@@ -1,5 +1,6 @@
 using System.Globalization;
 using InstantEdit.Models;
+using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.PreviewMods;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio.Services.Backups;
@@ -16,7 +17,7 @@ internal static class HistoryUndoers
     /// <remarks>Without <paramref name="heels"/> a Heels row goes back as a plain preview save.</remarks>
     public static IReadOnlyDictionary<HistorySource, IHistoryUndoer> Build(PreviewUndoer preview, ModelUndoer model, TextureSessionUndoer textureSession,
         CompressionUndoer compression, RefitUndoer refit, AnimationUndoer animation, ModBrowserUndoer modBrowser, SoundLibraryUndoer soundLibrary,
-        HeelsUndoer? heels = null)
+        PhysicsUndoer physics, HeelsUndoer? heels = null)
         => new Dictionary<HistorySource, IHistoryUndoer>
     {
         [HistorySource.TextureSession] = textureSession,
@@ -37,6 +38,7 @@ internal static class HistoryUndoers
         [HistorySource.ModBrowser] = modBrowser,
         [HistorySource.ImportedBackup] = new ImportedUndoer(preview, model),
         [HistorySource.SoundLibrary] = soundLibrary,
+        [HistorySource.Physics] = physics,
     };
 
     /// <summary>The Mod Browser's own Restore put back operation <paramref name="entryId"/>: its history row is undone too.</summary>
@@ -44,6 +46,17 @@ internal static class HistoryUndoers
     {
         var record = entryId.ToString("N");
         if (history.Entries.FirstOrDefault(entry => entry.State == HistoryState.Done && entry.Source == HistorySource.ModBrowser && entry.Record == record) is { } found)
+            history.MarkUndone(found.Id, at);
+    }
+
+    /// <summary>
+    /// The Physics window's own Undo took back <paramref name="edit"/>: its history row is undone too. The planner can't tell for a save whose
+    /// file was there before it, as nothing it lists changes.
+    /// </summary>
+    public static void MarkPhysicsUndone(HistoryLog history, PhysicsOwnerEdit edit, DateTimeOffset at)
+    {
+        var record = HistoryEntries.PhysicsRecord(edit);
+        if (history.Entries.FirstOrDefault(entry => entry.State == HistoryState.Done && entry.Source == HistorySource.Physics && entry.Record == record) is { } found)
             history.MarkUndone(found.Id, at);
     }
 
@@ -578,6 +591,41 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
     private void RefuseWhileBusy(string modFolder)
     {
         if (busy?.Invoke(modFolder) is { } reason)
+            throw new InvalidOperationException(reason);
+    }
+}
+
+/// <summary>
+/// A physics save into another mod, through the physics builder's own undo of its edit: <paramref name="undo"/> points the mod's options back
+/// at the files they mapped before, reloads the mod and redraws the player, and gives back its warnings. <paramref name="refusal"/> says why
+/// that undo would refuse whatever the run undoes before it (null when nothing does): the runner checks every step first, and a newer step
+/// can bring back what an older one needs. <paramref name="busy"/> says why the Physics window can't take one now (null when it can).
+/// The undo goes by meta.json's mappings and writes no file, so overwriting a file changed since needs nothing more.
+/// </summary>
+internal sealed class PhysicsUndoer(Func<PhysicsOwnerEdit, Task<string?>> refusal, Func<PhysicsOwnerEdit, Task<IReadOnlyList<string>>> undo,
+    Func<string?>? busy = null) : IHistoryUndoer
+{
+    public async Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token)
+    {
+        var edit = Edit(entry);
+        RefuseWhileBusy();
+        if (await refusal(edit).ConfigureAwait(false) is { } reason)
+            throw new IOException(reason);
+    }
+
+    public async Task UndoAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token, ICollection<string>? warnings = null)
+    {
+        var edit = Edit(entry);
+        RefuseWhileBusy();
+        HistoryUndoers.Warn(warnings, await undo(edit).ConfigureAwait(false));
+    }
+
+    private static PhysicsOwnerEdit Edit(HistoryEntry entry)
+        => HistoryEntries.PhysicsEditOf(entry) ?? throw new InvalidOperationException("The history entry is damaged.");
+
+    private void RefuseWhileBusy()
+    {
+        if (busy?.Invoke() is { } reason)
             throw new InvalidOperationException(reason);
     }
 }

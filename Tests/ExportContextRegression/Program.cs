@@ -261,6 +261,7 @@ try
     Scenarios.Run(MeshMaterialScenarios.Run);
     Scenarios.Run(DyeableScenarios.Run);
     Scenarios.Run(() => BuilderDyeableScenarios.Run(testRoot));
+    Scenarios.Run(() => DyeableMaskScenarios.Run(testRoot));
     Scenarios.Run(PathRuleScenarios.Run);
     Scenarios.Run(() => TextureCacheScenarios.Run(testRoot));
     Scenarios.Run(() => DdsAlphaScenarios.Run(testRoot));
@@ -294,7 +295,11 @@ try
     Scenarios.Run(() => ModResourceScenarios.Run(testRoot));
     Scenarios.Run(() => ModItemReaderScenarios.Run(testRoot));
     Scenarios.Run(() => ContentsRowsScenarios.Run(testRoot));
+    Scenarios.Run(NodeSceneScenarios.Run);
+    Scenarios.Run(() => NodeFileSceneScenarios.Run(testRoot));
+    Scenarios.Run(() => NodeSetupSceneScenarios.Run(testRoot));
     Scenarios.Run(LiveCompileScenarios.Run);
+    Scenarios.Run(() => SetupEffectScenarios.Run(testRoot));
     Scenarios.Run(CollectionActivationScenarios.Run);
     Scenarios.Run(UiViewModelScenarios.Run);
     Scenarios.Run(UiViewModelScenarios.RunEqpShowAll);

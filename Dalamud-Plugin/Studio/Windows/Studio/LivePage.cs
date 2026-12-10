@@ -7,9 +7,12 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
+using InstantEdit.Services.ItemEffects;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Build;
+using InstantEdit.Studio.Windows.Nodes;
 using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 using InstantEdit.Ui;
@@ -18,7 +21,7 @@ namespace InstantEdit.Studio.Windows.Studio;
 
 /// <summary>
 /// One mod, whatever made it, in the shared frame (<see cref="BuildScreen"/>): its contents on the left,
-/// one tile per top-level resource; the overview or the picked entry's tree in the middle; the inspector
+/// one tile per top-level resource; the overview or the picked entry's nodes in the middle; the inspector
 /// for whatever is selected on the right. Every change is written into the mod as it is made (see
 /// <see cref="ModSync"/>); the status bar says how far that has got. The page runs the per-frame ticks
 /// (validation, remembering the selection); the views draw themselves.
@@ -65,7 +68,7 @@ internal sealed class LivePage : IScreenPage
     private static readonly ScreenView[] ViewList =
     {
         new((int)StudioView.Overview,  "Overview",      FontAwesomeIcon.BoxOpen,     "The mod and its contents at a glance."),
-        new((int)StudioView.Resources, "Set-up",        FontAwesomeIcon.Sitemap,     "View the selected entry as a tree and drop files on any tile to replace it."),
+        new((int)StudioView.Resources, "Set-up",        FontAwesomeIcon.Sitemap,     "View the selected entry as nodes and drop files on any node to replace it."),
         new((int)StudioView.Browse,    "Add from game", FontAwesomeIcon.Tshirt,      "Add a game item to replace its files with your own."),
         new((int)StudioView.Check,     "Check",         FontAwesomeIcon.Stethoscope, "Find out why items don't show up and clean up the mod's files."),
     };
@@ -83,9 +86,20 @@ internal sealed class LivePage : IScreenPage
         _store.Requests = _pack.ItemRequest;
         _store.Issues   = () => _pack.Issues;
         _pack.MaterialCopied = CopyMaterialFile;
+        _pack.EffectRows      = SetupEffectRows;
+        _pack.EffectProblem   = SetupEffectProblem;
+        _pack.EffectRowsStamp = () => _session.Project?.Meta.Revision ?? 0;
         var packTextures = new TextureSlotEditor(_pack, thumbnails);
         _packEditor    = new PortEditor(host, _pack);
-        _setup         = new ItemSetupView(host, _pack, thumbnails, packTextures, _packEditor, ItemHandoff);
+        var nodes = new SetupNodes(host, _pack, thumbnails, packTextures, _packEditor, new SetupModLinks
+        {
+            Handoff       = ItemHandoff,
+            EffectHandoff = ItemEffectHandoff,
+            EffectOf      = ItemEffect,
+            Has           = ModHasFile,
+            GoToPlace     = GoToOption,
+        });
+        _setup         = new ItemSetupView(host, _pack, _packEditor, nodes);
         _itemInspector = new ModelInspector(host, _pack, packTextures, _packEditor);
         _animation     = new AnimationSetupView(_pack, _packEditor);
 
@@ -101,7 +115,7 @@ internal sealed class LivePage : IScreenPage
         _browse    = new ModBrowseView(host, _session);
         _status    = new SyncStatus(host, _session, _sync, () => _store.NotSaved.Count);
         _check     = new CheckView(host, editor, _session);
-        _resources = new ResourceInspector(editor, _session, thumbnails, _actions, textures, _handoffs);
+        _resources = new ResourceInspector(editor, _session, thumbnails, _actions, textures, _handoffs) { LivesIn = _tree.DrawLivesIn, Merged = _tree.MergedOf };
         _options   = new OptionInspector(editor, _session, _actions);
     }
 
@@ -153,8 +167,24 @@ internal sealed class LivePage : IScreenPage
     {
         _pack.Selection = new Target(TargetKind.Item, item.Key);
         _session.Selection = null;
-        _focus.Files = false;
         _session.GoToView(StudioView.Resources);
+    }
+
+    // The files of the item picked on the left, for the Files half to mark: read once per item and state of the mod.
+    private FilesItem? _pickedFiles;
+    private ModItems? _pickedFilesRead;
+
+    private FilesItem? PickedItemFiles()
+    {
+        if (_focus.Item == 0 || _pack.FindItem(_focus.Item) == null)
+            return null;
+        var read = _store.Read;
+        if (_pickedFiles is not { } known || known.Key != _focus.Item || !ReferenceEquals(_pickedFilesRead, read))
+        {
+            _pickedFiles = new FilesItem(_focus.Item, _store.FilesOf(_focus.Item), read.RootsByItem.GetValueOrDefault(_focus.Item) ?? Array.Empty<string>());
+            _pickedFilesRead = read;
+        }
+        return _pickedFiles;
     }
 
     /// <summary>
@@ -176,12 +206,134 @@ internal sealed class LivePage : IScreenPage
         _host.Clipboard = ModPaste.CopyFiles(project.Meta, project.FolderPath, _editor.Name, option, files);
     }
 
-    /// <summary>The hand-off of the mod's own file behind a tile of an item's set-up: under the item's entries, in the tile's option first.</summary>
+    /// <summary>The hand-off of the mod's own file behind a node of an item's set-up: under the item's entries, in the node's option first.</summary>
     private HandoffAction? ItemHandoff(PortItem item, string path, string place)
         => _store.Read.RootsByItem.GetValueOrDefault(item.Key) is { } roots
            && Services.Live.ItemFileNodes.Find(_session.Graph, roots, path, _store.Read.Ids.OptionOf(place)) is { } node
             ? _handoffs.For(node)
             : null;
+
+    /// <summary>"Edit the item's effect and sound" from an item's set-up: the hand-off its model file's own node offers.</summary>
+    private HandoffAction? ItemEffectHandoff(PortItem item)
+    {
+        if (_store.Read.RootsByItem.GetValueOrDefault(item.Key) is not { } roots)
+            return null;
+        foreach (var model in item.Models)
+        {
+            if (model.UseDummy || model.UseVariants || string.IsNullOrEmpty(model.SourcePath))
+                continue;
+            var option = _store.Read.Ids.OptionOf(Services.Live.ItemFileNodes.Place(item, model: model));
+            if (Services.Live.ItemFileNodes.Find(_session.Graph, roots, model.SourcePath, option) is { } node && _handoffs.EffectFor(node) is { } handoff)
+                return handoff;
+        }
+        return null;
+    }
+
+    // The effect each gear item loads today, read once per state of the mod and place of the item.
+    private readonly Dictionary<uint, (string Place, SetupEffect? Effect)> _itemEffects = new();
+    private PenumbraModMeta? _effectsMeta;
+    private int _effectsRevision = -1;
+
+    /// <summary>The effect an item's gear loads in the mod today, for the Effect node of its set-up.</summary>
+    private SetupEffect? ItemEffect(PortItem item)
+    {
+        if (item.Subject is not GearSubject || _session.Project is not { } project)
+            return null;
+        var meta = project.Meta;
+        if (!ReferenceEquals(_effectsMeta, meta) || _effectsRevision != meta.Revision)
+        {
+            _itemEffects.Clear();
+            _effectsMeta = meta;
+            _effectsRevision = meta.Revision;
+        }
+        var place = _pack.PlaceOf(item);
+        if (_itemEffects.TryGetValue(item.Key, out var known) && known.Place == place)
+            return known.Effect;
+
+        var option = _store.Read.Ids.OptionOf(place) ?? OptionRef.Default;
+        // The rows come from the mod's own IMC file when it has one, else from the game's, as the effect window reads them.
+        var effect = SetupEffects.OfMod(meta, option, item.Subject.ModelGamePath(RaceInfo.BaseFor(PlayerGender.Male)), target =>
+            ReadFile(ItemEffectModWrite.MappedFile(project.FolderPath, meta, option, target.ImcPath)) ?? _host.GameData.VanillaFiles.TryReadBytes(target.ImcPath));
+        _itemEffects[item.Key] = (place, effect);
+        return effect;
+    }
+
+    private static byte[]? ReadFile(string? path)
+    {
+        try
+        {
+            return path != null && System.IO.File.Exists(path) ? System.IO.File.ReadAllBytes(path) : null;
+        }
+        catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The IMC rows the effect of an item's set-up is written into: the mod's own IMC file or the game's, under the
+    /// rows the item's place holds, as the item effect window reads them. Null when they can't be read.
+    /// </summary>
+    private ItemEffectRows? SetupEffectRows(PortItem item, ItemEffectTarget target)
+    {
+        if (_session.Project is not { } project)
+            return null;
+        var meta = project.Meta;
+        var option = _store.Read.Ids.OptionOf(_pack.PlaceOf(item)) ?? OptionRef.Default;
+        var imc = ReadFile(ItemEffectModWrite.MappedFile(project.FolderPath, meta, option, target.ImcPath)) ?? _host.GameData.VanillaFiles.TryReadBytes(target.ImcPath);
+        return imc != null ? ItemEffectRows.From(target, imc, ItemEffectModWrite.Overrides(meta, option)) : null;
+    }
+
+    /// <summary>
+    /// Why the mod can't take an effect in an item's set-up (its own IMC file, or other IMC rows for the item), or null. The
+    /// item's own Parts group is no reason where it can carry the effect's entry (<see cref="SetupEffectPlan.ModProblem"/>).
+    /// </summary>
+    private string? SetupEffectProblem(PortItem item, ItemEffectTarget target)
+    {
+        if (_session.Project is not { } project || item.Subject is not GearSubject gear)
+            return null;
+        var option = _store.Read.Ids.OptionOf(_pack.PlaceOf(item)) ?? OptionRef.Default;
+        return SetupEffectPlan.ModProblem(project.Meta, option, target, PartToggleGroups.IdFor(gear.Item.Slot, gear.Item.ModelId),
+            () => _pack.PartsCarryEffect(item, !option.IsDefault));
+    }
+
+    // The game paths the mod has a file for, in any option.
+    private HashSet<string>? _modPaths;
+    private PenumbraModMeta? _modPathsMeta;
+    private int _modPathsRevision = -1;
+
+    /// <summary>Whether the mod has a file for a game path: a material an item's model keeps is then the mod's own.</summary>
+    private bool ModHasFile(string gamePath)
+    {
+        if (_session.Project is not { } project)
+            return false;
+        var meta = project.Meta;
+        if (_modPaths == null || !ReferenceEquals(_modPathsMeta, meta) || _modPathsRevision != meta.Revision)
+        {
+            _modPaths = meta.AllFiles().Select(file => PathNormalizer.GamePath(file.GamePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            _modPathsMeta = meta;
+            _modPathsRevision = meta.Revision;
+        }
+        return _modPaths.Contains(PathNormalizer.GamePath(gamePath));
+    }
+
+    /// <summary>
+    /// Opens an option's files from an item's set-up: the place a node's chip or menu names, with the node's
+    /// file picked and in view where the option carries it.
+    /// </summary>
+    private void GoToOption(string place, string? gamePath)
+    {
+        if (_store.Read.Ids.OptionOf(place) is not { } option || _session.Project is not { } project || !project.Meta.OptionExists(option))
+        {
+            _session.Notify("That option is no longer in the mod.", Severity.Warning);
+            return;
+        }
+        var target = FileSceneIndex.TargetFor(project.Meta, option, gamePath);
+        if (target.IsResourceRoot)
+            _session.FocusOption(option);
+        else
+            _session.Focus(target);
+    }
 
     public void DrawPopups()
     {
@@ -361,52 +513,41 @@ internal sealed class LivePage : IScreenPage
         }
     }
 
-    /// <summary>The Set-up view: the picked entry's tree, or the picked item's set-up or its files.</summary>
+    /// <summary>The Set-up view's nodes ask for the room of three columns; the other views take what the panes leave.</summary>
+    public float WantedCanvasWidth
+        => _session.ActiveView is not (StudioView.Overview or StudioView.Browse or StudioView.Check) && ShowsNodes ? NodeCanvas.WantedWidth : 0;
+
+    /// <summary>Whether the Set-up view draws nodes: an entry's files or the whole mod's, or an item's set-up (an animation has a set-up of its own).</summary>
+    private bool ShowsNodes
+        => _focus.Canvas != LiveCanvas.ItemSetUp || _pack.FindItem(_focus.Item) is not { } item ? _tree.ShowsNodes
+         : item.Animation == null && _setup.ShowsNodes;
+
+    /// <summary>The Set-up view: the picked entry's nodes or the picked item's set-up, or every file of the mod.</summary>
     private void DrawSetUp()
     {
-        if (_focus.Canvas == LiveCanvas.Root || _pack.FindItem(_focus.Item) is not { } item)
-        {
+        _tree.Filter = _contents.Filter;
+        DrawFilesSwitch();
+        if (_focus.Canvas == LiveCanvas.Files)
+            _tree.DrawFiles(_focus, PickedItemFiles());
+        else if (_focus.Canvas == LiveCanvas.Root || _pack.FindItem(_focus.Item) is not { } item)
             _tree.Draw();
-            return;
-        }
-
-        DrawFilesSwitch(item);
-        if (_focus.Canvas == LiveCanvas.ItemFiles)
-        {
-            _tree.Draw();
-        }
         else if (item.Animation != null)
-        {
             _animation.Draw(item);
-        }
         else
-        {
             _setup.Draw();
-        }
     }
 
-    /// <summary>Two halves over an item: its set-up, or the mod's entries it is made of.</summary>
-    private void DrawFilesSwitch(PortItem item)
+    /// <summary>Two halves over the centre: what is picked on the left, or every file of the mod with the pick's files marked.</summary>
+    private void DrawFilesSwitch()
     {
-        var roots = _store.Read.RootsByItem.GetValueOrDefault(item.Key) ?? Array.Empty<string>();
         float spacing = ImGui.GetStyle().ItemSpacing.X * 0.5f;
         float w = (ImGui.GetContentRegionAvail().X - spacing) * 0.5f;
         ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(spacing, ImGui.GetStyle().ItemSpacing.Y));
-        if (Half(FontAwesomeIcon.Sitemap, "Set-up", !_focus.Files, w, "View this item's set-up."))
-        {
+        if (Half(FontAwesomeIcon.Sitemap, "Set-up", !_focus.Files, w, "View what is picked on the left."))
             _focus.Files = false;
-            _session.Selection = null;
-        }
         ImGui.SameLine();
-        using (Lu.Disabled(roots.Count == 0))
-        {
-            if (Half(FontAwesomeIcon.FolderOpen, "Files", _focus.Files, w, "View the mod files that make up this item.")
-                && _session.Graph.FindRoot(roots[0]) is { } root)
-            {
-                _focus.Files = true;
-                _session.Focus(root.Target);
-            }
-        }
+        if (Half(FontAwesomeIcon.FolderOpen, "Files", _focus.Files, w, "View every file in the mod."))
+            _focus.Files = true;
         ImGui.PopStyleVar();
         ImGui.Spacing();
 
@@ -429,6 +570,8 @@ internal sealed class LivePage : IScreenPage
             _browse.DrawInspector();
         else if (_session.ActiveView == StudioView.Check)
             _check.DrawInspector();
+        else if (_session.ActiveView == StudioView.Resources && _focus.Canvas == LiveCanvas.Files)
+            _tree.DrawFilesInspector(_focus);
         else if (_session.ActiveView == StudioView.Resources && _focus.Canvas == LiveCanvas.ItemSetUp && _pack.FindItem(_focus.Item) is { } item)
             DrawItemInspector(item);
         else if (_session.ActiveView == StudioView.Overview || _session.Selection is { Kind: TargetKind.Project })
@@ -440,6 +583,9 @@ internal sealed class LivePage : IScreenPage
     /// <summary>Whatever is picked in the mod, in full: a group or option, an entry of the left pane, or one of its files.</summary>
     private void DrawSelection()
     {
+        // A Metadata node picked in the centre is no file: the selection stays on what the centre shows.
+        if (_tree.DrawMetaInspector())
+            return;
         switch (_session.Selection)
         {
             case null:

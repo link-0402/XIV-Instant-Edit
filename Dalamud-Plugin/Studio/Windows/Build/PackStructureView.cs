@@ -6,16 +6,19 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
+using InstantEdit.Studio.Models.Nodes;
 using InstantEdit.Studio.Services;
+using InstantEdit.Studio.Services.Nodes;
+using InstantEdit.Studio.Windows.Nodes;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Build;
 
 /// <summary>
-/// The structure of the mod Build mode makes: an option (or the default files) in the centre with
-/// everything put into it — items, files on their own, variant files — or a group with its options;
-/// and in the inspector, their names, descriptions, how a group's options are picked and their order.
-/// Also the popups that make and take out groups and options.
+/// The structure of the mod Build mode makes: an option (or the default files) in the centre as the
+/// nodes of what Build puts into it, or a group with its options in a row over the nodes of all of
+/// them; and in the inspector, their names, descriptions, how a group's options are picked and their
+/// order. Also the popups that make and take out groups and options.
 /// </summary>
 internal sealed class PackStructureView
 {
@@ -24,11 +27,12 @@ internal sealed class PackStructureView
     private const string RemoveGroupPopupId  = "Remove group?##StudioPackRemoveGroup";
     private const string RemoveOptionPopupId = "Remove option?##StudioPackRemoveOption";
     private const string RenamePopupId       = "Rename##StudioPackRename";
+    private const string OptionMenuId        = "##StudioPackOptionMenu";
 
-    private readonly StudioHost _host;
     private readonly PortSession _session;
-    private readonly TextureThumbnailCache _thumbs;
+    private readonly SetupNodes _nodes;
 
+    private (PackGroup Group, PackOption Option)? _menuOption;
     private string _newName = string.Empty;
     private bool _newMulti;
     private PackGroup? _newOptionGroup;
@@ -39,15 +43,22 @@ internal sealed class PackStructureView
     private string _renameText = string.Empty;
     private string? _openPopup;
 
-    public PackStructureView(StudioHost host, PortSession session, TextureThumbnailCache thumbs)
+    public PackStructureView(PortSession session, SetupNodes nodes)
     {
-        _host  = host;
         _session = session;
-        _thumbs  = thumbs;
+        _nodes   = nodes;
     }
 
     /// <summary>Whether the selection is part of the structure (an option, the default files, or a group), which this view shows.</summary>
     public bool Shows(Target? selection) => selection is { Kind: TargetKind.Option or TargetKind.Group };
+
+    /// <summary>Whether the centre draws nodes for the selection: the page then asks for the room of three columns.</summary>
+    public bool ShowsNodes => _session.Selection switch
+    {
+        { Kind: TargetKind.Group } g  => Guid.TryParse(g.Root, out var id) && _session.FindGroup(id) != null,
+        { Kind: TargetKind.Option } o => _session.Exists(o.Option) && _session.ContentsOf(o.Option).Count > 0,
+        _                             => false,
+    };
 
     // ─────────────────────────────────────────────────────────────────────────
     // Actions other views start
@@ -122,196 +133,137 @@ internal sealed class PackStructureView
         }
     }
 
+    /// <summary>An option, or the default files: what Build puts into it, as nodes.</summary>
     private void DrawOptionCanvas(string place)
     {
         var found = _session.Find(place);
         var contents = _session.ContentsOf(place);
         int items = contents.Count(c => c.Kind == PlacedKind.Item);
-        int files = contents.Count - items;
+        var scene = _nodes.ForPlace(place);
 
-        var actions = new List<TileAction>();
-        if (found is { } f)
+        NodeHeader.Draw(_nodes.Canvas, scene, new NodeHeaderSpec(found?.Option.Name ?? "Default files")
         {
-            actions.Add(new TileAction(FontAwesomeIcon.ArrowUp, "Move up", () => _session.MoveOption(f.Group, f.Group.Options.IndexOf(f.Option), -1)));
-            actions.Add(new TileAction(FontAwesomeIcon.ArrowDown, "Move down", () => _session.MoveOption(f.Group, f.Group.Options.IndexOf(f.Option), +1)));
-            actions.Add(new TileAction(FontAwesomeIcon.Trash, "Remove option", () => AskRemove(f.Group, f.Option), Theme.Bad));
-        }
+            Detail   = $"{(found is { } g ? $"{g.Group.Name} · {SetupSceneBuilder.KindLabel(g.Group)}" : "always on")} · {items} item(s), {contents.Count - items} separate file(s)",
+            Tooltip  = found == null ? "Always active while the mod is enabled" : "Drop gear from the item browser here.",
+            Selected = true,
+            Actions  = found is { } f ? HeaderActions(SetupActions.ForScene(scene, _session, place: place), f.Group, f.Option) : null,
+        });
 
-        Tile.Draw(new TileSpec
-        {
-            Id        = "optionheader",
-            Title     = found?.Option.Name ?? "Default files",
-            Subtitle  = found is { } g ? $"{g.Group.Name} · {(g.Group.Multi ? "pick any" : "pick one")}" : "Always active while the mod is enabled",
-            Detail    = $"{items} item(s), {files} separate file(s)",
-            Icon      = found == null ? FontAwesomeIcon.CheckCircle : found.Value.Group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
-            IconColor = Theme.Accent,
-            Actions   = actions,
-            Large     = true,
-            Selected  = true,
-            Tooltip   = "Drop gear from the item browser here.",
-        }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
-        if (SubjectDrop.Target() is { } subject)
-            DropItemInto(subject, place);
-
-        ImGui.Spacing();
         if (contents.Count == 0)
         {
+            ImGui.Spacing();
             Lu.HintWrapped(found == null
                 ? "Nothing in the default files yet."
                 : "Nothing here yet. Drop gear here, or use Goes into on an item.");
-            if (found != null)
-                DrawEmptyHint();
+            DrawEmptyHint(place);
             return;
         }
 
-        if (!ImGui.BeginChild("##placed", new Vector2(-1, -1), false))
+        // The canvas takes gear dragged out of the item browser, and an item dragged here from another option.
+        _nodes.Draw(scene, null, () =>
         {
-            ImGui.EndChild();
-            return;
-        }
-        float width = ImGui.GetContentRegionAvail().X;
-        var tileH = Tile.Height(detail: true);
-        int index = 0;
-        foreach (var kind in new[] { PlacedKind.Item, PlacedKind.Model, PlacedKind.Material, PlacedKind.Texture, PlacedKind.Variant })
-        {
-            var ofKind = contents.Where(c => c.Kind == kind).ToList();
-            if (ofKind.Count == 0)
-                continue;
-            ImGui.Spacing();
-            ImGui.TextColored(Theme.Accent, kind switch
-            {
-                PlacedKind.Item     => $"Items ({ofKind.Count}), with their files",
-                PlacedKind.Model    => $"Separate models ({ofKind.Count})",
-                PlacedKind.Material => $"Separate materials ({ofKind.Count}), with their textures",
-                PlacedKind.Texture  => $"Separate textures ({ofKind.Count})",
-                _                   => $"Variant files ({ofKind.Count})",
-            });
-            foreach (var placed in ofKind)
-                DrawPlaced(placed, index++, new Vector2(width, tileH));
-        }
-        ImGui.EndChild();
+            if (SubjectDrop.Target() is { } subject)
+                DropItemInto(subject, place);
+        });
     }
 
-    private void DrawEmptyHint()
+    /// <summary>An empty option's, or the empty default files', drop zone: gear dropped there goes into <paramref name="place"/>.</summary>
+    private void DrawEmptyHint(string place)
     {
         ImGui.Spacing();
         var zone = DropZone.Draw("dropgear", "Drop gear from the item browser here", FontAwesomeIcon.Tshirt,
             new Vector2(ImGui.GetContentRegionAvail().X, Theme.T(56)), null);
         if (zone.Clicked)
             _session.GoToStage(StageId.Browse);
-        if (SubjectDrop.Target() is { } subject && _session.Selection is { Kind: TargetKind.Option } o)
-            DropItemInto(subject, o.Option);
+        if (SubjectDrop.Target() is { } subject)
+            DropItemInto(subject, place);
     }
 
-    private void DrawPlaced(Placed placed, int index, Vector2 size)
-    {
-        var item = placed.Item;
-        uint icon = placed.Kind == PlacedKind.Item ? GameIcons.Of(item.Subject) : 0;
-        Action<float>? thumb = null;
-        if (icon != 0)
-            thumb = side => GameIcons.Draw(icon, side);
-        else if (placed.File != null && FileDrop.IsImage(placed.File) && _host.Configuration.ShowThumbnails)
-            thumb = side => _thumbs.DrawFile(placed.File, side);
-
-        var result = Tile.Draw(new TileSpec
-        {
-            Id        = $"placed{index}",
-            Title     = placed.Label,
-            Subtitle  = placed.Detail,
-            Detail    = placed.File,
-            Icon      = placed.Kind switch
-            {
-                PlacedKind.Item     => GameIcons.Glyph(item.Subject),
-                PlacedKind.Model    => FontAwesomeIcon.Cube,
-                PlacedKind.Material => FontAwesomeIcon.Palette,
-                _                   => placed.Target.Kind == TargetKind.Model ? FontAwesomeIcon.Cube : FontAwesomeIcon.Image,
-            },
-            IconColor = Theme.Accent,
-            DrawThumb = thumb,
-            Tooltip   = placed.Kind == PlacedKind.Item ? "Click to edit. Drag onto an option on the left to move it." : "Click to edit.",
-            AfterButton = placed.Kind == PlacedKind.Item ? () => SubjectDrop.Source(item.Subject, true, hint: "Drop onto an option to move it.") : null,
-        }, size);
-        if (result.Clicked)
-            _session.Focus(placed.Target);
-    }
-
+    /// <summary>A group: its options in a row, over what Build puts into them as nodes, each naming its option.</summary>
     private void DrawGroupCanvas(PackGroup group)
     {
-        var actions = new List<TileAction>
+        var scene = _nodes.ForGroup(group);
+        NodeHeader.Draw(_nodes.Canvas, scene, new NodeHeaderSpec(group.Name)
         {
-            new(FontAwesomeIcon.Plus, "Add option", () => BeginNewOption(group), Enabled: !group.Multi || group.Options.Count < PortSession.MaxMultiOptions),
-            new(FontAwesomeIcon.ArrowUp, "Move group up", () => _session.MoveGroup(group, -1)),
-            new(FontAwesomeIcon.ArrowDown, "Move group down", () => _session.MoveGroup(group, +1)),
-            new(FontAwesomeIcon.Trash, "Remove group", () => AskRemove(group), Theme.Bad),
-        };
-        Tile.Draw(new TileSpec
-        {
-            Id        = "groupheader",
-            Title     = group.Name,
-            Subtitle  = group.Multi ? "Players can pick any number of options" : "Players pick one option",
-            Detail    = $"{group.Options.Count} option(s)",
-            Icon      = group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
-            IconColor = Theme.Accent,
-            Actions   = actions,
-            Large     = true,
-            Selected  = true,
-        }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
+            Detail   = $"{SetupSceneBuilder.KindLabel(group)} · {group.Options.Count} option(s)",
+            Tooltip  = group.Multi ? "Players can pick any number of options" : "Players pick one option",
+            Selected = true,
+            Actions  = HeaderActions(SetupActions.ForScene(scene, _session, group: group), group, null),
+        });
+        DrawOptionRow(group);
+        _nodes.Draw(scene, null);
+    }
 
-        ImGui.Spacing();
-        if (!ImGui.BeginChild("##options", new Vector2(-1, -1), false))
-        {
-            ImGui.EndChild();
-            return;
-        }
-        float width = ImGui.GetContentRegionAvail().X;
-        float tileH = Tile.Height(detail: true);
+    /// <summary>
+    /// A group's options as a row of buttons, in their order: a click opens one, gear dropped on one goes
+    /// into it, and a right click moves it. An option with nothing in it is fainter.
+    /// </summary>
+    private void DrawOptionRow(PackGroup group)
+    {
+        var style = ImGui.GetStyle();
+        float right = ImGui.GetCursorScreenPos().X + ImGui.GetContentRegionAvail().X;
         for (int i = 0; i < group.Options.Count; i++)
         {
             var option = group.Options[i];
             var place = PackPlace.Of(group.Id, option.Id);
-            var contents = _session.ContentsOf(place);
-            var image = contents.FirstOrDefault(c => c.File != null && FileDrop.IsImage(c.File))?.File;
-            int index = i;
-            var result = Tile.Draw(new TileSpec
-            {
-                Id        = $"opt{option.Id}",
-                Title     = option.Name,
-                Subtitle  = contents.Count == 0 ? "Nothing added yet" : Describe(contents),
-                SubtitleColor = contents.Count == 0 ? Theme.Faint : null,
-                Detail    = option.Description.Length > 0 ? option.Description.Replace('\n', ' ') : null,
-                Icon      = group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
-                IconColor = Theme.Muted,
-                DrawThumb = image != null && _host.Configuration.ShowThumbnails ? side => _thumbs.DrawFile(image, side) : null,
-                Actions   = new[]
-                {
-                    new TileAction(FontAwesomeIcon.ArrowUp, "Move up", () => _session.MoveOption(group, index, -1), Enabled: index > 0),
-                    new TileAction(FontAwesomeIcon.ArrowDown, "Move down", () => _session.MoveOption(group, index, +1), Enabled: index < group.Options.Count - 1),
-                },
-                Tooltip   = "Click to view contents. Drop gear here to add it.",
-            }, new Vector2(width, tileH));
-            if (result.Clicked)
+            if (i > 0 && ImGui.GetItemRectMax().X + style.ItemSpacing.X + ImGui.CalcTextSize(option.Name).X + style.FramePadding.X * 2 <= right)
+                ImGui.SameLine();
+
+            bool empty = _session.ContentsOf(place).Count == 0;
+            ImGui.PushID(option.Id.ToString());
+            if (empty)
+                ImGui.PushStyleColor(ImGuiCol.Text, Theme.Faint);
+            bool clicked = ImGui.Button(option.Name);
+            if (empty)
+                ImGui.PopStyleColor();
+            ImGui.PopID();
+
+            if (clicked)
                 _session.Focus(Target.ForPackOption(place));
+            if (ImGui.IsItemClicked(ImGuiMouseButton.Right))
+            {
+                _menuOption = (group, option);
+                _openPopup = OptionMenuId;
+            }
+            Lu.Tooltip(empty ? "Nothing added yet. Drop gear here to add it." : "Click to view contents. Drop gear here to add it.");
             if (SubjectDrop.Target() is { } subject)
                 DropItemInto(subject, place);
         }
-
-        var takes = !group.Multi || group.Options.Count < PortSession.MaxMultiOptions;
-        if (DropZone.Draw("+option", takes ? "Add option" : $"At most {PortSession.MaxMultiOptions} options", FontAwesomeIcon.Plus,
-                new Vector2(width, Theme.T(34)), null).Clicked && takes)
-            BeginNewOption(group);
-        ImGui.EndChild();
     }
 
-    private static string Describe(List<Placed> contents)
+    /// <summary>The buttons of an option's or a group's header: what <see cref="SetupActions.ForScene"/> lists, with the calls the header tile made.</summary>
+    private List<TileAction> HeaderActions(IEnumerable<SetupMenuItem> menu, PackGroup group, PackOption? option)
     {
-        var parts = new List<string>();
-        int items = contents.Count(c => c.Kind == PlacedKind.Item);
-        int variants = contents.Count(c => c.Kind == PlacedKind.Variant);
-        int own = contents.Count - items - variants;
-        if (items > 0) parts.Add($"{items} item(s)");
-        if (own > 0) parts.Add($"{own} separate file(s)");
-        if (variants > 0) parts.Add(string.Join(", ", contents.Where(c => c.Kind == PlacedKind.Variant).Select(c => c.Detail).Take(3)) + (variants > 3 ? " and more" : string.Empty));
-        return string.Join(" · ", parts);
+        var actions = new List<TileAction>();
+        foreach (var entry in menu)
+        {
+            var label = SetupActions.Label(entry);
+            switch (entry.Action)
+            {
+                case SetupAction.MoveOptionUp when option != null:
+                    actions.Add(new TileAction(FontAwesomeIcon.ArrowUp, label, () => _session.MoveOption(group, group.Options.IndexOf(option), -1), Enabled: entry.Enabled));
+                    break;
+                case SetupAction.MoveOptionDown when option != null:
+                    actions.Add(new TileAction(FontAwesomeIcon.ArrowDown, label, () => _session.MoveOption(group, group.Options.IndexOf(option), +1), Enabled: entry.Enabled));
+                    break;
+                case SetupAction.RemoveOption when option != null:
+                    actions.Add(new TileAction(FontAwesomeIcon.Trash, label, () => AskRemove(group, option), Theme.Bad));
+                    break;
+                case SetupAction.AddOption:
+                    actions.Add(new TileAction(FontAwesomeIcon.Plus, label, () => BeginNewOption(group), Enabled: entry.Enabled));
+                    break;
+                case SetupAction.MoveGroupUp:
+                    actions.Add(new TileAction(FontAwesomeIcon.ArrowUp, label, () => _session.MoveGroup(group, -1), Enabled: entry.Enabled));
+                    break;
+                case SetupAction.MoveGroupDown:
+                    actions.Add(new TileAction(FontAwesomeIcon.ArrowDown, label, () => _session.MoveGroup(group, +1), Enabled: entry.Enabled));
+                    break;
+                case SetupAction.RemoveGroup:
+                    actions.Add(new TileAction(FontAwesomeIcon.Trash, label, () => AskRemove(group), Theme.Bad));
+                    break;
+            }
+        }
+        return actions;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -482,6 +434,34 @@ internal sealed class PackStructureView
     // Popups
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// <summary>The menu of an option in a group's row: go to it, and move it.</summary>
+    private void DrawOptionMenu()
+    {
+        if (!ImGui.BeginPopup(OptionMenuId))
+            return;
+        if (_menuOption is not { } on || !_session.Groups.Contains(on.Group) || on.Group.Options.IndexOf(on.Option) is not (>= 0 and var index))
+        {
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+            return;
+        }
+
+        ImGui.TextColored(Theme.Muted, on.Option.Name);
+        ImGui.Separator();
+        foreach (var entry in SetupActions.ForOption(on.Group, index, _session))
+        {
+            if (entry.Action == SetupAction.Separator)
+                ImGui.Separator();
+            else if (!ImGui.MenuItem(SetupActions.Label(entry), string.Empty, false, entry.Enabled))
+                continue;
+            else if (entry.Action == SetupAction.GoTo)
+                _session.Focus(Target.ForPackOption(PackPlace.Of(on.Group.Id, on.Option.Id)));
+            else
+                _session.MoveOption(on.Group, index, entry.Action == SetupAction.MoveOptionUp ? -1 : +1);
+        }
+        ImGui.EndPopup();
+    }
+
     public void DrawPopups()
     {
         if (_openPopup != null)
@@ -489,6 +469,8 @@ internal sealed class PackStructureView
             ImGui.OpenPopup(_openPopup);
             _openPopup = null;
         }
+
+        DrawOptionMenu();
 
         Lu.CenterNextPopup();
         if (ImGui.BeginPopupModal(NewGroupPopupId, ImGuiWindowFlags.AlwaysAutoResize))

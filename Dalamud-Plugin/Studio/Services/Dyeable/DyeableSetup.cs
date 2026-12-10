@@ -6,8 +6,8 @@ using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Services;
 
-/// <summary>How a slot's source choices show Dyeable: not at all, greyed out (a diffuse of variants) or to pick.</summary>
-internal enum DyeableOffer { Hidden, OneDiffuseOnly, Offered }
+/// <summary>How a slot's source choices show Dyeable: not at all, or to pick.</summary>
+internal enum DyeableOffer { Hidden, Offered }
 
 /// <summary>
 /// When a builder material is made dyeable from its diffuse (Make dyeable at build time): only a character.shpk material
@@ -23,18 +23,13 @@ internal static class DyeableSetup
             : mat.Textures.FirstOrDefault(t => t.Type == TextureType.Diffuse && t.UseDyeable && !t.UseVariants
                                                && !t.UseWhiteDummy && !t.IsShared && !string.IsNullOrWhiteSpace(t.SourcePath));
 
-    /// <summary>Whether the slot offers Make dyeable. A material read from a mod or the game keeps its own material file.</summary>
-    public static bool Offers(MaterialSetup? mat, TextureSlot tex) => !tex.UseVariants && OffersDiffuse(mat, tex);
-
     /// <summary>
     /// How a slot's source choices show Dyeable. <paramref name="builds"/> is false where the writers make nothing dyeable
-    /// (a material made in Edit mode); a diffuse of variants shows it greyed out, and a slot that is dyeable keeps it.
+    /// (a material made in Edit mode); a diffuse of colour variants offers it too (made from one of them), and a slot that is
+    /// dyeable keeps it. A material read from a mod or the game keeps its own material file.
     /// </summary>
     public static DyeableOffer OfferOf(MaterialSetup? mat, TextureSlot tex, bool builds)
-        => !builds ? DyeableOffer.Hidden
-         : tex is { Type: TextureType.Diffuse, UseDyeable: true } || Offers(mat, tex) ? DyeableOffer.Offered
-         : tex.UseVariants && OffersDiffuse(mat, tex) ? DyeableOffer.OneDiffuseOnly
-         : DyeableOffer.Hidden;
+        => builds && (tex is { Type: TextureType.Diffuse, UseDyeable: true } || OffersDiffuse(mat, tex)) ? DyeableOffer.Offered : DyeableOffer.Hidden;
 
     private static bool OffersDiffuse(MaterialSetup? mat, TextureSlot tex)
         => tex.Type == TextureType.Diffuse
@@ -147,7 +142,8 @@ internal static class DyeableSetup
         if (materialIndex < 0 || materialIndex >= materials.Count || DiffuseOf(materials[materialIndex]) is not { } diffuse)
             return null;
         return new DyeableBuildSource(diffuse.SourcePath, diffuse.DyeableGrouping, diffuse.DyeableKeepShading, materialIndex,
-            DyeableDomain.ModelsOf(subject, models, materials, materialRace));
+            DyeableDomain.ModelsOf(subject, models, materials, materialRace),
+            diffuse.DyeableMasks.Count > 0 ? diffuse.DyeableMasks.Select(m => new DyeableMaskSource(m.Path, m.Dye)).ToList() : null);
     }
 
     /// <summary>Makes the material dyeable from <paramref name="diffuse"/>; a material without an Index slot gets one on its placeholder.</summary>
@@ -168,6 +164,44 @@ internal static class DyeableSetup
     }
 
     public static void Disable(TextureSlot diffuse) => diffuse.UseDyeable = false;
+
+    /// <summary>
+    /// A slot with variants about to be made dyeable takes one of them as its file (see <see cref="TextureSources.VariantImages"/>):
+    /// the one it has when that is among them, else the first. A slot on File keeps a readable image file of its own. An older
+    /// slot whose variants are a folder gets the folder's images as its list, as adding variants does, so going back to
+    /// Variants keeps them.
+    /// </summary>
+    public static void PickVariantSource(TextureSlot tex)
+    {
+        var images = TextureSources.VariantImages(tex);
+        if (images.Count == 0 || images.Contains(tex.SourcePath, StringComparer.OrdinalIgnoreCase)
+            || !tex.UseVariants && IsImageFile(tex.SourcePath))
+            return;
+        if (tex.VariantPaths.Count == 0)
+            tex.VariantPaths.AddRange(images);
+        tex.SourcePath = images[0];
+    }
+
+    /// <summary>Which of the slot's variants its file is, or -1 when it is none of them (a file browsed on File mode).</summary>
+    public static int VariantIndexOf(TextureSlot tex)
+        => tex.VariantPaths.FindIndex(p => string.Equals(p, tex.SourcePath, StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsImageFile(string path)
+        => !string.IsNullOrWhiteSpace(path) && TextureSources.ImageExtensions.Contains(System.IO.Path.GetExtension(path).ToLowerInvariant()) && System.IO.File.Exists(path);
+
+    /// <summary>Adds the image files to the diffuse's part masks, each on Auto, skipping ones it has; returns how many were added.</summary>
+    public static int AddMasks(TextureSlot diffuse, IEnumerable<string> paths)
+    {
+        int added = 0;
+        foreach (var path in paths)
+        {
+            if (string.IsNullOrWhiteSpace(path) || diffuse.DyeableMasks.Exists(m => string.Equals(m.Path, path, StringComparison.OrdinalIgnoreCase)))
+                continue;
+            diffuse.DyeableMasks.Add(new DyeableMask { Path = path });
+            added++;
+        }
+        return added;
+    }
 
     /// <summary>
     /// The Index slot the dyeable diffuse makes is taken from it (removed, given another role or a source of its own):

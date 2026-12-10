@@ -165,5 +165,17 @@ internal static class SaveResourceRowsFixture
         var one = MixedSetsFixture.Doc("set/a", MixedSetsFixture.Face("n1", "cfxf_grin"), MixedSetsFixture.Face("n2", "cfxf_wink"));
         check(ExpressionCounts(one, Resident) == (0, 0), "one set without lips copies nothing");
         check(ExpressionCounts(lipped, null) == (0, 1), "lips count before the resident faces are read, faces don't");
+
+        // Into this mod, faces from one of your libraries (their packs) are copied too; a game set or another mod's set isn't.
+        IReadOnlySet<string> own = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "party_faces" };
+        var library = MixedSetsFixture.Doc("Party_Faces", MixedSetsFixture.Face("n1", "cfxf_grin"), MixedSetsFixture.Face("n2", "cfxf_wink"));
+        check(ExpressionCounts(library, Resident, intoMod: true, ownPacks: own) == (2, 0), "one of your libraries into this mod counts its faces");
+        check(ExpressionCounts(library, Resident, intoMod: false, ownPacks: own) == (0, 0), "one of your libraries into the library copies nothing");
+        var game = MixedSetsFixture.Doc("emot/smile", MixedSetsFixture.Face("n1", "cfxf_grin"));
+        check(ExpressionCounts(game, Resident, intoMod: true, ownPacks: own) == (0, 0), "a game set into this mod copies nothing");
+        check(ExpressionCounts(one, Resident, intoMod: true, ownPacks: own) == (0, 0), "another mod's set into this mod copies nothing");
+        check(ExpressionCounts(library, Resident, intoMod: true) == (0, 0), "without your libraries read, one set copies nothing");
+        check(ExpressionCounts(two, Resident, intoMod: true, ownPacks: own) == (2, 0) && ExpressionCounts(two, Resident, intoMod: false, ownPacks: own) == (2, 0),
+            "faces from two sets count either way");
     }
 }

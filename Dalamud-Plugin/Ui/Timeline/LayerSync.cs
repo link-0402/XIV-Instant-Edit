@@ -123,6 +123,9 @@ internal sealed class LayerSync
             // A measured body is yours: each twin keeps its own, so a partner's stays unmeasured.
             if (fitted.Fix is { Kind: MotionFixKind.Clipping } fix)
                 fitted = fitted with { Fix = fix with { Body = layer.Fix?.Body } };
+            // So is an impact's skin, read from the actor's own body, and its hit sound, chosen for its own clip.
+            if (fitted.Impact is { } impact)
+                fitted = fitted with { Impact = impact with { Body = layer.Impact?.Body, Sound = layer.Impact?.Sound } };
             // So is a hand shape's fingertip check: it is of the actor's own hands.
             if (fitted.Fix is { Hand: { } hand } shape && layer.Fix?.Hand is { } ownHand)
                 fitted = fitted with { Fix = shape with { Hand = hand with { Tips = ownHand.Tips } } };
@@ -196,7 +199,7 @@ internal sealed class LayerShare(ITimelineHost host, WorkspaceKey key)
     /// <summary>
     /// <paramref name="layer"/> pasted into <paramref name="doc"/> of another actor's workspace <paramref name="to"/>: a Fix clipping layer
     /// comes unmeasured unless that is yours, a hand shape's fingertips unchecked, as that actor's hands are its own, and a penetration
-    /// layer without its stroke sound.
+    /// layer without its stroke sound; an impact layer without its skin, read from another body, or its hit sound.
     /// </summary>
     public static TimelineDocument Paste(TimelineDocument doc, MotionLayer layer, int sourceLength, WorkspaceKey to, out ImmutableArray<string> created, out string? error)
     {
@@ -205,6 +208,8 @@ internal sealed class LayerShare(ITimelineHost host, WorkspaceKey key)
         // Stroke sounds go on the clip they were chosen for.
         if (layer.Penetration is { Sound: not null } penetration)
             layer = layer with { Penetration = penetration with { Sound = null } };
+        if (layer.Impact is { } impact)
+            layer = layer with { Impact = impact with { Body = null, Sound = null } };
         return MotionEdits.Paste(doc, [layer], sourceLength, out created, out error, keepBodies: to.IsSelf);
     }
 
@@ -218,6 +223,7 @@ internal sealed class LayerShare(ITimelineHost host, WorkspaceKey key)
     public static bool PointsAt(MotionLayer layer, WorkspaceKey to) =>
         layer.Link is { } link ? new WorkspaceKey(link.Partner) == to
         : layer is { Kind: MotionLayerKind.Penetration, Penetration: { } penetration } ? new WorkspaceKey(penetration.Partner) == to
+        : layer is { Kind: MotionLayerKind.Impact, Impact: { } impact } && MotionImpacts.HasPartner(impact) ? new WorkspaceKey(impact.Partner) == to
         : MotionLooks.FollowsPartner(layer) ? new WorkspaceKey(layer.Look!.Partner!.Workspace) == to
         : layer.Kind == MotionLayerKind.Pin && layer.Pins.Any(pin => pin.Partner is { } partner && new WorkspaceKey(partner.Workspace) == to);
 

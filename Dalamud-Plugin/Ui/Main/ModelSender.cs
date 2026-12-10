@@ -194,9 +194,10 @@ internal sealed class ModelSender
 
     /// <summary>
     /// Has Blender import model files from disk, as its Simple Import does: files whose armatures
-    /// match share one. Files Blender can't import are left out.
+    /// match share one. Files Blender can't import are left out. <paramref name="stashFolders"/>
+    /// names each file's stash folder, where Blender's Save to Stash saves it back.
     /// </summary>
-    public void SendFiles(IReadOnlyList<string> files)
+    public void SendFiles(IReadOnlyList<string> files, IReadOnlyDictionary<string, string> stashFolders)
     {
         var importable = files.Where(IsImportableFile).ToList();
         if (importable.Count == 0)
@@ -221,7 +222,7 @@ internal sealed class ModelSender
                     throw new InvalidOperationException("The XIV Instant Edit add-on is too old to import files. Update the add-on and restart Blender.");
                 var names = importable.Count == 1 ? Path.GetFileName(importable[0]) : $"{importable.Count} models";
                 _feed.SetStatus($"Sending {names} to Blender.", FeedbackSeverity.Info);
-                var result = await _blender.SendImportFilesAsync(port, importable, cancellationToken).ConfigureAwait(false);
+                var result = await _blender.SendImportFilesAsync(port, importable, stashFolders, cancellationToken).ConfigureAwait(false);
                 if (!result.Imported)
                     _feed.SetStatus($"Blender is busy; it will import {names} when it is free.", FeedbackSeverity.Info);
                 else

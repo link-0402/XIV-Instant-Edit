@@ -75,6 +75,13 @@ internal static class MotionEvaluator
         MotionLayerKind.Link => layer.Amount > 0 && layer.Link != null && links?.For(layer.Key) != null,
         MotionLayerKind.Penetration => layer.Amount > 0 && layer.Penetration is { } p && (p.Role == PenetrationRole.Giving || p.Spread > 0) &&
                                        links?.For(layer.Key) != null,
+        // An impact needs its body read and a hitter: its own hands, or a partner whose track is there.
+        MotionLayerKind.Impact => layer.Amount > 0 && layer.Impact is { } impact && MotionImpacts.Moves(impact) &&
+                                  (impact.OwnHands || MotionImpacts.HasPartner(impact) && impact.PartnerHits != ImpactHitters.None && links?.For(layer.Key) != null),
+        MotionLayerKind.Jiggle => layer.Amount > 0 && layer.Jiggle is { } jiggle && MotionJiggles.Moves(jiggle) &&
+                                  (layer.Components & (PoseComponents.Rotation | PoseComponents.Position)) != PoseComponents.None,
+        // A tail always only turns, whatever its components.
+        MotionLayerKind.Tail => layer.Amount > 0 && layer.Tail != null,
         MotionLayerKind.Repeat => layer.Amount > 0 && layer.Repeat is { } repeat && MotionRepeats.Length(repeat) >= 2 &&
                                   (layer.Components & PoseComponents.All) != PoseComponents.None,
         MotionLayerKind.Balance => layer.Amount > 0 && layer.Balance is { } balance && (balance.Sideways || balance.FrontBack) &&
@@ -227,7 +234,8 @@ internal static class MotionEvaluator
             throw new InvalidDataException($"{name} has too many keys.");
         if (layer.Kind is MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Swing or MotionLayerKind.Smooth or
                 MotionLayerKind.Noise or MotionLayerKind.Link or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.CopyMotion or
-                MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.MouthShapes && !layer.Keys.IsEmpty)
+                MotionLayerKind.ExpressionMix or MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail or
+                MotionLayerKind.MouthShapes && !layer.Keys.IsEmpty)
             throw new InvalidDataException($"{name} can't have keys.");
         if (layer.Kind != MotionLayerKind.Pin && !layer.Pins.IsEmpty)
             throw new InvalidDataException($"{name} can't have pins.");
@@ -315,6 +323,39 @@ internal static class MotionEvaluator
         {
             MotionPenetrations.Validate(penetration, name);
             // A penetration picks its own bones from the skeleton.
+            if (!layer.Bones.IsEmpty)
+                throw new InvalidDataException($"{name} picks its own bones, so it can't list bones.");
+        }
+        if (layer.Kind == MotionLayerKind.Impact && layer.Impact == null)
+            throw new InvalidDataException($"{name} is missing impact settings.");
+        if (layer.Kind != MotionLayerKind.Impact && layer.Impact != null)
+            throw new InvalidDataException($"{name} can't have impact settings.");
+        if (layer.Impact is { } impactSettings)
+        {
+            MotionImpacts.Validate(impactSettings, name);
+            // An impact picks its own bones from its areas.
+            if (!layer.Bones.IsEmpty)
+                throw new InvalidDataException($"{name} picks its own bones, so it can't list bones.");
+        }
+        if (layer.Kind == MotionLayerKind.Jiggle && layer.Jiggle == null)
+            throw new InvalidDataException($"{name} is missing jiggle settings.");
+        if (layer.Kind != MotionLayerKind.Jiggle && layer.Jiggle != null)
+            throw new InvalidDataException($"{name} can't have jiggle settings.");
+        if (layer.Jiggle is { } jiggleSettings)
+        {
+            MotionJiggles.Validate(jiggleSettings, name);
+            // A jiggle picks its own bones from its parts.
+            if (!layer.Bones.IsEmpty)
+                throw new InvalidDataException($"{name} picks its own bones, so it can't list bones.");
+        }
+        if (layer.Kind == MotionLayerKind.Tail && layer.Tail == null)
+            throw new InvalidDataException($"{name} is missing tail settings.");
+        if (layer.Kind != MotionLayerKind.Tail && layer.Tail != null)
+            throw new InvalidDataException($"{name} can't have tail settings.");
+        if (layer.Tail is { } tailSettings)
+        {
+            MotionTails.Validate(tailSettings, name);
+            // A tail finds its own bones on the skeleton.
             if (!layer.Bones.IsEmpty)
                 throw new InvalidDataException($"{name} picks its own bones, so it can't list bones.");
         }
@@ -536,7 +577,7 @@ internal static class MotionEvaluator
             // A pin, link or penetration layer keeps a bone limit it never uses; a copy limits itself, skipping picked bones the skeleton
             // lacks, an expression mix by its parts and side, and mouth shapes by their side.
             var mask = layer.Kind is MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.CopyMotion or MotionLayerKind.ExpressionMix or
-                MotionLayerKind.Penetration or MotionLayerKind.MouthShapes ? null : Mask(layer, index);
+                MotionLayerKind.Penetration or MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail or MotionLayerKind.MouthShapes ? null : Mask(layer, index);
             if (layer.Fix?.Kind is MotionFixKind.MatchLoop or MotionFixKind.CloseLoop)
                 continue;
             if (hipsBefore != null)
@@ -622,6 +663,15 @@ internal static class MotionEvaluator
                     break;
                 case MotionLayerKind.Penetration:
                     MotionPenetrations.Apply(clip, layer, index, links!.For(layer.Key)!, end, hipsBefore != null, token);
+                    break;
+                case MotionLayerKind.Impact:
+                    MotionImpacts.Apply(clip, layer, index, end, token, MotionImpacts.PartnerShapes(clip, links?.For(layer.Key), layer.Impact!.PartnerHits));
+                    break;
+                case MotionLayerKind.Jiggle:
+                    MotionJiggles.Apply(clip, layer, index, loop, end, token);
+                    break;
+                case MotionLayerKind.Tail:
+                    MotionTails.Apply(clip, layer, loop, end, token);
                     break;
                 case MotionLayerKind.Repeat:
                     MotionRepeats.Apply(clip, layer, (IReadOnlyCollection<int>?)mask ?? Enumerable.Range(0, clip.Bones).ToArray(), end, token);
@@ -1201,6 +1251,10 @@ internal static class MotionEvaluator
                     LinkAt(skeleton, pose, ModelSpace(skeleton, pose), resolvedLink, linkTrack, frame, follow);
                 continue;
             }
+            // An impact rings from hits found over the whole clip, and a jiggle or a tail trails the motion round its pose, which one pose
+            // doesn't have: the Bones window reads the bake (BonePosing.TakesWholeClip).
+            if (layer.Kind is MotionLayerKind.Impact or MotionLayerKind.Jiggle or MotionLayerKind.Tail)
+                continue;
             if (layer.Kind == MotionLayerKind.Penetration)
             {
                 if (links?.For(layer.Key) is { } penetrationTrack)

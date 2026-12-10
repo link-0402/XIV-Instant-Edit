@@ -344,7 +344,8 @@ internal static class MotionPenetrations
     /// </summary>
     internal static ImmutableArray<MotionLayer> ShaftLayers(IReadOnlyList<MotionLayer> hisLayers, MotionLayer? giving) =>
         MotionPins.WithoutPartnerPins(hisLayers.Where(layer => ReferenceEquals(layer, giving) ||
-                                                               layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration) && !MotionLooks.FollowsPartner(layer)));
+                                                               layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact) &&
+                                                               !MotionLooks.FollowsPartner(layer)));
 
     /// <summary>
     /// <paramref name="clip"/>'s shaft joints and tip at each sample, in model space, positions times <paramref name="ratio"/>; the tip

@@ -1,11 +1,12 @@
 using Dalamud.Bindings.ImGui;
+using Dalamud.Interface.Utility.Raii;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Motion;
 
 namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The layer panel's rows for a swing or noise layer's settings and a smooth motion layer's window, drawn in its facts
+/// The layer panel's rows for a swing, noise, jiggle or tail layer's settings and a smooth motion layer's window, drawn in its facts
 /// table. A slider's changes until it is left are one undo step; a checkbox or button click is one.
 /// </summary>
 internal static class SwingFields
@@ -96,6 +97,75 @@ internal static class SwingFields
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip("Pick another seed.");
     }
+
+    /// <summary>
+    /// A jiggle layer's parts, each a tick and its own strength, and its settle. A part <paramref name="skeleton"/> has no bones for is
+    /// greyed with why; while the skeleton is unknown every part shows.
+    /// </summary>
+    public static void DrawJiggle(TimelineEditor current, MotionLayer layer, SkeletonDescription? skeleton)
+    {
+        if (layer.Jiggle is not { } jiggle)
+            return;
+        foreach (var area in MotionJiggles.Areas)
+        {
+            var part = MotionJiggles.Part(jiggle, area);
+            var name = JigglePartName(area);
+            var missing = skeleton != null && !BodyJiggleBones.Has(skeleton, area);
+            TimelineUi.Fact(name);
+            using (ImRaii.Disabled(missing))
+            {
+                var on = part.On;
+                if (ImGui.Checkbox("##jiggle-on-" + area, ref on))
+                    current.Commit(MotionEdits.Replace(current.Document, layer with { Jiggle = MotionJiggles.WithPart(jiggle, part with { On = on }) }));
+                TimelineUi.Tip(missing ? $"This skeleton has no {JiggleBoneWord(area)} bones." : $"Bounce the {name.ToLowerInvariant()}.");
+                ImGui.SameLine(0, Theme.Gap);
+                using (ImRaii.Disabled(!part.On))
+                {
+                    var shown = part.Strength * 100;
+                    ImGui.SetNextItemWidth(Math.Max(Theme.Scaled(90), ImGui.GetContentRegionAvail().X));
+                    var changed = ImGui.SliderFloat("##jiggle-strength-" + area, ref shown, 0, MotionJiggles.MaxPart * 100, "%.0f%%");
+                    LayerPanel.TrackLayer(current, changed,
+                        changed ? layer with { Jiggle = MotionJiggles.WithPart(jiggle, part with { Strength = Math.Clamp(shown / 100, 0, MotionJiggles.MaxPart) }) } : null);
+                    if (!missing)
+                        TimelineUi.Tip("How much this part bounces. Ctrl+click to type.");
+                }
+            }
+        }
+        Slider(current, layer, "Settle", "##jiggle-settle", "Low keeps bouncing, high settles at once.", jiggle.Settle, 0, 1, "%.0f%%", 100,
+            value => layer with { Jiggle = jiggle with { Settle = value } });
+    }
+
+    /// <summary>A tail layer's trail and settle, greyed on a <paramref name="skeleton"/> without a tail; while it is unknown they show.</summary>
+    public static void DrawTail(TimelineEditor current, MotionLayer layer, SkeletonDescription? skeleton)
+    {
+        if (layer.Tail is not { } tail)
+            return;
+        using (ImRaii.Disabled(skeleton != null && MotionTails.Plan(skeleton).Length == 0))
+        {
+            Slider(current, layer, "Trail", "##tail-trail", "How far the tail lags behind the body.", tail.Trail, 0, 1, "%.0f%%", 100,
+                value => layer with { Tail = tail with { Trail = value } });
+            Slider(current, layer, "Settle", "##tail-settle", "Low keeps swinging, high settles at once.", tail.Settle, 0, 1, "%.0f%%", 100,
+                value => layer with { Tail = tail with { Settle = value } });
+        }
+    }
+
+    /// <summary>A jiggle part's name, as its panel row shows it.</summary>
+    public static string JigglePartName(JiggleArea area) => area switch
+    {
+        JiggleArea.Breasts => "Breasts",
+        JiggleArea.Butt => "Butt",
+        JiggleArea.Thighs => "Thighs",
+        _ => "Belly",
+    };
+
+    /// <summary>A jiggle part as a bone's kind: "This skeleton has no breast bones."</summary>
+    public static string JiggleBoneWord(JiggleArea area) => area switch
+    {
+        JiggleArea.Breasts => "breast",
+        JiggleArea.Butt => "butt",
+        JiggleArea.Thighs => "thigh",
+        _ => "belly",
+    };
 
     /// <summary>
     /// Under a swing's or noise's bone list: what to do when it has none, and a reminder that moved hips carry the feet, unless

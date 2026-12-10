@@ -2,91 +2,59 @@
 
 # XIV Instant Edit
 
-Instant Edit is a Final Fantasy XIV Dalamud plugin that sends the models, textures and animations you see in game
-straight into your editing software, and puts your changes straight back into your Penumbra mods, without manual
-importing, exporting or file juggling. Model editing uses a Blender add-on, and works on vanilla game files as well as
-Penumbra mods.
+A Final Fantasy XIV Dalamud plugin that sends in-game models, textures, and animations directly to your editing software and writes changes back into Penumbra mods without manual importing or exporting. Model editing uses a Blender add-on and supports both Penumbra mods and vanilla game files.
 
-**The [wiki](https://github.com/link-0402/XIV-Instant-Edit/wiki) explains every feature step by step.**
+Step-by-step guides are on the [wiki](https://github.com/link-0402/XIV-Instant-Edit/wiki).
 
 ## Installation
 
-1. In FFXIV, run `/xlsettings`, open **Experimental** and add this under **Custom Plugin Repositories**:
+1. In FFXIV, run `/xlsettings`, open **Experimental**, and add this under **Custom Plugin Repositories**:
    ```
    https://raw.githubusercontent.com/link-0402/DalamudPlugins/main/repo.json
    ```
-2. Save, open `/xlplugins` and install **XIV Instant Edit**.
-3. Open it with `/ie`. The first-time setup picks a cache folder, then finds Blender, your image editors and
-   Substance Painter and sets them up, including the Blender add-on.
+2. Save, open `/xlplugins`, and install **XIV Instant Edit**.
+3. Open it with `/ie` to run first-time setup (cache folder, detected editors, and the Blender add-on).
 
-To install the Blender add-on by hand, add this remote repository under **Edit > Preferences > Get Extensions >
-Repositories** and turn on **Check for Updates on Startup**, so the add-on stays in step with the plugin:
+To install the Blender add-on manually, add this remote repository under **Edit > Preferences > Get Extensions > Repositories** and enable **Check for Updates on Startup**:
+
+```
+https://raw.githubusercontent.com/link-0402/XIV-Instant-Edit/main/Blender-Addon/blender_repo/index.json
+```
+
+See [Installation and setup](https://github.com/link-0402/XIV-Instant-Edit/wiki/Installation-and-Setup) for supported editor versions and manual setup, and the add-on's [README](Blender-Addon/README.md) for its sidebar.
 
 ## Features
 
-- **Models in Blender**: send any model on your character (or minions, mounts, summons) to Blender with one click, then export it back in place, into another mod option, a new mod, or automatically create a mashup of several mods. Imports automatically generate a compatible skeleton.\
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-a-Model-in-Blender)
-- **Textures**: edit textures in Photoshop, GIMP, Krita, Paint.NET or any TGA editor, including saving texture variants and directly setting them up as Penumbra option groups. \
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Textures)
-- **Substance Painter**: paint directly on any model with the exact textures you're currently using and save your edits back to the game with just one click. "Paint my skin" under Quick Actions sends your entire character with your configured small clothes body, letting you easily create custom skin, tattoo and makeup mods.\
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Painting-in-Substance-Painter)
-- **Animations**: the listener finds the animation your character currently plays. Open it in the Timeline, or load any emote, idle,\
-  sit, movement track or expression onto your GPose character from there. Edit the animation's length, sounds, expressions,\
-  lip sync, effects and props, with a preview in GPose. Change how the animation moves your character through various editing layers: offsets work similarly to LivePose bone offsets, but can be applied more granularly over a limited time range of the animation to fix clipping. Amplitude layers let you easily control the strength of motions, while Pose layers let you create your own animation from poses, smoothly blending between them. Send the motion to Blender, edit it there, and bring it back into the timeline. \
-  [Editing](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Animations) ·
-  [Timeline](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-the-Timeline) ·
-  [In Blender](https://github.com/link-0402/XIV-Instant-Edit/wiki/Animations-in-Blender)
-- **Game Files**: browse the game's own models, edit them, or batch-export their files and skeletons.
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Game-Files)
-- **Mod Browser**: open any Penumbra mod in its own window to see its options, models, textures, animations, effects and
-  sounds. Drop your own files on anything to replace it, send its files to your editors, check it for problems and
-  clean it up, with every change backed up.\
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/The-Mod-Browser)
-- **Build a mod** (Beta): make a new mod from gear, weapons or animations of another game. Import Sims 4 and Unity
-  packages or folders of loose files, drag their models and textures onto the game item you replace, and build it into
-  Penumbra.\
-  [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Building-a-New-Mod)
-- **Quick Actions**: tasks for your whole character.
-  - Fix skin seams between models, such as on your neck or between different face parts, like face and ears. Textures and materials are automatically blended into each other, getting rid of visible seams between models and parts.  \
-    [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Fixing-the-Neck-Seam)
-  - Optimize your character textures automatically: uncompressed mod textures get evaluated as they load and only get compressed if there is no loss in visual quality, reducing the VRAM requirements by 75% and keeping your character nice and slim at all times for sync plugins. Hair mods whose texture layouts only use a small section of their textures, like many Sims 4 hair
-    ports, automatically have their textures and UVs cropped to save memory with no impact on visuals. The originals are backed up and can be restored for loaded models at any time.
-  - Automatically fix your [Simple Heels](https://github.com/Caraxi/SimpleHeels) offset: measure how far shoes reach below the
-    ground and write the offset into the model file through an attribute, so heels stand on the ground instead of sinking into it.
-  - Build body physics (Beta) for your chest and the areas your IVCS or YAS skeleton adds bones for, fitted to your
-    body and previewed on your character before you save.\
-    [Guide](https://github.com/link-0402/XIV-Instant-Edit/wiki/Body-Physics)
+- **[Models in Blender](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-a-Model-in-Blender)**: Send character, minion, mount, or summon models to Blender with a generated skeleton, then export edits back in place, into another mod option, a new mod, or a mashup.
+- **[Textures](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Textures)**: Edit textures in Photoshop, GIMP, Krita, Paint.NET, or any TGA editor and save variants directly as Penumbra option groups.
+- **[Substance Painter](https://github.com/link-0402/XIV-Instant-Edit/wiki/Painting-in-Substance-Painter)**: Paint directly on any model using its active textures and save edits back in one click, or send your full character with "Paint my skin" to make skin, tattoo, and makeup mods.
+- **[Animations](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-Animations)**: Capture your character's active animation or load emotes, idles, movement tracks, and expressions in the [Timeline](https://github.com/link-0402/XIV-Instant-Edit/wiki/Editing-the-Timeline) to edit length, sounds, lip sync, effects, props, and motion layers (time-ranged offsets, amplitude, and pose blending) with GPose preview. You can also send motions to [edit in Blender](https://github.com/link-0402/XIV-Instant-Edit/wiki/Animations-in-Blender) and bring them back.
+- **[Game Files](https://github.com/link-0402/XIV-Instant-Edit/wiki/Game-Files)**: Browse vanilla game models to edit them or batch-export their files and skeletons.
+- **[Mod Browser](https://github.com/link-0402/XIV-Instant-Edit/wiki/The-Mod-Browser)**: Inspect any Penumbra mod's options and assets, replace files via drag-and-drop, send them to editors, and run checks or cleanup with every change backed up.
+- **[Build a mod](https://github.com/link-0402/XIV-Instant-Edit/wiki/Building-a-New-Mod)** (Beta): Import Sims 4 packages, Unity packages, or loose files, map their models and textures onto a target item, and build a new Penumbra mod.
+- **Quick Actions**: Character-wide tools.
+  - **[Fix skin seams](https://github.com/link-0402/XIV-Instant-Edit/wiki/Fixing-the-Neck-Seam)**: Automatically blend textures and materials between models and face parts (such as the neck or ears) to remove visible seams.
+  - **Optimize character textures**: Compress uncompressed mod textures on load without visual quality loss (reducing VRAM use by 75%) and crop unused texture space and UVs on hair mods, with originals backed up to restore anytime.
+  - **Fix [Simple Heels](https://github.com/Caraxi/SimpleHeels) offsets**: Measure how far shoes sink below the ground and write the offset into the model file as an attribute.
+  - **[Body physics](https://github.com/link-0402/XIV-Instant-Edit/wiki/Body-Physics)** (Beta): Generate fitted physics for the chest and IVCS/YAS skeleton bones with a live character preview before saving.
 
 ## Requirements
 
 - [XIVLauncher](https://goatcorp.github.io/) with Dalamud enabled
 - [Penumbra](https://github.com/xivdev/Penumbra) 1.7.1.0 or newer
 - [Blender](https://www.blender.org/) 4.5.0 or newer for model editing
-- Optional: an image editor that saves 32-bit TGA files, and [Substance 3D Painter](https://www.adobe.com/products/substance3d/apps/painter.html)
-  10.0.1 or newer
-  
-```
-https://raw.githubusercontent.com/link-0402/XIV-Instant-Edit/main/Blender-Addon/blender_repo/index.json
-```
-
-See [Installation and setup](https://github.com/link-0402/XIV-Instant-Edit/wiki/Installation-and-Setup) for details,
-supported editor versions and manual setup, and the add-on's [README](Blender-Addon/README.md) for its sidebar.
+- Optional: an image editor that saves 32-bit TGA files, and [Substance 3D Painter](https://www.adobe.com/products/substance3d/apps/painter.html) 10.0.1 or newer
 
 ## Credits and links
 
-- The Blender add-on was initially derived from [Yet Another Addon](https://github.com/Arrenval/Yet-Another-Addon) and
-  [XIVPy](https://github.com/Arrenval/XIVPy) by Arrenval; see [its credits](Blender-Addon/README.md#credits-and-license).
-- The animation tools adapt code from [VFXEditor](https://github.com/0ceal0t/Dalamud-VFXEditor) by 0ceal0t and read
-  [LivePose](https://github.com/Caraxi/LivePose) files as Caraxi's plugin writes them; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
-- The motion editor's Bones window and its bones on the character adapt [Brio](https://github.com/Etheirys/Brio) by
-  Etheirys and contributors, including its posing artwork.
+- Blender add-on: derived from [Yet Another Addon](https://github.com/Arrenval/Yet-Another-Addon) and [XIVPy](https://github.com/Arrenval/XIVPy) by Arrenval; see [its credits](Blender-Addon/README.md#credits-and-license).
+- Animation tools: adapt code from [VFXEditor](https://github.com/0ceal0t/Dalamud-VFXEditor) by 0ceal0t and read [LivePose](https://github.com/Caraxi/LivePose) files as Caraxi's plugin writes them; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- Motion editor Bones window and on-character bones: adapt [Brio](https://github.com/Etheirys/Brio) by Etheirys and contributors, including its posing artwork.
 
 ## Contributing
 
-Bug reports and feature ideas are welcome. To contribute code, see [CONTRIBUTING.md](CONTRIBUTING.md) for setup,
-testing and submission guidance.
+Bug reports and feature ideas are welcome. To contribute code, see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and submission guidance.
 
 ## License
 
-This is an unofficial community tool and is not affiliated with or endorsed by Square Enix, Dalamud, Penumbra, or
-Blender. The project is licensed under the [GNU GPL-3.0-or-later](LICENSE).
+This is an unofficial community tool and is not affiliated with or endorsed by Square Enix, Dalamud, Penumbra, or Blender. The project is licensed under the [GNU GPL-3.0-or-later](LICENSE).

@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Numerics;
+using System.Threading.Tasks;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using InstantEdit.Services.ItemEffects;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Stash;
@@ -22,6 +24,9 @@ internal sealed class PortEditor
 {
     private const string ConfirmRemoveItemId     = "Remove from modpack?##StudioConfirmRemoveItem";
     private const string ConfirmRemoveMaterialId = "Remove material?##StudioConfirmRemoveMat";
+    private const string ConfirmRemoveRaceId     = "Remove race?##StudioConfirmRemoveRace";
+    private const string ConfirmRemoveTextureId  = "Remove texture slot?##StudioConfirmRemoveTex";
+    private const string ConfirmRemoveEffectId   = "Remove effect?##StudioConfirmRemoveEffect";
     private const string ConfirmMatchId          = "Match vanilla materials?##StudioConfirmMatch";
     private const string ConfirmFitId            = "Fit to model?##StudioConfirmFit";
     private const string ConfirmPresetId         = "Apply preset?##StudioConfirmPreset";
@@ -33,6 +38,9 @@ internal sealed class PortEditor
     private uint _askRemoveItem;
     // Confirmations keep the material itself: an async Fit to model can replace the item's materials under an open modal.
     private (uint Item, MaterialSetup Material)? _askRemoveMaterial;
+    private (uint Item, RaceModelEntry Model)? _askRemoveRace;
+    private (uint Item, MaterialSetup Material, TextureSlot Slot)? _askRemoveTexture;
+    private uint _askRemoveEffect;
     private uint _askMatch;
     private uint _askFit;
     private (uint Item, MaterialSetup Material, int Preset)? _askPreset;
@@ -90,6 +98,27 @@ internal sealed class PortEditor
         _session.Notify($"{item.Subject.DisplayName} / {model.RaceGender.DisplayName} ← {paths.Describe()}", Severity.Info);
         FitNewModel(item, files);
     });
+
+    /// <summary>
+    /// The drop rule for an item's "Race model" add node: model files wait for the race picked in the add-race menu
+    /// <paramref name="openRaces"/> opens, and that race then takes them as its own node takes a drop.
+    /// </summary>
+    public FileDropRule AddRaceDropRule(PortItem item, Action openRaces) => new(
+        paths => _session.AddableRaces(item).Count == 0 ? "All supported races have one." : FileDrop.RejectForModel(paths),
+        paths =>
+        {
+            _raceFiles = (item.Key, paths);
+            _raceFilesShown = false;
+            openRaces();
+        });
+
+    /// <summary>The drop rule for an item's effect: one .avfx file, read and refused as the effect menu's file choice is.</summary>
+    public FileDropRule EffectDropRule(PortItem item) => new(paths =>
+            _session.EffectRefusal(item)
+            ?? (_host.ItemEffects == null ? "The effects are not ready yet."
+                : paths is { Files.Count: 1, Folders.Count: 0 } && paths.Files[0].EndsWith(".avfx", StringComparison.OrdinalIgnoreCase) ? null
+                : "Drop one .avfx file."),
+        paths => UseEffectFile(item.Key, paths.Files[0]));
 
     /// <summary>Picks the .mdl a race builds from.</summary>
     public void BrowseModel(PortItem item, RaceModelEntry model)
@@ -160,7 +189,12 @@ internal sealed class PortEditor
     public void DrawAddRacePopup(PortItem item)
     {
         if (!ImGui.BeginPopup(AddRacePopup))
+        {
+            // Files dropped on "Race model" are let go once their menu closes without a race picked.
+            if (_raceFilesShown)
+                (_raceFiles, _raceFilesShown) = (null, false);
             return;
+        }
 
         var addable = _session.AddableRaces(item);
         if (addable.Count == 0)
@@ -168,6 +202,14 @@ internal sealed class PortEditor
             Lu.Hint("No races left to add.");
             ImGui.EndPopup();
             return;
+        }
+
+        var files = _raceFiles is { } held && held.Item == item.Key ? held.Paths : null;
+        if (files != null)
+        {
+            _raceFilesShown = true;
+            ImGui.TextColored(Theme.Muted, $"For {files.Describe()}");
+            ImGui.Separator();
         }
 
         var native = _host.GameData.GetNativeRaces(item.Subject);
@@ -181,7 +223,12 @@ internal sealed class PortEditor
                 ImGui.TextColored(Theme.Muted, "Needs a race override:");
             }
             if (ImGui.Selectable(rg.DisplayName))
+            {
                 _session.AddModel(item, rg);
+                if (files != null && item.Models.FirstOrDefault(m => m.RaceGender == rg) is { } added)
+                    ModelDropRule(item, added).OnDrop(files);
+                (_raceFiles, _raceFilesShown) = (null, false);
+            }
         }
         ImGui.EndPopup();
     }
@@ -264,22 +311,132 @@ internal sealed class PortEditor
         ImGui.EndPopup();
     }
 
-    /// <summary>The right-click menu of a material.</summary>
-    public void DrawMaterialMenu(PortItem item, int index)
+    // ─────────────────────────────────────────────────────────────────────────
+    // Effect
+    // ─────────────────────────────────────────────────────────────────────────
+
+    public const string EffectPopup = "##addeffect";
+
+    private const int EffectsShownPerGroup = 200;
+
+    private Task<IReadOnlyList<ItemEffectChoice>>? _effectChoices;
+    private string _effectSearch = string.Empty;
+
+    /// <summary>The effect picked for an item, read off the render thread and set once it is read.</summary>
+    private (uint Item, Task<ItemEffectSetup> Read)? _effectPick;
+
+    /// <summary>Model files dropped on an item's "Race model", until a race is picked for them; and whether their menu has shown.</summary>
+    private (uint Item, DroppedPaths Paths)? _raceFiles;
+    private bool _raceFilesShown;
+
+    /// <summary>The effects a gear item's set-up can take: the list the item effect window offers, and a file on disk.</summary>
+    public void DrawEffectPopup(PortItem item)
     {
-        if (index < 0 || index >= item.Materials.Count)
+        if (!ImGui.BeginPopup(EffectPopup))
             return;
-        if (ImGui.MenuItem("Copy"))
-            _session.CopyMaterial(item, index);
-        PasteMenuItem(item, index);
-        ImGui.Separator();
-        if (ImGui.MenuItem("Move up", "", false, index > 0))
-            _session.MoveMaterial(item, index, -1);
-        if (ImGui.MenuItem("Move down", "", false, index < item.Materials.Count - 1))
-            _session.MoveMaterial(item, index, +1);
-        ImGui.Separator();
-        if (ImGui.MenuItem("Remove"))
-            AskRemoveMaterial(item, index);
+        if (_host.ItemEffects is not { } effects)
+        {
+            Lu.Hint("The effects are not ready yet.");
+            ImGui.EndPopup();
+            return;
+        }
+
+        bool appearing = ImGui.IsWindowAppearing();
+        if (appearing)
+            _effectChoices = effects.ChoicesAsync();   // the libraries are read again each time
+        // The button comes first: the search box fills what is left of the row, and anything after it would
+        // overflow and make the popup grow every frame.
+        if (Lu.IconButton("effect-file", FontAwesomeIcon.FolderOpen, "Use an effect file"))
+        {
+            BrowseEffect(item);
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.SameLine();
+        if (appearing)
+            ImGui.SetKeyboardFocusHere();
+        Lu.SearchBox("##effect-search", ref _effectSearch, "Search effects");
+
+        if (ImGui.BeginChild("##effect-list", new Vector2(Theme.S(340), Theme.S(320))))
+        {
+            if (_effectChoices is { IsCompletedSuccessfully: true } listed)
+                DrawEffectChoices(item, effects, listed.Result);
+            else
+                Lu.Hint(_effectChoices is { IsCompleted: true } ? "The effects can't be listed." : "Reading effects.");
+        }
+        ImGui.EndChild();
+        ImGui.EndPopup();
+    }
+
+    private void DrawEffectChoices(PortItem item, ItemEffectService effects, IReadOnlyList<ItemEffectChoice> all)
+    {
+        var words = _effectSearch.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        foreach (var group in all.GroupBy(choice => choice.Group))
+        {
+            int shown = 0;
+            bool header = false;
+            foreach (var choice in group)
+            {
+                if (!words.All(word => choice.Label.Contains(word, StringComparison.OrdinalIgnoreCase)
+                                       || choice.GamePath.Contains(word, StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                if (!header)
+                {
+                    ImGui.Spacing();
+                    Lu.Muted(group.Key);
+                    header = true;
+                }
+                if (shown++ >= EffectsShownPerGroup)
+                {
+                    Lu.Hint("Search to find more.");
+                    break;
+                }
+                if (ImGui.Selectable($"{choice.Label}##{choice.Group}{choice.GamePath}"))
+                {
+                    _effectPick = (item.Key, Task.Run(() => effects.SetupOf(choice)));
+                    ImGui.CloseCurrentPopup();
+                }
+                if (ImGui.IsItemHovered())
+                    Lu.Tooltip(choice.GamePath);
+            }
+        }
+    }
+
+    /// <summary>Picks an effect file on disk for an item's set-up.</summary>
+    public void BrowseEffect(PortItem item)
+    {
+        if (_host.ItemEffects == null)
+            return;
+        uint key = item.Key;
+        LocalWidgets.Dialogs.OpenFileDialog("Effect file", "Effect files{.avfx}", (ok, path) =>
+        {
+            if (ok && !string.IsNullOrWhiteSpace(path))
+                UseEffectFile(key, path);
+        });
+    }
+
+    /// <summary>Reads an effect file on disk for an item's set-up; it is set once read (see <see cref="TakeEffectPick"/>).</summary>
+    private void UseEffectFile(uint item, string path)
+    {
+        if (_host.ItemEffects is { } effects)
+            _effectPick = (item, Task.Run(() => effects.SetupOfFile(path)));
+    }
+
+    /// <summary>Gives the item the effect that was read for it and shows it, or says why it can't be used.</summary>
+    private void TakeEffectPick()
+    {
+        if (_effectPick is not { Read.IsCompleted: true } pick)
+            return;
+        _effectPick = null;
+        if (_session.FindItem(pick.Item) is not { } item)
+            return;
+        if (!pick.Read.IsCompletedSuccessfully)
+        {
+            _session.Notify(pick.Read.Exception?.GetBaseException() is InvalidDataException refused ? refused.Message : "The effect can't be read.",
+                Severity.Warning);
+            return;
+        }
+        if (_session.SetEffect(item, pick.Read.Result) && _session.Selection is { } selected && selected.Item == item.Key)
+            _session.Selection = new Target(TargetKind.Effect, item.Key);
     }
 
     /// <summary>Index of the preset that suits the subject (hair → Hair, face → Skin, tails and ears → their vanilla shader), or -1.</summary>
@@ -296,15 +453,6 @@ internal sealed class PortEditor
     // ─────────────────────────────────────────────────────────────────────────
     // Confirmations
     // ─────────────────────────────────────────────────────────────────────────
-
-    /// <summary>A "Paste" menu entry, disabled until a material has been copied.</summary>
-    private void PasteMenuItem(PortItem item, int afterIndex)
-    {
-        var copied = _session.CopiedMaterial;
-        var label = copied == null ? "Paste material" : $"Paste \"{copied.Name}\"{(afterIndex >= 0 ? " below" : "")}";
-        if (ImGui.MenuItem(label, "", false, copied != null))
-            RequestPaste(item, afterIndex);
-    }
 
     /// <summary>
     /// Pastes the copied material, first asking whether its textures should stay shared with the
@@ -324,6 +472,16 @@ internal sealed class PortEditor
         if (index >= 0 && index < item.Materials.Count)
             Ask(ref _askRemoveMaterial, (item.Key, item.Materials[index]), ConfirmRemoveMaterialId);
     }
+
+    /// <summary>The Delete key on a race model: it asks first, as a material's removal does.</summary>
+    public void AskRemoveRace(PortItem item, RaceModelEntry model) => Ask(ref _askRemoveRace, (item.Key, model), ConfirmRemoveRaceId);
+
+    /// <summary>The Delete key on a texture slot.</summary>
+    public void AskRemoveTexture(PortItem item, MaterialSetup material, TextureSlot slot)
+        => Ask(ref _askRemoveTexture, (item.Key, material, slot), ConfirmRemoveTextureId);
+
+    /// <summary>The Delete key on the effect set up for an item.</summary>
+    public void AskRemoveEffect(PortItem item) => Ask(ref _askRemoveEffect, item.Key, ConfirmRemoveEffectId);
 
     /// <summary>Applies a preset, asking first when the material already has texture slots.</summary>
     public void AskPreset(PortItem item, int index, int preset)
@@ -362,6 +520,7 @@ internal sealed class PortEditor
     /// <summary>Draws the confirmations; called once per frame at the window root.</summary>
     public void DrawPopups()
     {
+        TakeEffectPick();
         if (_openPopup != null)
         {
             ImGui.OpenPopup(_openPopup);
@@ -384,6 +543,37 @@ internal sealed class PortEditor
         {
             if (_askRemoveMaterial is { } a && MaterialOf(a.Item, a.Material) is { } found)
                 _session.RemoveMaterial(found.Item, found.Index);
+        });
+
+        Confirm.Modal(ConfirmRemoveRaceId, () =>
+        {
+            ImGui.TextUnformatted($"Remove the {_askRemoveRace?.Model.RaceGender.DisplayName} model?");
+            ImGui.TextColored(Theme.Muted, "Your file is not deleted.");
+        }, "Remove", () =>
+        {
+            if (_askRemoveRace is { } a && _session.FindItem(a.Item) is { } item && item.Models.IndexOf(a.Model) is >= 0 and var index)
+                _session.RemoveModel(item, index);
+        });
+
+        Confirm.Modal(ConfirmRemoveTextureId, () =>
+        {
+            var slot = _askRemoveTexture?.Slot;
+            ImGui.TextUnformatted($"Remove the {(slot != null ? TextureTypeInfo.DisplayName(slot.Type) : string.Empty)} slot of \"{_askRemoveTexture?.Material.Name}\"?");
+            ImGui.TextColored(Theme.Muted, "Files on disk are not touched.");
+        }, "Remove", () =>
+        {
+            if (_askRemoveTexture is { } a && MaterialOf(a.Item, a.Material) is { } found && found.Item.Materials[found.Index].Textures.IndexOf(a.Slot) is >= 0 and var slot)
+                _session.RemoveTexture(found.Item, found.Index, slot);
+        });
+
+        Confirm.Modal(ConfirmRemoveEffectId, () =>
+        {
+            ImGui.TextUnformatted($"Remove the effect from \"{_session.FindItem(_askRemoveEffect)?.Subject.DisplayName}\"?");
+            ImGui.TextColored(Theme.Muted, "The game's own effect shows again.");
+        }, "Remove", () =>
+        {
+            if (_session.FindItem(_askRemoveEffect) is { } item)
+                _session.RemoveEffect(item);
         });
 
         Confirm.Modal(ConfirmMatchId, () =>

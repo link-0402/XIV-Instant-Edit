@@ -97,6 +97,20 @@ internal static class MixedSetsFixture
         check(MixedFaces.Needs(new TimelineDocument(30, 30, null, default, 1), Resident) is { Known: true, Mixed: false, Faces.Length: 0 },
             "a timeline without events needs nothing");
 
+        // Expressions to This mod also copies faces from one set when it is one of your Instant Edit libraries.
+        var ownNeeds = MixedFaces.Needs(one, Resident);
+        check(MixedFaces.OnlySet(ownNeeds) == "set/a" && MixedFaces.OnlySet(MixedFaces.Needs(two, Resident)) == null &&
+              MixedFaces.OnlySet(MixedFaces.Needs(new TimelineDocument(30, 30, "set/a", default, 1), Resident)) == null,
+            "only one set with faces is the only set");
+        check(MixedFaces.Copies(ownNeeds, intoMod: true, ownLibrary: true), "into this mod, faces from one of your libraries are copied");
+        check(!MixedFaces.Copies(ownNeeds, intoMod: true, ownLibrary: false), "into this mod, faces from a game set or another mod's set aren't");
+        check(!MixedFaces.Copies(ownNeeds, intoMod: false, ownLibrary: true), "into the library, faces from one of your libraries stay as they are");
+        var twoNeeds = MixedFaces.Needs(two, Resident);
+        check(MixedFaces.Copies(twoNeeds, true, false) && MixedFaces.Copies(twoNeeds, false, false), "faces from two sets are copied either way");
+        check(!MixedFaces.Copies(MixedFaces.Needs(new TimelineDocument(30, 30, "set/a", default, 1), Resident), true, true) &&
+              !MixedFaces.Copies(MixedFaces.Needs(one, null), true, true),
+            "no faces, or faces not known yet, copy nothing");
+
         // Created events carry the request's set, faces and lips only.
         var face = TimelineTemplates.Create(new TimelineAddRequest(TimelineAddKind.Expression, 0, "cfxf_grin", Pack: "emot/laugh"));
         var lip = TimelineTemplates.Create(new TimelineAddRequest(TimelineAddKind.LipSync, 0, "cfxl_lip_ah", Pack: "emot/laugh"));
@@ -191,6 +205,9 @@ internal static class MixedSetsFixture
                 FaceLibraryMod.Serialize(new FaceLibraryMarker(FaceLibraryMod.Version, FaceLibraryMod.AutoLibraryName, "instant_edit_expressions", true)));
             check(FaceLibraryMod.TryRead(dir, out var auto) && auto.Automatic && auto.Pack == "instant_edit_expressions",
                 "the automatic library's marker says so");
+            check(FaceLibraryMod.PlaysAs(dir, "Instant_Edit_Expressions") && !FaceLibraryMod.PlaysAs(dir, "ring_faces") &&
+                  !FaceLibraryMod.PlaysAs(null, "instant_edit_expressions") && !FaceLibraryMod.PlaysAs(Path.Combine(dir, "none"), "instant_edit_expressions"),
+                "a library plays as its marker's pack, in any case; another pack, no mod or a mod without a marker isn't one of your libraries");
             File.WriteAllText(Path.Combine(dir, FaceLibraryMod.MarkerFile), """{ "Version": 1, "Name": "Ring Faces", "Pack": "ring_faces" }""");
             check(FaceLibraryMod.TryRead(dir, out var older) && !older.Automatic, "a marker written before is no automatic library");
         }

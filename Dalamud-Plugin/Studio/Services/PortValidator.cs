@@ -137,7 +137,11 @@ internal static class PortValidator
         bool hasModels = item.Models.Any(m => !string.IsNullOrWhiteSpace(m.SourcePath) || m.UseVariants || m.UseDummy) || subject.MultiRace && item.Models.Count > 0;
         if (!hasModels && item.Materials.Count == 0)
         {
-            issues.Add(new(Severity.Info, itemTarget, $"{subject.DisplayName}: nothing set up yet — add a race model or a material."));
+            // An effect alone is a set-up: the game's own model with the effect's file and rows.
+            if (item.Meta.Effect == null)
+                issues.Add(new(Severity.Info, itemTarget, $"{subject.DisplayName}: nothing set up yet — add a race model or a material."));
+            ValidateEffect(session, item, issues);
+            ValidateAcrossItems(item, EffectFiles(session, item).ToList(), writtenBy, writtenPaths, issues);
             return;
         }
 
@@ -158,7 +162,35 @@ internal static class PortValidator
         ValidateMeta(item, gameData, issues);
         ValidateMaterials(item, gameData, templates, images, issues);
         ValidateWrittenMaterials(item, session, gameData, issues);
+        ValidateEffect(session, item, issues);
         ValidateAcrossItems(item, WrittenFiles(session, item, gameData), writtenBy, writtenPaths, issues);
+    }
+
+    /// <summary>
+    /// The effect set up for a gear item. A file that is gone is an error: nothing of the effect is written.
+    /// Why it has no number, or why its place can't take one, is a warning: the item's other parts still save.
+    /// </summary>
+    internal static void ValidateEffect(PortSession session, PortItem item, List<PortIssue> issues)
+    {
+        if (item.Meta.Effect is not { } effect || session.EffectNumber(item) is not { } number)
+            return;
+        var target = new Target(TargetKind.Effect, item.Key);
+        var who = $"{item.Subject.DisplayName} / Effect";
+        if ((number.Problem ?? session.EffectRefusal(item)) is { } problem)
+            issues.Add(new(Severity.Warning, target, $"{who}: {problem}"));
+        foreach (var file in effect.Files.Values.Prepend(effect.File).Where(f => !string.IsNullOrWhiteSpace(f)))
+            if (!File.Exists(file))
+                issues.Add(new(Severity.Error, target, $"{who}: {Path.GetFileName(file)} not found."));
+    }
+
+    /// <summary>
+    /// The file an item's effect writes, where the item goes: under the set's effect number. A library effect's
+    /// other files are left out: two items using one effect copy the same files to the same paths.
+    /// </summary>
+    private static IEnumerable<(string Place, string Path, Target Target)> EffectFiles(PortSession session, PortItem item)
+    {
+        if (item.Meta.Effect != null && session.EffectNumber(item) is { Problem: null } number)
+            yield return (session.PlaceOf(item), number.GamePath, new Target(TargetKind.Effect, item.Key));
     }
 
     /// <summary>An animation item: something to write, and every file it names is the kind its row takes.</summary>
@@ -403,8 +435,17 @@ internal static class PortValidator
                     issues.Add(new(Severity.Error, texTarget, $"{texWho}: dyeable diffuse not found."));
                 else
                     ValidateTexture(mat.Textures[t], images, texTarget, texWho, issues);
+                if (ReferenceEquals(mat.Textures[t], DyeableSetup.DiffuseOf(mat)))
+                    ValidateDyeableMasks(mat.Textures[t], texTarget, texWho, issues);
             }
         }
+    }
+
+    /// <summary>An error for each region mask of a dyeable diffuse whose file is missing.</summary>
+    internal static void ValidateDyeableMasks(TextureSlot diffuse, Target target, string who, List<PortIssue> issues)
+    {
+        foreach (var mask in diffuse.DyeableMasks.Where(m => !File.Exists(m.Path)))
+            issues.Add(new(Severity.Error, target, $"{who}: dyeable mask not found ({Path.GetFileName(mask.Path)})."));
     }
 
     /// <summary>
@@ -616,6 +657,7 @@ internal static class PortValidator
                     new Target(TargetKind.Texture, item.Key, m, t)));
             }
         }
+        files.AddRange(EffectFiles(session, item));
         return files;
     }
 

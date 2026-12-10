@@ -62,6 +62,17 @@ internal static class OpeningSkin
 
         var index = MotionEvaluator.Index(skeleton);
         var rest = MotionEvaluator.ModelSpace(skeleton, [.. skeleton.Bones.Select(bone => MotionTransform.From(bone.Reference))]);
+        return PointOf(patch, index, rest, shaped);
+    }
+
+    /// <summary>
+    /// <paramref name="patch"/>'s vertices as one point skinned as they are, as <see cref="Measure(IReadOnlyList{SkinnedMesh}, string, SkeletonDescription, IReadOnlyDictionary{string, MotionTransform}?)"/>
+    /// builds it: each bone that weighs them and <paramref name="index"/> has carries its mean weight over the patch and its weighted mean of
+    /// their places in its rest space (<paramref name="rest"/>, the skeleton's rest pose in model space), shaped by <paramref name="shaped"/>.
+    /// </summary>
+    internal static SkinPoint? PointOf(IReadOnlyList<(SkinnedMesh Mesh, int Vertex)> patch, Dictionary<string, int> index, MotionTransform[] rest,
+        IReadOnlyDictionary<string, MotionTransform>? shaped)
+    {
         var sums = new Dictionary<string, (float Weight, Vector3 Point)>(StringComparer.Ordinal);
         foreach (var (mesh, v) in patch)
             for (var i = 0; i < mesh.Influences; i++)
@@ -93,7 +104,7 @@ internal static class OpeningSkin
             Measure(meshes, MotionPenetrations.Opening(PenetrationTarget.Anus), skeleton, shaped));
 
     /// <summary>Which of <paramref name="mesh"/>'s vertices a drawn triangle uses.</summary>
-    private static bool[] Drawn(SkinnedMesh mesh)
+    internal static bool[] Drawn(SkinnedMesh mesh)
     {
         var drawn = new bool[mesh.Positions.Length];
         for (var t = 0; t + 2 < mesh.Triangles.Length; t += 3)
@@ -104,7 +115,7 @@ internal static class OpeningSkin
     }
 
     /// <summary>The weight vertex <paramref name="v"/> gives <paramref name="bone"/>, over every influence that names it.</summary>
-    private static float Weight(SkinnedMesh mesh, int v, string bone)
+    internal static float Weight(SkinnedMesh mesh, int v, string bone)
     {
         var weight = 0f;
         for (var i = 0; i < mesh.Influences; i++)

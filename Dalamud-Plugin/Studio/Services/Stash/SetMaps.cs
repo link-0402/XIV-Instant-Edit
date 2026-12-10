@@ -7,9 +7,10 @@ using InstantEdit.Studio.Models;
 namespace InstantEdit.Studio.Services.Stash;
 
 /// <summary>
-/// The maps of a texture set the game has no slot for, found beside the textures a material was given:
-/// another game's opacity, roughness (or gloss), metallic and occlusion maps ("ASA_Opacity" beside
-/// "ASA_Base_color", as Substance Painter writes them). They go into what the game reads instead: the
+/// The maps of a texture set the game has no slot for, found beside the textures a material was given or
+/// among those its stash material uses: another game's opacity, roughness (or gloss), metallic and occlusion
+/// maps ("ASA_Opacity" beside "ASA_Base_color", as Substance Painter writes them; "Texture/Opacity/P1_Opacity"
+/// a Unity material names). They go into what the game reads instead: the
 /// opacity into the normal's blue, the rest into a made mask (see <see cref="GameNormal"/>, <see cref="GameMask"/>).
 /// </summary>
 internal sealed record SetMaps(string? Opacity, string? Roughness, string? Metallic, string? Occlusion)
@@ -29,13 +30,18 @@ internal sealed record SetMaps(string? Opacity, string? Roughness, string? Metal
     public static bool NamesOpacity(string file)
         => TexturePurposes.Words(Path.GetFileNameWithoutExtension(file)).Any(OpacityWords.Contains);
 
+    /// <summary>Whether a word of a file's name (see <see cref="TexturePurposes.Words(string)"/>) names one of these maps.</summary>
+    internal static bool IsMapWord(string word)
+        => OpacityWords.Contains(word) || RoughnessWords.Contains(word) || MetallicWords.Contains(word) || OcclusionWords.Contains(word);
+
     /// <summary>
-    /// The maps of the set the given textures belong to: the files of their folder named for the same set
-    /// (see <see cref="TexturePurposes.SetNames"/>), by the words their names end in, and the stash's own
-    /// mask and occlusion picks. A .tex is the game's own and is left out; so is the diffuse itself
-    /// (a "Body_Alpha" diffuse is a variant, not an opacity map).
+    /// The maps of the set the given textures belong to, by the words their names end in: the stash's own
+    /// mask and occlusion picks, then the files of their folder named for the same set (see
+    /// <see cref="TexturePurposes.SetNames"/>), then the <paramref name="used"/> files in the order given (those the
+    /// stash material uses elsewhere, see <see cref="FoundTextures.Used"/>). The first of each kind wins. A .tex is the
+    /// game's own and is left out; so is the diffuse itself (a "Body_Alpha" diffuse is a variant, not an opacity map).
     /// </summary>
-    public static SetMaps Find(IReadOnlyDictionary<TexturePurpose, string> textures)
+    public static SetMaps Find(IReadOnlyDictionary<TexturePurpose, string> textures, IEnumerable<string>? used = null)
     {
         string? opacity = null, roughness = null, metallic = null, occlusion = null;
         Dictionary<string, TexturePurpose>? purposes = null;
@@ -48,9 +54,11 @@ internal sealed record SetMaps(string? Opacity, string? Roughness, string? Metal
             else if (words.Any(RoughnessWords.Contains)) roughness ??= file;
             else if (words.Any(OcclusionWords.Contains)) occlusion ??= file;
             else if (words.Any(w => OpacityWords.Contains(w) && w != AlphaWord)
-                     || words.Contains(AlphaWord) && purposes?.GetValueOrDefault(file) != TexturePurpose.Diffuse)
+                     || words.Contains(AlphaWord) && !ListedAsDiffuse(file))
                 opacity ??= file;
         }
+        // A file not in the diffuse's folder isn't in purposes: it counts as no diffuse.
+        bool ListedAsDiffuse(string file) => purposes != null && purposes.TryGetValue(file, out var listed) && listed == TexturePurpose.Diffuse;
 
         var diffuse = textures.GetValueOrDefault(TexturePurpose.Diffuse);
         var normal  = textures.GetValueOrDefault(TexturePurpose.Normal);
@@ -78,6 +86,10 @@ internal sealed record SetMaps(string? Opacity, string? Roughness, string? Metal
                                       .OrderBy(f => Path.GetFileName(f).Length))
                 Take(file);
         }
+        // Only the kinds still empty: a Unity outfit's Texture/Opacity folder, never over the set's own files.
+        foreach (var file in (used ?? Enumerable.Empty<string>()).Where(f => File.Exists(f) && !string.Equals(f, diffuse, StringComparison.OrdinalIgnoreCase)
+                                                                             && !string.Equals(f, normal, StringComparison.OrdinalIgnoreCase)))
+            Take(file);
         return new SetMaps(opacity, roughness, metallic, occlusion);
     }
 

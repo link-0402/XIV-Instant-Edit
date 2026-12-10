@@ -139,9 +139,7 @@ internal static class RepairApplier
 
             // Only now that Penumbra has the new mappings, and only files nothing points at any more.
             var model = CheckModel.Build(PenumbraModMeta.Load(project.FolderPath), project.FolderPath);
-            var referenced = new HashSet<string>(model.Mappings.Select(m => m.RelPath), StringComparer.OrdinalIgnoreCase);
-            referenced.UnionWith(model.SkippedMappings.Select(s => s.RelPath));
-            referenced.UnionWith(model.AuxiliaryPaths);
+            var referenced = model.ReferencedFiles();
             var delete = new List<string>();
             foreach (var deletion in deletions)
             {

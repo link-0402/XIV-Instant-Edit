@@ -281,7 +281,7 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
         var width = Theme.Scaled(500);
         using var wrap = ImRaii.TextWrapPos(width);
         var name = TimelineWindowViews.AddKindName(pickerKind).ToLowerInvariant();
-        ImGui.TextColored(Theme.Label, pickerStroke != null ? "Choose the sound for each stroke"
+        ImGui.TextColored(Theme.Label, pickerStroke != null ? StrokeTitle(session.Editor?.Document, pickerStroke)
             : pickerTarget != null ? $"Choose another {name}"
             : pickerKind == TimelineAddKind.Prop ? "Add prop for the whole animation" : $"Add {name} at {TimelineText.Seconds(pickerFrame)}");
         ImGui.Separator();
@@ -1306,19 +1306,24 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
     }
 
     /// <summary>
-    /// Makes <paramref name="path"/> penetration layer <paramref name="layerKey"/>'s stroke sound, its first sound playing any
-    /// alternative, the timing kept, as one undo step; its hits come once its strokes are found. Sets <see cref="pickerError"/> when refused.
+    /// Makes <paramref name="path"/> penetration or impact layer <paramref name="layerKey"/>'s hit sound, its first sound playing any
+    /// alternative, the timing kept, as one undo step; its hits come once its strokes or hits are found. Sets <see cref="pickerError"/> when refused.
     /// </summary>
     private bool ChooseStroke(TimelineEditor current, string layerKey, string path)
     {
-        if (MotionEdits.Find(current.Document, layerKey)?.Penetration is not { } penetration)
+        if (MotionEdits.Find(current.Document, layerKey) is not { } layer || !StrokeHits.Takes(layer))
         {
             pickerError = "That layer no longer exists.";
             return false;
         }
-        var sound = penetration.Sound is { } was ? was with { Path = path, Entry = 0, Pin = null } : new StrokeSound(path);
-        return Applied(current, current.Commit(MotionEdits.SetPenetration(current.Document, layerKey, penetration with { Sound = sound })));
+        var was = layer.Penetration?.Sound ?? layer.Impact?.Sound;
+        var sound = was != null ? was with { Path = path, Entry = 0, Pin = null } : new StrokeSound(path);
+        return Applied(current, current.Commit(StrokeHits.WithSound(current.Document, layerKey, sound)));
     }
+
+    /// <summary>The sound picker's title for layer <paramref name="layerKey"/>'s hit sound: per stroke, or per hit for an impact layer.</summary>
+    private static string StrokeTitle(TimelineDocument? doc, string layerKey) =>
+        doc != null && MotionEdits.Find(doc, layerKey) is { Kind: MotionLayerKind.Impact } ? "Choose the sound for each hit" : "Choose the sound for each stroke";
 
     /// <summary> The name the picker lists a face or lip motion by, else the motion's own. </summary>
     private string FaceLabel(string motion)
@@ -1643,7 +1648,7 @@ internal sealed class TimelinePickers(TimelineSession session, SoundFiles soundF
         if (job == null || session.Editor == null || session.Source == null || job.Clip != TimelineSession.ClipKey(session.Source) || session.ReadOnly ||
             job.Target != null && (job.Generation != loadGeneration || TimelineEdits.Find(session.Editor.Document, job.Target) is not { } target ||
                                    TimelineWindowViews.PickerFor(target) != job.Kind || target.Path != job.TargetPath) ||
-            job.Stroke != null && (job.Generation != loadGeneration || MotionEdits.Find(session.Editor.Document, job.Stroke)?.Penetration == null))
+            job.Stroke != null && (job.Generation != loadGeneration || !StrokeHits.Takes(MotionEdits.Find(session.Editor.Document, job.Stroke))))
         {
             importMessage = $"{name} was imported. Pick it from the list to place it.";
             return true;

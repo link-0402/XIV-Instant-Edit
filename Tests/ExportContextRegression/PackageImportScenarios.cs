@@ -52,6 +52,7 @@ internal static class PackageImportScenarios
         ItemHeadersFollowTheFolders();
         ExtractionsAreListedNewestFirst(root);
         RemoveStaysInsideTheOutputFolder(root);
+        SentModelsKeepTheirStashFolder(root);
 
         StoppedReExtractKeepsTheEarlierOne(root);
         StoppedFirstExtractLeavesNothing(root);
@@ -1093,6 +1094,34 @@ internal static class PackageImportScenarios
         Require(StashFolders.Remove(output, outside) != null && Directory.Exists(outside), "a folder outside the output folder is never removed");
         Require(StashFolders.Remove(output, output) != null && Directory.Exists(output), "the output folder itself is never removed");
         Require(StashFolders.Remove(output, inside) == null && !Directory.Exists(inside), "an extraction inside the output folder is removed");
+
+        // An opened folder of the user's own files that Blender saved a model into stays.
+        var opened = Directory.CreateDirectory(Path.Combine(output, "Avatar Files")).FullName;
+        File.WriteAllBytes(Path.Combine(opened, "a.png"), PngBytes);
+        WriteBlenderExport(opened);
+        Require(StashFolders.Remove(output, opened) != null && File.Exists(Path.Combine(opened, "a.png")),
+            "a folder Blender saved into that holds other files is never removed");
+        var fromBlender = Path.Combine(output, "Top");
+        WriteBlenderExport(fromBlender);
+        File.WriteAllText(Path.Combine(fromBlender, BlenderExports.FileName + ".tmp"), "{");
+        Require(StashFolders.Remove(output, fromBlender) == null && !Directory.Exists(fromBlender),
+            "a folder holding only what Blender saved is removed");
+    }
+
+    private static void SentModelsKeepTheirStashFolder(string root)
+    {
+        var picked = Directory.CreateDirectory(Path.Combine(root, "sent", "Avatar")).FullName;
+        var partner = Directory.CreateDirectory(Path.Combine(root, "sent", "Avatar Textures")).FullName;
+        var nested = Directory.CreateDirectory(Path.Combine(picked, "Nested")).FullName;
+        var folders = new[] { picked, partner + Path.DirectorySeparatorChar, nested };
+        Require(StashFolders.Holding(folders, Path.Combine(picked, "Models", "Shirt.fbx")) == picked,
+            "a model is sent with the stash folder holding it");
+        Require(StashFolders.Holding(folders, Path.Combine(partner, "Hat.fbx").ToUpperInvariant()) == partner,
+            "a merged partner's model is sent with the partner, matched ignoring case and a trailing separator");
+        Require(StashFolders.Holding(folders, Path.Combine(nested, "Shoe.fbx")) == nested, "the deepest folder holding it wins");
+        Require(StashFolders.Holding(folders, Path.Combine(root, "sent", "Avatar Two", "Shirt.fbx")) == null
+                && StashFolders.Holding(folders, picked) == null && StashFolders.Holding(Array.Empty<string>(), Path.Combine(picked, "a.fbx")) == null,
+            "a model in no shown folder, or a folder itself, is sent without one");
     }
 
     private static void StashApplyMapsPurposes(string root)

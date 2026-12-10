@@ -139,10 +139,13 @@ internal sealed class TextureThumbnailCache : IDisposable
             var strength = tex.DiffuseNormalStrength;
             // A hair's opacity comes from its alpha map when it has one (DiffuseNormal.SourceOf), so the key has both.
             var alphaPath = hair && File.Exists(tex.AlphaSourcePath) ? tex.AlphaSourcePath : null;
+            var basePath = hair && File.Exists(tex.NormalSourcePath) ? tex.NormalSourcePath : null;
             var key = $"{AlphaPrefix}diffuse|{TextureCache.KeyFor(diffusePath)}|{strength:0.00}"
-                    + (hair ? $"|hair|{(alphaPath == null ? string.Empty : TextureCache.KeyFor(alphaPath))}" : string.Empty);
-            DrawLoaded(Get(key, () => DiffuseNormalPng(diffusePath, strength, hair, alphaPath), checkStamp: false), side,
-                $"Normal made from {Path.GetFileName(diffusePath)} (strength {strength:0.00})");
+                    + (hair ? $"|hair|{(alphaPath == null ? string.Empty : TextureCache.KeyFor(alphaPath))}|{(basePath == null ? string.Empty : TextureCache.KeyFor(basePath))}" : string.Empty);
+            DrawLoaded(Get(key, () => DiffuseNormalPng(diffusePath, strength, hair, alphaPath, basePath), checkStamp: false), side,
+                basePath != null
+                    ? $"{Path.GetFileName(basePath)} with alpha from {Path.GetFileName(alphaPath ?? diffusePath)}"
+                    : $"Normal made from {Path.GetFileName(diffusePath)} (strength {strength:0.00})");
             return;
         }
 
@@ -160,9 +163,9 @@ internal sealed class TextureThumbnailCache : IDisposable
         DrawFile(tex.SourcePath, side, null);
     }
 
-    private static byte[] DiffuseNormalPng(string diffusePath, float strength, bool hair, string? alphaPath)
+    private static byte[] DiffuseNormalPng(string diffusePath, float strength, bool hair, string? alphaPath, string? basePath)
     {
-        using var image = DiffuseNormal.Make(diffusePath, strength, hair, alphaPath);
+        using var image = DiffuseNormal.Make(diffusePath, strength, hair, alphaPath, basePath);
         return ToPng(image);
     }
 

@@ -48,7 +48,8 @@ internal static class PoseEdits
         MotionLayerKind.Amplitude or MotionLayerKind.Fix or MotionLayerKind.Swing or MotionLayerKind.Smooth or MotionLayerKind.Noise or
             MotionLayerKind.LookAt => layer.Bones.Contains(bone),
         MotionLayerKind.Balance => MotionBalances.Moved.Contains(bone),
-        MotionLayerKind.Symmetry or MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.Penetration => changed?.Contains(bone) == true,
+        MotionLayerKind.Symmetry or MotionLayerKind.Pin or MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact or
+            MotionLayerKind.Jiggle or MotionLayerKind.Tail => changed?.Contains(bone) == true,
         MotionLayerKind.Idle => changed?.Contains(bone) ?? MotionIdles.Moved(layer).Contains(bone),
         MotionLayerKind.CopyMotion => changed?.Contains(bone) ?? MotionCopies.Moved(layer).Contains(bone),
         MotionLayerKind.ExpressionMix => changed?.Contains(bone) ?? MotionExpressionMixes.Moved(layer).Contains(bone),
@@ -263,6 +264,57 @@ internal static class PoseEdits
         var model = startModel.ToArray();
         var move = HeadSolver.Solve(skeleton, local, model, hips, back, aim, anchors, startModel);
         return (KeyTurns(doc, layer, frame, skeleton, before, through, local, HeadSolver.Turned(back, anchors), weight, loop), move);
+    }
+
+    /// <summary>
+    /// Keys a turn of the hips with holds in <paramref name="layer"/> at <paramref name="frame"/>, as <see cref="DragHips"/> keys a hip drag's:
+    /// from <paramref name="start"/> the hips turn by <paramref name="turn"/> (character space, the whole turn since it began), the back they
+    /// carry with them, and the <paramref name="anchors"/> hold (<see cref="HipSolver.Turn"/>). Every bone the solve may turn is keyed as
+    /// <see cref="Reach"/> keys a chain, then the back base's position as <see cref="Move"/> keys it, by its move since the last frame
+    /// (<see cref="TurnIkState.BackMove"/>) at the layer's weight. <paramref name="space"/> gives the bones' frames, as for <see cref="Move"/>.
+    /// Returns <paramref name="doc"/> unchanged when the weight is under MinFollowWeight.
+    /// </summary>
+    internal static TimelineDocument TurnHips(TimelineDocument doc, MotionLayer layer, int frame, SkeletonDescription skeleton,
+        ReadOnlySpan<MotionTransform> before, ReadOnlySpan<MotionTransform> through, MotionTransform[] start, Quaternion turn,
+        ReadOnlySpan<HipAnchor> anchors, float weight, float loop, TurnIkState state, Func<string, Quaternion> space)
+    {
+        if (!MotionEvaluator.Index(skeleton).TryGetValue(PinChains.Hips, out var hips))
+            throw MotionEvaluator.Missing(PinChains.Hips);
+        if (!(weight >= MinFollowWeight))
+            return doc;
+        // No further than KeyTurns keys a turn at this weight, so the back base's swing matches its turn.
+        turn = Quaternion.Normalize(turn);
+        var most = weight * 179 * MathF.PI / 180;
+        var angle = 2 * MathF.Acos(Math.Clamp(Math.Abs(turn.W), 0, 1));
+        if (angle > most)
+            turn = MotionEvaluator.Pow(turn, most / angle);
+        var local = start.ToArray();
+        var startModel = MotionEvaluator.ModelSpace(skeleton, start);
+        var model = startModel.ToArray();
+        HipSolver.Turn(skeleton, local, model, hips, turn, anchors, startModel);
+        var carried = HipSolver.Carried(skeleton);
+        var bones = new SortedSet<int>(HipSolver.Turned(anchors)) { hips };
+        if (carried >= 0)
+            bones.Add(carried);
+        doc = KeyTurns(doc, layer, frame, skeleton, before, through, local, bones, weight, loop);
+        if (carried < 0 || MotionEdits.Find(doc, layer.Key) is not { } edited)
+            return doc;
+        var name = skeleton.Bones[carried].Name;
+        if (layer.Kind == MotionLayerKind.Pose)
+        {
+            // A pose's position blends from the layers before: the key sets the solved spot outright, which keeps a move other keys of
+            // the layer give the back base (a key that starts setting the position here would otherwise start from the clip's own).
+            if (Value(edited, name, frame, before[carried], loop) is not { } pose)
+                return doc;
+            var position = before[carried].Position + (local[carried].Position - before[carried].Position) / weight;
+            return MotionEdits.SetKey(doc, layer.Key, frame, name, (pose with { Position = position }).ToBone(), true);
+        }
+        var move = model[carried].Position - startModel[carried].Position;
+        var step = (move - state.BackMove) / weight;
+        state.BackMove = move;
+        if (step.LengthSquared() == 0 || Value(edited, name, frame, null, loop) is not { } value)
+            return doc;
+        return Move(doc, layer.Key, frame, [new PoseTarget(name, value, Moved(edited, name, frame))], step, space, true);
     }
 
     /// <summary>

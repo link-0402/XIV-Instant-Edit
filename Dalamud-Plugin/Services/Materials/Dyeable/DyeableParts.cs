@@ -5,8 +5,15 @@ namespace InstantEdit.Services.Materials;
 
 /// <summary> One colour part of a diffuse: the colortable row pair it gets, its colours (sRGB 0 to 1), its share of the used
 /// texels, the pair of the part it sits inside (if any) and its dye channel (0: Dye 1, 1: Dye 2, -1: none). <paramref name="Flat"/>:
-/// a dark part whose shading the mask leaves out, so its row colour and dye show at full strength. </summary>
-internal sealed record DyeablePart(int Pair, Vector3 MeanSrgb, Vector3 BrightSrgb, float Share, int? InsidePair, int DyeChannel, bool Flat = false);
+/// a dark part whose shading the mask leaves out, so its row colour and dye show at full strength. <paramref name="Mask"/>: the name of the
+/// region mask the part is, null for a colour part. </summary>
+internal sealed record DyeablePart(int Pair, Vector3 MeanSrgb, Vector3 BrightSrgb, float Share, int? InsidePair, int DyeChannel, bool Flat = false, string? Mask = null);
+
+/// <summary> Which dye channel a region mask's part takes: Auto as a colour part of its size would, Dye 1, Dye 2 or none. </summary>
+public enum DyeablePick { Auto, Dye1, Dye2, None }
+
+/// <summary> A region mask: which texels at the diffuse's size are inside it, its name and its dye pick. </summary>
+internal sealed record DyeablePartMask(string Name, bool[] Inside, DyeablePick Pick);
 
 /// <summary> The parts of a diffuse, largest first, and the pair (0 to 15) of every texel at the diffuse's size. </summary>
 internal sealed record DyeableAnalysis(int Width, int Height, int[] PairOfTexel, IReadOnlyList<DyeablePart> Parts, bool Merged, bool WholeTexture);
@@ -33,10 +40,25 @@ internal static class DyeableParts
     /// (-1: unused); null reads the texels where alpha is 128 or more, or the whole texture when no texel is. Every used texel is solid:
     /// Compatibility mode does not read the diffuse's alpha (Ruling 36). <paramref name="cancel"/> is checked between the stages. </summary>
     public static DyeableAnalysis Find(DecodedTexture diffuse, int[]? domain, float tolerance, CancellationToken cancel = default)
+        => Find(diffuse, domain, tolerance, null, cancel);
+
+    /// <summary>
+    /// <see cref="Find(DecodedTexture, int[], float, CancellationToken)"/> with region masks (each at the diffuse's size). A mask's used
+    /// texels are one part of their own (where masks overlap, the earlier has them); a mask with none makes no part, and at most
+    /// <see cref="MaxParts"/> - 1 masks make parts, the first in the list. The rest is split by colour as without masks, into at most
+    /// the parts the masks leave. All parts are sorted by their full-size texel count. Each part a mask makes takes the texels inside
+    /// it, used or not, before the padding spreads. Dye picks come first; each dye no pick took goes to the largest part without one
+    /// among the colour parts and the masks on Auto.
+    /// </summary>
+    public static DyeableAnalysis Find(DecodedTexture diffuse, int[]? domain, float tolerance, IReadOnlyList<DyeablePartMask>? masks, CancellationToken cancel = default)
     {
         int fullW = diffuse.Width, fullH = diffuse.Height;
         var domHi = domain ?? (AnyOpaque(diffuse.Bgra) ? UvDomain.FromAlpha(diffuse.Bgra, fullW, fullH) : new int[fullW * fullH]);
-        var (px, domLo, w, h, factor) = WorkTexels(diffuse.Bgra, domHi, fullW, fullH);
+        // domRest: the texels the colours split, those no mask has. With masks, the used texels are those it keeps and the stamped
+        // ones marked used (see MaskStamps): a domain made here is marked in place, the caller's is copied once.
+        var (stamp, maskOf, domRest) = MaskStamps(masks, domHi, owned: domain == null);
+        var nm = maskOf.Count;
+        var (px, domLo, w, h, factor) = WorkTexels(diffuse.Bgra, domRest, fullW, fullH);
         var scaled = factor > 1;
         cancel.ThrowIfCancellationRequested();
 
@@ -48,10 +70,196 @@ internal static class DyeableParts
             lab[i] = DyeableColour.SrgbToLab(Srgb(px, i));
         var (cls, meanLab) = DiffuseGrouping.Classes(lab, solid, domLo, w, h, tolerance, Detail);
         cancel.ThrowIfCancellationRequested();
-        var nc = meanLab.Length;
-        if (nc == 0)
+        if (meanLab.Length == 0 && nm == 0)
             return new DyeableAnalysis(fullW, fullH, new int[fullW * fullH], [], false, domain == null);
-        nc = JoinShades(cls, meanLab, tolerance);
+        int[] pairLo;
+        int ng;
+        int?[] inside;
+        bool merged;
+        if (meanLab.Length > 0)
+            (pairLo, ng, inside, merged) = ColourSplit(cls, meanLab, lab, domLo, w, h, tolerance, MaxParts - nm, cancel);
+        else
+        {
+            (pairLo, ng, inside, merged) = (new int[size], 0, [], false);
+            Array.Fill(pairLo, -1);
+        }
+        var colours = PartColours(pairLo, px, lab, solid, ng);
+
+        if (nm == 0)
+        {
+            var parts = new DyeablePart[ng];
+            for (var p = 0; p < ng; p++)
+                parts[p] = new DyeablePart(p, colours.Mean[p], colours.Bright[p], colours.Share[p], inside[p], p < 2 ? p : -1, colours.Flat[p]);
+            cancel.ThrowIfCancellationRequested();
+            var pairHi = scaled ? UpsampleLabels(pairLo, domLo, lab, w, h, factor, domHi, fullW, fullH, diffuse.Bgra, colours.MeanLab) : pairLo;
+            Dilate(pairHi, null, fullW, fullH, int.MaxValue);
+            if (pairHi.Length > 0 && pairHi[0] < 0)
+                Array.Clear(pairHi); // nothing labelled at all
+            return new DyeableAnalysis(fullW, fullH, pairHi, parts, merged, domain == null);
+        }
+
+        // Until every part is sorted, colour part p is label p and mask part k label ng + k.
+        var maskColours = MaskColours(diffuse.Bgra, stamp, nm, fullW, factor);
+        cancel.ThrowIfCancellationRequested();
+        var labels = scaled ? UpsampleLabels(pairLo, domLo, lab, w, h, factor, domRest, fullW, fullH, diffuse.Bgra, colours.MeanLab) : pairLo;
+        for (var i = 0; i < labels.Length; i++)
+            if (stamp[i] != NoMask)
+                labels[i] = ng + (stamp[i] & ~UsedBit);
+        Dilate(labels, null, fullW, fullH, int.MaxValue);
+
+        var n = ng + nm;
+        var count = new long[n];
+        long used = 0;
+        for (var i = 0; i < labels.Length; i++)
+            if ((domRest[i] >= 0 || stamp[i] != NoMask && (stamp[i] & UsedBit) != 0) && labels[i] >= 0)
+            {
+                count[labels[i]]++;
+                used++;
+            }
+        var order = Enumerable.Range(0, n).OrderByDescending(t => count[t]).ToArray();
+        var pairOf = new int[n];
+        for (var p = 0; p < n; p++)
+            pairOf[order[p]] = p;
+        for (var i = 0; i < labels.Length; i++)
+            if (labels[i] >= 0)
+                labels[i] = pairOf[labels[i]];
+
+        var channel = new int[n];
+        Array.Fill(channel, -1);
+        var picked = new bool[2];
+        for (var k = 0; k < nm; k++)
+        {
+            var pick = masks![maskOf[k]].Pick;
+            if (pick is not (DyeablePick.Dye1 or DyeablePick.Dye2))
+                continue;
+            channel[ng + k] = pick == DyeablePick.Dye1 ? 0 : 1;
+            picked[channel[ng + k]] = true;
+        }
+        var free = Enumerable.Range(0, 2).Where(c => !picked[c]).ToArray();
+        var next = 0;
+        foreach (var t in order)
+            if (next < free.Length && (t < ng || masks![maskOf[t - ng]].Pick == DyeablePick.Auto))
+                channel[t] = free[next++];
+
+        var all = new DyeablePart[n];
+        for (var p = 0; p < n; p++)
+        {
+            var t = order[p];
+            var share = used > 0 ? (float)((double)count[t] / used) : 0f;
+            all[p] = t < ng
+                ? new DyeablePart(p, colours.Mean[t], colours.Bright[t], share, inside[t] is { } q ? pairOf[q] : null, channel[t], colours.Flat[t])
+                : new DyeablePart(p, maskColours.Mean[t - ng], maskColours.Bright[t - ng], share, null, channel[t], maskColours.Flat[t - ng], masks![maskOf[t - ng]].Name);
+        }
+        return new DyeableAnalysis(fullW, fullH, labels, all, merged, domain == null);
+    }
+
+    /// <summary> A texel no mask part has, in <see cref="MaskStamps"/>' stamp. </summary>
+    private const byte NoMask = byte.MaxValue;
+
+    /// <summary> Set on a stamped texel the domain used, beside its mask part in the low bits. </summary>
+    private const byte UsedBit = 0x80;
+
+    /// <summary>
+    /// Per texel the mask part (0 up to <see cref="MaxParts"/> - 2) of the first mask that makes a part and has the texel inside, used or
+    /// not (<see cref="NoMask"/>: none), with <see cref="UsedBit"/> on the texels <paramref name="dom"/> uses; the list index of each mask
+    /// that makes a part; and the domain without the stamped texels, which the colours split. A mask makes a part when it has a used
+    /// texel no earlier such mask has; once <see cref="MaxParts"/> - 1 have, the rest are left out. Without a part, the stamp is empty
+    /// and the domain is <paramref name="dom"/>; with one, <paramref name="dom"/> itself is marked when <paramref name="owned"/>, else a copy.
+    /// </summary>
+    private static (byte[] Stamp, List<int> MaskOf, int[] Remainder) MaskStamps(IReadOnlyList<DyeablePartMask>? masks, int[] dom, bool owned)
+    {
+        var maskOf = new List<int>();
+        if (masks == null || masks.Count == 0)
+            return ([], maskOf, dom);
+        byte[]? stamp = null;
+        var rest = dom;
+        for (var m = 0; m < masks.Count && maskOf.Count < MaxParts - 1; m++)
+        {
+            var inside = masks[m].Inside;
+            if (inside.Length != dom.Length)
+                throw new ArgumentException($"the mask {masks[m].Name} is not at the diffuse's size", nameof(masks));
+            // A texel an earlier mask stamped is out of the rest already, so the rest's used texels are those no mask has.
+            var any = false;
+            for (var i = 0; i < rest.Length && !any; i++)
+                any = inside[i] && rest[i] >= 0;
+            if (!any)
+                continue;
+            if (stamp == null)
+            {
+                stamp = new byte[dom.Length];
+                Array.Fill(stamp, NoMask);
+                if (!owned)
+                    rest = (int[])dom.Clone();
+            }
+            var k = (byte)maskOf.Count;
+            maskOf.Add(m);
+            for (var i = 0; i < rest.Length; i++)
+            {
+                if (!inside[i] || stamp[i] != NoMask)
+                    continue;
+                if (rest[i] >= 0)
+                {
+                    stamp[i] = (byte)(k | UsedBit);
+                    rest[i] = -1;
+                }
+                else
+                {
+                    stamp[i] = k;
+                }
+            }
+        }
+        return (stamp ?? [], maskOf, rest);
+    }
+
+    /// <summary>
+    /// The colours of each mask part, as <see cref="PartColours"/> finds them, from its own used full-size texels: those on the work
+    /// texels' block centres when it has any there (as many as the work size reads), else all of them (a mask too thin for a centre).
+    /// </summary>
+    private static (Vector3[] Mean, Vector3[] Bright, bool[] Flat) MaskColours(byte[] bgra, byte[] stamp, int nm, int fullW, int factor)
+    {
+        var texelsOf = new List<int>[nm];
+        for (var k = 0; k < nm; k++)
+            texelsOf[k] = [];
+        var half = factor / 2;
+        static bool Used(byte s) => s != NoMask && (s & UsedBit) != 0;
+        for (var i = 0; i < stamp.Length; i++)
+            if (Used(stamp[i]) && i % fullW % factor == half && i / fullW % factor == half)
+                texelsOf[stamp[i] & ~UsedBit].Add(i);
+        var thin = texelsOf.Select(texels => texels.Count == 0).ToArray(); // no texel on a centre: all of its texels
+        if (thin.Any(t => t))
+            for (var i = 0; i < stamp.Length; i++)
+                if (Used(stamp[i]) && thin[stamp[i] & ~UsedBit])
+                    texelsOf[stamp[i] & ~UsedBit].Add(i);
+        var mean = new Vector3[nm];
+        var bright = new Vector3[nm];
+        var flat = new bool[nm];
+        for (var k = 0; k < nm; k++)
+        {
+            var texels = texelsOf[k];
+            var px = new byte[texels.Count * 4];
+            var lab = new Vector3[texels.Count];
+            for (var t = 0; t < texels.Count; t++)
+            {
+                Array.Copy(bgra, texels[t] * 4, px, t * 4, 4);
+                lab[t] = DyeableColour.SrgbToLab(Srgb(px, t));
+            }
+            var solid = new bool[texels.Count];
+            Array.Fill(solid, true);
+            var one = PartColours(new int[texels.Count], px, lab, solid, 1);
+            (mean[k], bright[k], flat[k]) = (one.Mean[0], one.Bright[0], one.Flat[0]);
+        }
+        return (mean, bright, flat);
+    }
+
+    /// <summary>
+    /// The colour parts of the work texels <paramref name="domLo"/> uses: the pair of every work texel (-1: none), the number of parts,
+    /// the pair each part sits inside and whether the cap merged parts. At most <paramref name="cap"/> parts, largest first.
+    /// </summary>
+    private static (int[] PairLo, int Count, int?[] Inside, bool Merged) ColourSplit(int[] cls, Vector3[] meanLab, Vector3[] lab, int[] domLo,
+        int w, int h, float tolerance, int cap, CancellationToken cancel)
+    {
+        var size = w * h;
+        var nc = JoinShades(cls, meanLab, tolerance);
 
         // the inside rule: connected regions of each class within each island, judged by a 2-texel ring
         var (reg, area) = DiffuseGrouping.TexelComponents(cls, domLo, w, h);
@@ -154,8 +362,8 @@ internal static class DyeableParts
 
         // the cap: inside keys and the others merge with each other only after every merge within one side (text and rim share a
         // mean, Rulings 35 and 45); identical logos on different colours still merge
-        var merged = nk > MaxParts;
-        var groupOfKey = merged ? DiffuseGrouping.WardMerge(keyMean, keyCount, 0, MaxParts, keys.Select(key => key.Surround >= 0 ? 1 : 0).ToArray())
+        var merged = nk > cap;
+        var groupOfKey = merged ? DiffuseGrouping.WardMerge(keyMean, keyCount, 0, cap, keys.Select(key => key.Surround >= 0 ? 1 : 0).ToArray())
             : Enumerable.Range(0, nk).ToArray();
         var ng = groupOfKey.Max() + 1;
         var groupCount = new double[ng];
@@ -179,9 +387,7 @@ internal static class DyeableParts
             if (pairLo[i] >= 0)
                 pairLo[i] = pairOfGroup[groupOfKey[keyOfRegion[pairLo[i]]]];
 
-        var parts = new DyeablePart[ng];
-        var pairLab = new Vector3[ng];
-        var colours = PartColours(pairLo, px, lab, solid, ng);
+        var inside = new int?[ng];
         for (var p = 0; p < ng; p++)
         {
             var g = groupAtPair[p];
@@ -190,17 +396,9 @@ internal static class DyeableParts
             var outer = sur >= 0 ? keyOuter[groupMain[g]] : -1;
             if (sur >= 0 && outer < 0 && keyIndex.TryGetValue((sur, -1), out var main))
                 outer = main;
-            int? inside = outer >= 0 && pairOfGroup[groupOfKey[outer]] != p ? pairOfGroup[groupOfKey[outer]] : null;
-            pairLab[p] = colours.MeanLab[p];
-            parts[p] = new DyeablePart(p, colours.Mean[p], colours.Bright[p], colours.Share[p], inside, p < 2 ? p : -1, colours.Flat[p]);
+            inside[p] = outer >= 0 && pairOfGroup[groupOfKey[outer]] != p ? pairOfGroup[groupOfKey[outer]] : null;
         }
-
-        cancel.ThrowIfCancellationRequested();
-        var pairHi = scaled ? UpsampleLabels(pairLo, domLo, lab, w, h, factor, domHi, fullW, fullH, diffuse.Bgra, pairLab) : pairLo;
-        Dilate(pairHi, null, fullW, fullH, int.MaxValue);
-        if (pairHi.Length > 0 && pairHi[0] < 0)
-            Array.Clear(pairHi); // nothing labelled at all
-        return new DyeableAnalysis(fullW, fullH, pairHi, parts, merged, domain == null);
+        return (pairLo, ng, inside, merged);
     }
 
     /// <summary> Classes of one colour under different baked shading join, largest first: a class joins the first larger class it

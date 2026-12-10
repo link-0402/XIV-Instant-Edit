@@ -78,6 +78,21 @@ internal sealed class TimelineSession
     /// <summary>The read of the workspace's actor's skin openings (<see cref="ReadOpenings"/>).</summary>
     public OpeningMeasure Openings { get; } = new();
 
+    /// <summary>
+    /// Reads where the soft areas' skin is on the GPose actor at an object index, as <see cref="ReadOpenings"/> reads its openings, for
+    /// impact layers; throws <see cref="IOException"/> with the problem. Set by the plugin, null without a game.
+    /// </summary>
+    public Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<ImpactBody>>? ReadImpactBody { get; set; }
+
+    /// <summary>The reads of the workspace's actor's skin running for the open clip's impact layers (<see cref="ReadImpactBody"/>).</summary>
+    public ImpactMeasure ImpactMeasure { get; } = new();
+
+    /// <summary>
+    /// The read of the workspace's actor's skin as it is drawn now, for an impact layer (<see cref="ReadImpactBody"/> on the actor, its
+    /// partner profile and the editing skeleton); null without a game, an actor or a skeleton. Set by the workspace.
+    /// </summary>
+    public Func<Func<CancellationToken, Task<ImpactBody>>?> ImpactRead { get; set; } = () => null;
+
     /// <summary>Whether the workspace acts on your own character, the one <see cref="MeasureClipBody"/> reads (<see cref="ClipMeasure.OwnBody"/>).</summary>
     public bool OwnBody => ClipMeasure.OwnBody(IsSelf, ActorIndex);
 
@@ -233,6 +248,8 @@ internal sealed class TimelineSession
     // The faces' own lengths by expression library for the open clip's collection, race and face (packFramesKey), the
     // libraries asked for and not read yet, and the one read running.
     private readonly Dictionary<string, ImmutableDictionary<string, int>> packFrames = new(StringComparer.OrdinalIgnoreCase);
+    // Lengths known before their library is read (SeedPackFrames): they stand for it until the read, which reads them from the file.
+    private readonly Dictionary<string, ImmutableDictionary<string, int>> packSeeds = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<string> packsAsked = [];
     private (string Pack, Task<ImmutableDictionary<string, int>> Task)? packRead;
     private (Guid Collection, string Race, string Face, string Clip)? packFramesKey;
@@ -254,7 +271,22 @@ internal sealed class TimelineSession
             return known;
         if (!string.Equals(packRead?.Pack, pack, StringComparison.OrdinalIgnoreCase) && !packsAsked.Contains(pack, StringComparer.OrdinalIgnoreCase))
             packsAsked.Add(pack);
-        return null;
+        return packSeeds.GetValueOrDefault(pack);
+    }
+
+    /// <summary>
+    /// The face <paramref name="motion"/> of library <paramref name="pack"/> is <paramref name="frames"/> long, as a save into it just wrote
+    /// it, for the open clip (<see cref="KeepPackFrames"/> having run for it): <see cref="PackFrames"/> knows it at once, also before and
+    /// after the library is read.
+    /// </summary>
+    public void SeedPackFrames(string pack, string motion, int frames)
+    {
+        if (packFramesKey == null)
+            return;
+        packSeeds[pack] = (packSeeds.GetValueOrDefault(pack) ?? ImmutableDictionary<string, int>.Empty).SetItem(motion, frames);
+        if (packFrames.TryGetValue(pack, out var known))
+            packFrames[pack] = known.SetItem(motion, frames);
+        PackFramesVersion++;
     }
 
     /// <summary>
@@ -271,6 +303,7 @@ internal sealed class TimelineSession
         {
             packFramesKey = key;
             packFrames.Clear();
+            packSeeds.Clear();
             packsAsked.Clear();
             packRead = null;
             PackFramesVersion++;
@@ -280,7 +313,8 @@ internal sealed class TimelineSession
             packRead = null;
             if (done.Task.Exception is { } error)
                 Log.Debug(error, $"Could not read the face lengths of {done.Pack}.");
-            packFrames[done.Pack] = done.Task.IsCompletedSuccessfully ? done.Task.Result : ImmutableDictionary<string, int>.Empty;
+            var read = done.Task.IsCompletedSuccessfully ? done.Task.Result : ImmutableDictionary<string, int>.Empty;
+            packFrames[done.Pack] = packSeeds.TryGetValue(done.Pack, out var seeds) ? seeds.SetItems(read) : read;
             PackFramesVersion++;
         }
         if (packRead != null || packsAsked.Count == 0 || packFramesKey is not { } wanted || Animations is not { } service)
@@ -318,6 +352,40 @@ internal sealed class TimelineSession
             token), token);
         expressionFacesRead = (wanted, task, cancel);
         return task;
+    }
+
+    // The expressions a library save can be used for (Use for), read from the game's data once; and whether a failed read was logged.
+    private Task<ImmutableArray<ExpressionChoice>>? expressionChoices;
+    private bool expressionChoicesLogged;
+
+    /// <summary>
+    /// The expressions a face saved into a library can be used for (<see cref="ExpressionUse.Choices"/>), read once off the framework thread,
+    /// an expression whose timeline can't be read left out; the default while the read runs, empty when it failed (until
+    /// <see cref="RetryExpressionChoices"/>).
+    /// </summary>
+    public ImmutableArray<ExpressionChoice> ExpressionChoices()
+    {
+        var read = expressionChoices ??= Task.Run(() => ExpressionUse.Choices(
+            global::InstantEdit.Services.Animations.Timeline.ExpressionFaces.Standalone(AnimationLibrary.Read(Data)), path => Data.GetFile(path)?.Data,
+            (key, e) => Log.Debug(e, $"Use for leaves out {key}: its timeline couldn't be read.")));
+        if (!read.IsCompleted)
+            return default;
+        if (read.IsCompletedSuccessfully)
+            return read.Result;
+        if (!expressionChoicesLogged)
+            Log.Warning(read.Exception, "Couldn't read the expressions for Use for.");
+        expressionChoicesLogged = true;
+        return [];
+    }
+
+    /// <summary>The save popup opened: a read of the expressions that failed is tried again.</summary>
+    public void RetryExpressionChoices()
+    {
+        if (expressionChoices is { IsCompleted: true, IsCompletedSuccessfully: false })
+        {
+            expressionChoices = null;
+            expressionChoicesLogged = false;
+        }
     }
 
     /// <summary>Stops and forgets the expression faces' read and the mouth shapes' read: the clip or the window closes.</summary>
@@ -508,10 +576,13 @@ internal sealed class TimelineSession
     /// </summary>
     public Func<bool> HitsWait { get; set; } = () => false;
 
-    /// <summary>Where a penetration layer's stroke hits stand and how many it placed, by layer key, for its panel. Set by the workspace.</summary>
+    /// <summary>Where a penetration or impact layer's hits stand and how many it placed, by layer key, for its panel. Set by the workspace.</summary>
     public Func<string, (StrokeHitState State, int Count)> StrokeHitsOf { get; set; } = _ => (StrokeHitState.Waiting, 0);
 
-    /// <summary>Opens the sound picker for a penetration layer's stroke sound, by layer key. Set by the workspace.</summary>
+    /// <summary>The frames of an impact layer's hits last found, by layer key, for the ticks on its bar (<see cref="StrokeHitBuilds.Ticks"/>). Set by the workspace.</summary>
+    public Func<string, System.Collections.Immutable.ImmutableArray<int>> HitTicksOf { get; set; } = _ => [];
+
+    /// <summary>Opens the sound picker for a penetration or impact layer's hit sound, by layer key. Set by the workspace.</summary>
     public Action<string> ChooseStrokeSound { get; set; } = _ => { };
 
     /// <summary>
@@ -537,6 +608,9 @@ internal sealed class TimelineSession
 
     /// <summary>The Penetration layer picker the Add menus open and the penetration panel asks for partners; set by the workspace.</summary>
     public PenetrationPicker? PenetrationPicker { get; set; }
+
+    /// <summary>The Impact layer picker; set by the workspace.</summary>
+    public ImpactPicker? ImpactPicker { get; set; }
 
     /// <summary>Copies and syncs layers with the other actors' clips, for the layer menu; set by the workspace.</summary>
     public LayerShare? LayerShare { get; set; }

@@ -116,7 +116,7 @@ internal static class TimelineWindowViewsFixture
             "without IK the gizmo moves a hand plainly, and the IK tip says what ticking it does");
         check(Choice(offset, "j_te_l", true).Drags && Choice(offset, PinChains.Hips, true).Drags,
             "with IK the gizmo drags a hand and the hips");
-        check(Choice(offset, PinChains.Hips, true).IkTip == "The gizmo moves the hips. Ticked bones stay put." &&
+        check(Choice(offset, PinChains.Hips, true).IkTip == "The gizmo moves the hips, the ball turns them. Ticked bones stay put." &&
               Choice(offset, "j_te_l", true).IkTip == "The gizmo drags the bone; the limb above bends to follow.",
             "IK says what the drag does");
         check(Choice(turnOnly, "j_te_l", false) is { Drags: false, IkEnabled: true } && Choice(turnOnly, "j_te_l", true) is { Drags: true },

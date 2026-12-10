@@ -214,28 +214,45 @@ internal sealed class TextureSessionsTab
     /// </summary>
     public void DuplicateIntoSourceMod(ResourceView texture, ResourceView material, ActorView actor)
     {
-        if (!IsTextureRow(texture) || !FromOtherMod(texture, material) || TextureCopyBlock(texture, material) is not null || !Busy.TryEnter())
+        if (!FromOtherMod(texture, material))
+            return;
+        var name = Path.GetFileName(texture.GamePath);
+        var mod = UiText.Safe(material.SourceLabel, material.SourceModDirectory);
+        CopyForMaterial(texture, material, actor, $"{name} copied into {mod}.", $"Could not copy {name} into {mod}");
+    }
+
+    /// <summary>
+    /// Gives <paramref name="material"/> its own copy of the texture, unchanged, in the material's mod; every other
+    /// material that names the texture keeps the original.
+    /// </summary>
+    public void MakeUnique(ResourceView texture, ResourceView material, ActorView actor)
+    {
+        var name = Path.GetFileName(texture.GamePath);
+        CopyForMaterial(texture, material, actor, $"{name} is now unique to {Path.GetFileName(material.GamePath)}.", $"Could not make {name} unique");
+    }
+
+    /// <summary> Writes the texture's copy for the material without opening a session, and reports it in the feed. </summary>
+    private void CopyForMaterial(ResourceView texture, ResourceView material, ActorView actor, string done, string failed)
+    {
+        if (!IsTextureRow(texture) || TextureCopyBlock(texture, material) is not null || !Busy.TryEnter())
             return;
         var request = TextureRequest(texture, actor) with
         {
             Copy = new TextureCopyMaterial(material.GamePath, material.SourceModDirectory, material.SourceModRootPath, material.SourceRelativePath),
         };
-        var name = Path.GetFileName(texture.GamePath);
-        var mod = UiText.Safe(material.SourceLabel, material.SourceModDirectory);
         _ = Task.Run(async () =>
         {
             try
             {
                 var refresh = await _textures.DuplicateIntoModAsync(request).ConfigureAwait(false);
                 var attention = refresh.Contains("attention", StringComparison.Ordinal);
-                _feed.SetTextureStatus(attention ? $"{name} copied into {mod}. {refresh}" :$"{name} copied into {mod}.",
-                    attention ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
+                _feed.SetTextureStatus(attention ? $"{done} {refresh}" : done, attention ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
             }
             catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
             catch (Exception error)
             {
-                _log.Warning(error, "Could not duplicate a texture into its material's mod.");
-                _feed.SetTextureStatus($"Could not copy {name} into {mod}: {error.Message}", FeedbackSeverity.Error);
+                _log.Warning(error, "Could not copy a texture for its material.");
+                _feed.SetTextureStatus($"{failed}: {error.Message}", FeedbackSeverity.Error);
             }
             finally { Busy.Exit(); }
         });

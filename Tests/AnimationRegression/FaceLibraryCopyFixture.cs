@@ -1,5 +1,6 @@
 using System.Collections.Immutable;
 using InstantEdit.Models;
+using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 using InstantEdit.Ui.Timeline;
 
@@ -102,6 +103,12 @@ internal static class FaceLibraryCopyFixture
         check(savedTip != LibrarySaveRules.Tooltip(false, "My Faces", false, "cfxf_grin") && savedTip.Contains("My Faces") && savedTip.Contains("cfxf_grin") &&
               LibrarySaveRules.Tooltip(true, "Evening Faces", true, "cfxf_grin") != LibrarySaveRules.Tooltip(true, "Evening Faces", false, "cfxf_grin"),
             "Save's tooltip says whether the face is saved or copied, and into which library");
+        var saved = new FaceCopyOutcome(Guid.NewGuid(), "My Faces", ["cfxf_grin"], [], [], [], "ie_0a1b2c3d");
+        check(LibrarySaveRules.OnEvent(true, true, saved) && LibrarySaveRules.OnEvent(true, true, saved with { ExpressionError = "Some races play no face with it." }) &&
+              !LibrarySaveRules.OnEvent(false, true, saved) && !LibrarySaveRules.OnEvent(true, false, saved),
+            "a library save goes Back onto its face event with Use on this event, also when Use for reports a problem");
+        check(!LibrarySaveRules.OnEvent(true, true, saved with { ExpressionError = "Smile's mod wasn't made.", Cancelled = true }),
+            "a cancelled Use for leaves the face open: no Back, no switch");
 
         check(FaceLibraryCopy.NameProblem("cfxf_grin", "cfxf_grin") == null && FaceLibraryCopy.NameProblem("cfxf_grin", "cfxf_big_grin2") == null &&
               FaceLibraryCopy.NameProblem("cfxl_lip_a", "cfxl_lip_b") == null,

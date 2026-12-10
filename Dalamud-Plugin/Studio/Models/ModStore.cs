@@ -402,6 +402,13 @@ internal sealed class ModStore : IPackStore
     // Baselines
     // ─────────────────────────────────────────────────────────────────────────
 
+    /// <summary>
+    /// The files an item makes as last read, each by the option carrying it and its game path; null when
+    /// the read has no such item.
+    /// </summary>
+    public IReadOnlyList<(OptionRef Option, string GamePath)>? FilesOf(uint key)
+        => Baseline(key)?.Files.Values.Select(recipe => (OptionRef.Parse(recipe.Option), PathNormalizer.GamePath(recipe.GamePath))).ToList();
+
     /// <summary>The compile of an item as last read; null when the read has no such item.</summary>
     private LiveCompile? Baseline(uint key)
     {

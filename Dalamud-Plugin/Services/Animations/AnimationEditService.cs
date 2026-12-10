@@ -45,6 +45,8 @@ internal sealed partial class AnimationEditService : IDisposable
     public AnimationFiles Files { get; }
     /// <summary>The hand shapes the user saved from a posed hand.</summary>
     public HandShapeLibrary HandShapes { get; }
+    /// <summary>The Timeline bone layers the user saved as presets.</summary>
+    public LayerPresetLibrary LayerPresets { get; }
     /// <summary>Which attach point each prop model is held with, learned from props seen held.</summary>
     internal PropAttachTypes PropTypes { get; }
     public bool Busy => !work.IsCompleted;
@@ -131,6 +133,7 @@ internal sealed partial class AnimationEditService : IDisposable
             new LoopFades(configDirectory, message => log.Warning("{Message}", message)));
         Files = new AnimationFiles(framework, objects, penumbra, resources, skeletons);
         HandShapes = new HandShapeLibrary(configDirectory, message => log.Warning("{Message}", message));
+        LayerPresets = new LayerPresetLibrary(Path.Combine(configDirectory, "LayerPresets"), message => log.Warning("{Message}", message));
         PropTypes = new PropAttachTypes(configDirectory, message => log.Warning("{Message}", message));
     }
 

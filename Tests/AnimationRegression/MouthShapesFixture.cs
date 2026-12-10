@@ -704,7 +704,7 @@ internal static class MouthShapesFixture
         check(Message(() => MotionEvaluator.Validate(pose)) == "The bone layer Pose 1 can't have mouth shapes." &&
               Message(() => MotionEvaluator.Validate(layer with { Mouth = null })) == "The bone layer Mouth shapes 1 has no mouth shapes.",
             "a misplaced or missing mouth says which");
-        check(Message(() => MotionEvaluator.Validate(layer with { Kind = (MotionLayerKind)20 })) == "A bone layer can't be read.",
+        check(Message(() => MotionEvaluator.Validate(layer with { Kind = Enum.GetValues<MotionLayerKind>().Max() + 1 })) == "A bone layer can't be read.",
             "a kind number this build doesn't know (as an older build reads 19) can't be read");
         check((byte)MotionLayerKind.MouthShapes == 19 && Layer(mouth).Mouth == mouth &&
               new MotionLayer("m2", MotionLayerKind.Offset, "Offset 1", 0, 60, 0, 0, 1, PoseComponents.All, MotionInterpolation.Linear).Mouth == null &&

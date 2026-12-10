@@ -270,19 +270,11 @@ internal static class BuilderDyeableScenarios
     {
         var hair = MaterialSetup.FromPreset(Preset("Hair"), "mt_c0101h0001_hir_a");
         hair.Textures.Add(new TextureSlot { Type = TextureType.Diffuse });
-        Check(!DyeableSetup.Offers(hair, hair.Textures.Last()), "a hair material is not offered Make dyeable");
-
-        var (mat, diffuse) = GearWithoutIndex();
-        Check(DyeableSetup.Offers(mat, diffuse), "a builder gear diffuse is offered Make dyeable");
-        diffuse.UseVariants = true;
-        Check(!DyeableSetup.Offers(mat, diffuse), "a diffuse of variants is not offered Make dyeable");
-        diffuse.UseVariants = false;
-        Check(!DyeableSetup.Offers(mat, mat.Textures.Single(t => t.Type == TextureType.Normal)), "a normal slot is not offered Make dyeable");
+        Check(DyeableSetup.OfferOf(hair, hair.Textures.Last(), builds: true) == DyeableOffer.Hidden, "a hair material is not offered Make dyeable");
 
         var fromMod = GearWithoutIndex();
         fromMod.Mat.FromMod = "chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl";
-        Check(!DyeableSetup.Offers(fromMod.Mat, fromMod.Diffuse), "a material read from a mod is not offered Make dyeable");
-        Check(!DyeableSetup.Offers(null, diffuse), "a slot without a material is not offered Make dyeable");
+        Check(DyeableSetup.OfferOf(fromMod.Mat, fromMod.Diffuse, builds: true) == DyeableOffer.Hidden, "a material read from a mod is not offered Make dyeable");
 
         var legacy = GearWithoutIndex();
         DyeableSetup.Enable(legacy.Mat, legacy.Diffuse);
@@ -291,8 +283,8 @@ internal static class BuilderDyeableScenarios
     }
 
     /// <summary>
-    /// The slot editor shows Dyeable only where the writers build it: never for Edit mode's own materials, greyed out on a
-    /// diffuse of variants, and kept on a slot that is dyeable.
+    /// The slot editor shows Dyeable only where the writers build it: never for Edit mode's own materials, on a diffuse of
+    /// variants too, and kept on a slot that is dyeable.
     /// </summary>
     private static void DyeableShowsWhereItIsBuilt()
     {
@@ -300,7 +292,7 @@ internal static class BuilderDyeableScenarios
         Check(DyeableSetup.OfferOf(mat, diffuse, builds: true) == DyeableOffer.Offered, "a builder gear diffuse offers Dyeable");
         Check(DyeableSetup.OfferOf(mat, diffuse, builds: false) == DyeableOffer.Hidden, "a material made in Edit mode does not");
         diffuse.UseVariants = true;
-        Check(DyeableSetup.OfferOf(mat, diffuse, builds: true) == DyeableOffer.OneDiffuseOnly, "a diffuse of variants shows it greyed out");
+        Check(DyeableSetup.OfferOf(mat, diffuse, builds: true) == DyeableOffer.Offered, "a diffuse of variants offers it too");
         Check(DyeableSetup.OfferOf(mat, diffuse, builds: false) == DyeableOffer.Hidden, "but not in Edit mode");
         diffuse.UseVariants = false;
         Check(DyeableSetup.OfferOf(mat, mat.Textures.Single(t => t.Type == TextureType.Normal), builds: true) == DyeableOffer.Hidden,

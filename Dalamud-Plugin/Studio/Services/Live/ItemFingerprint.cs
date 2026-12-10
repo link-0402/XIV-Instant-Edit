@@ -68,6 +68,8 @@ internal static class ItemFingerprint
             meta[nameof(ItemMeta.VanillaModelsOff)] = new JArray(off.Select(t => t.ToString()).Order(StringComparer.Ordinal));
         if (meta[nameof(ItemMeta.EstByRace)] is JObject est)
             meta[nameof(ItemMeta.EstByRace)] = new JObject(est.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
+        if (meta[nameof(ItemMeta.Effect)] is JObject effect && effect[nameof(ItemEffectSetup.Files)] is JObject effectFiles)
+            effect[nameof(ItemEffectSetup.Files)] = new JObject(effectFiles.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
 
         return json.ToString(Formatting.None);
     }

@@ -53,7 +53,8 @@ internal static class ModBuildScenarios
         DefaultsFollowTheStash(root);
         ApplyMakesItDyeable(root);
         KeepDiffusesChangesNothing(root);
-        VariantsAreNeverMadeDyeable(root);
+        VariantsAreMadeDyeableWhenChosen(root);
+        FitRemembersPartMasks(root);
         OnePendingFitAtATime();
         AStalePendingFitIsDropped();
         MetalPresetIsGoldWithPlaceholders();
@@ -61,11 +62,14 @@ internal static class ModBuildScenarios
         FitsTakeTheFirstModel();
         FitsApplyOnlyWhileStillWanted(root);
         FitReadsTheModelAndTheStash(root);
+        FitFindsMapsInFoldersOfTheirOwn(root);
+        FitTakesTheMaterialsOwnMaps(root);
         LaterFitReplacesTheEarlierOne();
         FitLooksInTheStashFolders();
         ColladaDiffusesAreFound(root);
         DeepColladaIsLeftOut(root);
         ColladaMaterialsStayInTheirFolder(root);
+        ColladaRipsShareAFolder(root);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -174,6 +178,12 @@ internal static class ModBuildScenarios
         Require(hair.Textures[0] is { UseDiffuseNormal: true } && hair.Textures[0].SourcePath == diffuse
                 && hairMask is { UseHairDiffuseMask: true } && hairMask.SourcePath == diffuse && hairMask.NormalSourcePath == baseMask,
             "the base mask picked in Settings becomes the base the diffuse is laid into");
+        var baseNormal = FitFile(root, "base_normal.png");
+        PortSession.FitDefaults(hair, baseMask, Path.Combine(root, "fit", "moved_normal.png"));
+        Require(string.IsNullOrEmpty(hair.Textures[0].NormalSourcePath), "a base normal moved or deleted since Settings picked it is left out");
+        PortSession.FitDefaults(hair, baseMask, baseNormal);
+        Require(hair.Textures[0] is { UseDiffuseNormal: true, UseAlphaOverlay: false } && hair.Textures[0].SourcePath == diffuse && hair.Textures[0].NormalSourcePath == baseNormal,
+            "the base normal picked in Settings becomes the base the hair's alpha is laid over");
 
         var tail = MaterialFit.Fit(new[] { "/Tail.mtrl" }, TexturesFor, new FeatureSubject(SubjectKind.Tail, female, 1), female, otherPreset: null);
         Require(tail.Materials.Single() is { ShaderType: ShaderType.Character } fallback && Types(fallback) == "Diffuse, Normal, Mask, Index" && tail.WithDiffuse == 1,
@@ -213,6 +223,14 @@ internal static class ModBuildScenarios
         PortSession.FitDefaults(moved, Path.Combine(root, "fit", "moved_mask.png"));
         Require(moved.Textures.Single(t => t.Type == TextureType.Mask) is { UseWhiteDummy: true, SourcePath: "" },
             "a base mask that is gone leaves the mask's placeholder");
+        var baseNormal = FitFile(root, "base_normal.png");
+        var withBase = Hair();
+        PortSession.FitDefaults(withBase, baseMask, baseNormal);
+        Require(NormalOf(withBase) is { UseAlphaOverlay: true, UseWhiteDummy: false, UseDiffuseNormal: false } b && b.SourcePath == baseNormal && b.AlphaSourcePath == alpha,
+            "with no diffuse the normal is the base normal with the alpha map added");
+        var texBase = Hair();
+        PortSession.FitDefaults(texBase, baseMask, FitFile(root, "base_normal.tex"));
+        Require(NormalOf(texBase) is { UseAlphaOverlay: false, UseWhiteDummy: false }, "a game .tex base normal takes no alpha map");
 
         asked.Clear();
         var withDiffuse = MaterialFit.Fit(new[] { "/Hair.mtrl" }, _ => FoundTextures.Of(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse }),
@@ -382,20 +400,113 @@ internal static class ModBuildScenarios
         Require(DyeableFit.Apply(fit, Array.Empty<DyeableChoice>()) == 0 && fit.Materials.Select(Slots).SequenceEqual(before), "nor with no choices");
     }
 
-    /// <summary>A material whose diffuse has colour variants keeps them, even with Dyeable chosen; its normal choice still applies.</summary>
-    private static void VariantsAreNeverMadeDyeable(string root)
+    /// <summary>
+    /// A material whose diffuse has colour variants is not made dyeable by default. Chosen, it is made dyeable from the diffuse
+    /// picked (the first when none is), its other variants dropped, and its normal is made from that diffuse. Unchosen, it keeps
+    /// its variants and its normal comes from the first.
+    /// </summary>
+    private static void VariantsAreMadeDyeableWhenChosen(string root)
     {
         var diffuse = FitFile(root, "dye_top_d.png");
-        var fit = MaterialFit.Fit(new[] { "/Top.mtrl" }, _ => new FoundTextures(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse },
-            new[] { diffuse, FitFile(root, "dye_top_blue.png") }), FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null);
+        var blue = FitFile(root, "dye_top_blue.png");
+        MaterialFitResult Fit() => MaterialFit.Fit(new[] { "/Top.mtrl" }, _ => new FoundTextures(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse },
+            new[] { diffuse, blue }), FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null);
+
+        var fit = Fit();
         var top = fit.Materials[0];
         var slot = top.Textures.Single(t => t.Type == TextureType.Diffuse);
-        Require(fit.Candidates.Single() is { HasVariants: true } && slot.UseVariants, "the fit gives the diffuse its variants");
-        var made = DyeableFit.Apply(fit, new[] { new DyeableChoice(0, true, true) });
-        Require(made == 0 && slot is { UseVariants: true, UseDyeable: false } && DyeableSetup.DiffuseOf(top) == null,
-            $"a diffuse of variants is not made dyeable and keeps its variants ({made}, {Slots(top)})");
-        Require(top.Textures.Single(t => t.Type == TextureType.Normal) is { UseDiffuseNormal: true } normal && normal.SourcePath == diffuse,
-            "its normal is still made from the first variant");
+        Require(fit.Candidates.Single() is { HasVariants: true } c && c.Diffuses.SequenceEqual(new[] { diffuse, blue }) && slot.UseVariants,
+            "the fit gives the diffuse its variants, and the candidate lists them, the first first");
+        Require(!DyeableFit.Defaults(fit.Candidates).Single().Dyeable, "a diffuse of variants is not made dyeable by default");
+        var made = DyeableFit.Apply(fit, new[] { new DyeableChoice(0, true, true, From: blue) });
+        Require(made == 1 && slot is { UseVariants: false, UseDyeable: true, VariantPaths.Count: 0, VariantGroup: null } && slot.SourcePath == blue
+                && ReferenceEquals(DyeableSetup.DiffuseOf(top), slot),
+            $"chosen, it is made dyeable from the diffuse picked, its other variants dropped ({made}, {Slots(top)})");
+        Require(top.Textures.Single(t => t.Type == TextureType.Normal) is { UseDiffuseNormal: true } normal && normal.SourcePath == blue,
+            "its normal is made from the diffuse picked");
+
+        var first = Fit();
+        DyeableFit.Apply(first, new[] { new DyeableChoice(0, true, false, From: Path.Combine(root, "fit", "not_a_variant.png")) });
+        Require(first.Materials[0].Textures.Single(t => t.Type == TextureType.Diffuse) is { UseDyeable: true, UseVariants: false } firstSlot && firstSlot.SourcePath == diffuse,
+            "a pick that is none of its diffuses makes it dyeable from the first");
+
+        var kept = Fit();
+        DyeableFit.Apply(kept, new[] { new DyeableChoice(0, false, true, From: blue) });
+        var keptSlot = kept.Materials[0].Textures.Single(t => t.Type == TextureType.Diffuse);
+        Require(keptSlot is { UseVariants: true, UseDyeable: false } && keptSlot.VariantPaths.SequenceEqual(new[] { diffuse, blue })
+                && kept.Materials[0].Textures.Single(t => t.Type == TextureType.Normal) is { UseDiffuseNormal: true } keptNormal && keptNormal.SourcePath == diffuse,
+            "unchosen, it keeps its variants and its normal is made from the first");
+    }
+
+    /// <summary>
+    /// The fit job puts the part masks its meshes draw on onto the diffuse slot, each on Auto, so Keep diffuses and a material left
+    /// undyed remember them; made dyeable with Masks unticked, the slot drops them.
+    /// </summary>
+    private static void FitRemembersPartMasks(string root)
+    {
+        var fitFolder = Path.Combine(root, "fit");
+        var diffuse = StashMap(new StashManifest(), fitFolder, "mask_top_d.png", TexturePurpose.Diffuse, 200);
+        var belt = Path.Combine(fitFolder, "Mask_Belt.png");
+        var lace = Path.Combine(fitFolder, "Mask_Lace.png");
+        foreach (var mask in new[] { belt, lace })
+        {
+            // Black with a white band: a part mask.
+            using var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(8, 8, new SixLabors.ImageSharp.PixelFormats.Rgba32(0, 0, 0, 255));
+            for (var x = 0; x < 8; x++)
+                image[x, 2] = new SixLabors.ImageSharp.PixelFormats.Rgba32(255, 255, 255, 255);
+            SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, mask);
+        }
+        var broken = Path.Combine(fitFolder, "Mask_Broken.png");
+        File.WriteAllBytes(broken, new byte[] { 1 });
+        MaterialFitResult Fitted()
+        {
+            var item = new PortItem(FitGear());
+            var fit = MaterialFit.Fit(new[] { "/Top.mtrl" }, _ => new FoundTextures(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse },
+                new[] { diffuse }) { PartMasks = new[] { belt, broken, lace, Path.Combine(fitFolder, "Mask_Gone.png") } }, FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null);
+            // No model to read, so no mesh draws the material: every black-and-white mask the stash found is kept.
+            return MaterialFitJobs.WithPartMasks(fit, FitRequest(item, Path.Combine(fitFolder, "no_model.mdl")));
+        }
+        static TextureSlot Diffuse(MaterialFitResult fit) => fit.Materials[0].Textures.Single(t => t.Type == TextureType.Diffuse);
+
+        var auto = InstantEdit.Services.Materials.DyeablePick.Auto;
+        var kept = Fitted();
+        Require(kept.Candidates.Single().Masks.SequenceEqual(new[] { belt, lace })
+                && Diffuse(kept).DyeableMasks.Select(m => (m.Path, m.Dye)).SequenceEqual(new[] { (belt, auto), (lace, auto) }),
+            $"part masks: the fit puts the readable masks on disk on the candidate and its diffuse slot, each on Auto ({string.Join(", ", Diffuse(kept).DyeableMasks.Select(m => m.Path))})");
+        Require(DyeableFit.Defaults(kept.Candidates).Single().Masks, "part masks: the window ticks them");
+        Require(DyeableFit.Apply(kept, Array.Empty<DyeableChoice>()) == 0 && Diffuse(kept).DyeableMasks.Count == 2, "part masks: Keep diffuses keeps them on the slot");
+        var undyed = Fitted();
+        Require(DyeableFit.Apply(undyed, new[] { new DyeableChoice(0, false, false, Masks: false) }) == 0 && Diffuse(undyed).DyeableMasks.Count == 2,
+            "part masks: a material left unticked remembers them, Masks unticked or not");
+        var withMasks = Fitted();
+        Require(DyeableFit.Apply(withMasks, new[] { new DyeableChoice(0, true, false) }) == 1 && Diffuse(withMasks) is { UseDyeable: true, DyeableMasks.Count: 2 },
+            "part masks: made dyeable, it keeps them");
+        var without = Fitted();
+        Require(DyeableFit.Apply(without, new[] { new DyeableChoice(0, true, false, Masks: false) }) == 1 && Diffuse(without) is { UseDyeable: true, DyeableMasks.Count: 0 },
+            "part masks: made dyeable with Masks unticked, it drops them");
+        var none = MaterialFit.Fit(new[] { "/Top.mtrl" }, _ => FoundTextures.Of(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse }),
+            FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null);
+        Require(ReferenceEquals(MaterialFitJobs.WithPartMasks(none, FitRequest(new PortItem(FitGear()), "none.mdl")), none) && Diffuse(none).DyeableMasks.Count == 0,
+            "part masks: a fit with none found is left as it is");
+
+        // A step that fails (here a request without its subject) loses no fit: it is kept with no masks, and none half written.
+        var failing = MaterialFit.Fit(new[] { "/Top.mtrl" }, _ => new FoundTextures(new Dictionary<TexturePurpose, string> { [TexturePurpose.Diffuse] = diffuse },
+            new[] { diffuse }) { PartMasks = new[] { belt, lace } }, FitGear(), RaceInfo.BaseFor(PlayerGender.Female), otherPreset: null);
+        Exception? warned = null;
+        var failed = MaterialFitJobs.WithPartMasks(failing, FitRequest(new PortItem(FitGear()), "none.mdl") with { Subject = null! },
+            warn: (ex, _) => warned = ex);
+        Require(failed.Materials.Count == failing.Materials.Count && failed.Candidates.Count == 1 && failed.Candidates[0].Masks.Count == 0
+                && Diffuse(failed).DyeableMasks.Count == 0 && warned != null, "part masks: when finding them fails, the fit is kept without them, and says why");
+        var cancelled = false;
+        try
+        {
+            MaterialFitJobs.WithPartMasks(failing, FitRequest(new PortItem(FitGear()), "none.mdl"), new CancellationToken(canceled: true));
+        }
+        catch (OperationCanceledException)
+        {
+            cancelled = true;
+        }
+        Require(cancelled, "part masks: a cancelled fit stops there");
     }
 
     /// <summary>A fit waiting for the user is dropped once its item no longer wants it, and kept while it does.</summary>
@@ -655,6 +766,197 @@ internal static class ModBuildScenarios
             "nor does a broken model from outside the stash warn when dropped");
     }
 
+    /// <summary>
+    /// A Unity outfit that keeps each map type in a folder of its own (Texture/BaseColor/P1, Texture/Opacity): its materials
+    /// use the opacity through a property no slot has, so the stash lists it as Other under them. The fit still finds each
+    /// set's opacity and roughness, from the folder the model's material came from, for a model in a loose folder merged
+    /// with the extraction and for one saved inside it.
+    /// </summary>
+    private static void FitFindsMapsInFoldersOfTheirOwn(string root)
+    {
+        var stash = Path.GetFullPath(Path.Combine(root, "fit-maps-stash"));
+        var loose = Path.GetFullPath(Path.Combine(root, "fit-maps-loose"));
+        foreach (var folder in new[] { stash, loose })
+            if (Directory.Exists(folder))
+                Directory.Delete(folder, true);
+        var outfit = Path.Combine(stash, "Outfit");
+        var extra  = Path.Combine(stash, "Extra");
+
+        var unity = new StashManifest { Source = @"C:\p\Outfit.unitypackage", SourceKind = "unity", ExtractedUtc = DateTime.UtcNow };
+        string[] p1 = ["P1_Default", "P1_Red"];
+        StashMap(unity, outfit, "Texture/BaseColor/P1/P1_Default.png", TexturePurpose.Diffuse, 200, "P1_Default");
+        StashMap(unity, outfit, "Texture/BaseColor/P1/P1_Color.png", TexturePurpose.Diffuse, 150, "P1_Red");
+        StashMap(unity, outfit, "Texture/Normal/P1_Normal.png", TexturePurpose.Normal, 128, p1);
+        var p1Opacity = StashMap(unity, outfit, "Texture/Opacity/P1_Opacity.png", TexturePurpose.Other, 70, p1);
+        var p1Rough   = StashMap(unity, outfit, "Texture/Roughness/P1_Roughness.png", TexturePurpose.Mask, 90, p1);
+        var p1Metal   = StashMap(unity, outfit, "Texture/Metallic/P1_Metallic.png", TexturePurpose.Mask, 255, p1);
+        var p1Ao      = StashMap(unity, outfit, "Texture/AO/P1_AO.png", TexturePurpose.Occlusion, 200, p1);
+        StashMap(unity, outfit, "Texture/BaseColor/P2/P2_Default.png", TexturePurpose.Diffuse, 200, "P2_Default");
+        StashMap(unity, outfit, "Texture/Normal/P2_Normal.png", TexturePurpose.Normal, 128, "P2_Default");
+        var p2Opacity = StashMap(unity, outfit, "Texture/Opacity/P2_Opacity.png", TexturePurpose.Other, 255, "P2_Default");
+        StashMap(unity, outfit, "Texture/BaseColor/P3/P3_Default.png", TexturePurpose.Diffuse, 200, "P3_Default");
+        StashMap(unity, outfit, "Texture/Normal/P3_Normal.png", TexturePurpose.Normal, 128, "P3_Default");
+        // Named as an opacity map, but listed as a diffuse: a diffuse with an alpha of its own, never the set's opacity.
+        StashMap(unity, outfit, "Texture/Opacity/P3_Alpha.png", TexturePurpose.Diffuse, 70, "P3_Default");
+        unity.Materials.Add(StashMaterialOf("P1_Default", (TexturePurpose.Diffuse, "Texture/BaseColor/P1/P1_Default.png"), (TexturePurpose.Normal, "Texture/Normal/P1_Normal.png"),
+            (TexturePurpose.Mask, "Texture/Metallic/P1_Metallic.png"), (TexturePurpose.Occlusion, "Texture/AO/P1_AO.png")));
+        unity.Materials.Add(StashMaterialOf("P1_Red", (TexturePurpose.Diffuse, "Texture/BaseColor/P1/P1_Color.png")));
+        unity.Materials.Add(StashMaterialOf("P2_Default", (TexturePurpose.Diffuse, "Texture/BaseColor/P2/P2_Default.png"), (TexturePurpose.Normal, "Texture/Normal/P2_Normal.png")));
+        unity.Materials.Add(StashMaterialOf("P3_Default", (TexturePurpose.Diffuse, "Texture/BaseColor/P3/P3_Default.png"), (TexturePurpose.Normal, "Texture/Normal/P3_Normal.png")));
+        unity.Write(outfit);
+
+        // Another extraction with a material of the same name, its opacity listed under it: it sorts first, but isn't P1's.
+        var other = new StashManifest { Source = @"C:\p\Extra.unitypackage", SourceKind = "unity", ExtractedUtc = DateTime.UtcNow };
+        StashMap(other, extra, "Texture/BaseColor/P1/P1_Default.png", TexturePurpose.Diffuse, 100, "P1_Default");
+        StashMap(other, extra, "Texture/Opacity/P1_Opacity.png", TexturePurpose.Other, 255, "P1_Default");
+        other.Materials.Add(StashMaterialOf("P1_Default", (TexturePurpose.Diffuse, "Texture/BaseColor/P1/P1_Default.png")));
+        other.Write(extra);
+
+        byte[] mdl = ModCheckFixtures.Mdl(["/P1.mtrl", "/P2.mtrl", "/P3.mtrl"]);
+        var looseModel = Path.Combine(loose, "Outfit.mdl");
+        var savedModel = Path.Combine(outfit, "Blender", "Outfit.mdl");
+        foreach (var model in new[] { looseModel, savedModel })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(model)!);
+            File.WriteAllBytes(model, mdl);
+        }
+
+        foreach (var merged in new[] { new[] { loose, outfit }, new[] { loose, outfit, extra } })
+            foreach (var (model, route) in new[] { (looseModel, "a loose folder merged with it"), (savedModel, "the extraction itself") })
+            {
+                var item = new PortItem(FitGear());
+                item.Models.Add(new RaceModelEntry { SourcePath = model });
+                var outcome = MaterialFitJobs.Run(FitRequest(item, model), new[] { stash }, new[] { loose }, CancellationToken.None,
+                    new[] { (IReadOnlyList<string>)merged });
+                var place = merged.Length > 2 ? $"from {route}, beside another P1_Default" : $"from {route}";
+                Require(outcome is { Problem: null, Fit.Materials.Count: 3 },
+                    $"maps in folders of their own: the model's three materials are fitted, {place} ({outcome.Problem ?? $"{outcome.Fit?.Materials.Count} materials"})");
+                if (outcome.Fit is not { Materials.Count: 3 } fit)
+                    continue;
+                TextureSlot Slot(MaterialSetup material, TextureType type) => material.Textures.Single(t => t.Type == type);
+
+                var first = fit.Materials[0];
+                Require(Slot(first, TextureType.Normal) is { UseAlphaOverlay: true } normal && normal.AlphaSourcePath == p1Opacity && first.Translucent,
+                    $"maps in folders of their own: P1 takes its own opacity map into the normal and is Translucent, {place} ({Slot(first, TextureType.Normal).AlphaSourcePath})");
+                Require(Slot(first, TextureType.Mask) is { UseMadeMask: true } mask && mask.SourcePath == p1Rough && mask.MetallicSourcePath == p1Metal
+                        && mask.OcclusionSourcePath == p1Ao,
+                    $"maps in folders of their own: P1's mask is made from its roughness, metallic and occlusion, {place} ({Slot(first, TextureType.Mask).SourcePath})");
+                var second = fit.Materials[1];
+                Require(Slot(second, TextureType.Normal) is { UseAlphaOverlay: true } secondNormal && secondNormal.AlphaSourcePath == p2Opacity && !second.Translucent,
+                    $"maps in folders of their own: P2 takes its own opacity, not P1's, and a solid one leaves it opaque, {place} ({Slot(second, TextureType.Normal).AlphaSourcePath})");
+                Require(Slot(fit.Materials[2], TextureType.Normal) is { UseAlphaOverlay: false },
+                    $"maps in folders of their own: P3 has no opacity map, and its alpha diffuse isn't one, {place} ({Slot(fit.Materials[2], TextureType.Normal).AlphaSourcePath})");
+            }
+    }
+
+    /// <summary>
+    /// Of the maps a stash material uses, the fit takes its own: a set file beside its diffuse first, then of the files
+    /// elsewhere the one named like its diffuse, the one nearest it, the one fewest other materials use. A prefab named
+    /// like one of its materials lists the other material's maps under that name too.
+    /// </summary>
+    private static void FitTakesTheMaterialsOwnMaps(string root)
+    {
+        var stash = Path.GetFullPath(Path.Combine(root, "fit-own-maps"));
+        if (Directory.Exists(stash))
+            Directory.Delete(stash, true);
+        string Model(string extraction, string relative, params string[] materials)
+        {
+            var path = Path.Combine(stash, extraction, relative.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllBytes(path, ModCheckFixtures.Mdl(materials));
+            return path;
+        }
+        IReadOnlyList<MaterialSetup> Fit(string model)
+        {
+            var item = new PortItem(FitGear());
+            item.Models.Add(new RaceModelEntry { SourcePath = model });
+            return MaterialFitJobs.Run(FitRequest(item, model), new[] { stash }, Array.Empty<string>(), CancellationToken.None).Fit?.Materials
+                ?? Array.Empty<MaterialSetup>();
+        }
+        static string Alpha(IReadOnlyList<MaterialSetup> fit, int index)
+            => fit.Count <= index ? "no material"
+             : fit[index].Textures.Single(t => t.Type == TextureType.Normal) is { UseAlphaOverlay: true } normal ? normal.AlphaSourcePath : "none";
+        StashManifest Unity() => new() { Source = @"C:\p\Outfit.unitypackage", SourceKind = "unity", ExtractedUtc = DateTime.UtcNow };
+
+        // Skirt.prefab holds the materials Skirt and Belt, so Belt's maps are listed under Skirt too.
+        foreach (var beside in new[] { false, true })
+        {
+            var folder = Path.Combine(stash, beside ? "PrefabBeside" : "Prefab");
+            var manifest = Unity();
+            string Place(string kind, string file) => beside ? $"Textures/{file}" : $"Texture/{kind}/{file}";
+            StashMap(manifest, folder, Place("BaseColor", "Skirt_BaseColor.png"), TexturePurpose.Diffuse, 200, "Skirt");
+            StashMap(manifest, folder, Place("Normal", "Skirt_Normal.png"), TexturePurpose.Normal, 128, "Skirt");
+            var skirtOpacity = StashMap(manifest, folder, Place("Opacity", "Skirt_Opacity.png"), TexturePurpose.Other, 70, "Skirt");
+            StashMap(manifest, folder, Place("BaseColor", "Belt_BaseColor.png"), TexturePurpose.Diffuse, 200, "Belt", "Skirt");
+            StashMap(manifest, folder, Place("Normal", "Belt_Normal.png"), TexturePurpose.Normal, 128, "Belt", "Skirt");
+            var beltOpacity = StashMap(manifest, folder, Place("Opacity", "Belt_Opacity.png"), TexturePurpose.Other, 255, "Belt", "Skirt");
+            foreach (var name in new[] { "Skirt", "Belt" })
+                manifest.Materials.Add(StashMaterialOf(name, (TexturePurpose.Diffuse, Place("BaseColor", $"{name}_BaseColor.png")),
+                    (TexturePurpose.Normal, Place("Normal", $"{name}_Normal.png"))));
+            manifest.Write(folder);
+            var fit = Fit(Model(Path.GetFileName(folder), "Model/Outfit.mdl", "/Skirt.mtrl", "/Belt.mtrl"));
+            var layout = beside ? "every map beside the diffuses" : "maps in folders of their own";
+            Require(Alpha(fit, 0) == skirtOpacity && Alpha(fit, 1) == beltOpacity,
+                $"own maps: a prefab named like its material leaves each material its own opacity, {layout} ({Alpha(fit, 0)}, {Alpha(fit, 1)})");
+        }
+
+        // A lilToon dissolve mask (Noise_Alpha) the material also uses: the opacity beside the diffuse is the set's. Cape has only
+        // an alpha map elsewhere, and takes it.
+        {
+            var folder = Path.Combine(stash, "Dissolve");
+            var manifest = Unity();
+            StashMap(manifest, folder, "Textures/Skirt_BaseColor.png", TexturePurpose.Diffuse, 200, "Skirt");
+            StashMap(manifest, folder, "Textures/Skirt_Normal.png", TexturePurpose.Normal, 128, "Skirt");
+            var skirtOpacity = StashMap(manifest, folder, "Textures/Skirt_Opacity.png", TexturePurpose.Other, 70);
+            StashMap(manifest, folder, "Noise/Noise_Alpha.png", TexturePurpose.Other, 255, "Skirt");
+            StashMap(manifest, folder, "Textures/Cape_BaseColor.png", TexturePurpose.Diffuse, 200, "Cape");
+            StashMap(manifest, folder, "Textures/Cape_Normal.png", TexturePurpose.Normal, 128, "Cape");
+            var capeAlpha = StashMap(manifest, folder, "Alpha/Cape_Alpha.png", TexturePurpose.Other, 70, "Cape");
+            foreach (var name in new[] { "Skirt", "Cape" })
+                manifest.Materials.Add(StashMaterialOf(name, (TexturePurpose.Diffuse, $"Textures/{name}_BaseColor.png"), (TexturePurpose.Normal, $"Textures/{name}_Normal.png")));
+            manifest.Write(folder);
+            var fit = Fit(Model("Dissolve", "Model/Outfit.mdl", "/Skirt.mtrl", "/Cape.mtrl"));
+            Require(Alpha(fit, 0) == skirtOpacity,
+                $"own maps: the opacity beside the diffuse beats an alpha-worded map the material uses elsewhere ({Alpha(fit, 0)})");
+            Require(Alpha(fit, 1) == capeAlpha, $"own maps: an alpha map elsewhere is taken where none is beside the diffuse ({Alpha(fit, 1)})");
+        }
+
+        // Two bases of one outfit, each with a Top material and its maps in folders of their own.
+        {
+            var folder = Path.Combine(stash, "Bases");
+            var manifest = Unity();
+            var opacities = new Dictionary<string, string>();
+            foreach (var (bodyBase, grey) in new[] { ("BaseA", (byte)70), ("BaseB", (byte)255) })
+            {
+                StashMap(manifest, folder, $"{bodyBase}/Texture/BaseColor/Top_Default.png", TexturePurpose.Diffuse, 200, "Top");
+                StashMap(manifest, folder, $"{bodyBase}/Texture/Normal/Top_Normal.png", TexturePurpose.Normal, 128, "Top");
+                opacities[bodyBase] = StashMap(manifest, folder, $"{bodyBase}/Texture/Opacity/Top_Opacity.png", TexturePurpose.Other, grey, "Top");
+                manifest.Materials.Add(StashMaterialOf("Top", (TexturePurpose.Diffuse, $"{bodyBase}/Texture/BaseColor/Top_Default.png"),
+                    (TexturePurpose.Normal, $"{bodyBase}/Texture/Normal/Top_Normal.png")));
+            }
+            manifest.Write(folder);
+            foreach (var bodyBase in opacities.Keys)
+            {
+                var fit = Fit(Model("Bases", $"{bodyBase}/Top.mdl", "/Top.mtrl"));
+                Require(Alpha(fit, 0) == opacities[bodyBase], $"own maps: a model of {bodyBase} takes its own base's opacity ({Alpha(fit, 0)})");
+            }
+        }
+    }
+
+    /// <summary>An 8x8 grey PNG at <paramref name="relative"/> in <paramref name="folder"/>, listed in <paramref name="manifest"/>; returns its full path.</summary>
+    private static string StashMap(StashManifest manifest, string folder, string relative, TexturePurpose purpose, byte grey, params string[] groups)
+    {
+        manifest.Entries.Add(new StashEntry { Path = relative, Kind = StashKind.Texture, Purpose = purpose, Groups = groups.ToList() });
+        var path = Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar));
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        using var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(8, 8, new SixLabors.ImageSharp.PixelFormats.Rgba32(grey, grey, grey, 255));
+        SixLabors.ImageSharp.ImageExtensions.SaveAsPng(image, path);
+        return path;
+    }
+
+    private static StashMaterial StashMaterialOf(string name, params (TexturePurpose Purpose, string Path)[] textures)
+        => new() { Name = name, Textures = textures.ToDictionary(t => t.Purpose, t => t.Path) };
+
     private static FinishedFit? NextFit(MaterialFitJobs jobs)
     {
         var clock = System.Diagnostics.Stopwatch.StartNew();
@@ -835,6 +1137,48 @@ internal static class ModBuildScenarios
             => ModelTextureLookup.Open(model, Array.Empty<string>(), new[] { folder }).TexturesFor("/Material0-material.mtrl").GetValueOrDefault(TexturePurpose.Diffuse);
         Require(DiffuseOf(shirt) == Path.Combine(folder, "shirt", shirtTexture) && DiffuseOf(pants) == Path.Combine(folder, "pants", pantsTexture),
             $"each model finds the diffuse in its own folder ({Path.GetFileName(DiffuseOf(shirt))}, {Path.GetFileName(DiffuseOf(pants))})");
+    }
+
+    /// <summary>
+    /// Two rips' .dae files side by side in one folder, both naming their first material Material0-material, the
+    /// one read first a rip of another piece. A model built from the second finds its own diffuses: with every
+    /// texture beside the .dae files, from the .dae that names most of the model's materials; with the textures
+    /// sorted into a folder per piece, the .dae files left above them, from the folder the model is in.
+    /// </summary>
+    private static void ColladaRipsShareAFolder(string root)
+    {
+        const string topFirst = "46b65fae-b6fd-4d62-9fe7-02a56362e23d.tga", topSecond = "260d225c-9dfc-4dcc-9c61-34ae11445252.tga";
+        const string bottomFirst = "56acf653-d8f1-4aa2-bd68-963a56147a88.tga", bottomSecond = "4e6f0f8e-7186-4c15-b267-9c65f844f903.tga";
+        string Rips(string name, bool sorted, params string[] bottom)
+        {
+            var folder = Path.GetFullPath(Path.Combine(root, name));
+            if (Directory.Exists(folder))
+                Directory.Delete(folder, true);
+            Directory.CreateDirectory(Path.Combine(folder, "top"));
+            Directory.CreateDirectory(Path.Combine(folder, "bottom"));
+            File.WriteAllText(Path.Combine(folder, "bottom.dae"), Dae(bottom));
+            File.WriteAllText(Path.Combine(folder, "top.dae"), Dae(topFirst, topSecond));
+            foreach (var texture in new[] { topFirst, topSecond })
+                File.WriteAllBytes(Path.Combine(folder, sorted ? "top" : "", texture), new byte[] { 1 });
+            foreach (var texture in bottom)
+                File.WriteAllBytes(Path.Combine(folder, sorted ? "bottom" : "", texture), new byte[] { 2 });
+            File.WriteAllBytes(Path.Combine(folder, "top", "model.mdl"), ModCheckFixtures.Mdl(["/Material0-material.mtrl", "/Material1-material.mtrl"]));
+            return folder;
+        }
+        string Found(string folder, string material)
+            => Path.GetRelativePath(folder, ModelTextureLookup.Open(Path.Combine(folder, "top", "model.mdl"), Array.Empty<string>(), new[] { folder })
+                                                            .TexturesFor($"/{material}.mtrl").GetValueOrDefault(TexturePurpose.Diffuse) ?? folder);
+
+        var flat = Rips("collada-shared-flat", false, bottomFirst);
+        var listed = StashManifest.Scan(flat).Materials.Select(m => $"{m.Name}={m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)}").ToList();
+        Require(listed.Contains($"Material0-material={bottomFirst}") && listed.Contains($"Material0-material={topFirst}"),
+            $"each .dae of the folder lists its own Material0-material ({string.Join(", ", listed)})");
+        Require(Found(flat, "Material0-material") == topFirst && Found(flat, "Material1-material") == topSecond,
+            $"side by side, the model takes the .dae that names both its materials ({Found(flat, "Material0-material")}, {Found(flat, "Material1-material")})");
+
+        var sorted = Rips("collada-shared-sorted", true, bottomFirst, bottomSecond);
+        Require(Found(sorted, "Material0-material") == Path.Combine("top", topFirst) && Found(sorted, "Material1-material") == Path.Combine("top", topSecond),
+            $"sorted into folders, the model takes the diffuses beside it ({Found(sorted, "Material0-material")}, {Found(sorted, "Material1-material")})");
     }
 
     private static ModImcOverride Variant(EquipSlot slot, byte variant, byte vfx = 0)
@@ -1315,6 +1659,15 @@ internal static class ModBuildScenarios
         var kept = copy.Textures[0].SharedGamePath;
         MaterialCopy.FollowOriginals(new List<(PortSubject, MaterialSetup)> { (top, copy) });
         Require(copy.Textures[0].SharedGamePath == kept, "a texture whose original is gone keeps its path");
+
+        // In an open mod a texture can sit at a path of its own: a copy shares it there, and follows it there.
+        var placed = new MaterialSetup { Name = "Gloves_c" };
+        placed.Textures.Add(new TextureSlot { Type = TextureType.Diffuse, Postfix = "base", SourcePath = "base.png", GamePath = "chara/test/texture/own_base.tex" });
+        var ofPlaced = MaterialCopy.For(placed, gloves, top, [], shareTextures: true);
+        Require(ofPlaced.Textures[0].SharedGamePath == "chara/test/texture/own_base.tex", "a copy shares a texture at the path the mod has it at");
+        ofPlaced.Textures[0].SharedGamePath = "chara/test/texture/stale.tex";
+        MaterialCopy.FollowOriginals(new List<(PortSubject, MaterialSetup)> { (gloves, placed), (top, ofPlaced) });
+        Require(ofPlaced.Textures[0].SharedGamePath == "chara/test/texture/own_base.tex", "and following the original leads there too");
 
         Require(InstantEdit.Studio.Services.Check.ModCheck.RoleOf("chara/x/mt_c0201e0001_glv_b_normal.tex") == 0
                 && InstantEdit.Studio.Services.Check.ModCheck.RoleOf("variants/mt_c0201e0001_glv_b_base_diffuse.tex") == 1

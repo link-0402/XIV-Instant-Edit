@@ -596,6 +596,12 @@ internal sealed class ModWriter
                 continue;
             }
 
+            if (!string.IsNullOrWhiteSpace(replacement.GameSource))
+            {
+                PrepareGameCopy(meta, replacement, option, gamePath, label, target);
+                continue;
+            }
+
             var source = replacement.SourcePath;
             if (string.IsNullOrWhiteSpace(source))
             {
@@ -632,6 +638,28 @@ internal sealed class ModWriter
                 Provide(plan, Content.FromFile(source), $"{how} from {Path.GetFileName(source)}, copied unchanged → {plan.RelPath}{where}");
             }
         }
+    }
+
+    /// <summary>
+    /// A game file copied to another game path (<see cref="ResourceReplacement.GameSource"/>): an item's
+    /// effect, which the game only loads from the set's own effect folder.
+    /// </summary>
+    private void PrepareGameCopy(PenumbraModMeta meta, ResourceReplacement replacement, OptionRef option, string gamePath, string label, Target target)
+    {
+        var name  = Path.GetFileName(replacement.GameSource);
+        var bytes = _req.Vanilla?.TryReadBytes(PathNormalizer.GamePath(replacement.GameSource));
+        var plan  = Plan(gamePath, option, ReplacementRel(meta, gamePath, option), bytes != null ? Generated("copy", bytes) : NoIntent, label, target);
+        if (bytes == null)
+        {
+            Fail(plan, $"could not read the game's {name}");
+            return;
+        }
+        if (!plan.NeedsContent)
+            return;
+
+        var how   = replacement.IsNew ? "added" : "replaced";
+        var where = option.IsDefault ? string.Empty : $" · {meta.OptionLabel(option)}";
+        Provide(plan, Content.Of(bytes), $"{how} from the game's {name}, copied unchanged → {plan.RelPath}{where}");
     }
 
     /// <summary>
@@ -1146,7 +1174,7 @@ internal sealed class ModWriter
             if (tex.UseAlphaOverlay)
                 detail = $"{Path.GetFileName(tex.SourcePath)} with {(GameNormal.ReadsBlueAsOpacity(shader) ? "opacity" : "alpha")} from {Path.GetFileName(tex.AlphaSourcePath)}: {detail}";
             else if (tex.UseDiffuseNormal)
-                detail = $"normal made from {Path.GetFileName(tex.SourcePath)}{ModBuilder.HairAlphaNote(tex, shader)}: {detail}";
+                detail = $"{ModBuilder.MadeNormalNote(tex, shader)}: {detail}";
             else if (note.Length > 0)
                 detail = $"{note}: {detail}";
         }

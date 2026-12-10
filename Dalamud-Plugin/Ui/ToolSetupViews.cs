@@ -643,7 +643,7 @@ internal sealed class ToolSetupViews
     {
         var enabled = _config.PainterIntegrationEnabled;
         if (ImGui.Checkbox("Paint textures in Substance Painter", ref enabled)) { _config.PainterIntegrationEnabled = enabled; _saveConfig(); }
-        Lu.Hint("Adds a paint-roller action to On Screen models, Paint my skin to Quick Actions, a Painter status dot, and Painter projects under Sessions.");
+        Lu.Hint("Adds a paint-roller action to On Screen models, Paint my skin to Quick Actions, a Painter status dot, and Painter projects under History.");
 
         var detection = CurrentDetection();
         var configured = _config.PainterExecutablePath;

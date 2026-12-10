@@ -610,7 +610,8 @@ internal sealed partial class TimelineWorkspace
         }
         if (layer.Kind is MotionLayerKind.Amplitude or MotionLayerKind.Symmetry or MotionLayerKind.Fix or MotionLayerKind.Idle or MotionLayerKind.Swing or
                 MotionLayerKind.Smooth or MotionLayerKind.Noise or MotionLayerKind.Repeat or MotionLayerKind.Balance or MotionLayerKind.CopyMotion or
-                MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes || ReadOnly)
+                MotionLayerKind.ExpressionMix or MotionLayerKind.MouthShapes or MotionLayerKind.Impact or MotionLayerKind.Jiggle or
+                MotionLayerKind.Tail || ReadOnly)
             return null;
         if (frame < layer.Start || frame > layer.End)
         {

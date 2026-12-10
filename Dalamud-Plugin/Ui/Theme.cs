@@ -111,6 +111,9 @@ internal static class Theme
     public static readonly Vector4 ExpressionLayer = new(.96f, .57f, .72f, 1);
     public static readonly Vector4 PenetrationLayer = new(.86f, .38f, .52f, 1);
     public static readonly Vector4 MouthLayer = new(.98f, .48f, .40f, 1);
+    public static readonly Vector4 ImpactLayer = new(.98f, .84f, .36f, 1);
+    public static readonly Vector4 JiggleLayer = new(.66f, .86f, .36f, 1);
+    public static readonly Vector4 TailLayer = new(.84f, .60f, .36f, 1);
     /// <summary> Offset and idle layers: their own colours, so the layer palette doesn't move with LinkUi's. </summary>
     public static readonly Vector4 OffsetLayer = new(.45f, .7f, .95f, 1);
     public static readonly Vector4 IdleLayer = new(.35f, .85f, .55f, 1);

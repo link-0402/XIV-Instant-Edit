@@ -180,6 +180,13 @@ public class ResourceReplacement
     /// <summary>The file it comes from: one of the mod's own, or a file of the user's own until the next update copies it in.</summary>
     public string SourcePath { get; set; } = string.Empty;
 
+    /// <summary>
+    /// The game file it is a copy of, for a file the game only loads from one path (an item's effect, under the
+    /// set's own effect number); empty for every other replacement. Copied in by the next update and let go of
+    /// then, like a file of the user's own.
+    /// </summary>
+    public string GameSource { get; set; } = string.Empty;
+
     /// <summary>What an image is compressed to. Ignored for a .tex source and for anything that is not a texture.</summary>
     public TextureCompression Compression { get; set; } = TextureCompression.Auto;
 
@@ -735,7 +742,7 @@ internal static class SourceLinks
             VisitSlot(material.Textures[i], $"{key}|{i}|{material.Textures[i].Type}", map);
     }
 
-    /// <summary>Every file field of a texture slot: its image, the maps it is made from, its variants. Its image is keyed <paramref name="key"/> itself.</summary>
+    /// <summary>Every file field of a texture slot: its image, the maps it is made from, its variants, its dyeable masks. Its image is keyed <paramref name="key"/> itself.</summary>
     private static void VisitSlot(TextureSlot slot, string key, Func<string, string, string> map)
     {
         slot.SourcePath          = map(key, slot.SourcePath);
@@ -745,14 +752,17 @@ internal static class SourceLinks
         slot.NormalSourcePath    = map($"{key}|normal", slot.NormalSourcePath);
         for (int i = 0; i < slot.VariantPaths.Count; i++)
             slot.VariantPaths[i] = map($"{key}|v{i}", slot.VariantPaths[i]);
+        for (int i = 0; i < slot.DyeableMasks.Count; i++)
+            slot.DyeableMasks[i].Path = map($"{key}|mask{i}", slot.DyeableMasks[i].Path);
     }
 
-    /// <summary>A dyeable source with its diffuse and each model file mapped.</summary>
+    /// <summary>A dyeable source with its diffuse, each model file and each mask mapped.</summary>
     private static DyeableBuildSource Mapped(DyeableBuildSource source, string key, Func<string, string, string> map)
         => source with
         {
             DiffusePath = map(key, source.DiffusePath),
             Models      = source.Models.Select((m, i) => m with { Path = map($"{key}|m{i}", m.Path) }).ToList(),
+            Masks       = source.Masks?.Select((m, i) => m with { Path = map($"{key}|mask{i}", m.Path) }).ToList(),
         };
 
     /// <summary>Whether <paramref name="path"/> is a full path inside <paramref name="folder"/> (the mod's own file).</summary>
@@ -774,7 +784,7 @@ internal static class SourceLinks
     /// <summary>Whether any file a replacement is made from is not the mod's own: it is copied in by the next update, and the replacement let go of then.</summary>
     public static bool LinksOutside(ResourceReplacement replacement, string folder)
     {
-        bool outside = false;
+        bool outside = !string.IsNullOrWhiteSpace(replacement.GameSource);   // a copy of a game file is the mod's own once written
         Visit(replacement.Clone(), (_, path) =>
         {
             outside |= !string.IsNullOrWhiteSpace(path) && !IsInMod(path, folder);

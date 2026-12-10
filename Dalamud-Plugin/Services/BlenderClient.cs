@@ -390,11 +390,11 @@ public sealed class BlenderClient : IDisposable
     /// matching armature on one armature. Returns Blender's report once its main thread is done.
     /// </summary>
     public async Task<BlenderFileImportResult> SendImportFilesAsync(int port, IReadOnlyList<string> files,
-        CancellationToken cancellationToken = default)
+        IReadOnlyDictionary<string, string>? stashFolders = null, CancellationToken cancellationToken = default)
     {
         if (port is < 1 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port));
-        var payload = JsonSerializer.Serialize(new { schema = "instant-edit.import-files", version = 1, files });
+        var payload = ImportFilesPayload(files, stashFolders);
         using var content = new StringContent(payload, Encoding.UTF8, "application/json");
         HttpResponseMessage response;
         try
@@ -436,6 +436,16 @@ public sealed class BlenderClient : IDisposable
                 throw;
             }
         }
+    }
+
+    /// <summary>
+    /// The /import/files request: the files, and beside each its stash folder (null for none), where the add-on's
+    /// Save to Stash saves it back. Add-ons before stashFolders ignore it.
+    /// </summary>
+    internal static string ImportFilesPayload(IReadOnlyList<string> files, IReadOnlyDictionary<string, string>? stashFolders)
+    {
+        var folders = files.Select(file => stashFolders != null && stashFolders.TryGetValue(file, out var folder) ? folder : null).ToList();
+        return JsonSerializer.Serialize(new { schema = "instant-edit.import-files", version = 1, files, stashFolders = folders });
     }
 
     internal static BlenderFileImportResult ParseImportFilesResponse(HttpStatusCode status, string responseBody)

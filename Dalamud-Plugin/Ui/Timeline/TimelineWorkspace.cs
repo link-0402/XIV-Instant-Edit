@@ -280,11 +280,15 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     // The timeline Edit face left (Back returns to it) and its unsaved edits, which come back with it; null for none.
     private (AnimationCapture Capture, bool Startup)? parkedClip;
     private TimelineAutosave? parkedEdits;
+    // The face event of that timeline Edit face opened the face from; null for none, as for an expression opened over it.
+    private FaceOrigin? faceOrigin;
+    // A face saved into a library with Use on this event: Back is on its way, and once the timeline is read the event plays it.
+    private (LibraryFaceUse Use, FaceOrigin Origin)? pendingUse;
     // The next Load opens an expression over the clip set aside (ParkAndOpen) or comes back to it (Back): it keeps the clip set aside and
     // the body's build a face plays over.
     private bool keepParkOnce;
     // Edit face under Live on the clip's own file: the face that opens once the body's build plays (UnderlayRules.BuildsFirst).
-    private (string GamePath, string Motion)? faceAfterBuild;
+    private (string GamePath, string Motion, FaceOrigin? Origin)? faceAfterBuild;
     private float footerHeight;
     private bool disposed;
     // The catalog's face lengths with an expression's own face, kept while neither changes.
@@ -341,9 +345,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         strokeHits = new StrokeHitBuilds((error, text) => session.Log.Warning(error, text));
         session.HitsWait = () => BodyEditor is { } body && strokeHits.Waits(body.Document, StrokePlayed(body), session.Links, session.LinkStates);
         session.StrokeHitsOf = layerKey => (strokeHits.State(layerKey), strokeHits.Count(layerKey));
+        session.HitTicksOf = strokeHits.Ticks;
         session.ChooseStrokeSound = layerKey => pickers.Request(TimelineAddKind.Sound, 0, null, layerKey);
         session.LinkPicker = linkPicker = new LinkPicker(session, posing, host, key);
         session.PenetrationPicker = penetrationPicker = new PenetrationPicker(session, host, key);
+        session.ImpactPicker = new ImpactPicker(session, host, key);
+        session.ImpactRead = ImpactRead;
         session.LayerShare = new LayerShare(host, key);
         boneEditor = new BoneEditor(session, decode, posing, this);
         var poseOptions = new PoseKeyOptions(posing);
@@ -371,6 +378,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             () => WorkspaceChoice.SaveHolds(key, host.Workspaces.Select(workspace => (workspace.Key, workspace.Footer.WaitsForBody)));
         // The popup's Sounds to and Effects to go through the pickers' libraries and their own move.
         saveFooter.ReadLibraries = pickers.ReadLibraries;
+        saveFooter.EditedFrom = () => faceOrigin;
         saveFooter.LibrariesReading = () => pickers.LibrariesReading;
         saveFooter.SaveToLibraries = pickers.SaveToLibraries;
         saveFooter.PickerLibraryName = pickers.LibraryName;
@@ -559,6 +567,23 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     {
         get => session.ReadOpenings;
         set => session.ReadOpenings = value;
+    }
+
+    /// <summary>Reads where a GPose actor's soft areas' skin is for impact layers; the plugin sets it once the physics builder exists.</summary>
+    internal Func<ushort, Guid?, SkeletonDescription, CancellationToken, Task<ImpactBody>>? ReadImpactBody
+    {
+        get => session.ReadImpactBody;
+        set => session.ReadImpactBody = value;
+    }
+
+    /// <summary>The read of this actor's skin as it is drawn now, for an impact layer: null without a game, an actor or the editing skeleton.</summary>
+    private Func<CancellationToken, Task<ImpactBody>>? ImpactRead()
+    {
+        if (session.ReadImpactBody is not { } read || playback.ActorIndex() is not { } actor || source is not { } loaded ||
+            session.EditingSkeleton(loaded) is not { } skeleton)
+            return null;
+        var profile = host.PartnerProfile(Key);
+        return token => read(actor, profile, skeleton, token);
     }
 
     /// <summary>A drag runs on the lanes, which Escape cancels: Escape must not also close the window then.</summary>
@@ -774,9 +799,10 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
 
     /// <summary>
     /// Whether Live comes back here by itself: a preview is being built, which Live runs over again once it is built, or the loader
-    /// waits for what it played, whose clip joins Live once it opens (Live on the clip open now would play it over the loader's).
+    /// waits for what it played, whose clip joins Live once it opens (Live on the clip open now would play it over the loader's), or a library
+    /// save's own Back waits to put the face on its event (<see cref="ApplyLibraryUse"/>): Live comes on once the event plays it, not before.
     /// </summary>
-    internal bool LiveComesBack => timelinePreview.Building || timelinePreview.LiveAfterPreview || loader.Waiting;
+    internal bool LiveComesBack => timelinePreview.Building || timelinePreview.LiveAfterPreview || loader.Waiting || pendingUse != null;
 
     /// <summary>A save that turned Live off here has ended: Live comes on again, also with no other actor live.</summary>
     internal bool LiveResumes => saveFooter.LiveAfterSave;
@@ -916,9 +942,10 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
 
     /// <summary>
     /// Edit face: opens face <paramref name="motion"/> in <paramref name="gamePath"/> on its own, for the open clip's
-    /// character. The open timeline waits with its unsaved edits until Back.
+    /// character. The open timeline waits with its unsaved edits until Back. <paramref name="origin"/> is the face event it was opened
+    /// from, which a library save can switch to the saved face (Use on this event).
     /// </summary>
-    internal void OpenFace(string gamePath, string motion)
+    internal void OpenFace(string gamePath, string motion, FaceOrigin? origin)
     {
         if (animations is not { } service || source is not { Document: not null } current || editor == null || reader.Busy || faceAfterBuild != null)
             return;
@@ -926,12 +953,13 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         // opens once that build plays (Tick; user ruling 2026-11-30).
         if (UnderlayRules.BuildsFirst(timelinePreview.CanHandOver, timelinePreview.Underlay != null, timelinePreview.LiveOnOwnFile))
         {
-            faceAfterBuild = (gamePath, motion);
+            faceAfterBuild = (gamePath, motion, origin);
             StartPreview();
             return;
         }
         parkedClip = (current.Capture, current.Startup);
         parkedEdits = editor.Dirty ? autosaver.Snapshot(editor) : null;
+        faceOrigin = origin;
         autosaver.Parked = parkedEdits;
         // The body's build plays on under the face (user ruling 2026-11-29); else the preview ends as before.
         if (UnderlayRules.HandsOver(timelinePreview.CanHandOver, timelinePreview.Underlay != null))
@@ -951,6 +979,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         blenderMotion.Forget();
         session.LoopPose.Drop();
         session.ClipMeasure.Drop();
+        session.ImpactMeasure.Drop();
         session.DropExpressionFaces();
         readStartedUtc = DateTime.UtcNow;
         reader.StartFace(service, current.Capture, gamePath, motion, timelinePreview.ModGone(take: false));
@@ -964,6 +993,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         var edits = parkedEdits;
         parkedClip = null;
         parkedEdits = null;
+        faceOrigin = null;
         // The body's build a face played over plays on: the face's preview hands it back, and the body's timeline opens without a stop.
         if (timelinePreview.Underlay != null)
         {
@@ -974,6 +1004,40 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             Restore(edits);
         else
             Load(clip.Capture, clip.Startup, false);
+    }
+
+    /// <summary>
+    /// A face saved into a library from Edit face: with Use on this event ticked, Back to the timeline it was opened from, whose face event
+    /// then plays it (<see cref="ApplyLibraryUse"/>). Ticked off, the face stays open.
+    /// </summary>
+    private void UseLibrarySave(LibraryFaceUse use)
+    {
+        if (!use.OnEvent || faceOrigin is not { } origin || parkedClip == null || reader.Busy)
+            return;
+        Back();
+        // Back's load let go of any older one: this one waits for the timeline it reads.
+        pendingUse = (use, origin);
+    }
+
+    /// <summary>
+    /// Once Back's timeline is read (and its unsaved edits are back): the face event Edit face came from plays the library's face at its
+    /// own length, as one more undo step (<see cref="TimelineEdits.UseLibraryFace"/>), and the bar knows the face's length at once. It waits
+    /// for the read's lips to link to their sounds again (<see cref="PollLipRelink"/>), which would otherwise join that step.
+    /// </summary>
+    private void ApplyLibraryUse(TimelineEditor current, AnimationTimelineSource loaded)
+    {
+        if (pendingUse is not { } pending || reader.Busy || lipRecords != null || session.ReadOnly || current.Gesture != TimelineGesture.None ||
+            current.History.InGesture)
+            return;
+        pendingUse = null;
+        var (use, origin) = pending;
+        session.SeedPackFrames(use.Pack, use.Motion, use.Frames);
+        // Back lands on the body's timeline (or the expression's own one Edit face was opened from), never on a face session.
+        var ev = loaded.Document is { Face: null } ? TimelineEdits.FindFaceEvent(current.Document, origin) : null;
+        if (ev != null)
+            current.Commit(TimelineEdits.UseLibraryFace(current.Document, ev, use.Motion, use.Pack, use.Frames,
+                current.ChoosePack([use.Pack], ev.Key), current.MotionFrames));
+        saveFooter.UsedLibraryFace(use, ev != null);
     }
 
     /// <summary>
@@ -1025,6 +1089,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             parkedEdits = editor.Dirty ? autosaver.Snapshot(editor) : null;
             autosaver.Parked = parkedEdits;
         }
+        // An expression is no face event's face.
+        faceOrigin = null;
         if (UnderlayRules.HandsOver(timelinePreview.CanHandOver, timelinePreview.Underlay != null))
             timelinePreview.HandOver();
         keepParkOnce = true;
@@ -1100,6 +1166,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         pendingAgain = null;
         parkedClip = null;
         parkedEdits = null;
+        faceOrigin = null;
         Restoring = true;
         RestoreProblem = null;
         Restore(kept);
@@ -1138,6 +1205,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         pendingAgain = null;
         parkedClip = null;
         parkedEdits = null;
+        faceOrigin = null;
+        pendingUse = null;
         autosaver.Closed();
         loader.Reset();
         // A sound still downloading or converting can't be placed into a closed clip; stop its tools.
@@ -1164,6 +1233,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         poseSources.Drop();
         session.LoopPose.Drop();
         session.ClipMeasure.Drop();
+        session.ImpactMeasure.Drop();
         session.Openings.Drop();
         session.DropExpressionFaces();
         reader.Stop();
@@ -1215,20 +1285,22 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         poseBrowser.Closed();
         session.LoopPose.Drop();
         session.ClipMeasure.Drop();
+        session.ImpactMeasure.Drop();
         session.Openings.Drop();
         session.DropExpressionFaces();
         strokeHits.Dispose();
     }
 
-    // The stroke hits of this clip's penetration layers that have a sound (StrokeHitBuilds).
+    // The stroke hits of this clip's penetration layers that have a sound, and its impact layers' hits (StrokeHitBuilds).
     private readonly StrokeHitBuilds strokeHits;
 
     /// <summary>
-    /// The clip as it plays, which a penetration layer's strokes are read on: only while <paramref name="body"/>'s document has a layer
-    /// with a sound, as asking starts reading the motion; null while it is read.
+    /// The clip as it plays, which a penetration layer's strokes and an impact layer's hits are read on: only while <paramref name="body"/>'s
+    /// document has a layer with a sound or an impact layer that may change the motion, as asking starts reading the motion; null while it is read.
     /// </summary>
     private MotionClip? StrokePlayed(TimelineEditor body) =>
-        source != null && body.Document.Motion.Any(layer => StrokeHits.SoundOf(layer) != null) && decode.DecodedPose(source) is { } decoded
+        source != null && body.Document.Motion.Any(layer => StrokeHits.SoundOf(layer) != null || MotionImpacts.MayChange(layer)) &&
+        decode.DecodedPose(source) is { } decoded
             ? decode.OutputMotion(body, decoded)
             : null;
 
@@ -1381,8 +1453,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     {
         if (animations is not { } service)
             return;
-        // A face waiting for the body's build is let go with the clip.
+        // A face waiting for the body's build is let go with the clip, and so is a library face waiting for its event (Back sets it after).
         faceAfterBuild = null;
+        pendingUse = null;
         // An expression opening over the clip set aside, or Back to it, keeps both; any other clip lets go of the body a face played over.
         var keepPark = keepParkOnce;
         keepParkOnce = false;
@@ -1408,6 +1481,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
                 if (parkedEdits != null) autosaver.Parked = null;
                 parkedClip = null;
                 parkedEdits = null;
+                faceOrigin = null;
             }
             source = null;
             // Opened again: a closed changed-file banner shows again.
@@ -1419,6 +1493,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             blenderMotion.Forget();
             session.LoopPose.Drop();
             session.ClipMeasure.Drop();
+            session.ImpactMeasure.Drop();
             session.DropExpressionFaces();
         }
         // The preview's temporary mod must be gone first, or the read would get the previewed file.
@@ -1466,6 +1541,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         else if (reader.Error != null)
         {
             autosaver.DropWaiting();
+            pendingUse = null;
             if (Restoring)
                 RestoreProblem = "The animation could not be read";
             Restoring = false;
@@ -1523,7 +1599,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             bonesKept.ClearFilter();
             livePose.ForgetNote();
         }
-        saveFooter.Loaded(loaded, sameClip, again != null);
+        // Back after a library save (pendingUse, set only for the read Back started) keeps the save's Live, which comes on there once the face
+        // event plays the saved face (LiveComesBack holds it until ApplyLibraryUse).
+        saveFooter.Loaded(loaded, sameClip, again != null, libraryBack: pendingUse != null);
         // Edit again: the file holds the links as that save baked them.
         if (again != null)
             session.SavedPrints = TimelineSession.SavedPrintsOf(again);
@@ -1659,6 +1737,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         PollLoad();
         autosaver.Poll(editor);
         saveFooter.Poll();
+        if (saveFooter.TakeLibraryUse() is { } use)
+            UseLibrarySave(use);
         pickers.PollImport();
         timelinePreview.Poll();
         // Edit face under Live: the face opens once the body's build plays, over it.
@@ -1669,7 +1749,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             {
                 faceAfterBuild = null;
                 if (wait == UnderlayRules.FaceWait.Open)
-                    OpenFace(face.GamePath, face.Motion);
+                    OpenFace(face.GamePath, face.Motion, face.Origin);
             }
         }
         pickers.PollLengths();
@@ -1700,8 +1780,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         blenderMotion.Poll(editor);
         session.LoopPose.Poll(editor);
         session.ClipMeasure.Poll(editor, TimelineSession.ClipKey(source), session.ReadOnly, e => session.Log.Warning(e, "Couldn't measure your body for Fix clipping."));
+        session.ImpactMeasure.Poll(editor, TimelineSession.ClipKey(source), session.ReadOnly, e => session.Log.Warning(e, "Couldn't read the body for an Impact layer."));
         PollLipRelink();
-        // A penetration layer's stroke hits follow its strokes, found on a worker and placed with no undo step.
+        // A penetration layer's stroke hits follow its strokes, and an impact layer's its hits, found on a worker and placed with no undo step.
         // A save waiting for them is the one thing busy that lets them in.
         strokeHits.Update(BodyEditor, BodyEditor is { } body ? StrokePlayed(body) : null, session.Links, session.LinkStates,
             (!session.Busy || saveFooter.WaitsForLinks && !reader.Busy) && editor.Gesture == TimelineGesture.None && !editor.History.InGesture);
@@ -1711,8 +1792,10 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         editor.MotionFrames = MotionFrames(source, editor.Document);
         editor.FaceMotion = source.Face?.Clip.Name;
         editor.SelfWorkspace = session.IsSelf;
+        editor.Workspace = Key;
         editor.ResidentMotions = session.Catalog.Data.ResidentMotions;
         editor.MotionPacks = session.Catalog.Data.MotionPacks;
+        ApplyLibraryUse(editor, source);
         var editing = session.EditingSkeleton(source);
         editor.BoneOrder = editing is { } skeleton ? BoneTree(skeleton).Index : null;
         editor.History.Normalize = Retick(source, editing);
@@ -1724,6 +1807,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         if (propView.Editor is { } view)
         {
             view.SelfWorkspace = session.IsSelf;
+            view.Workspace = Key;
             // Only the bones the prop lists: what a paste may bring in (TimelineEditor.PasteLayers).
             view.BoneOrder = propView.Listed;
             (view.Markers, view.ShownMarkers) = propView.Markers();
@@ -1871,6 +1955,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             return;
         }
         DrawHeader(source);
+        // Back in the header may have started reading the timeline Edit face left.
+        if (source == null)
+            return;
         if (reader.Error is { } readError)
             Lu.Banner("##timeline-reload-error", LinkUi.Severity.Error, "Couldn't reload the timeline: " + readError);
         if (pending == PendingAction.None && ChangedCapture() is { } changed)
@@ -1947,6 +2034,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         pickers.Draw(editor);
         linkPicker.Draw(editor, false);
         penetrationPicker.Draw(editor, false);
+        session.ImpactPicker?.Draw(editor, false);
         // Keys act on what the lanes show; a prop's view sends undo and redo on to the clip's editor and shares its playhead.
         // While the prop is read the lanes aren't drawn, and the keys stay the clip's.
         shown = propWaits ? editor : session.ShownEditor ?? editor;

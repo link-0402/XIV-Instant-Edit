@@ -64,6 +64,12 @@ internal static class LipSyncLinksFixture
         LipSyncLinks.ApplyRelink(edited, [record]);
         check(Get(edited.Document, "t2").LipsOf == "t1" && edited.Dirty && edited.History.UndoCount == 1,
             "lips linked again on an edited clip join its last undo step");
+        // A library face put on an event after Back waits for the link (TimelineWorkspace.ApplyLibraryUse): its own step, whose undo keeps it.
+        var switched = Editor(saved);
+        LipSyncLinks.ApplyRelink(switched, [record]);
+        switched.Commit(TimelineEdits.Move(switched.Document, ["t1"], 3));
+        check(switched.Undo() && Get(switched.Document, "t2").LipsOf == "t1" && switched.History.UndoCount == 0,
+            "lips linked before the next edit stay linked when that edit is undone");
 
         // A save makes the lips from the audio it writes: a pinned or edited copy, a file written over, else what was read.
         var linked = LipSyncLinks.Add(Doc(Sound()), Sound(), 63, out _);

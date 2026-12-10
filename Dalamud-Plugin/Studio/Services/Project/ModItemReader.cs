@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Text.RegularExpressions;
+using InstantEdit.Services.ItemEffects;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Models.Resources;
@@ -106,6 +107,9 @@ internal static class ModItemReader
         public List<GameMaterial> GameMaterials { get; } = new();
         public List<ResourceNode> Textures { get; } = new();
 
+        /// <summary>The effect files of an item the mod gives only an effect: where the item goes.</summary>
+        public List<ResourceNode> Effects { get; } = new();
+
         /// <summary>Its first model, taken apart: the set and slot its metadata and part toggles are for.</summary>
         public ModelPathInfo? Model { get; set; }
 
@@ -127,6 +131,8 @@ internal static class ModItemReader
         private readonly Dictionary<string, OptionRef> _variantOptions = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<(OptionRef Option, JObject Body, ParsedManipulation Parsed)> _manipulations = new();
         private readonly Dictionary<uint, IReadOnlyList<(OptionRef Option, string Identity)>> _manipulationsByItem = new();
+        private readonly HashSet<string> _effectFiles = new(StringComparer.OrdinalIgnoreCase);
+        private ResourceGraph? _graph;
 
         public Reader(PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
         {
@@ -146,6 +152,7 @@ internal static class ModItemReader
 
         public ModItems Read(ResourceGraph graph)
         {
+            _graph = graph;
             foreach (var root in graph.Roots)
             {
                 int taken = root.Id.StartsWith("set:", StringComparison.Ordinal) ? TakeSet(root)
@@ -155,6 +162,7 @@ internal static class ModItemReader
                 if (taken == 0 || taken < root.Nodes.Count)
                     _otherRoots.Add(root.Id);
             }
+            TakeEffects(graph);
             foreach (var item in _added)
                 if (!_drafts.ContainsKey(item.Key) && _catalog.Subject(item.Key) is { } subject)
                     DraftFor(subject);
@@ -321,6 +329,37 @@ internal static class ModItemReader
             return taken;
         }
 
+        /// <summary>
+        /// Gear the mod gives an effect and no file of its own besides (a build of an item with an effect alone): the
+        /// item an IMC row names, when the mod has the file that row's effect number loads in the row's option. The
+        /// item is read as if it had the game's model, so its rows and effect are read as any other's.
+        /// </summary>
+        private void TakeEffects(ResourceGraph graph)
+        {
+            var taken = new HashSet<ResourceNode>();
+            foreach (var (option, _, parsed) in _manipulations)
+            {
+                if (parsed.Imc is not { Entry.VfxId: > 0 and var number, Slot: { } slot } imc
+                    || !imc.ObjectType.Equals("Equipment", StringComparison.OrdinalIgnoreCase) && !imc.ObjectType.Equals("Accessory", StringComparison.OrdinalIgnoreCase)
+                    || _catalog.Gear(slot, imc.PrimaryId) is not { } gear
+                    || ModelNaming.Parse(PathNormalizer.GamePath(new GearSubject(gear).ModelGamePath(RaceInfo.BaseFor(PlayerGender.Male)))) is not { } info
+                    || ItemEffectTarget.FromModel(info.Path) is not { } target || SubjectFor(info, []) is not { } subject)
+                    continue;
+                var node = graph.FindAll(target.EffectPath(number)).FirstOrDefault(n => n.IsModContent && n.Option == option && HasFile(n));
+                if (node == null || _drafts.TryGetValue(subject.Key, out var had) && had.Model != null)
+                    continue;
+                var draft = DraftFor(subject);
+                draft.Model ??= info;
+                if (!draft.Effects.Contains(node))
+                    draft.Effects.Add(node);
+                taken.Add(node);
+                if (graph.Roots.FirstOrDefault(r => r.Nodes.Contains(node)) is { } root && !draft.Roots.Contains(root.Id))
+                    draft.Roots.Add(root.Id);
+            }
+            // An entry of effect files alone is the items' now.
+            _otherRoots.RemoveAll(id => graph.Roots.FirstOrDefault(r => r.Id == id) is { Nodes.Count: > 0 } root && root.Nodes.TrueForAll(taken.Contains));
+        }
+
         /// <summary>The item a model is for: the one it was added as, else the game's item, weapon or feature of its set.</summary>
         private PortSubject? SubjectFor(ModelPathInfo info, IEnumerable<ModelPathInfo> rootModels)
         {
@@ -377,7 +416,7 @@ internal static class ModItemReader
             // An item with no model of its own (a recolor) goes where its materials, or its textures, are.
             var placed = draft.Models.Where(n => !inVariant.Contains(n)).ToList();
             var itemPlace = MostCommon((placed.Count > 0 || draft.Models.Count > 0 ? placed
-                : draft.Materials.Count > 0 ? draft.Materials : draft.Textures).Select(PlaceOf));
+                : draft.Materials.Count > 0 ? draft.Materials : draft.Textures.Count > 0 ? draft.Textures : draft.Effects).Select(PlaceOf));
             item.Meta.Option = _ids.Place(itemPlace);
 
             var materials = new Materials(this, draft.Subject is FeatureSubject feature ? feature.Race.RaceCode : MaterialNaming.BaseRaceCode(PlayerGender.Male), itemPlace);
@@ -418,6 +457,7 @@ internal static class ModItemReader
                 materials.AddGame(material, draft.Textures);
             item.Materials = materials.Setups;
             ReadMeta(item, draft);
+            ReadEffect(item, draft, itemPlace);
             return item;
         }
 
@@ -509,6 +549,44 @@ internal static class ModItemReader
                 foreach (var file in _meta.AllFiles())
                     if (HairSkeletonPath.Match(file.GamePath) is { Success: true } match)
                         item.Meta.ModHairSkeletons.Add((match.Groups["race"].Value, ushort.Parse(match.Groups["id"].Value, CultureInfo.InvariantCulture)));
+        }
+
+        /// <summary>
+        /// The effect the mod gives a gear item (<see cref="ItemMeta.Effect"/>): the file its place has under an
+        /// effect number its IMC rows there name (the place's and the default files' rows, lowest number first).
+        /// An item whose rows name only the game's own effects keeps none, and so does one whose effect file
+        /// another slot of the set already took, as the set's slots share one effect folder: its set-up shows
+        /// the file without holding it.
+        /// </summary>
+        private void ReadEffect(PortItem item, Draft draft, OptionRef place)
+        {
+            if (draft.Model is not { } model || ItemEffectTarget.FromModel(model.Path) is not { } target)
+                return;
+            var numbers = _manipulations
+                .Where(m => (m.Option == place || m.Option.IsDefault) && m.Parsed is { Type: MetaType.Imc, Imc: { } imc } && MetaManipulations.Targets(imc, model))
+                .Select(m => m.Parsed.Imc!.Entry.VfxId)
+                .Where(number => number != 0)
+                .Distinct()
+                .Order();
+            foreach (var number in numbers)
+            {
+                var path = target.EffectPath(number);
+                if (!_meta.TryGetFile(place, path, out _))
+                    continue;
+                if (!_effectFiles.Add($"{place.Serialize()}|{path}"))
+                    return;
+                var node = _graph?.FindAll(path).FirstOrDefault(n => n.IsModContent && n.Option == place && HasFile(n));
+                var effect = new ItemEffectSetup { Number = number };
+                // A copy of a game effect still waiting to be written is read as that copy.
+                if (node?.Replacement is { Removes: false } pending && !string.IsNullOrWhiteSpace(pending.GameSource))
+                    effect.GamePath = pending.GameSource;
+                else if (node != null)
+                    effect.File = SourceOf(node);
+                else
+                    return;
+                item.Meta.Effect = effect;
+                return;
+            }
         }
 
         /// <summary>The items an Imc group switches single attributes of (one bit per option): their part toggles.</summary>

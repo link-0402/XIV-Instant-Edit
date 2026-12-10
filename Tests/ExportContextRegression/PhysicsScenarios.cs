@@ -252,7 +252,7 @@ internal static class PhysicsScenarios
         foreach (var bone in new[] { "iv_shiri_r", "iv_shiri_l" })
             split.Simulators.Add(new PhybSimulator { Chains = [new PhybChain { Nodes = [new PhybNode { Bone = PhybName.From(bone) }, new PhybNode()] }] });
         Require(PhysicsAreas.MirrorChain(split, 0, 0) == (1, 0), "physics: mirrored chains are found in other simulators too");
-        Require(PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l", "ya_shiri_phys_l", "nf_bulge_a"]) == "NFLB + YAS" &&
+        Require(PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l", "ya_shiri_phys_l", "nf_bulge_a"]) == "nf_ + YAS" &&
                 PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l", "ya_fukubu_phys"]) == "YAS" &&
                 PhysicsSkeleton.FamilyOf(["j_kosi", "iv_shiri_l"]) == "IVCS" && PhysicsSkeleton.FamilyOf(["j_kosi"]) == "Vanilla",
             "physics: skeletons are named by the bones skeleton mods add");

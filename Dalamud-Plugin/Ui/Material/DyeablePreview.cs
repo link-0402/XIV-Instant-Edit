@@ -38,7 +38,7 @@ internal static class DyeablePreview
         ImGui.Dummy(box);
     }
 
-    /// <summary>The part count and one line per part: false colour, pair, row colour and hex, inside and dye labels, share.</summary>
+    /// <summary>The part count and one line per part: false colour, pair, row colour and hex (a mask part's mask name), inside and dye labels, share.</summary>
     public static void DrawParts(DyeableAnalysis analysis, bool keepShading, float left, float width)
     {
         ImGui.TextColored(Theme.Muted, DyeablePopupModel.PartCount(analysis.Parts.Count));
@@ -55,7 +55,7 @@ internal static class DyeablePreview
             DrawSwatch(line.RowSrgb, swatch);
             ImGui.SameLine();
             ImGui.SetCursorPosX(hexX);
-            ImGui.TextColored(Theme.Label, line.Hex);
+            ImGui.TextColored(Theme.Label, line.Name);
             if (line.Inside != null)
             {
                 ImGui.SameLine(0, Theme.Gap);

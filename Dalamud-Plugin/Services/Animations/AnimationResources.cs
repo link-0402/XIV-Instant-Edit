@@ -311,6 +311,13 @@ internal sealed class AnimationResources(PenumbraIpc penumbra, AnimationModServi
             resolved.Select(path => path != null && Path.IsPathRooted(path) ? sources.AttributionFor(path).ModName : null).ToArray());
     }
 
+    /// <summary>The folder of the mod <paramref name="gamePath"/> loads from in <paramref name="collection"/>; null as for <see cref="ModNamesAsync"/>.</summary>
+    public async Task<string?> ModRootAsync(Guid collection, string gamePath)
+    {
+        var resolved = (await penumbra.ResolveCollectionPathsAsync(collection, [gamePath]))[0];
+        return resolved != null && Path.IsPathRooted(resolved) ? await framework.RunOnFrameworkThread(() => sources.AttributionFor(resolved).ModRootPath) : null;
+    }
+
     /// <summary>The game's own file at <paramref name="gamePath"/>, whatever mods replace it; null when the game has none.</summary>
     public async Task<byte[]?> ReadGameAsync(string gamePath, CancellationToken token)
     {

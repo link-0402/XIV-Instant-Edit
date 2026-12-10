@@ -78,39 +78,24 @@ internal sealed partial class ModCheck
         return MappingClass.Foreign;
     }
 
+    /// <summary>The files no option uses, by the rule the whole-mod node view lists them with (<see cref="UnusedFiles"/>).</summary>
     private void FindOrphans()
     {
-        var referenced = new HashSet<string>(_model.Mappings.Select(m => m.RelPath), StringComparer.OrdinalIgnoreCase);
-        referenced.UnionWith(_model.SkippedMappings.Select(s => s.RelPath));
-        referenced.UnionWith(_model.AuxiliaryPaths);
-        IEnumerable<string> files;
+        List<Models.Resources.UnusedFile> unused;
         try
         {
-            files = Directory.EnumerateFiles(_input.Folder, "*", SearchOption.AllDirectories).ToArray();
+            unused = UnusedFiles.Find(_input.Folder, _model.ReferencedFiles(), _input.LedgerRelKeys, _token);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             _notes.Add($"Couldn't list the mod's folder ({ex.Message}), so unused files weren't checked.");
             return;
         }
-        foreach (var file in files)
+        foreach (var file in unused)
         {
-            _token.ThrowIfCancellationRequested();
-            var relPath = Path.GetRelativePath(_input.Folder, file).Replace('\\', '/');
-            var name = Path.GetFileName(relPath);
-            var extension = Path.GetExtension(relPath);
-            if (referenced.Contains(relPath)
-             || (!relPath.Contains('/') && extension.Equals(".json", StringComparison.OrdinalIgnoreCase))
-             || IsHousekeeping(relPath)
-             || _input.LedgerRelKeys.Contains(PathNormalizer.RelKey(relPath))
-             || name.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase)
-             || name.Equals("thumbs.db", StringComparison.OrdinalIgnoreCase))
-                continue;
-            FileInfo info;
-            try { info = new FileInfo(file); }
-            catch (IOException) { continue; }
+            var relPath = file.RelPath;
             var gamePath = ResourceNaming.HasValidRoot(relPath) ? relPath : ResourceNaming.IsMangledKey(relPath, out var real) ? real : null;
-            _orphans.Add(new Orphan(relPath, info.Length, info.LastWriteTimeUtc, GameAssetExtensions.Contains(extension),
+            _orphans.Add(new Orphan(relPath, file.Size, file.LastWriteUtc, GameAssetExtensions.Contains(Path.GetExtension(relPath)),
                 gamePath is null ? null : ResourceNaming.RootOf(gamePath)));
         }
     }
@@ -196,12 +181,29 @@ internal sealed partial class ModCheck
             var key = $"L005:{orphan.RelPath}";
             AddFinding(key, "L005", CheckCategory.Leftovers, Severity.Info, "Unused file",
                 $"{orphan.RelPath} ({FormatSize(orphan.Size)}) is not redirected by any option.", cluster: cluster);
-            AddRepair($"delete:{orphan.RelPath}", key, CheckCategory.Leftovers, $"Delete {orphan.RelPath}",
-                "Delete the file. Penumbra never loads it.", Array.Empty<string>(), Array.Empty<RepairEdit>(),
-                preselected: orphan.GameAsset && clean, forceOptIn: !orphan.GameAsset || !clean,
-                deletions: new[] { new FileDeletion(orphan.RelPath, orphan.Size, orphan.LastWriteUtc) }, cluster: cluster, bytesFreed: orphan.Size);
+            var repair = UnusedFileRepair(orphan.RelPath, orphan.Size, orphan.LastWriteUtc, preselected: orphan.GameAsset && clean, cluster);
+            if (!_repairs.Any(other => other.Id == repair.Id))
+                _repairs.Add(repair);
         }
     }
+
+    /// <summary>
+    /// The fix for an unused file (L005): delete it, as it was when it was looked at. "Remove from mod" on an
+    /// unused file in the whole mod's view applies this same fix (<see cref="UnusedFileReport"/>).
+    /// </summary>
+    internal static Repair UnusedFileRepair(string relPath, long size, DateTime lastWriteUtc, bool preselected = false, string? cluster = null)
+        => new($"delete:{relPath}", $"L005:{relPath}", CheckCategory.Leftovers, $"Delete {relPath}", "Delete the file. Penumbra never loads it.",
+            RepairConfidence.High, preselected, Array.Empty<RepairEdit>(), new[] { new FileDeletion(relPath, size, lastWriteUtc) }, Array.Empty<string>(),
+            BytesFreed: size, Cluster: cluster);
+
+    /// <summary>
+    /// A report holding only the fix for one unused file of the mod in <paramref name="folder"/>, with meta.json as it is now:
+    /// what <see cref="RepairApplier.ApplyAsync"/> takes to delete it, with the backup and the checks Check's own fixes get.
+    /// </summary>
+    internal static ModCheckReport UnusedFileReport(string folder, Models.Resources.UnusedFile file)
+        => new(folder, MetaFingerprint.Of(folder), DateTime.UtcNow, Array.Empty<CheckFinding>(),
+            new[] { UnusedFileRepair(file.RelPath, file.Size, file.LastWriteUtc) }, Array.Empty<VariantTable>(), Array.Empty<RaceTable>(), null, null,
+            Array.Empty<string>());
 
     private static string FormatSize(long bytes)
         => bytes >= 1 << 20 ? $"{bytes / (double)(1 << 20):0.#} MiB" : bytes >= 1 << 10 ? $"{bytes / 1024.0:0.#} KiB" : $"{bytes} B";

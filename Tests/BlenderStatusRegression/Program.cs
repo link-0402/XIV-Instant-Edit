@@ -185,6 +185,7 @@ Scenarios.Run(PackClipScenarios.Run);
 Scenarios.Run(ModReorderScenarios.Run);
 await Scenarios.RunAsync(AdoptionScenarios.RunAsync);
 Scenarios.Run(ModFileReplaceFinishScenarios.Run);
+await Scenarios.RunAsync(NodeWireScenarios.RunAsync);
 Scenarios.Run(ModelHistoryScenarios.Run);
 return Scenarios.Finish("Blender status and texture regressions");
 
@@ -461,6 +462,15 @@ static async Task CheckBridgeResponsesAsync()
         """{"ok":true,"queued":false,"applied":true,"action":"Live pose 19:43:10","armature":"Skeleton","frames":301,"frameRate":60.0,"frameStart":1,"frameEnd":301,"matchedBones":444,"missingBoneCount":0,"missingBones":[],"alignedBoneCount":4,"alignedBones":["j_sebo_a","j_asi_a_l","j_asi_b_l","j_asi_c_l"]}""");
     Require(aligned.AlignedBoneCount == 4 && aligned.Describe().EndsWith("4 bones now inherit Aligned scale, to match in-game scaling.", StringComparison.Ordinal),
         "the animation summary says how many bones Blender set to inherit scale Aligned");
+    using (var request = System.Text.Json.JsonDocument.Parse(BlenderClient.ImportFilesPayload(
+               new[] { @"C:\Stash\Avatar\Shirt.fbx", @"C:\Loose\Hat.fbx" },
+               new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [@"c:\stash\avatar\shirt.fbx"] = @"C:\Stash\Avatar" })))
+    {
+        var folders = request.RootElement.GetProperty("stashFolders");
+        Require(request.RootElement.GetProperty("files").GetArrayLength() == 2 && folders.GetArrayLength() == 2
+                && folders[0].GetString() == @"C:\Stash\Avatar" && folders[1].ValueKind == System.Text.Json.JsonValueKind.Null,
+            "a file import names each file's stash folder beside it, null for a file from none");
+    }
     var importedFiles = BlenderClient.ParseImportFilesResponse(HttpStatusCode.OK,
         """{"ok":true,"queued":false,"imported":true,"message":"Imported 6 files (6 mesh objects); 5 matching armatures combined","warning":false}""");
     Require(importedFiles is { Imported: true, Warning: false } && importedFiles.Message.StartsWith("Imported 6 files", StringComparison.Ordinal),

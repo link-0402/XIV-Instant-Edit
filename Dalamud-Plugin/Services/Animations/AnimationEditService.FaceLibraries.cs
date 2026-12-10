@@ -35,17 +35,45 @@ internal sealed record FaceCopyRequest(AnimationCapture Capture, string Race, st
 /// <summary>
 /// A face session saved into a library: <paramref name="Source"/>'s face with <paramref name="Document"/>'s edits, or unchanged
 /// when it has none, under <paramref name="Name"/> (cfxf_ and its stem). <paramref name="GameNames"/> and
-/// <paramref name="Replace"/> as in <see cref="FaceCopyRequest"/>.
+/// <paramref name="Replace"/> as in <see cref="FaceCopyRequest"/>. With <paramref name="Expression"/> (Use for), that expression then
+/// plays the face from a new mod.
 /// </summary>
 internal sealed record FaceLibrarySave(AnimationTimelineSource Source, TimelineDocument Document, FaceCopyTarget Target, string Name,
-    IReadOnlySet<string> GameNames, bool Replace);
+    IReadOnlySet<string> GameNames, bool Replace, ExpressionUseTarget? Expression = null);
 
 /// <summary>
 /// What a copy did, by face name in the library. <paramref name="JournalId"/> is the save's, null when nothing was written:
-/// every face was there already, or <paramref name="Asks"/> lists the names that need a yes to replace.
+/// every face was there already, or <paramref name="Asks"/> lists the names that need a yes to replace. <paramref name="Pack"/> is
+/// the pack the library plays as.
 /// </summary>
 internal sealed record FaceCopyOutcome(Guid? JournalId, string LibraryName, ImmutableArray<string> Added, ImmutableArray<string> Already,
-    ImmutableArray<string> Replaced, ImmutableArray<string> Asks);
+    ImmutableArray<string> Replaced, ImmutableArray<string> Asks, string Pack)
+{
+    /// <summary>Use for: what the expression's new mod did ("Smile plays it from Smile my_face."); null without Use for or when it failed.</summary>
+    public string? Expression { get; init; }
+
+    /// <summary>Use for: why the expression's new mod wasn't made, or why its face doesn't play; the library save stands either way.</summary>
+    public string? ExpressionError { get; init; }
+
+    /// <summary>Use for was cancelled: the library save stands, but the face session stays open (no Back, no event switch).</summary>
+    public bool Cancelled { get; init; }
+}
+
+/// <summary>
+/// The face sets a clip's timeline names that its collection gives from one of your Instant Edit libraries (<paramref name="Sets"/>), which a
+/// save with Expressions to This mod copies into the mod; and whether a save in place (<paramref name="InPlaceOff"/>) or into a new option of
+/// <paramref name="OptionMod"/> (<paramref name="OptionOff"/>) leaves them in their library instead, that mod's Expressions and lip sync being Off.
+/// </summary>
+internal sealed record OwnLibraryFaces(IReadOnlySet<string> Sets, bool InPlaceOff, string? OptionMod, bool OptionOff)
+{
+    /// <summary>
+    /// The sets a save to <paramref name="d"/> copies into the mod as from your libraries; a new option's into <paramref name="optionMod"/>, Off
+    /// only when that is the mod read (a later row of a New mod batch goes into the new mod instead).
+    /// </summary>
+    public IReadOnlySet<string> For(AnimationDestination d, string? optionMod) =>
+        d == AnimationDestination.InPlace && InPlaceOff ||
+        d == AnimationDestination.NewOption && OptionOff && string.Equals(optionMod, OptionMod, StringComparison.Ordinal) ? new HashSet<string>() : Sets;
+}
 
 /// <summary>
 /// A mixed timeline's faces copied into the automatic library (<see cref="MixedFaces"/>): <paramref name="Document"/> plays them all
@@ -174,8 +202,29 @@ internal sealed partial class AnimationEditService
         }
         else
             copy = new FaceCopySource(gamePath, face.Clip.Name, save.Name);
-        return await CopyFacesCoreAsync(new FaceCopyRequest(source.Capture, parts[2], parts[4], save.Target, [copy], save.Replace,
+        var outcome = await CopyFacesCoreAsync(new FaceCopyRequest(source.Capture, parts[2], parts[4], save.Target, [copy], save.Replace,
             edited ? AnimationOperation.EditTimeline : AnimationOperation.CopyFaces, save.GameNames), token, id);
+        // Use for, once the library holds the face (not while a face of the same name waits for a yes): the library save stands whatever happens.
+        if (save.Expression is not { } expression || !outcome.Asks.IsEmpty)
+            return outcome;
+        try
+        {
+            var (mod, problem) = await UseForExpressionAsync(save, expression, copy, parts[2], parts[4], token);
+            return outcome with { Expression = $"{expression.Name} plays it from {mod}.", ExpressionError = problem };
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancel (or the service shutting down) during Use for: the library save stays a save, and the face stays open.
+            log.Information($"Use for {expression.Name} was cancelled; the library save stands.");
+            Status = $"{expression.Name}'s mod wasn't made.";
+            return outcome with { ExpressionError = $"{expression.Name}'s mod wasn't made.", Cancelled = true };
+        }
+        catch (Exception e)
+        {
+            log.Warning(e, $"Could not make {expression.Name}'s mod.");
+            Status = $"{expression.Name}'s mod wasn't made.";
+            return outcome with { ExpressionError = $"{expression.Name}'s mod wasn't made. {e.Message}" };
+        }
     }
 
     private async Task<FaceCopyOutcome> CopyFacesCoreAsync(FaceCopyRequest request, CancellationToken token, Guid? journalId = null)
@@ -215,12 +264,12 @@ internal sealed partial class AnimationEditService
             files.ToDictionary(bytes => bytes, AnimationRuntime.InspectPap, (IEqualityComparer<byte[]>)ReferenceEqualityComparer.Instance));
 
         var copies = request.Faces.Select(face => new FaceCopy(FaceEntry(Bytes(face), face.Motion, prints), face.Name, face.Built != null)).ToList();
-        var held = HeldEntries(currentBytes, prints);
+        var held = CopyTargets(currentBytes, prints);
         var plan = FaceLibraryCopy.Plan(held, copies, resident, request.Replace);
         if (plan.Build == null)
         {
             Status = plan.Asks.IsEmpty ? $"{marker.Name} already has these faces." : $"{marker.Name} already has a different face with that name.";
-            return new FaceCopyOutcome(null, marker.Name, plan.Added, plan.Already, plan.Replaced, plan.Asks);
+            return new FaceCopyOutcome(null, marker.Name, plan.Added, plan.Already, plan.Replaced, plan.Asks, marker.Pack);
         }
 
         Status = "Building the library";
@@ -249,7 +298,7 @@ internal sealed partial class AnimationEditService
         journal.Message = request.Operation == AnimationOperation.EditTimeline ? $"Face saved to {marker.Name}." : $"Faces copied to {marker.Name}.";
         journals.Save(journal);
         Status = journal.Message;
-        return new FaceCopyOutcome(id, marker.Name, plan.Added, plan.Already, plan.Replaced, []);
+        return new FaceCopyOutcome(id, marker.Name, plan.Added, plan.Already, plan.Replaced, [], marker.Pack);
     }
 
     /// <summary>
@@ -405,6 +454,20 @@ internal sealed partial class AnimationEditService
     }
 
     /// <summary>
+    /// <see cref="HeldEntries"/> for copying faces in: an entry that plays another motion than its own
+    /// (<see cref="FacePapBuilder.PlaysOther"/>) never counts as the face a copy brings, so a copy of its name replaces it
+    /// once asked, and no copy is used from it.
+    /// </summary>
+    private static List<FaceCopyEntry> CopyTargets(byte[]? pap, IReadOnlyDictionary<byte[], ImmutableDictionary<int, string>> prints)
+    {
+        var held = HeldEntries(pap, prints);
+        if (pap == null)
+            return held;
+        var file = new AnimationPap(pap);
+        return held.Select(h => FacePapBuilder.PlaysOther(file, h.EntryIndex) ? h with { Fingerprint = $"plays-other:{h.EntryIndex}" } : h).ToList();
+    }
+
+    /// <summary>
     /// A timeline whose faces come from several sets (<see cref="MixedFaces"/>), for <paramref name="race"/>'s face folder
     /// <paramref name="face"/>: every face from a set copied into the library Settings chooses (<see cref="ChooseMixedLibrary"/>),
     /// one it holds already used from there, a name it has for another motion taken as name_2; the document then plays them all
@@ -412,8 +475,9 @@ internal sealed partial class AnimationEditService
     /// every face from a set does, even from one set. Null when the faces come from one set and there are no such lips. Nothing is
     /// written: a save commits <see cref="MixedFacesBuild.Library"/>, a <paramref name="preview"/> plays it from its own mod, so the
     /// library needn't be on in the collection. With <paramref name="intoMod"/> they go into that mod's pack instead
-    /// (<see cref="MixedFacesBuild.PackFiles"/>), merged with the file the collection gives from that mod, without the old lips it drops; with
-    /// only old lips to drop (no lips, one set) the pack loses them and the document stays as it is.
+    /// (<see cref="MixedFacesBuild.PackFiles"/>), merged with the file the collection gives from that mod, without the old lips it drops, and
+    /// so do faces from one set that is one of your Instant Edit libraries (<see cref="MixedFaces.Copies"/>); with only old lips to drop (no
+    /// lips, one set that stays) the pack loses them and the document stays as it is.
     /// </summary>
     private async Task<MixedFacesBuild?> MixFacesAsync(AnimationCapture capture, string race, string face, TimelineDocument document,
         string workDirectory, bool preview, CancellationToken token, LipSyncBuild? lips = null, ModPackTarget? intoMod = null)
@@ -429,7 +493,7 @@ internal sealed partial class AnimationEditService
                 : throw new IOException("Your character's face files could not be read.");
         var needs = MixedFaces.Needs(document, resident);
         var drop = DropsFor(intoMod, lips == null ? [] : lips.Records.Select(lip => lip.Name));
-        var dropOnly = !needs.Mixed && lips == null;
+        var dropOnly = !await CopiesFacesAsync(capture.CollectionId, race, face, needs, intoMod != null) && lips == null;
         if (dropOnly && drop.Count == 0)
             return null;
         native.EnsureAvailable();
@@ -485,7 +549,7 @@ internal sealed partial class AnimationEditService
             files.ToDictionary(bytes => bytes, AnimationRuntime.InspectPap, (IEqualityComparer<byte[]>)ReferenceEqualityComparer.Instance));
         var copies = needs.Faces.Select(needed =>
             new FaceCopy(FaceEntry(reads[FacePackPath(race, face, needed.Set)], needed.Motion, prints), needed.Motion)).ToList();
-        var held = HeldEntries(currentBytes, prints);
+        var held = CopyTargets(currentBytes, prints);
         // Lips alone copy no face: the library takes only their clips.
         var plan = copies.Count > 0 ? FaceLibraryCopy.PlanRenaming(held, copies, resident) : new FaceCopyPlan(null, [], [], [], [], []);
 
@@ -582,10 +646,111 @@ internal sealed partial class AnimationEditService
         }
     }
 
-    /// <summary>Whether <paramref name="document"/>'s faces come from several sets for <paramref name="race"/>'s face folder <paramref name="face"/> (<see cref="MixedFaces.Needs"/>).</summary>
-    private async Task<bool> FacesMixAsync(Guid collection, string race, string face, TimelineDocument document, CancellationToken token) =>
-        !document.Events.IsDefault && document.Events.Any(ev => !string.IsNullOrEmpty(ev.Pack)) &&
-        MixedFaces.Needs(document, await ResidentMotionsAsync(collection, $"chara/human/{race}/animation/{face}/resident/face.pap", token)).Mixed;
+    /// <summary>
+    /// Whether a save with Expressions to This mod copies <paramref name="document"/>'s faces into the mod for <paramref name="race"/>'s face folder
+    /// <paramref name="face"/> (<see cref="MixedFaces.Copies"/>): faces from several sets, or from one of your Instant Edit libraries; and whether
+    /// only for that (OwnOnly: one set, which is one of your libraries).
+    /// </summary>
+    private async Task<(bool Copies, bool OwnOnly)> FacesCopyIntoModAsync(Guid collection, string race, string face, TimelineDocument document,
+        CancellationToken token)
+    {
+        if (document.Events.IsDefault || !document.Events.Any(ev => ev.Lane is TimelineLane.Expression or TimelineLane.LipSync))
+            return (false, false);
+        // Without an event from a set of its own every face is from the timeline's set: it is asked whether that is one of your libraries
+        // before the resident faces are read.
+        var oneSet = !document.Events.Any(ev => !string.IsNullOrEmpty(ev.Pack));
+        if (oneSet && (string.IsNullOrEmpty(document.FacePack) || !await OwnLibraryPackAsync(collection, race, face, document.FacePack)))
+            return (false, false);
+        var needs = MixedFaces.Needs(document, await ResidentMotionsAsync(collection, $"chara/human/{race}/animation/{face}/resident/face.pap", token));
+        var copies = oneSet ? MixedFaces.Copies(needs, true, true) : await CopiesFacesAsync(collection, race, face, needs, true);
+        return (copies, copies && !needs.Mixed);
+    }
+
+    /// <summary>
+    /// For the save popup, off the framework thread: which of <paramref name="sets"/> (the face sets a timeline names) <paramref name="source"/>'s
+    /// collection gives for <paramref name="race"/>'s face folder <paramref name="face"/> from one of your Instant Edit libraries, as a save reads
+    /// them (<see cref="OwnLibraryPackAsync"/>); and whether a save in place, or into a new option of <paramref name="optionMod"/>, leaves them
+    /// there instead (<see cref="FacesGroupOffAsync"/>).
+    /// </summary>
+    public async Task<OwnLibraryFaces> OwnLibraryFacesAsync(AnimationTimelineSource source, string race, string face, IReadOnlyCollection<string> sets,
+        string? optionMod)
+    {
+        var collection = source.Capture.CollectionId;
+        var own = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var set in sets.Distinct(StringComparer.OrdinalIgnoreCase))
+            if (await OwnLibraryPackAsync(collection, race, face, set))
+                own.Add(set);
+        if (own.Count == 0)
+            return new(own, false, optionMod, false);
+        var inPlaceOff = AnimationResources.CanReplace(source.Resource) && source.Resource.ModDirectory is { } mod && await FacesGroupOffAsync(collection, mod, true);
+        var optionOff = optionMod != null && await FacesGroupOffAsync(collection, optionMod, false);
+        return new(own, inPlaceOff, optionMod, optionOff);
+    }
+
+    /// <summary>
+    /// Whether a save putting faces into <paramref name="mod"/>'s pack finds its Expressions and lip sync group Off where <paramref name="collection"/>
+    /// plays (<see cref="FacesOff"/>), as <see cref="ModPackTargetAsync"/> judges it: in place the mod plays, a new option's mod when it is on there.
+    /// A meta.json that can't be read says no: the save reads it again.
+    /// </summary>
+    private async Task<bool> FacesGroupOffAsync(Guid collection, string mod, bool inPlace)
+    {
+        if (!ModPaths.IsSafeModName(mod))
+            return false;
+        var root = Path.GetFullPath(Path.Combine(await animationMods.AnimationModRootAsync(), mod));
+        JsonObject meta;
+        try
+        {
+            meta = await Task.Run(() =>
+            {
+                lock (Studio.Services.Project.ModFiles.Gate)
+                    return ModMetadata.LoadV4ModMetadata(root);
+            });
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        var modOn = inPlace || await animationMods.ModPlaysAsync(collection, mod);
+        var files = ModFacePackMeta.PackFiles(meta);
+        var given = modOn && files.Count > 0 ? await GroupPackGivenAsync(collection, root, files) : null;
+        return FacesOff(meta, modOn, path => given != null && ModPaths.SameGamePath(path, given));
+    }
+
+    /// <summary>
+    /// The game path of the first pack of the mod's Expressions and lip sync group (<paramref name="groupFiles"/>, game path to file in
+    /// <paramref name="root"/>) that <paramref name="collection"/> gives from that file, any face folder's; null for none (the group is Off there).
+    /// </summary>
+    private async Task<string?> GroupPackGivenAsync(Guid collection, string root, IReadOnlyDictionary<string, string> groupFiles)
+    {
+        foreach (var (path, relative) in groupFiles)
+        {
+            var file = Path.GetFullPath(Path.Combine(root, relative.Trim().Replace('\\', '/').TrimStart('/')));
+            var resolved = await animationMods.ResolveAnimationPathAsync(collection, path);
+            if (Path.IsPathFullyQualified(resolved) && PathRules.SamePhysicalPath(Path.GetFullPath(resolved), file))
+                return path;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="needs"/>' faces are copied (<see cref="MixedFaces.Copies"/>, into the saved mod with <paramref name="intoMod"/>): faces
+    /// from one set count as from your library by <see cref="OwnLibraryPackAsync"/>.
+    /// </summary>
+    private async Task<bool> CopiesFacesAsync(Guid collection, string race, string face, MixedFaceNeeds needs, bool intoMod) =>
+        MixedFaces.Copies(needs, intoMod, !needs.Mixed && intoMod && MixedFaces.OnlySet(needs) is { } set && await OwnLibraryPackAsync(collection, race, face, set));
+
+    /// <summary>
+    /// Whether the collection gives <paramref name="set"/>'s pack for <paramref name="race"/>'s face folder <paramref name="face"/> from one of your
+    /// Instant Edit libraries (<see cref="FaceLibraryMod.PlaysAs"/>). The game's own pack, another mod's and a pack nothing gives aren't.
+    /// </summary>
+    private async Task<bool> OwnLibraryPackAsync(Guid collection, string race, string face, string set)
+    {
+        var path = FacePackPath(race, face, set);
+        if (!AnimationDependencies.SafeGamePath(path))
+            return false;
+        var root = await resources.ModRootAsync(collection, path);
+        return await Task.Run(() => FaceLibraryMod.PlaysAs(root, set));
+    }
 
     /// <summary>
     /// Where a save (or a <paramref name="preview"/>) with Expressions to on This mod puts the copied faces and lips for <paramref name="folder"/>
@@ -595,11 +760,13 @@ internal sealed partial class AnimationEditService
     /// are the lips it does): they leave the pack. Also the mod's lip records as read, false when they couldn't be read (then nothing is
     /// dropped and the save writes no records), and whether the save's records join those the mod has for its timelines instead of replacing
     /// them: a New option, or a timeline the mod maps from several files (options sharing a game path, whose records can't be told apart; in
-    /// place nothing is dropped then either).
+    /// place nothing is dropped then either). Refused while the mod's group is Off (<see cref="ModPackChoice"/>), except when the faces are copied
+    /// only because they come from one of your libraries (<paramref name="ownOnly"/>) and no old lips leave the pack: then there is no target,
+    /// and they play from that library as before.
     /// </summary>
     private async Task<(ModPackTarget? Target, bool RecordsRead, ImmutableArray<ModLipRecord> Held, bool MergeRecords)> ModPackTargetAsync(AnimationTimelineSource source,
         AnimationDestination d, string modName, AnimationOptionTarget? option, (string Race, string Face) folder, string? timelinePack,
-        IReadOnlyCollection<string> timelines, IEnumerable<string> playing, bool copies, bool preview, CancellationToken token)
+        IReadOnlyCollection<string> timelines, IEnumerable<string> playing, bool copies, bool preview, CancellationToken token, bool ownOnly = false)
     {
         var fromMod = AnimationResources.CanReplace(source.Resource);
         // A preview plays what the save would write; one into a new mod, or of a clip from no mod, plays a new pack.
@@ -653,21 +820,19 @@ internal sealed partial class AnimationEditService
         if (d == AnimationDestination.InPlace && !string.IsNullOrEmpty(timelinePack) && TmbFile.IsSafePackName(timelinePack))
             given[FacePackPath(race, face, timelinePack)] = await PackSourceAsync(collection, FacePackPath(race, face, timelinePack), preview, token);
         // The group is on where the actor plays when one of the files its On option maps, any face folder's, plays there.
-        if (modOn && !preview)
-            foreach (var (path, relative) in groupFiles)
-            {
-                var file = Path.GetFullPath(Path.Combine(root, relative.Trim().Replace('\\', '/').TrimStart('/')));
-                var resolved = await animationMods.ResolveAnimationPathAsync(collection, path);
-                if (Path.IsPathFullyQualified(resolved) && PathRules.SamePhysicalPath(Path.GetFullPath(resolved), file))
-                {
-                    given[path] = new PackSource(mod, relative);
-                    break;
-                }
-            }
+        if (modOn && !preview && await GroupPackGivenAsync(collection, root, groupFiles) is { } givenPath)
+            given[givenPath] = new PackSource(mod, groupFiles[givenPath]);
         var taken = (await InstantEditLibrariesAsync()).Select(l => l.Marker.Pack).Concat(FaceLibraries.Libraries.Select(l => l.Pack))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var (chosen, own) = ModPackFor(d, meta, mod, race, face, timelinePack, path => given.GetValueOrDefault(path),
+        var (chosen, own, off) = ModPackChoice(d, meta, mod, race, face, timelinePack, path => given.GetValueOrDefault(path),
             () => ModFacePackMeta.NewPack(pack => taken.Contains(pack) || GamePackAnywhere(pack), () => (uint)Random.Shared.NextInt64(1L << 32)), preview, modOn);
+        if (off)
+        {
+            // Faces from one of your libraries alone, with no old lips to drop, stay in that library while the group is Off (review ruling 2026-12-10).
+            if (ownOnly && drop.Count == 0)
+                return (null, read, held, merge);
+            throw new InvalidOperationException(ModFacePackMeta.RefuseOff);
+        }
         return (new ModPackTarget(mod, root, chosen, own, drop, modOn || own ? null : groupFiles), read, held, merge);
     }
 
@@ -683,6 +848,17 @@ internal sealed partial class AnimationEditService
     internal static (string Pack, bool OwnPack) ModPackFor(AnimationDestination d, JsonObject? meta, string modDirectory, string race, string face,
         string? timelinePack, Func<string, PackSource?> given, Func<string> newPack, bool preview = false, bool modOn = true)
     {
+        var (pack, own, off) = ModPackChoice(d, meta, modDirectory, race, face, timelinePack, given, newPack, preview, modOn);
+        return off ? throw new InvalidOperationException(ModFacePackMeta.RefuseOff) : (pack, own);
+    }
+
+    /// <summary>
+    /// <see cref="ModPackFor"/>'s pack, with whether it is refused (Off: <see cref="FacesOff"/>, for a pack that isn't the mod's own and not a
+    /// <paramref name="preview"/>) instead of throwing.
+    /// </summary>
+    internal static (string Pack, bool OwnPack, bool Off) ModPackChoice(AnimationDestination d, JsonObject? meta, string modDirectory, string race, string face,
+        string? timelinePack, Func<string, PackSource?> given, Func<string> newPack, bool preview = false, bool modOn = true)
+    {
         IReadOnlyDictionary<string, string> mapped = meta == null ? new Dictionary<string, string>() : ModFacePackMeta.PackFiles(meta);
         bool FromMod(PackSource? from) => from != null && string.Equals(from.ModDirectory, modDirectory, StringComparison.Ordinal);
         bool FromGroup(string path, PackSource? from) => FromMod(from) &&
@@ -691,17 +867,19 @@ internal sealed partial class AnimationEditService
             ? FacePackPath(race, face, timelinePack) : null;
         var modsOwn = timelinePath != null && given(timelinePath) is var source && FromMod(source) && !FromGroup(timelinePath, source);
         var (pack, own) = ModFacePackMeta.Choose(d, meta, timelinePack, modsOwn, newPack);
-        if (preview || own)
-            return (pack, own);
-        if (meta != null && ModFacePackMeta.OnMissing(meta))
-            throw new InvalidOperationException(ModFacePackMeta.RefuseOff);
-        if (modOn && mapped.Count > 0 && !mapped.Keys.Any(key => FromGroup(key, given(key))))
-            throw new InvalidOperationException(ModFacePackMeta.RefuseOff);
-        return (pack, own);
+        return (pack, own, !preview && !own && FacesOff(meta, modOn, key => FromGroup(key, given(key))));
 
         static bool SameModFile(string a, string b) =>
             string.Equals(a.Trim().Replace('\\', '/').TrimStart('/'), b.Trim().Replace('\\', '/').TrimStart('/'), StringComparison.OrdinalIgnoreCase);
     }
+
+    /// <summary>
+    /// Whether a mod's Expressions and lip sync group (in <paramref name="meta"/>; null for a new mod, which has none) is Off for a save putting
+    /// faces into its pack: it has no On option, or the mod plays where the actor does (<paramref name="modOn"/>) and the group maps packs none
+    /// of which the collection gives from the group's own file (<paramref name="fromGroup"/>, by game path).
+    /// </summary>
+    internal static bool FacesOff(JsonObject? meta, bool modOn, Func<string, bool> fromGroup) =>
+        meta != null && (ModFacePackMeta.OnMissing(meta) || modOn && ModFacePackMeta.PackFiles(meta) is { Count: > 0 } mapped && !mapped.Keys.Any(fromGroup));
 
     /// <summary>
     /// Where each of a save's pack files goes: into its outputs, written over where the mod maps it as the edited file is, when the pack is the

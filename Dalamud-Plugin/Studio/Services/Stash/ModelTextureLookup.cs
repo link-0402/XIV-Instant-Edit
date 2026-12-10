@@ -19,6 +19,20 @@ internal sealed record FoundTextures(IReadOnlyDictionary<TexturePurpose, string>
 {
     public static readonly FoundTextures None = new(new Dictionary<TexturePurpose, string>(), Array.Empty<string>());
 
+    /// <summary>
+    /// The other textures the stash material itself uses, as full paths, its own first (a Unity material's opacity or
+    /// roughness map kept in a folder of its own). No slot takes them; the fit reads from them the set's maps that neither
+    /// the stash's picks nor the diffuse's folder had (see <see cref="SetMaps.Find"/>).
+    /// </summary>
+    public IReadOnlyList<string> Used { get; init; } = Array.Empty<string>();
+
+    /// <summary>
+    /// The files named as part masks the material's set lists, as full paths, shortest file name first: Make dyeable can
+    /// make each white area a part of its own (see <see cref="ModelTextureLookup.Find"/>). Their images are not read yet: a
+    /// mask that isn't black and white is dropped where it is read.
+    /// </summary>
+    public IReadOnlyList<string> PartMasks { get; init; } = Array.Empty<string>();
+
     /// <summary>Textures with no variants: the diffuse among them, if any, is the only one.</summary>
     public static FoundTextures Of(IReadOnlyDictionary<TexturePurpose, string> textures)
         => new(textures, textures.TryGetValue(TexturePurpose.Diffuse, out var diffuse) ? new[] { diffuse } : Array.Empty<string>());
@@ -60,6 +74,7 @@ internal sealed class ModelTextureLookup
     private readonly CancellationToken _cancel;
     private (TextureItemList Items, TextureItemNames Names)? _items;
     private Dictionary<string, TextureItems.Layout>? _uvs;
+    private HashSet<string>? _names;
     private readonly Dictionary<TextureItem, TextureItems.Layout?> _islands = new();
 
     private ModelTextureLookup(string? folder, StashManifest? manifest, StashEntry? source, string? model, CancellationToken cancel)
@@ -163,7 +178,8 @@ internal sealed class ModelTextureLookup
     /// diffuses of the texture set it is in (of those that joined it by layout, only ones named like the pick: others may
     /// be another part's look-alike), those named like the pick in sets of the same name in other folders, and for a
     /// material found by a longer name, those of the other stash materials named so ("UV1 1" beside "UV1 Black Gold").
-    /// Files on disk only, each file name once per folder: each becomes an option.
+    /// Files on disk only, each file name once per folder: each becomes an option. A stash material's set also gives its
+    /// part masks (see <see cref="FoundTextures.PartMasks"/>).
     /// </summary>
     public FoundTextures Find(string referenced)
     {
@@ -363,7 +379,8 @@ internal sealed class ModelTextureLookup
     /// <summary>
     /// A stash material's textures, with the purposes it leaves out taken from the item that holds most of
     /// them: a Unity material lists only the maps its shader reads ("Thigh Highs" a diffuse and a normal,
-    /// beside the set's metallic mask). <paramref name="variants"/>' diffuses are its colour variants.
+    /// beside the set's metallic mask). <paramref name="variants"/>' diffuses are its colour variants. The other maps the
+    /// material uses come along as <see cref="FoundTextures.Used"/> (see <see cref="UsedBy"/>).
     /// </summary>
     private FoundTextures WithItsSet(StashMaterial material, IEnumerable<StashMaterial>? variants = null)
     {
@@ -379,20 +396,136 @@ internal sealed class ModelTextureLookup
             foreach (var texture in item.Textures.Where(t => t.Purpose is not (TexturePurpose.Other or TexturePurpose.Matcap))
                                                  .OrderBy(t => item.ByLayout.Contains(t) ? 1 : 0))
                 textures.TryAdd(texture.Purpose, texture.Path);
-        return Found(textures, item, variants?.Where(m => m != material).Select(m => m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)).OfType<string>());
+        var found = Found(textures, item, variants?.Where(m => m != material).Select(m => m.Textures.GetValueOrDefault(TexturePurpose.Diffuse)).OfType<string>());
+        var picked = found.Textures.GetValueOrDefault(TexturePurpose.Diffuse) ?? found.Textures.GetValueOrDefault(TexturePurpose.Normal);
+        return found with { Used = UsedBy(material, picked), PartMasks = PartMasksOf(material, variants, found) };
     }
 
     /// <summary>
-    /// The first stash material of the name, the same case first, whose textures fill a slot: of those, one whose
-    /// diffuse is in the model's folder or below it first (Second Life rips side by side all name theirs Material0-material).
+    /// The part masks of the material's set, as full paths: the stash's mask, occlusion and other textures of the material's stash folder
+    /// whose groups name a material of the set and no other stash material of its folder (a prefab's name in the groups can
+    /// match a material of the set; a mask shared with another set is left out), named as masks (see
+    /// <see cref="PartMasks.NamedAsMask"/>), no diffuse or normal of the set, and on disk. Their images are not read here:
+    /// whether one is black and white is told where it is read (see <see cref="DyeableDomain.UsedMasks(IReadOnlyList{string}, IReadOnlyList{DyeableModelRef}, int, string)"/>).
+    /// The set is the material, its <paramref name="variants"/>, and the other materials of its folder whose diffuse is one of
+    /// <paramref name="found"/>'s: a pack may list its masks only under its colour variants. Shortest file name first, then by
+    /// name, which is the order overlaps are settled in.
+    /// </summary>
+    private List<string> PartMasksOf(StashMaterial material, IEnumerable<StashMaterial>? variants, FoundTextures found)
+    {
+        var diffuses = found.Diffuses.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var materials = Manifest!.Materials.Where(m => string.Equals(m.From, material.From, StringComparison.OrdinalIgnoreCase)).ToList();
+        var members = new List<StashMaterial> { material };
+        members.AddRange(variants ?? Enumerable.Empty<StashMaterial>());
+        foreach (var other in materials)
+            if (other.Textures.TryGetValue(TexturePurpose.Diffuse, out var diffuse)
+                && Full(Path.Combine(Folder!, diffuse.Replace('/', Path.DirectorySeparatorChar))) is { } file && diffuses.Contains(file))
+                members.Add(other);
+        var set = members.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        var others = materials.Select(m => m.Name).Where(name => !set.Contains(name)).ToHashSet(StringComparer.Ordinal);
+
+        // A Mask or occlusion pick can be a part mask (the set-up leaves such a file out of the game's mask); a diffuse or normal can't.
+        var picked = new HashSet<string>(diffuses, StringComparer.OrdinalIgnoreCase);
+        foreach (var purpose in new[] { TexturePurpose.Diffuse, TexturePurpose.Normal })
+        {
+            if (found.Textures.GetValueOrDefault(purpose) is { } own)
+                picked.Add(own);
+            foreach (var member in members)
+                if (member.Textures.GetValueOrDefault(purpose) is { } path && Full(Path.Combine(Folder!, path.Replace('/', Path.DirectorySeparatorChar))) is { } file)
+                    picked.Add(file);
+        }
+
+        var masks = new List<string>();
+        // A file's purpose comes from how its materials use it: a Unity material's occlusion pick is an Occlusion.
+        foreach (var entry in Manifest.Entries.Where(e => e.Kind == StashKind.Texture && e.Purpose is (TexturePurpose.Mask or TexturePurpose.Occlusion or TexturePurpose.Other)
+                                                          && !TexturePurposes.IsPreview(e.Path) && string.Equals(e.From, material.From, StringComparison.OrdinalIgnoreCase)
+                                                          && e.Groups.Any(set.Contains) && !e.Groups.Any(others.Contains) && PartMasks.NamedAsMask(e.Path)))
+        {
+            if (Full(Path.Combine(Folder!, entry.Path.Replace('/', Path.DirectorySeparatorChar))) is { } file && !picked.Contains(file)
+                && !masks.Contains(file, StringComparer.OrdinalIgnoreCase) && File.Exists(file))
+                masks.Add(file);
+        }
+        return masks.OrderBy(f => Path.GetFileName(f).Length).ThenBy(f => Path.GetFileName(f), StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// The maps the material uses, as full paths: the masks, occlusions and other textures whose groups name it, listed
+    /// by the same stash folder as the material (a merged folder's material of the same name has its own). A lilToon
+    /// material's _AlphaMask opacity is listed as Other. A diffuse is never one, whatever its name ("Body_Alpha").
+    /// Its own come first, as <paramref name="picked"/> (its diffuse, else its normal) tells them: the one named most like
+    /// it ("UV3_Opacity" beside "UV3_Default"), then the one in the deepest folder they share (one base's Texture/Opacity,
+    /// not another's), then the one fewest other materials use (a prefab's groups name every material it holds), then the
+    /// shortest name.
+    /// </summary>
+    private List<string> UsedBy(StashMaterial material, string? picked)
+    {
+        var others = Manifest!.Materials.Where(m => m.Name != material.Name && string.Equals(m.From, material.From, StringComparison.OrdinalIgnoreCase))
+                                        .Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
+        var stem = picked == null ? string.Empty : Path.GetFileNameWithoutExtension(picked);
+        var folders = (picked == null ? null : Path.GetDirectoryName(picked))?.Split(Path.DirectorySeparatorChar) ?? Array.Empty<string>();
+        int NamedAlike(string file)
+        {
+            var name = Path.GetFileNameWithoutExtension(file);
+            int n = 0;
+            while (n < name.Length && n < stem.Length && char.ToUpperInvariant(name[n]) == char.ToUpperInvariant(stem[n]))
+                n++;
+            return n;
+        }
+        int FoldersShared(string file)
+        {
+            var parts = Path.GetDirectoryName(file)?.Split(Path.DirectorySeparatorChar) ?? Array.Empty<string>();
+            int n = 0;
+            while (n < parts.Length && n < folders.Length && string.Equals(parts[n], folders[n], StringComparison.OrdinalIgnoreCase))
+                n++;
+            return n;
+        }
+        return Manifest.Entries
+                       .Where(e => e.Kind == StashKind.Texture && e.Purpose is (TexturePurpose.Mask or TexturePurpose.Occlusion or TexturePurpose.Other)
+                                   && !TexturePurposes.IsPreview(e.Path) && string.Equals(e.From, material.From, StringComparison.OrdinalIgnoreCase)
+                                   && e.Groups.Contains(material.Name))
+                       .Select(e => (e.Groups, File: Full(Path.Combine(Folder!, e.Path.Replace('/', Path.DirectorySeparatorChar)))))
+                       .Where(u => u.File != null)
+                       .OrderByDescending(u => NamedAlike(u.File!))
+                       .ThenByDescending(u => FoldersShared(u.File!))
+                       .ThenBy(u => u.Groups.Count(others.Contains))
+                       .ThenBy(u => Path.GetFileName(u.File!).Length)
+                       .ThenBy(u => u.File, StringComparer.OrdinalIgnoreCase)
+                       .Select(u => u.File!)
+                       .ToList();
+    }
+
+    /// <summary>
+    /// The first stash material of the name, the same case first, whose textures fill a slot. Second Life rips side
+    /// by side all name theirs Material0-material, so of several: one whose diffuse is in the model's folder or below
+    /// it, else one named in the .dae that names the most of the model's materials (see <see cref="ModelNamesIn"/>).
     /// </summary>
     private StashMaterial? MaterialNamed(string name)
     {
         var named = Manifest!.Materials.Where(m => m.Name == name)
                              .Concat(Manifest.Materials.Where(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)))
                              .Where(FillsASlot)
+                             .Distinct()
                              .ToList();
-        return named.FirstOrDefault(InAHome) ?? named.FirstOrDefault();
+        if (named.Count < 2)
+            return named.FirstOrDefault();
+        return named.FirstOrDefault(InAHome)
+            ?? named.OrderByDescending(m => m.NamedIn.Select(ModelNamesIn).DefaultIfEmpty(0).Max()).First();
+    }
+
+    /// <summary>How many of the model's material names the .dae names a material of, with textures that fill a slot.</summary>
+    private int ModelNamesIn(string dae)
+        => ModelNames().Count(name => Manifest!.Materials.Any(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
+                                                                 && m.NamedIn.Contains(dae, StringComparer.OrdinalIgnoreCase) && FillsASlot(m)));
+
+    /// <summary>The model's material names as <see cref="NameOf"/> gives them. Read once; empty for a model that can't be read.</summary>
+    private HashSet<string> ModelNames()
+    {
+        if (_names != null)
+            return _names;
+        var facts = _model == null ? null : new ModelFileCache().Read(_model);
+        return _names = facts is { Ok: true }
+            ? facts.Materials.Select(NameOf).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>

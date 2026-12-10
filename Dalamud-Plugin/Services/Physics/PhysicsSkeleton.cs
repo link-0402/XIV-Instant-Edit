@@ -51,7 +51,7 @@ internal sealed class PhysicsSkeleton
 
     public ImmutableArray<PhysicsBone> Body { get; }
 
-    /// <summary> Vanilla, IVCS, YAS, NFLB or NFLB + YAS, from the bones skeleton mods add. </summary>
+    /// <summary> Vanilla, IVCS, YAS, nf_ or nf_ + YAS, from the bones skeleton mods add. </summary>
     public string Family { get; }
 
     public int Count => Body.Length;
@@ -86,20 +86,20 @@ internal sealed class PhysicsSkeleton
     internal static string ParentName(SkeletonDescription skeleton, int parent)
         => parent >= 0 && parent < skeleton.Bones.Length ? skeleton.Bones[parent].Name : string.Empty;
 
-    /// <summary> Names a skeleton by the bones skeleton mods add: iv_ (IVCS), ya_ (YAS) and nf_ (NFLB). </summary>
+    /// <summary> Names a skeleton by the bones skeleton mods add: iv_ (IVCS), ya_ (YAS) and nf_. </summary>
     internal static string FamilyOf(IEnumerable<string> bones)
     {
-        bool ivcs = false, yas = false, nflb = false;
+        bool ivcs = false, yas = false, nf = false;
         foreach (var bone in bones)
         {
             ivcs |= bone.StartsWith("iv_", StringComparison.Ordinal);
             yas |= bone.StartsWith("ya_", StringComparison.Ordinal);
-            nflb |= bone.StartsWith("nf_", StringComparison.Ordinal);
+            nf |= bone.StartsWith("nf_", StringComparison.Ordinal);
         }
-        return (nflb, yas, ivcs) switch
+        return (nf, yas, ivcs) switch
         {
-            (true, true, _) => "NFLB + YAS",
-            (true, false, _) => "NFLB",
+            (true, true, _) => "nf_ + YAS",
+            (true, false, _) => "nf_",
             (false, true, _) => "YAS",
             (false, false, true) => "IVCS",
             _ => "Vanilla",

@@ -4,8 +4,19 @@ using InstantEdit.Services.Previews;
 
 namespace InstantEdit.Services.Materials;
 
-/// <summary> One line of the Make dyeable popup's part list. <see cref="Inside"/> and <see cref="Dye"/> are null when they don't apply. </summary>
-internal sealed record DyeablePartLine(int Pair, Vector3 FalseColour, Vector3 RowSrgb, string PairLabel, string Hex, string Share, string? Inside, string? Dye);
+/// <summary>
+/// One line of the Make dyeable popup's part list. <see cref="Inside"/> and <see cref="Dye"/> are null when they don't apply, and
+/// <see cref="Mask"/> is the name of the mask a part comes from.
+/// </summary>
+internal sealed record DyeablePartLine(int Pair, Vector3 FalseColour, Vector3 RowSrgb, string PairLabel, string Hex, string Share, string? Inside, string? Dye,
+    string? Mask = null)
+{
+    /// <summary> What the line shows after its row colour: the mask's name for a mask part, else the colour's hex. </summary>
+    public string Name => Mask ?? Hex;
+}
+
+/// <summary> One row of a dyeable diffuse's Part masks: the mask's file name, and whether the file is there. </summary>
+internal sealed record DyeableMaskRow(string Name, bool Found);
 
 internal enum DyeableNoteKind { ReplacesRows, MovesShader, WholeTexture, Merged }
 
@@ -35,11 +46,27 @@ internal static class DyeablePopupModel
             var colour = RowSrgb(part, keepShading);
             return new DyeablePartLine(part.Pair, FalseColour(part.Pair), colour, $"Pair {part.Pair + 1}", Hex(colour), Share(part.Share),
                 part.InsidePair is { } inside ? $"inside pair {inside + 1}" : null,
-                part.DyeChannel >= 0 ? $"Dye {part.DyeChannel + 1}" : null);
+                part.DyeChannel >= 0 ? $"Dye {part.DyeChannel + 1}" : null, part.Mask);
         }).ToList();
 
     /// <summary> "1 part" or "N parts". </summary>
     public static string PartCount(int count) => count == 1 ? "1 part" : $"{count} parts";
+
+    /// <summary> "1 mask" or "N masks". </summary>
+    public static string MaskCount(int count) => count == 1 ? "1 mask" : $"{count} masks";
+
+    /// <summary> A dyeable diffuse's Parts line: the part count, how many come from masks when any, and "shading kept" with Keep shading. </summary>
+    public static string PartsLine(int parts, int fromMasks, bool keepShading)
+        => PartCount(parts) + (fromMasks > 0 ? $" · {fromMasks} from masks" : string.Empty) + (keepShading ? " · shading kept" : string.Empty);
+
+    /// <summary> The dye picks of a part mask, in <see cref="DyeablePick"/> order. </summary>
+    public static readonly string[] PickLabels = ["Auto", "Dye 1", "Dye 2", "No dye"];
+
+    public static string PickLabel(DyeablePick pick) => PickLabels[Math.Clamp((int)pick, 0, PickLabels.Length - 1)];
+
+    /// <summary> The Part masks rows of a diffuse's mask files, in their order. </summary>
+    public static IReadOnlyList<DyeableMaskRow> MaskRows(IEnumerable<string> paths, Func<string, bool> exists)
+        => paths.Select(path => new DyeableMaskRow(Path.GetFileName(path), exists(path))).ToList();
 
     /// <summary>
     /// Which rows the old material shows where: from its index texture, or for characterlegacy without an Index slot from the

@@ -596,11 +596,13 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
         if (CameraRotation() is not { } view)
             return;
         var actor = ActorRotation() ?? Quaternion.Identity;
-        var several = turned.Count > 1;
         // With IK the ball keeps joints in range; a drag's character axes are the gizmo's only.
         var choice = TimelineWindowViews.Gizmo(layer, posing.Selection.Primary, skeleton, overlay.Ik, posing.BoneTree(skeleton).Index);
         var drag = overlay.Shown && choice.Drags;
         var ik = overlay.Shown && choice.Ik;
+        // A hip turn with holds turns the hips alone: the other selected bones are what holds.
+        var hipTurn = drag && posing.Selection.Primary == PinChains.Hips;
+        var several = turned.Count > 1 && !hipTurn;
         var character = characterAxes || several;
         // The primary bone as the layers turn it, in character space.
         Quaternion? bone = frames is { } known ? Quaternion.Normalize(known.Space(primary.Bone) * Quaternion.Normalize(primary.Value.Rotation)) : null;
@@ -623,7 +625,12 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             var weight = MotionEvaluator.Weight(layer, frame, BonePosing.MotionEnd(loaded, current.Document));
             var loop = BonePosing.LoopFrames(loaded, current.Document);
             var start = ballStart.Step(layer.Key, frame, frames.Through, turn);
-            if (ik)
+            if (hipTurn)
+                // The hips turn with the back they carry and the ticked bones stay put, as for a move.
+                current.Change(current.WithMotionKeys(PoseEdits.TurnHips(current.Document, layer, frame, skeleton, frames.Before, frames.Through, start,
+                    ballStart.Turn, (ballStart.Ik.Anchors ??= overlay.Holds.Anchors(skeleton, false, posing.Selection.Bones)).AsSpan(), weight, loop,
+                    ballStart.Ik, frames.Space)));
+            else if (ik)
                 // Each frame solves the whole turn so far from where it began; TurnIk keys it over the layer's weight itself.
                 current.Change(current.WithMotionKeys(PoseEdits.TurnIk(current.Document, layer, frame, skeleton, frames.Before, frames.Through, start,
                     [.. turned.Select(t => t.Bone)], ballStart.Turn, weight, loop, ballStart.Ik)));
@@ -732,7 +739,7 @@ internal sealed class BoneEditor(TimelineSession session, MotionDecode decode, B
             ImGui.TextColored(Theme.Muted, "Hold");
             if (ImGui.IsItemHovered())
                 ImGui.SetTooltip(!head
-                    ? "Ticked bones stay put while you drag the hips. Select a bone, then Ctrl+click the hips to add it."
+                    ? "Ticked bones stay put while you move or turn the hips. Select a bone, then Ctrl+click the hips to add it."
                     : end == PinChains.Head
                         ? "Ticked bones stay put while you drag the head. Select a bone, then Ctrl+click the head to add it."
                         : "Ticked bones stay put while you drag the back. Select a bone, then Ctrl+click the back bone to add it.");

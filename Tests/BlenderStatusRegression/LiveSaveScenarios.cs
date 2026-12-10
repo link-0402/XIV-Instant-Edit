@@ -1,11 +1,13 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
+using InstantEdit.Services.ItemEffects;
 using InstantEdit.Studio;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Project;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Live;
+using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Services.Resources;
 using static InstantEdit.TestSupport.Assertions;
@@ -54,6 +56,11 @@ internal static class LiveSaveScenarios
             await LiveAddEmote(root);
             await DyeableBuildAndSave(root);
             await OptionMaterialSurvivesEdits(root);
+            await FilesMarksAnItemsFiles(root);
+            await EffectBuilt(root);
+            await EffectSavedLive(root);
+            await EffectWithPartToggles(root);
+            await EffectWithoutModel(root);
         }
         finally
         {
@@ -942,6 +949,63 @@ internal static class LiveSaveScenarios
         Require(MaterialNamed(Top(), "_a") is { Option: null }, $"{name}: material a stays the default files' own");
     }
 
+    /// <summary>
+    /// What an item marks in the mod window's Files view (<c>ModStore.FilesOf</c>), as the store reads the mod.
+    /// The top and the coat share a normal; the mod also has a female copy of the top's material that no
+    /// model of it names, and a file no option uses.
+    /// </summary>
+    private static async Task FilesMarksAnItemsFiles(string root)
+    {
+        const string name = "Files Marks";
+        var (mod, normalPath) = await BuildShared(root, name);
+        var built = PenumbraModMeta.Load(mod);
+        var material = built.AllFiles().Single(f => f.GamePath.EndsWith("mt_c0101e6000_top_a.mtrl", StringComparison.Ordinal));
+        var femalePath = material.GamePath.Replace("c0101", "c0201", StringComparison.Ordinal);
+        var femaleRel = Path.Combine("female", Path.GetFileName(femalePath));
+        Directory.CreateDirectory(Path.Combine(mod, "female"));
+        File.Copy(PathNormalizer.ToDiskPath(mod, material.RelPath), Path.Combine(mod, femaleRel));
+        built.SetFile(OptionRef.Default, femalePath, femaleRel);
+        built.Save(mod, backupFirst: false);
+        File.WriteAllBytes(Path.Combine(mod, "leftover.tex"), TextureEditScenarios.Tex(Bc7, 4, 4, 1, 9));
+
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var project = ModProject.Load(mod);
+        var session = new ModSession(editor);
+        var sync = new ModSync(editor, session);
+        SetBacking(editor, nameof(ModEditor.Project), project);
+        SetBacking(editor, nameof(ModEditor.Session), session);
+        SetBacking(editor, nameof(ModEditor.Sync), sync);
+        session.Attach(project);
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, 1), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        var store = new ModStore(editor, new Catalog()) { Requests = RequestFor, Issues = () => [] };
+        Require(store.Refresh(), $"{name}: the store reads the mod");
+
+        var source = new FileSceneSource(session.Graph, project.Meta, OptionPrecedence.For(project.Meta, string.Empty, null));
+        var coatModel = TopModel.Replace("e6000", "e6001", StringComparison.Ordinal);
+        var coatMaterial = material.GamePath.Replace("e6000", "e6001", StringComparison.Ordinal);
+        FilesScene Scene(uint key) => FileSceneBuilder.ForMod(source, FilePick.ForFiles($"item:{key}", store.FilesOf(key) ?? []));
+        static bool Marks(FilesScene scene, string gamePath)
+            => scene.Find(gamePath, OptionRef.Default) is { } card && scene.Scene.Find(card) is { Marked: true };
+        string Marked(FilesScene scene)
+            => string.Join(", ", scene.Scene.Cards.Where(c => c.Marked).SelectMany(c => scene.EntriesOf(c.Id)).Select(e => e.GamePath).Distinct().Order(StringComparer.Ordinal));
+
+        var top = Scene(TopItem.RowId);
+        Require(Marks(top, TopModel) && Marks(top, material.GamePath) && Marks(top, normalPath),
+            $"{name}: the top marks its model, its material and its normal ({Marked(top)})");
+        Require(!Marks(top, coatModel) && !Marks(top, coatMaterial), $"{name}: the top marks no file of the coat's own");
+        Require(store.Read.Items.Single(i => i.Key == TopItem.RowId).Materials.Any(m => m.ModPaths.ContainsValue(femalePath)) && !Marks(top, femalePath),
+            $"{name}: a copy of its material that the top's set-up does not write is not marked");
+
+        var coat = Scene(CoatItem.RowId);
+        Require(Marks(coat, coatModel) && Marks(coat, coatMaterial) && Marks(coat, normalPath),
+            $"{name}: the coat marks its model, its material and the normal it reads from the top ({Marked(coat)})");
+        Require(!Marks(coat, TopModel) && !Marks(coat, material.GamePath), $"{name}: the coat marks no other file of the top's");
+
+        Require(top.UnusedCount == 1 && !top.Scene.Cards.Any(c => c.Marked && c.UsedBy is { Count: 0 }),
+            $"{name}: the file no option uses is listed and not marked ({top.UnusedCount})");
+        Require(store.FilesOf(77) == null, $"{name}: an item the mod does not have has no files");
+    }
+
     /// <summary>Sets a get-only auto property of an object made without its constructor.</summary>
     private static void SetBacking(object target, string property, object value)
         => target.GetType().GetField($"<{property}>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
@@ -1192,6 +1256,527 @@ internal static class LiveSaveScenarios
 
     private static FakeVanillaFiles Vanilla() => new FakeVanillaFiles().Add(TopModel, InstantEdit.TestSupport.TestModels.TwoMeshModel());
 
+    // ── An item's effect ─────────────────────────────────────────────────────
+
+    private const string GameEffect    = "vfx/test/eff/glow.avfx";
+    private const string EffectTexture = "vfx/test/texture/glow_t.atex";
+
+    private static readonly ItemEffectTarget TopEffect = new(6000, ItemEffectSlot.Body);
+    private static readonly byte[] GameEffectBytes  = [9, 8, 7, 6];
+    private static readonly byte[] GlowBytes        = [1, 2, 3, 4];
+    private static readonly byte[] GlowTextureBytes = TextureEditScenarios.Tex(Bc3, 16, 16, 1, 140);   // an open mod's writer checks a texture it copies
+
+    /// <summary>
+    /// A build with an effect: its file under its number with the file it needs (or a copy of the game's), the
+    /// item's rows naming the number, and the mod read back as the item with that effect, which compiles to
+    /// what the build wrote.
+    /// </summary>
+    private static async Task EffectBuilt(string root)
+    {
+        foreach (var (name, materials, fromGame) in new[] { ("Effect Built", false, false), ("Effect Built Materials", true, false), ("Effect Built Game", false, true) })
+        {
+            string which = fromGame ? "from the game" : materials ? "with materials" : "without materials";
+            var mod = await BuildEffectMod(root, name, materials, fromGame ? new ItemEffectSetup { GamePath = GameEffect } : LibraryEffect(root, name));
+            var meta = PenumbraModMeta.Load(mod);
+            string effectPath = TopEffect.EffectPath(1);
+            bool hasEffect = meta.TryGetFile(OptionRef.Default, effectPath, out var rel);
+            bool hasTexture = meta.TryGetFile(OptionRef.Default, EffectTexture, out var textureRel);
+            Require(hasEffect && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel)).SequenceEqual(fromGame ? GameEffectBytes : GlowBytes)
+                    && (fromGame ? !hasTexture : hasTexture && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, textureRel)).SequenceEqual(GlowTextureBytes)),
+                $"effect built {which}: the effect's file is under its number, {(fromGame ? "a copy of the game's" : "beside the file it needs")} ({rel}, {textureRel})");
+            var rows = ImcRows(meta);
+            Require(rows.SequenceEqual(TopRows(materials, effect: true)),
+                $"effect built {which}: every row names the number, the default row with the game's own folder ({string.Join(" ", rows)})");
+
+            var vanilla = EffectVanilla();
+            var read = Read(mod, vanilla: vanilla);
+            var top = read.Items.SingleOrDefault(i => i.Subject is GearSubject);
+            Require(top?.Meta.Effect is { Number: 1, GamePath: "" } effect && effect.Files.Count == 0 && hasEffect
+                    && SamePath(effect.File, PathNormalizer.ToDiskPath(mod, rel)) && top.Materials.Count == (materials ? 1 : 0),
+                $"effect built {which}: the mod reads back as the top with that effect, its file the mod's own ({top?.Meta.Effect?.Number}, {top?.Meta.Effect?.File})");
+            if (top == null)
+                continue;
+
+            var compile = CompileEffect(top, read, meta);
+            var differ = MetaDiffers(compile, meta);
+            Require(differ.Count == 0, $"effect built {which}: the read item compiles to the rows the build wrote (differ: {string.Join(", ", differ)})");
+            var written = Files(meta).Keys.ToHashSet(StringComparer.Ordinal);
+            var made = compile.Files.Keys.ToHashSet(StringComparer.Ordinal);
+            string[] notMade = fromGame ? [] : [WriteConflict.KeyFor(OptionRef.Default, EffectTexture)];
+            Require(made.IsSubsetOf(written) && written.Except(made).SequenceEqual(notMade)
+                    && compile.Files.GetValueOrDefault(WriteConflict.KeyFor(OptionRef.Default, effectPath)) is { } own && !SourceLinks.LinksOutside(own, mod),
+                $"effect built {which}: and to its files, the effect's own among them (not made: {string.Join(", ", written.Except(made))}; extra: {string.Join(", ", made.Except(written))})");
+            var again = Read(mod, vanilla: vanilla).Items.Single(i => i.Subject is GearSubject);
+            Require(LiveReconciler.Plan(compile, CompileEffect(again, read, meta), NoneBefore, NoneApplied, NoneShared,
+                    new LiveMetaState { Holds = HoldsOf(read, top) }).IsEmpty,
+                $"effect built {which}: saved as read, nothing changes");
+        }
+    }
+
+    /// <summary>
+    /// An effect set on an item of an open mod, written through the mod editor's session and read back: a game
+    /// effect and one of the user's own with the file it needs, on an item without and with materials. Then
+    /// Remove effect, in a window opened later.
+    /// </summary>
+    private static async Task EffectSavedLive(string root)
+    {
+        foreach (var (name, materials, fromGame) in new[] { ("Game", false, true), ("Library", false, false), ("Library Materials", true, false) })
+        {
+            string which = $"effect saved ({name})";
+            var mod = await BuildEffectMod(root, "Effect Live " + name, materials, null);
+            var vanilla = EffectVanilla();
+            var meta = PenumbraModMeta.Load(mod);
+            Require(ImcRows(meta).SequenceEqual(TopRows(materials, effect: false)), $"{which}: the mod starts with the rows its materials need, and no other");
+
+            var (project, session) = AdoptionScenarios.Open(mod);
+            var read = Read(mod, vanilla: vanilla);
+            var top = read.Items.Single(i => i.Subject is GearSubject);
+            var baseline = CompileEffect(top, read, meta);
+            top.Meta.Effect = fromGame ? new ItemEffectSetup { GamePath = GameEffect } : LibraryEffect(root, "Effect Live " + name);
+            var plan = LiveReconciler.Plan(baseline, CompileEffect(top, read, meta), NoneBefore, NoneApplied, NoneShared,
+                new LiveMetaState { Holds = HoldsOf(read, top) });
+            string effectPath = TopEffect.EffectPath(1);
+            string effectKey = WriteConflict.KeyFor(OptionRef.Default, effectPath);
+            string[] sets = fromGame ? [effectPath] : [effectPath, EffectTexture];
+            Require(plan.Set.Select(s => PathNormalizer.GamePath(s.GamePath)).Order(StringComparer.Ordinal).SequenceEqual(sets)
+                    && plan.Set.All(s => !s.Removes && SourceLinks.LinksOutside(s, mod))
+                    && plan.Write.Count == 3 && plan.Write.All(m => !m.Removes) && plan.Clear.Count == 0 && plan.Unwrite.Count == 0,
+                $"{which}: the save sets the effect's files and writes the item's rows ({string.Join(", ", plan.Set.Select(s => s.GamePath))}; {plan.Write.Count} rows)");
+
+            Require(session.ApplyLive(plan), $"{which}: the save changes the mod's set-up");
+            session.Flush();
+            var request = SessionRequest(project, vanilla);
+            var report = await new WriteJob(request).Task;
+            Require(report.FatalError == null && report.Failed == 0 && report.Conflicts.Count == 0, $"{which}: it is written ({Describe(report)})");
+            project.AdoptLedger(report.NewLedger!);
+            project.RefreshFromDisk(force: true);
+            var adopted = session.AdoptWritten(request.Replacements);
+            Require(project.Sidecar.Replacements.Count == 0 && adopted.Contains(effectKey) && adopted.Count == sets.Length,
+                $"{which}: written, the effect's files are the mod's own and nothing is set up from a file outside it ({string.Join(", ", adopted)})");
+
+            meta = PenumbraModMeta.Load(mod);
+            bool hasEffect = meta.TryGetFile(OptionRef.Default, effectPath, out var rel);
+            Require(hasEffect && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, rel)).SequenceEqual(fromGame ? GameEffectBytes : GlowBytes)
+                    && (fromGame || meta.TryGetFile(OptionRef.Default, EffectTexture, out var textureRel)
+                        && File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, textureRel)).SequenceEqual(GlowTextureBytes)),
+                $"{which}: the mod has the effect's file under its number, {(fromGame ? "a copy of the game's" : "with the file it needs")} ({rel})");
+            var rows = ImcRows(meta);
+            Require(rows.SequenceEqual(TopRows(materials, effect: true)), $"{which}: and the rows naming it ({string.Join(" ", rows)})");
+            if (!hasEffect)
+                continue;
+
+            // Read back: the item has the effect as the mod's own file, and compiles to what the mod holds.
+            var after = Read(mod, vanilla: vanilla);
+            var saved = after.Items.Single(i => i.Subject is GearSubject);
+            Require(saved.Meta.Effect is { Number: 1, GamePath: "" } has && has.Files.Count == 0 && SamePath(has.File, PathNormalizer.ToDiskPath(mod, rel)),
+                $"{which}: read back, the item has the effect under its number as the mod's own file ({saved.Meta.Effect?.Number}, {saved.Meta.Effect?.File})");
+            var compile = CompileEffect(saved, after, meta);
+            var differ = MetaDiffers(compile, meta);
+            Require(differ.Count == 0 && compile.Files.GetValueOrDefault(effectKey) is { } own && !SourceLinks.LinksOutside(own, mod)
+                    && !compile.Files.ContainsKey(WriteConflict.KeyFor(OptionRef.Default, EffectTexture)),
+                $"{which}: and compiles to the rows the mod holds and its own effect file (differ: {string.Join(", ", differ)})");
+            var next = new LivePlan();
+            next.Write.AddRange(compile.Manipulations);
+            Require(!session.ApplyLive(next) && LiveReconciler.Plan(compile, CompileEffect(Read(mod, vanilla: vanilla).Items.Single(i => i.Subject is GearSubject), after, meta),
+                    NoneBefore, NoneApplied, NoneShared, new LiveMetaState { Holds = HoldsOf(after, saved) }).IsEmpty,
+                $"{which}: the next save of the item changes nothing");
+
+            // Remove effect, in a window opened later: the file's entry and the rows the effect added go.
+            var (project2, session2) = AdoptionScenarios.Open(mod);
+            saved.Meta.Effect = null;
+            var gone = LiveReconciler.Plan(compile, CompileEffect(saved, after, meta), NoneBefore, NoneApplied, NoneShared,
+                new LiveMetaState { Holds = HoldsOf(after, saved) });
+            Require(gone.Set.Count == 1 && gone.Set[0].Removes && PathNormalizer.GamePath(gone.Set[0].GamePath) == effectPath
+                    && gone.Write.Count == 3 && gone.Write.Count(m => m.Removes) == (materials ? 1 : 3) && gone.Clear.Count == 0,
+                $"{which}: Remove effect takes out the file's entry and the rows the effect added ({string.Join(", ", gone.Set.Select(s => s.GamePath))}; {gone.Write.Count(m => m.Removes)} of {gone.Write.Count} rows out)");
+            Require(session2.ApplyLive(gone), $"{which}: removing it changes the mod's set-up");
+            session2.Flush();
+            var request2 = SessionRequest(project2, vanilla);
+            var report2 = await new WriteJob(request2).Task;
+            Require(report2.FatalError == null && report2.Failed == 0 && report2.Conflicts.Count == 0, $"{which}: the removal is written ({Describe(report2)})");
+
+            var metaAfter = PenumbraModMeta.Load(mod);
+            var rowsAfter = ImcRows(metaAfter);
+            Require(!metaAfter.TryGetFile(OptionRef.Default, effectPath, out _) && rowsAfter.SequenceEqual(TopRows(materials, effect: false))
+                    && (fromGame || metaAfter.TryGetFile(OptionRef.Default, EffectTexture, out _)),
+                $"{which}: the mod is back to the rows it had, without the effect's entry ({string.Join(" ", rowsAfter)})");
+            var cleared = Read(mod, vanilla: vanilla).Items.Single(i => i.Subject is GearSubject);
+            Require(cleared.Meta.Effect == null && cleared.Meta.IsEmpty, $"{which}: read back, the item has no effect");
+        }
+    }
+
+    /// <summary>
+    /// An effect on a top whose parts are tagged. Where the game's variants agree, the part toggle group carries
+    /// the item's whole entry, the number and the folder included: from a build, and when the effect is set in
+    /// an open mod, whose group made by a build is no reason to refuse it; Remove effect puts the group back to
+    /// the mask alone. Where the variants differ, a build with the effect makes no group.
+    /// </summary>
+    private static async Task EffectWithPartToggles(string root)
+    {
+        const string which = "effect with part toggles";
+        var made = PartToggleGroups.IdFor(EquipSlot.Body, 6000);
+        (int, int, int, int)[] numbered = [(0, 2, 1, 2), (1, 2, 1, 2), (2, 2, 1, 2)];
+        PortItem TopOf(ModItems items) => items.Items.Single(i => i.Subject is GearSubject);
+
+        // Built with the effect.
+        var built = await BuildEffectMod(root, "Effect Parts Built", false, LibraryEffect(root, "Effect Parts Built"), tagged: true, agree: true);
+        var builtMeta = PenumbraModMeta.Load(built);
+        var vanilla = EffectVanilla(agree: true);
+        Require(GroupEntry(builtMeta.CopyGroup(made.ToString())) is (2, 1, 2, false) && ImcRows(builtMeta).SequenceEqual(numbered),
+            $"{which}: a build's group carries the item's entry, the number and the folder included ({GroupEntry(builtMeta.CopyGroup(made.ToString()))})");
+        var builtRead = Read(built, vanilla: vanilla);
+        var builtTop = TopOf(builtRead);
+        Require(builtTop.Meta.Effect is { Number: 1 } && builtRead.PartToggles.GetValueOrDefault(builtTop.Key) is { } own && Guid.TryParse(own, out var ownId) && ownId == made,
+            $"{which}: read back, the item has its effect, and the group is its part toggles at the id a build gives it");
+        Require(ItemEffectModWrite.Problem(builtMeta, OptionRef.Default, TopEffect, made.ToString()) == null
+                && ItemEffectModWrite.Problem(builtMeta, OptionRef.Default, TopEffect) != null,
+            $"{which}: that group is no reason to refuse the item an effect in the open mod, as any other IMC group on it is");
+        var builtCompile = CompileEffect(builtTop, builtRead, builtMeta, agree: true);
+        var builtDiffer = MetaDiffers(builtCompile, builtMeta);
+        Require(builtDiffer.Count == 0 && builtCompile.Groups.SingleOrDefault()?.Imc is { OnlyAttributes: false, Entry: { VfxId: 1, MaterialId: 2 } }
+                && LiveReconciler.Plan(builtCompile, CompileEffect(TopOf(Read(built, vanilla: vanilla)), builtRead, builtMeta, agree: true), NoneBefore, NoneApplied, NoneShared,
+                    new LiveMetaState { Holds = HoldsOf(builtRead, builtTop) }).IsEmpty,
+            $"{which}: the read item compiles to the rows and the group the build wrote (differ: {string.Join(", ", builtDiffer)})");
+
+        // Set in an open mod whose group, made by a build, changes the mask alone.
+        var mod = await BuildEffectMod(root, "Effect Parts Live", false, null, tagged: true, agree: true);
+        var meta = PenumbraModMeta.Load(mod);
+        Require(GroupEntry(meta.CopyGroup(made.ToString())) is { MaskOnly: true } && ImcRows(meta).Count == 0,
+            $"{which}: without an effect the build's group changes the mask alone, and the mod has no rows");
+        var (project, session) = AdoptionScenarios.Open(mod);
+        var read = Read(mod, vanilla: vanilla);
+        var top = TopOf(read);
+        Require(ItemEffectModWrite.Problem(meta, OptionRef.Default, TopEffect, made.ToString()) == null, $"{which}: the open mod takes an effect on the item");
+
+        // Where that group could not carry the effect's entry it refuses the effect, as any other IMC group does (ruled 2026-12-09).
+        SetupEffectNumber Probe(bool agree) => new(TopEffect, 1, PlaceRows(meta, agree)(top, TopEffect), Fixed: false, null);
+        Require(SetupEffectPlan.PartsCarry(Probe(agree: true), EquipSlot.Body, false, null, inOption: false)
+                && !SetupEffectPlan.PartsCarry(Probe(agree: true), EquipSlot.Body, false, null, inOption: true)
+                && !SetupEffectPlan.PartsCarry(Probe(agree: false), EquipSlot.Body, false, null, inOption: false),
+            $"{which}: the group can carry an effect's entry only where the variants agree and the item is in no option");
+        int asked = 0;
+        Require(SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, made, () => true) == null
+                && ItemEffectModWrite.Problem(meta, OptionRef.Default, TopEffect) is { } groupSays
+                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, made, () => false) == groupSays
+                && SetupEffectPlan.ModProblem(meta, OptionRef.Default, TopEffect, Guid.Empty, () => { asked++; return true; }) == groupSays && asked == 0,
+            $"{which}: where it can't, the open mod refuses the effect with the group's sentence, as for a group not made here");
+        var baseline = CompileEffect(top, read, meta, agree: true);
+        top.Meta.Effect = LibraryEffect(root, "Effect Parts Live");
+        var plan = LiveReconciler.Plan(baseline, CompileEffect(top, read, meta, agree: true), NoneBefore, NoneApplied, NoneShared,
+            new LiveMetaState { Holds = HoldsOf(read, top) });
+        Require(plan.SetGroups.Count == 1 && GroupEntry(Newtonsoft.Json.Linq.JObject.Parse(plan.SetGroups[0].Json)) is (2, 1, 2, false)
+                && plan.ClearGroups.Count == 0 && plan.Write.Count == 3 && plan.Write.All(m => !m.Removes),
+            $"{which}: the save rewrites the group with the item's entry, beside its rows ({plan.SetGroups.Count} groups, {plan.Write.Count} rows)");
+
+        Require(session.ApplyLive(plan), $"{which}: the save changes the mod's set-up");
+        session.Flush();
+        var request = SessionRequest(project, vanilla);
+        var report = await new WriteJob(request).Task;
+        Require(report.FatalError == null && report.Failed == 0 && report.Conflicts.Count == 0, $"{which}: it is written ({Describe(report)})");
+        project.AdoptLedger(report.NewLedger!);
+        project.RefreshFromDisk(force: true);
+        session.AdoptWritten(request.Replacements);
+
+        meta = PenumbraModMeta.Load(mod);
+        var written = meta.CopyGroup(made.ToString());
+        Require(GroupEntry(written) is (2, 1, 2, false) && ImcRows(meta).SequenceEqual(numbered)
+                && (written?["Options"] as Newtonsoft.Json.Linq.JArray)?.Select(o => (string?)o["Name"]).SequenceEqual(["A", "B"]) == true,
+            $"{which}: written, the mod's group carries the number and the folder, with the parts it had ({GroupEntry(written)})");
+        var after = Read(mod, vanilla: vanilla);
+        var saved = TopOf(after);
+        var compile = CompileEffect(saved, after, meta, agree: true);
+        var differ = MetaDiffers(compile, meta);
+        var next = new LivePlan();
+        next.Write.AddRange(compile.Manipulations);
+        next.SetGroups.AddRange(compile.Groups.Select(g => new OwnedGroup { Id = g.Id.ToString(), Json = ModMetaWriter.GroupJson(g), Label = compile.Label }));
+        Require(saved.Meta.Effect is { Number: 1 } && after.PartToggles.ContainsKey(saved.Key) && differ.Count == 0 && !session.ApplyLive(next)
+                && LiveReconciler.Plan(compile, CompileEffect(TopOf(Read(mod, vanilla: vanilla)), after, meta, agree: true), NoneBefore, NoneApplied, NoneShared,
+                    new LiveMetaState { Holds = HoldsOf(after, saved) }).IsEmpty,
+            $"{which}: read back, the item has its effect and its part toggles, and the next save changes nothing (differ: {string.Join(", ", differ)})");
+
+        // Remove effect, in a window opened later: the rows go, and the group changes the mask alone again.
+        var (project2, session2) = AdoptionScenarios.Open(mod);
+        saved.Meta.Effect = null;
+        var gone = LiveReconciler.Plan(compile, CompileEffect(saved, after, meta, agree: true), NoneBefore, NoneApplied, NoneShared,
+            new LiveMetaState { Holds = HoldsOf(after, saved) });
+        Require(gone.SetGroups.Count == 1 && GroupEntry(Newtonsoft.Json.Linq.JObject.Parse(gone.SetGroups[0].Json)) is { MaskOnly: true }
+                && gone.ClearGroups.Count == 0 && gone.Write.Count == 3 && gone.Write.All(m => m.Removes),
+            $"{which}: Remove effect takes the rows out and puts the group back to the mask alone ({gone.SetGroups.Count} groups, {gone.Write.Count(m => m.Removes)} rows out)");
+        Require(session2.ApplyLive(gone), $"{which}: removing it changes the mod's set-up");
+        session2.Flush();
+        var report2 = await new WriteJob(SessionRequest(project2, vanilla)).Task;
+        Require(report2.FatalError == null && report2.Failed == 0 && report2.Conflicts.Count == 0, $"{which}: the removal is written ({Describe(report2)})");
+        var metaAfter = PenumbraModMeta.Load(mod);
+        Require(GroupEntry(metaAfter.CopyGroup(made.ToString())) is { MaskOnly: true } && ImcRows(metaAfter).Count == 0
+                && !metaAfter.TryGetFile(OptionRef.Default, TopEffect.EffectPath(1), out _),
+            $"{which}: the mod is back to a group of the mask alone, without rows or the effect's entry ({GroupEntry(metaAfter.CopyGroup(made.ToString()))})");
+
+        // Variants reading different folders: a group would point them all at one.
+        var differing = await BuildEffectMod(root, "Effect Parts Differ", false, LibraryEffect(root, "Effect Parts Differ"), tagged: true);
+        var differingMeta = PenumbraModMeta.Load(differing);
+        Require(differingMeta.CopyGroup(made.ToString()) == null && differingMeta.Groups.Count == 0 && ImcRows(differingMeta).SequenceEqual(TopRows(false, effect: true)),
+            $"{which}: where the variants differ, a build with the effect writes its rows and makes no group ({differingMeta.Groups.Count} groups)");
+    }
+
+    /// <summary>
+    /// An effect on a top with no model, as a build writes it: the mod reads back as the top with that effect and the
+    /// rows naming it. Remove effect, in a window opened later, takes out the effect's entry and the rows; so does
+    /// removing the item.
+    /// </summary>
+    private static async Task EffectWithoutModel(string root)
+    {
+        string effectPath = TopEffect.EffectPath(1);
+        string effectKey = WriteConflict.KeyFor(OptionRef.Default, effectPath);
+        var vanilla = EffectVanilla();
+        foreach (bool wholeItem in new[] { false, true })
+        {
+            string name = wholeItem ? "Effect Alone Item" : "Effect Alone";
+            string which = wholeItem ? "effect without a model, item removed" : "effect without a model";
+            var mod = await BuildEffectMod(root, name, false, LibraryEffect(root, name), withModel: false);
+            var meta = PenumbraModMeta.Load(mod);
+            Require(meta.TryGetFile(OptionRef.Default, effectPath, out _) && ImcRows(meta).SequenceEqual(TopRows(false, effect: true)),
+                $"{which}: the build writes the effect's file and the rows naming it ({string.Join(" ", ImcRows(meta))})");
+
+            var read = Read(mod, vanilla: vanilla);
+            var top = read.Items.SingleOrDefault(i => i.Subject is GearSubject);
+            Require(top?.Meta.Effect is { Number: 1 } && top.Models.Count == 0 && HoldsOf(read, top).Count == 3,
+                $"{which}: read back as the top with its effect and its rows ({string.Join(", ", read.Items.Select(i => i.Subject.DisplayName))}; {top?.Meta.Effect?.Number})");
+            if (top == null)
+                continue;
+            var compile = CompileEffect(top, read, meta);
+            Require(compile.Files.ContainsKey(effectKey) && MetaDiffers(compile, meta).Count == 0,
+                $"{which}: the read item compiles to its effect's file and rows (differ: {string.Join(", ", MetaDiffers(compile, meta))})");
+
+            if (!wholeItem)
+            {
+                var (project, session) = AdoptionScenarios.Open(mod);
+                top.Meta.Effect = null;
+                var gone = LiveReconciler.Plan(compile, CompileEffect(top, read, meta), NoneBefore, NoneApplied, NoneShared,
+                    new LiveMetaState { Holds = HoldsOf(read, top) });
+                Require(gone.Set.Count == 1 && gone.Set[0].Removes && PathNormalizer.GamePath(gone.Set[0].GamePath) == effectPath
+                        && gone.Write.Count == 3 && gone.Write.All(m => m.Removes),
+                    $"{which}: Remove effect takes out the effect's entry and its rows ({gone.Set.Count} files, {gone.Write.Count(m => m.Removes)} rows out)");
+                Require(session.ApplyLive(gone), $"{which}: removing it changes the mod's set-up");
+                session.Flush();
+                var report = await new WriteJob(SessionRequest(project, vanilla)).Task;
+                Require(report.FatalError == null && report.Failed == 0 && report.Conflicts.Count == 0, $"{which}: the removal is written ({Describe(report)})");
+            }
+            else
+            {
+                var config = Path.Combine(root, "Config " + name);
+                var cache = Path.Combine(root, "Cache " + name);
+                Directory.CreateDirectory(config);
+                Directory.CreateDirectory(cache);
+                var files = ItemRemoval.FilesOf(compile, [], []);
+                ItemRemoval.Apply(ModProject.Load(mod), new InstantEdit.Studio.Services.Backups.ModBackupStore(config), cache, "Top", files,
+                    read.ManipulationsByItem.GetValueOrDefault(top.Key) ?? [], [], null);
+            }
+
+            var after = PenumbraModMeta.Load(mod);
+            Require(!after.TryGetFile(OptionRef.Default, effectPath, out _) && ImcRows(after).Count == 0,
+                $"{which}: the mod has neither the effect's entry nor its rows ({string.Join(" ", ImcRows(after))})");
+        }
+    }
+
+    /// <summary>What an IMC group writes to every variant, as (material folder, effect, sound), and whether it changes the mask alone.</summary>
+    private static (int Material, int Vfx, int Sound, bool MaskOnly)? GroupEntry(Newtonsoft.Json.Linq.JObject? group)
+        => group?["DefaultEntry"] is Newtonsoft.Json.Linq.JObject entry
+            ? ((int)entry["MaterialId"]!, (int)entry["VfxId"]!, (int)entry["SoundId"]!, (bool?)group["OnlyAttributes"] == true)
+            : null;
+
+    /// <summary>
+    /// The set's IMC file as the game has it: the body's variants read material folders 2, 2 and 3 and play
+    /// sounds 2, 2 and 1 (folder 2 and sound 2 throughout with <paramref name="agree"/>), with no effect; the
+    /// other four parts are plain.
+    /// </summary>
+    private static byte[] TopImc(bool agree = false)
+    {
+        (byte Material, byte Sound)[] body = agree ? [(2, 2), (2, 2), (2, 2)] : [(2, 2), (2, 2), (3, 1)];
+        var bytes = new byte[4 + body.Length * 5 * 6];
+        bytes[0] = (byte)(body.Length - 1);   // the variants after the default one
+        bytes[2] = 0x1F;                      // five parts
+        for (int v = 0; v < body.Length; v++)
+            for (int p = 0; p < 5; p++)
+            {
+                int at = 4 + (v * 5 + p) * 6;
+                bool own = p == TopEffect.Part;
+                int mask = 0x3FF | (own ? body[v].Sound << 10 : 0);
+                bytes[at]     = own ? body[v].Material : (byte)1;
+                bytes[at + 2] = (byte)mask;
+                bytes[at + 3] = (byte)(mask >> 8);
+            }
+        return bytes;
+    }
+
+    /// <summary>The top's rows a mod should hold, as (variant, material folder, effect, sound).</summary>
+    private static (int, int, int, int)[] TopRows(bool materials, bool effect)
+    {
+        if (!effect)
+            return materials ? new[] { (1, 1, 0, 2), (2, 1, 0, 1) } : Array.Empty<(int, int, int, int)>();
+        return materials ? new[] { (0, 2, 1, 2), (1, 1, 1, 2), (2, 1, 1, 1) } : new[] { (0, 2, 1, 2), (1, 2, 1, 2), (2, 3, 1, 1) };
+    }
+
+    /// <summary>The top's IMC rows in the mod's default files, by variant: (variant, material folder, effect, sound).</summary>
+    private static List<(int Variant, int Material, int Vfx, int Sound)> ImcRows(PenumbraModMeta meta)
+        => meta.Manipulations(OptionRef.Default).Where(j => (string?)j["Type"] == "Imc").Select(j => j["Manipulation"]!)
+            .Select(m => ((int)m["Variant"]!, (int)m["Entry"]!["MaterialId"]!, (int)m["Entry"]!["VfxId"]!, (int)m["Entry"]!["SoundId"]!))
+            .OrderBy(row => row.Item1).ToList();
+
+    private static FakeVanillaFiles EffectVanilla(bool agree = false) => Vanilla().Add(TopEffect.ImcPath, TopImc(agree)).Add(GameEffect, GameEffectBytes);
+
+    /// <summary>An effect file of the user's own and the texture it needs, in a folder outside the mod.</summary>
+    private static ItemEffectSetup LibraryEffect(string root, string name)
+    {
+        var folder = Path.Combine(root, name + " Effects");
+        Directory.CreateDirectory(folder);
+        var glow = Path.Combine(folder, "glow.avfx");
+        var texture = Path.Combine(folder, "glow_t.atex");
+        File.WriteAllBytes(glow, GlowBytes);
+        File.WriteAllBytes(texture, GlowTextureBytes);
+        var setup = new ItemEffectSetup { File = glow, Label = "Glow" };
+        setup.Files[EffectTexture] = texture;
+        return setup;
+    }
+
+    /// <summary>The rows the top's place gives it: the game's, in an open mod under the mod's own.</summary>
+    private static Func<PortItem, ItemEffectTarget, ItemEffectRows?> PlaceRows(PenumbraModMeta? meta, bool agree = false)
+        => (_, target) => ItemEffectRows.From(target, TopImc(agree), meta == null ? Array.Empty<JsonNode?>() : ItemEffectModWrite.Overrides(meta, OptionRef.Default));
+
+    /// <summary>
+    /// The top's request as <c>PortSession.ItemRequest</c> makes it, as far as its models (with their part tags),
+    /// materials, effect and rows go. <paramref name="rows"/> are the rows its place gives it; a build also reads
+    /// a game effect's bytes.
+    /// </summary>
+    private static ItemBuildRequest EffectRequest(PortItem item, Func<PortItem, ItemEffectTarget, ItemEffectRows?> rows, Func<string, byte[]?>? readGame = null,
+        bool agree = false)
+    {
+        var models = item.Models.Select(m => m.Clone()).ToList();
+        var materials = item.Materials.Select(m => m.Clone()).ToList();
+        foreach (var model in models)
+            model.Option ??= PackPlace.Default;
+        foreach (var material in materials)
+        {
+            material.Option ??= PackPlace.Default;
+            foreach (var texture in material.Textures)
+                texture.Option ??= material.Option;
+        }
+
+        // The game's variants pointed at v0001, as GameDataService.GetImcOverridesForcingV1 reads them.
+        List<ModImcOverride>? imc = ItemEffectRows.From(TopEffect, TopImc(agree), [])!.Rows.Where(row => row.Variant != 0).Select(row => new ModImcOverride
+        {
+            Slot = EquipSlot.Body, SetId = 6000, Variant = row.Variant, DecalId = row.Entry.DecalId, VfxId = row.Entry.VfxId,
+            MaterialAnimationId = row.Entry.MaterialAnimationId, AttributeMask = row.Entry.AttributeMask, SoundId = row.Entry.SoundId,
+        }).ToList();
+        ItemEffectBuild? effect = null;
+        if (item.Meta.Effect is { } setup && SetupEffectPlan.Numbers([item], rows).GetValueOrDefault(item.Key) is { } number)
+            (effect, imc) = SetupEffectPlan.Build(setup, number, EquipSlot.Body, materials.Count > 0, imc, readGame);
+
+        var files = new ModelFileCache();
+        return new ItemBuildRequest
+        {
+            Subject             = item.Subject,
+            Models              = models,
+            Materials           = materials,
+            ModelMaterialSlots  = Enumerable.Range(0, materials.Count).Select(i => new ModelMaterialSlot { MaterialIndex = i }).ToList(),
+            NativeRaces         = new HashSet<RaceGender> { HyurM },
+            MaterialRaces       = [HyurM],
+            MaterialRaceByModel = models.Select(m => m.RaceGender).Distinct().ToDictionary(r => r.RaceCode, _ => HyurM),
+            VanillaEqdp         = new Dictionary<string, ushort> { [HyurM.RaceCode] = 0x3FF },
+            ImcOverrides        = imc,
+            Effect              = effect,
+            PartAttributes      = models.Where(m => !m.UseDummy).SelectMany(m => files.Read(m.SourcePath).Attributes).ToHashSet(StringComparer.Ordinal),
+        };
+    }
+
+    private static LiveCompile CompileEffect(PortItem item, ModItems read, PenumbraModMeta meta, bool agree = false)
+        => LiveCompiler.Compile(EffectRequest(item, PlaceRows(meta, agree), agree: agree), new LiveCompileInputs
+        {
+            OptionOf       = read.Ids.OptionOf,
+            PresetPath     = MaterialPresetLibrary.FindPresetPath,
+            Groups         = read.Groups,
+            VariantOptions = read.VariantOptions,
+            PartToggles    = read.PartToggles,
+        });
+
+    /// <summary>
+    /// The top for Hyur men from a model of one material, with or without that material set up (placeholders),
+    /// and <paramref name="effect"/>, built as a mod. <paramref name="tagged"/>: the model's parts carry
+    /// atr_tv_a and atr_tv_b; <paramref name="agree"/>: the game's variants read one folder and play one sound.
+    /// </summary>
+    private static async Task<string> BuildEffectMod(string root, string name, bool materials, ItemEffectSetup? effect, bool tagged = false, bool agree = false,
+        bool withModel = true)
+    {
+        var sources = Path.Combine(root, name + " Sources");
+        Directory.CreateDirectory(sources);
+        var model = Path.Combine(sources, "top.mdl");
+        File.WriteAllBytes(model, tagged
+            ? ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"], [new ModCheckFixtures.Mesh(0, new ModCheckFixtures.Submesh("atr_tv_a"), new ModCheckFixtures.Submesh("atr_tv_b"))])
+            : ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"]));
+
+        var item = new PortItem(new GearSubject(TopItem));
+        if (withModel)
+            item.Models.Add(new RaceModelEntry { Race = HyurM.Race, Gender = HyurM.Gender, SourcePath = model });
+        if (materials)
+        {
+            var material = MaterialSetup.FromPreset(MaterialPresets.All.First(p => p.Name == "Gear with Diffuse"), "mt_c0101e6000_top_a");
+            foreach (var tex in material.Textures)
+                tex.UseWhiteDummy = true;
+            item.Materials.Add(material);
+        }
+        item.Meta.Effect = effect;
+
+        var modRoot = Path.Combine(root, "Mods");
+        Directory.CreateDirectory(modRoot);
+        var build = await new BuildJob(new BuildRequest
+        {
+            ModRoot         = modRoot,
+            ModName         = name,
+            DisplayName     = name,
+            PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            Meta            = new ModMetaInfo(),
+            Items           = new List<ItemBuildRequest> { EffectRequest(item, PlaceRows(null, agree), EffectVanilla(agree).TryReadBytes, agree) },
+        }).Task;
+        Require(build.FatalError == null && build.Failed == 0,
+            $"the mod {name} is built ({build.FatalError}{string.Join("; ", build.Entries.Where(e => e.Outcome == BuildOutcome.Failed).Select(e => $"{e.Label}: {e.Detail}"))})");
+        return Path.Combine(modRoot, name);
+    }
+
+    /// <summary>A write of the mod's set-ups and metadata edits, as <c>ModSession.CreateWriteRequest</c> takes it.</summary>
+    private static WriteRequest SessionRequest(ModProject project, FakeVanillaFiles vanilla)
+    {
+        var request = new WriteRequest
+        {
+            ModPath         = project.FolderPath,
+            ModFolderName   = project.FolderName,
+            Meta            = PenumbraModMeta.Load(project.FolderPath),
+            PreviousLedger  = project.Sidecar.Ledger.Clone(),
+            Sidecar         = StudioProjectStore.DeepClone(project.Sidecar),
+            CreatedHere     = true,
+            Vanilla         = vanilla,
+            PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+        };
+        request.Replacements.AddRange(project.Sidecar.Replacements.Select(r => r.Clone()));
+        request.Manipulations.AddRange(project.Sidecar.Manipulations.Select(m => m.Clone()));
+        request.OwnedGroups.AddRange(project.Sidecar.OwnedGroups.Select(g => g.Clone()));
+        return request;
+    }
+
+    /// <summary>The keys of the mod's entries for an item, as read: the rows a save may take out.</summary>
+    private static HashSet<string> HoldsOf(ModItems read, PortItem item)
+        => (read.ManipulationsByItem.GetValueOrDefault(item.Key) ?? []).Select(h => ModMetaMerger.ManipulationKey(h.Option, h.Identity))
+            .ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>The keys at which a compile's metadata entries and the mod's differ.</summary>
+    private static List<string> MetaDiffers(LiveCompile compile, PenumbraModMeta meta)
+    {
+        var written = Manipulations(meta);
+        var made = compile.Manipulations.ToDictionary(m => ModMetaMerger.ManipulationKey(m.Option, m.Identity), m => m.Json);
+        return written.Keys.Union(made.Keys)
+            .Where(k => !made.TryGetValue(k, out var a) || !written.TryGetValue(k, out var b) || !Newtonsoft.Json.Linq.JToken.DeepEquals(a, b)).ToList();
+    }
+
+    private static bool SamePath(string a, string b) => string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
     // ── The mod ──────────────────────────────────────────────────────────────
 
     /// <summary>
@@ -1280,11 +1865,11 @@ internal static class LiveSaveScenarios
 
     // ── Reading and compiling ────────────────────────────────────────────────
 
-    private static ModItems Read(string mod, IReadOnlyList<AddedItem>? added = null)
+    private static ModItems Read(string mod, IReadOnlyList<AddedItem>? added = null, FakeVanillaFiles? vanilla = null)
     {
         var meta = PenumbraModMeta.Load(mod);
         added ??= [];
-        var graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, meta, added, [], null, 1), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        var graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, meta, added, [], null, 1), new ModFileFactsCache(), vanilla ?? Vanilla(), CancellationToken.None);
         return ModItemReader.Read(graph, meta, added, new Catalog());
     }
 

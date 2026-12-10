@@ -5,8 +5,8 @@ namespace InstantEdit.Services.Animations.Motion;
 
 /// <summary>
 /// Fix clipping's arm solve on the shaped skeleton: the wrist brought to an aim keeping the pose's own elbow plane and the hand's
-/// turn (<see cref="NaturalJoints.HoldLimb"/>, not <see cref="PinSolver.Reach"/>), then an explicit elbow swing about the
-/// shoulder-to-wrist line. Pure.
+/// turn (<see cref="NaturalJoints.HoldLimb"/>, not <see cref="PinSolver.Reach"/>), then an explicit elbow swing: the arm turned whole
+/// about the shoulder-to-wrist line, so the elbow stays the hinge the pose has (user ruling 2026-12-09). Pure.
 /// </summary>
 internal static class ClipArm
 {
@@ -41,9 +41,9 @@ internal static class ClipArm
 
     /// <summary>
     /// Brings <paramref name="chain"/>'s wrist to <paramref name="wristAim"/> (model space) with the hand keeping its model turn,
-    /// then swings the elbow <paramref name="swingDegrees"/> about the shoulder-to-wrist line (right-handed about the line from the
-    /// shoulder to the wrist), the wrist and the hand's turn staying. Only the upper arm, the forearm and the hand turn, with no
-    /// joint ranges. Whether the wrist ended within <see cref="NaturalJoints.HeldDistance"/> of its aim.
+    /// then turns the arm <paramref name="swingDegrees"/> about the shoulder-to-wrist line, as far as its bend lets it
+    /// (<see cref="Swing"/>, right-handed about the line from the shoulder to the wrist), the wrist and the hand's turn staying. Only the upper arm, the forearm and the hand turn, with no joint ranges.
+    /// Whether the wrist ended within <see cref="NaturalJoints.HeldDistance"/> of its aim.
     /// </summary>
     public static bool Solve(SkeletonDescription skeleton, MotionTransform[] local, MotionTransform[] model, PinChain chain, Vector3 wristAim, float swingDegrees)
     {
@@ -51,41 +51,40 @@ internal static class ClipArm
         Bend(skeleton, local, model, chain, Vector3.Distance(wristAim, model[chain.Root].Position));
         // With the reach bent in, the hold only aims the upper arm and turns the hand back; None leaves every joint range alone.
         NaturalJoints.HoldLimb(skeleton, local, model, chain, new MotionTransform(wristAim, turn, model[chain.End].Scale), NaturalChecks.None);
-        // The upper arm turns about its own joint and the forearm about the elbow it moved to, so the wrist on the line stays.
+        // The upper arm turns about the line through its own joint and the forearm comes with it, its turn on the upper arm as it
+        // was, so the elbow stays a hinge and the wrist on the line stays.
         if (swingDegrees != 0 && Swing(model[chain.Root].Position, model[chain.Mid].Position, model[chain.End].Position, swingDegrees) is { } swing)
-        {
-            var forearm = model[chain.Mid].Rotation;
-            PinSolver.HoldTurn(skeleton, local, model, chain.Root, swing.Upper * model[chain.Root].Rotation);
-            PinSolver.HoldTurn(skeleton, local, model, chain.Mid, swing.Forearm * forearm);
-        }
+            PinSolver.HoldTurn(skeleton, local, model, chain.Root, swing * model[chain.Root].Rotation);
         PinSolver.HoldTurn(skeleton, local, model, chain.End, turn);
         return Vector3.Distance(model[chain.End].Position, wristAim) <= NaturalJoints.HeldDistance;
     }
 
     /// <summary>
-    /// The model turns a swing of <paramref name="degrees"/> about the shoulder-to-wrist line gives the upper arm and the forearm:
-    /// each carried to where the swing takes it by the shortest turn, plus the swing's own spin about its length by the square of the
-    /// elbow bend's sine (all of it from 90° of bend). A well bent arm turns whole about the line, its elbow staying a hinge; a slight
-    /// bend, whose swing is nearly all spin, moves its elbow round without spinning the arm. Null on a line too short to turn about.
+    /// The model turn a swing of <paramref name="degrees"/> gives the whole arm about the shoulder-to-wrist line, no further either
+    /// way than <see cref="MostSwing"/>. The arm turns whole, so the elbow stays the hinge the pose has (user ruling 2026-12-09). Null
+    /// on a line too short to turn about.
     /// </summary>
-    public static (Quaternion Upper, Quaternion Forearm)? Swing(Vector3 shoulder, Vector3 elbow, Vector3 wrist, float degrees)
+    public static Quaternion? Swing(Vector3 shoulder, Vector3 elbow, Vector3 wrist, float degrees)
     {
         var line = wrist - shoulder;
         if (line.LengthSquared() < 1e-12f)
             return null;
-        var whole = Quaternion.CreateFromAxisAngle(Vector3.Normalize(line), degrees * MathF.PI / 180);
+        var most = MostSwing(shoulder, elbow, wrist);
+        return Quaternion.CreateFromAxisAngle(Vector3.Normalize(line), Math.Clamp(degrees, -most, most) * MathF.PI / 180);
+    }
+
+    /// <summary>
+    /// The most an arm swings either way about the shoulder-to-wrist line, in degrees: <see cref="ClipFix.MaxSwing"/> by the square
+    /// of the elbow bend's sine, all of it from 90° of bend. A slight bend's swing would be nearly all spin about the upper arm's
+    /// length, which may be only that little (user ruling 2026-11-18); a straight arm doesn't swing.
+    /// </summary>
+    public static float MostSwing(Vector3 shoulder, Vector3 elbow, Vector3 wrist)
+    {
         var (upper, lower) = (elbow - shoulder, wrist - elbow);
         var bend = upper.LengthSquared() > 1e-12f && lower.LengthSquared() > 1e-12f
             ? MathF.Acos(Math.Clamp(Vector3.Dot(Vector3.Normalize(upper), Vector3.Normalize(lower)), -1, 1))
             : 0;
-        var spun = bend >= MathF.PI / 2 ? 1 : MathF.Sin(bend) * MathF.Sin(bend);
-        Quaternion Part(Vector3 from)
-        {
-            var carried = PinSolver.Between(from, Vector3.Transform(from, whole));
-            // What the whole turn adds to the shortest one is a spin about the bone's new length.
-            return Quaternion.Normalize(Quaternion.Slerp(Quaternion.Identity, Quaternion.Normalize(whole * Quaternion.Inverse(carried)), spun) * carried);
-        }
-        return (Part(upper), Part(lower));
+        return ClipFix.MaxSwing * (bend >= MathF.PI / 2 ? 1 : MathF.Sin(bend) * MathF.Sin(bend));
     }
 
     /// <summary>

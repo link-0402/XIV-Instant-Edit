@@ -2932,7 +2932,7 @@ internal sealed partial class TimelineEditor
     }
 
     // Static so a layer setup carries to the next animation the window (or another one) opens.
-    private static (ImmutableArray<MotionLayer> Layers, int Length) layerClipboard = ([], 0);
+    private static (ImmutableArray<MotionLayer> Layers, int Length, WorkspaceKey From) layerClipboard = ([], 0, default);
 
     public static bool CanPasteLayers => !layerClipboard.Layers.IsEmpty;
 
@@ -2942,7 +2942,7 @@ internal sealed partial class TimelineEditor
         ImmutableArray<MotionLayer> layers = key == null ? Document.Motion : MotionEdits.Find(Document, key) is { } layer ? [layer] : [];
         if (layers.IsEmpty)
             return false;
-        layerClipboard = (layers, Document.Length);
+        layerClipboard = (layers, Document.Length, Workspace);
         return true;
     }
 
@@ -2952,17 +2952,76 @@ internal sealed partial class TimelineEditor
     /// <summary>Whether this editor's clip is in your own workspace; set by the workspace. Elsewhere pasted Fix clipping layers come unmeasured.</summary>
     public bool SelfWorkspace { get; set; } = true;
 
+    /// <summary>Which workspace this editor's clip is in; set by the workspace. Layers copied in another come without what is their actor's own.</summary>
+    public WorkspaceKey Workspace { get; set; }
+
     /// <summary>Adds the copied layers after this animation's own and selects the first.</summary>
-    public bool PasteLayers()
+    public bool PasteLayers() => PasteLayers(layerClipboard.Layers, layerClipboard.Length, layerClipboard.From, out _);
+
+    /// <summary>
+    /// Adds <paramref name="copied"/>, from a clip <paramref name="length"/> frames long in workspace <paramref name="from"/>, after this
+    /// animation's own and selects the first; <paramref name="added"/> counts the layers this clip took.
+    /// </summary>
+    private bool PasteLayers(ImmutableArray<MotionLayer> copied, int length, WorkspaceKey from, out int added)
     {
         LastError = null;
+        added = 0;
+        var layers = from == Workspace ? copied : [.. copied.Select(MotionEdits.ForOtherActor)];
         // In a prop's view the bone order is the prop's skeleton's.
-        var next = MotionEdits.Paste(Document, layerClipboard.Layers, layerClipboard.Length, out var created, out var error, keepBodies: SelfWorkspace,
+        var next = MotionEdits.Paste(Document, layers, length, out var created, out var error, keepBodies: SelfWorkspace,
             propBones: Document.Prop != null ? BoneOrder : null);
         LastError = error;
         if (!Commit(next))
             return false;
+        added = created.Length;
         SelectLayer(created[0]);
+        return true;
+    }
+
+    /// <summary>
+    /// The layers a preset keeps of <paramref name="layers"/>, for any clip: without the Motion keys and Match startup to loop layers,
+    /// which belong to their own clip (<see cref="LayerShare.Shareable"/>), and without a Fix clipping layer's measured body, an impact's
+    /// skin read from its body or a sync: the body may be another by the time it loads.
+    /// </summary>
+    internal static ImmutableArray<MotionLayer> PresetLayers(IEnumerable<MotionLayer> layers) =>
+        [.. layers.Where(LayerShare.Shareable).Select(layer => MotionEdits.Unmeasured(layer) with
+        {
+            Timing = null,
+            Sync = null,
+            Impact = layer.Impact is { Body: not null } impact ? impact with { Body = null } : layer.Impact,
+        })];
+
+    /// <summary>
+    /// The layer <paramref name="key"/>, or every layer when null, as a preset called <paramref name="name"/> (<see cref="PresetLayers"/>).
+    /// Null, saying why in <see cref="LastError"/>, when none is left.
+    /// </summary>
+    public LayerPreset? PresetOf(string name, string? key = null)
+    {
+        LastError = null;
+        ImmutableArray<MotionLayer> layers = key == null ? Document.Motion : MotionEdits.Find(Document, key) is { } layer ? [layer] : [];
+        var kept = PresetLayers(layers);
+        if (kept.IsEmpty)
+        {
+            LastError = layers.IsEmpty ? "No layers to save." : "Motion keys and Match layers stay with their clip.";
+            return null;
+        }
+        // A clip is at least that long to a paste too.
+        return new LayerPreset(name.Trim(), Math.Max(TimelineDocument.MinLength, Document.Length), Workspace.Preset, kept, DateTime.UtcNow);
+    }
+
+    /// <summary>
+    /// Adds <paramref name="preset"/>'s layers after this animation's own, each over the same part of this clip as of the one it was saved
+    /// from (<see cref="TimelineEdits.ScaledLayers"/>), and selects the first, as one undo step. When this clip takes only some,
+    /// <see cref="LastNotice"/> says how many.
+    /// </summary>
+    public bool LoadPreset(LayerPreset preset)
+    {
+        LastNotice = null;
+        var length = Math.Max(TimelineDocument.MinLength, Document.Length);
+        if (!PasteLayers(TimelineEdits.ScaledLayers(preset.Layers, preset.Length, length), length, new WorkspaceKey(preset.Workspace), out var added))
+            return false;
+        if (added < preset.Layers.Length)
+            LastNotice = $"Loaded {added} of {preset.Layers.Length} layers.";
         return true;
     }
 

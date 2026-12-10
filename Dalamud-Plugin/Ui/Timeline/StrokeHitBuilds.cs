@@ -4,41 +4,44 @@ using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui.Timeline;
 
-/// <summary>Where a penetration layer's stroke hits stand.</summary>
+/// <summary>Where a penetration layer's stroke hits, or an impact layer's hits, stand.</summary>
 internal enum StrokeHitState : byte
 {
     /// <summary>The partner's track isn't there (its clip isn't open, out of GPose, still read): the hits stay where they are.</summary>
     Waiting,
-    /// <summary>The strokes are being found on a worker.</summary>
+    /// <summary>The strokes or hits are being found on a worker.</summary>
     Finding,
-    /// <summary>The hits stand on the strokes found; <see cref="StrokeHitBuilds.Count"/> says how many.</summary>
+    /// <summary>The hits stand on the strokes or hits found; <see cref="StrokeHitBuilds.Count"/> says how many.</summary>
     Placed,
-    /// <summary>The strokes couldn't be read: a track of the other role, or a bone the clip lacks.</summary>
+    /// <summary>The strokes or hits couldn't be read: a track of the other role, or a bone the clip lacks.</summary>
     Failed,
 }
 
 /// <summary>
-/// Finds the strokes of one workspace's penetration layers that have a sound, on a worker, and places their hits
-/// (<see cref="StrokeHits.Place"/>) in the document in place, as no undo step (<see cref="TimelineEditor.Refresh"/>). The strokes are
-/// read from the clip as it plays with the layers up to the penetration layer applied (the giving side's own included) and its
-/// partner track; they are found again only when those change. While a layer's partner track isn't there its hits stay as they are.
-/// Every call comes from the framework thread; no ImGui.
+/// Finds the strokes of one workspace's penetration layers that have a sound, and the hits of its impact layers that may change the
+/// motion (<see cref="MotionImpacts.Hits"/>), sound or not, on a worker, and places their hit sounds (<see cref="StrokeHits.Place"/>) in
+/// the document in place, as no undo step (<see cref="TimelineEditor.Refresh"/>); an impact layer's hits also stand as ticks on its bar
+/// (<see cref="Ticks"/>). The strokes or hits are read from the clip as it plays with the layers up to the layer applied (the giving
+/// side's own included) and its partner track; they are found again only when those change. While a penetration layer's partner track
+/// isn't there its hits stay as they are; an impact layer reads its own hands without one. Every call comes from the framework thread; no ImGui.
 /// </summary>
 internal sealed class StrokeHitBuilds : IDisposable
 {
     /// <summary>
-    /// What a layer's strokes are read from: the clip as it plays and the partner tracks by reference (the set is replaced whenever a
-    /// track is), the layers up to the penetration layer by reference and the layer itself by value without its sound, which the
-    /// strokes don't depend on.
+    /// What a layer's strokes or hits are read from: the clip as it plays and the partner tracks by reference (the set is replaced
+    /// whenever a track is), the layers up to the layer by reference and the layer itself by value without its sound, which they don't
+    /// depend on. An impact layer's <see cref="Track"/> is null while it reads only its own hands.
     /// </summary>
-    private sealed record Inputs(MotionClip Played, ImmutableArray<MotionLayer> Motion, int At, LinkTrack Track, MotionLinkSet Links)
+    private sealed record Inputs(MotionClip Played, ImmutableArray<MotionLayer> Motion, int At, LinkTrack? Track, MotionLinkSet Links)
     {
         public bool Same(Inputs? other) =>
             other != null && ReferenceEquals(Played, other.Played) && ReferenceEquals(Links, other.Links) && ReferenceEquals(Track, other.Track) && At == other.At &&
             Enumerable.Range(0, At).All(i => ReferenceEquals(Motion[i], other.Motion[i])) && MotionEdits.Same(Bare(Motion[At]), Bare(other.Motion[At]));
 
         private static MotionLayer Bare(MotionLayer layer) =>
-            layer.Penetration is { Sound: not null } penetration ? layer with { Penetration = penetration with { Sound = null } } : layer;
+            layer.Penetration is { Sound: not null } penetration ? layer with { Penetration = penetration with { Sound = null } }
+            : layer.Impact is { Sound: not null } impact ? layer with { Impact = impact with { Sound = null } }
+            : layer;
     }
 
     private sealed class Entry
@@ -50,6 +53,7 @@ internal sealed class StrokeHitBuilds : IDisposable
         public CancellationTokenSource? Cancel;
         public StrokeHitState State;
         public int Count;
+        public ImmutableArray<int> Ticks = [];
         public bool Warned;
     }
 
@@ -62,8 +66,14 @@ internal sealed class StrokeHitBuilds : IDisposable
     /// <summary>Where layer <paramref name="layerKey"/>'s hits stand; Waiting for a layer without a sound or not seen yet.</summary>
     public StrokeHitState State(string layerKey) => entries.TryGetValue(layerKey, out var entry) ? entry.State : StrokeHitState.Waiting;
 
-    /// <summary>How many hits layer <paramref name="layerKey"/> placed on the strokes last found.</summary>
+    /// <summary>How many hits layer <paramref name="layerKey"/> placed on the strokes or hits last found.</summary>
     public int Count(string layerKey) => entries.TryGetValue(layerKey, out var entry) ? entry.Count : 0;
+
+    /// <summary>
+    /// The frames of impact layer <paramref name="layerKey"/>'s hits last found, in order, each once, for its bar: they stay while a
+    /// search runs. None for another layer, and for hits that couldn't be read.
+    /// </summary>
+    public ImmutableArray<int> Ticks(string layerKey) => entries.TryGetValue(layerKey, out var entry) ? entry.Ticks : [];
 
     /// <summary>
     /// Every framework update: takes finished searches, starts the ones whose inputs changed, and places the hits of every layer whose
@@ -82,7 +92,8 @@ internal sealed class StrokeHitBuilds : IDisposable
             for (var at = 0; at < motion.Length; at++)
             {
                 var layer = motion[at];
-                if (StrokeHits.SoundOf(layer) is not { } sound)
+                var sound = StrokeHits.SoundOf(layer);
+                if (sound == null && !MotionImpacts.MayChange(layer))
                     continue;
                 seen.Add(layer.Key);
                 if (!entries.TryGetValue(layer.Key, out var entry))
@@ -105,12 +116,16 @@ internal sealed class StrokeHitBuilds : IDisposable
                 if (entry.Peaks is not { } peaks)
                 {
                     entry.State = StrokeHitState.Failed;
+                    entry.Ticks = [];
                     continue;
                 }
-                var frames = PenetrationStrokes.Placed(peaks, sound.Timing, doc.Length, inputs.Played.Loops);
+                var frames = PenetrationStrokes.Placed(peaks, sound?.Timing ?? 0, doc.Length, inputs.Played.Loops);
                 entry.State = StrokeHitState.Placed;
                 entry.Count = frames.Length;
-                next = StrokeHits.Place(next, layer.Key, frames);
+                if (layer.Kind == MotionLayerKind.Impact)
+                    entry.Ticks = sound is { Timing: not 0 } ? PenetrationStrokes.Placed(peaks, 0, doc.Length, inputs.Played.Loops) : frames;
+                if (sound != null)
+                    next = StrokeHits.Place(next, layer.Key, frames);
             }
             if (canApply && !ReferenceEquals(next, doc))
                 editor.Refresh(next);
@@ -143,16 +158,23 @@ internal sealed class StrokeHitBuilds : IDisposable
         return false;
     }
 
-    /// <summary>What layer <paramref name="key"/> at <paramref name="at"/> reads its strokes from; null while its partner track isn't there.</summary>
+    /// <summary>
+    /// What layer <paramref name="key"/> at <paramref name="at"/> reads its strokes or hits from; null while a penetration layer's partner
+    /// track isn't there, or while an impact layer doesn't look for hits (<see cref="MotionImpacts.Searches"/>) or only its partner hits it
+    /// and that track isn't there.
+    /// </summary>
     private static Inputs? InputsOf(string key, MotionClip? played, ImmutableArray<MotionLayer> motion, int at, MotionLinkSet links,
         IReadOnlyDictionary<string, LinkState> states) =>
-        played != null && states.GetValueOrDefault(key, LinkState.NotOpen) == LinkState.On && links.For(key) is { } track
-            ? new Inputs(played, motion, at, track, links)
-            : null;
+        played == null ? null
+        : motion[at].Kind == MotionLayerKind.Impact
+            ? MotionImpacts.Searches(motion[at]) && (motion[at].Impact!.OwnHands || links.For(key) != null) ? new Inputs(played, motion, at, links.For(key), links) : null
+        : states.GetValueOrDefault(key, LinkState.NotOpen) == LinkState.On && links.For(key) is { } track ? new Inputs(played, motion, at, track, links)
+        : null;
 
     /// <summary>
     /// Finds <paramref name="inputs"/>' strokes on a worker: the layers before the penetration layer applied to a copy of the clip, the
-    /// giving side's own too, then its depths (<see cref="PenetrationStrokes.Depths"/>) and their peaks.
+    /// giving side's own too, then its depths (<see cref="PenetrationStrokes.Depths"/>) and their peaks. For an impact layer, the layers
+    /// before it, then the frames of its hits (<see cref="MotionImpacts.Hits"/>), each once.
     /// </summary>
     private static void Start(Entry entry, Inputs inputs)
     {
@@ -161,6 +183,21 @@ internal sealed class StrokeHitBuilds : IDisposable
         entry.Cancel = cancel;
         entry.Running = inputs;
         var layer = inputs.Motion[inputs.At];
+        if (layer.Kind == MotionLayerKind.Impact)
+        {
+            var before = inputs.Motion[..inputs.At];
+            entry.Task = Task.Run(() =>
+            {
+                var clip = inputs.Played.CloneInto(null);
+                if (before.Length > 0)
+                    MotionEvaluator.Apply(clip, before, token, inputs.Links);
+                var end = clip.Samples > 0 ? clip.Frame(clip.Samples - 1) : 0;
+                var hits = MotionImpacts.Hits(clip, layer, MotionEvaluator.Index(clip.Skeleton), end, token,
+                    MotionImpacts.PartnerShapes(clip, inputs.Track, layer.Impact!.PartnerHits));
+                return (ImmutableArray<int>?)[.. hits.Select(hit => (int)MathF.Round(hit.Frame)).Distinct()];
+            }, token);
+            return;
+        }
         var through = layer.Penetration!.Role == PenetrationRole.Giving ? inputs.At + 1 : inputs.At;
         var layers = inputs.Motion[..through];
         entry.Task = Task.Run(() =>
@@ -168,7 +205,7 @@ internal sealed class StrokeHitBuilds : IDisposable
             var clip = inputs.Played.CloneInto(null);
             if (layers.Length > 0)
                 MotionEvaluator.Apply(clip, layers, token, inputs.Links);
-            if (PenetrationStrokes.Depths(clip, layer, inputs.Track, token) is not { } depths)
+            if (PenetrationStrokes.Depths(clip, layer, inputs.Track!, token) is not { } depths)
                 return (ImmutableArray<int>?)null;
             var frames = new float[clip.Samples];
             for (var i = 0; i < frames.Length; i++)
@@ -196,7 +233,9 @@ internal sealed class StrokeHitBuilds : IDisposable
             {
                 entry.Peaks = null;
                 if (!entry.Warned)
-                    warn(done.Exception!.GetBaseException(), "A Penetration layer's strokes couldn't be read for its sound.");
+                    warn(done.Exception!.GetBaseException(), inputs.Motion[inputs.At].Kind == MotionLayerKind.Impact
+                        ? "An Impact layer's hits couldn't be read."
+                        : "A Penetration layer's strokes couldn't be read for its sound.");
                 entry.Warned = true;
                 continue;
             }

@@ -90,14 +90,17 @@ internal static class SaveResourceRows
 
     /// <summary>
     /// The faces and lips a save of <paramref name="doc"/> copies: lips made from sounds, and the faces from a set
-    /// (<see cref="MixedFaces.Needs"/>) when they come from several sets or lips go with them; no face while
-    /// <paramref name="resident"/> isn't read.
+    /// (<see cref="MixedFaces.Needs"/>) when they come from several sets or lips go with them, or into the saved mod
+    /// (<paramref name="intoMod"/>) from one set of <paramref name="ownPacks"/>, the sets the clip's collection gives from your Instant Edit
+    /// libraries (<see cref="MixedFaces.Copies"/>); no face while <paramref name="resident"/> isn't read.
     /// </summary>
-    internal static (int Faces, int Lips) ExpressionCounts(TimelineDocument doc, IReadOnlySet<string>? resident)
+    internal static (int Faces, int Lips) ExpressionCounts(TimelineDocument doc, IReadOnlySet<string>? resident, bool intoMod = false,
+        IReadOnlySet<string>? ownPacks = null)
     {
         var lips = doc.Events.IsDefault ? 0 : doc.Events.Count(ev => ev.LipsOf != null);
         var needs = MixedFaces.Needs(doc, resident);
-        return (needs.Mixed || lips > 0 ? needs.Faces.Length : 0, lips);
+        var own = MixedFaces.OnlySet(needs) is { } set && ownPacks?.Contains(set) == true;
+        return (MixedFaces.Copies(needs, intoMod, own) || lips > 0 ? needs.Faces.Length : 0, lips);
     }
 
     /// <summary>

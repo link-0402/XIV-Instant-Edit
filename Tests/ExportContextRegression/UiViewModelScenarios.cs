@@ -246,7 +246,7 @@ internal static class UiViewModelScenarios
     }
 
     /// <summary> On Screen lists the body materials gear shares once, under Body Features, not under each model. </summary>
-    /// <summary>A new builder item's EQP default: every slot shows everything and hides nothing.</summary>
+    /// <summary>A new builder item's EQP default: every slot shows everything and hides nothing; a top keeps breast physics on.</summary>
     public static void RunEqpShowAll()
     {
         const ulong otherBits = 0xA5A5_A5A5_A5A5_A5A5ul;
@@ -261,7 +261,7 @@ internal static class UiViewModelScenarios
                 foreach (var flag in InstantEdit.Studio.Models.EqpInfo.Flags(slot))
                 {
                     bool on = (result & flag.Bit) != 0;
-                    if (flag.Label.StartsWith("Hide", StringComparison.Ordinal))
+                    if (flag.Label.StartsWith("Hide", StringComparison.Ordinal) || flag.Label == "Disable breast physics")
                         Check(!on, $"{slot}: {flag.Label} off");
                     else if (flag.Label.StartsWith("Show", StringComparison.Ordinal) || flag.Label == "Enabled")
                         Check(on, $"{slot}: {flag.Label} on");
@@ -506,15 +506,34 @@ internal static class UiViewModelScenarios
                 && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Root,
             "live focus: picking an item shows its set-up and lets go of the file picked before");
 
-        cleared = focus.Track(top.Key, setRoot, read);
-        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.ItemFiles && focus.Item == top.Key && focus.Files
+        // The Files half: the whole mod, whatever is picked on the left. A file picked there is its own pick.
+        focus.Files = true;
+        focus.File = "file|top.mdl";
+        cleared = focus.Track(top.Key, null, read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files && focus.Item == top.Key && focus.File == "file|top.mdl"
                 && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.None,
-            "live focus: picking one of the item's own entries shows its files and keeps the item");
+            "live focus: the Files half keeps the item picked, and a file picked there changes neither pick on the left");
 
         cleared = focus.Track(top.Key, "file:sound/fake.scd", read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files && focus.Item == 0 && focus.File == "file|top.mdl"
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
+            "live focus: picking an entry on the left lets go of the item and stays on Files");
+        cleared = focus.Track(0, "file:sound/fake.scd", read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.None,
+            "live focus: nothing more is let go while the picks stay");
+
+        cleared = focus.Track(top.Key, "file:sound/fake.scd", read);
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files && focus.Item == top.Key
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Root,
+            "live focus: picking an item again lets go of the entry and stays on Files");
+        focus.Files = false;
+        Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.ItemSetUp, "live focus: back on Set-up the picked item's set-up shows");
+
+        focus.Track(top.Key, null, read);
+        cleared = focus.Track(top.Key, setRoot, read);
         Require(focus.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Root && focus.Item == 0
                 && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
-            "live focus: picking an entry of another file shows that file and lets go of the item");
+            "live focus: picking an entry shows that entry and lets go of the item, also one the item is made of");
 
         var again = new InstantEdit.Studio.Windows.Studio.LiveFocus();
         again.Track(top.Key, null, read);
@@ -522,6 +541,13 @@ internal static class UiViewModelScenarios
         Require(again.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Root && again.Item == 0
                 && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
             "live focus: an item the mod no longer has is let go");
+
+        var files = new InstantEdit.Studio.Windows.Studio.LiveFocus { Files = true };
+        files.Track(top.Key, null, read);
+        cleared = files.Track(top.Key, null, gone);
+        Require(files.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files && files.Item == 0
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
+            "live focus: on Files too, and Files stays");
 
         bool before = InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active;
         bool inner, afterInner;

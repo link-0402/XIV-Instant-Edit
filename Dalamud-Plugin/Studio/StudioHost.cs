@@ -96,6 +96,9 @@ internal sealed class StudioHost : IDisposable
     /// <summary>Custom hair skeletons for the hair models a build writes from Blender; set by the plugin, null until then.</summary>
     public HairSkeletonBuild? HairSkeletons { get; set; }
 
+    /// <summary>The effects an item's set-up can take (the game's, the effect libraries', a file on disk); set by the plugin, null until then.</summary>
+    public global::InstantEdit.Services.ItemEffects.ItemEffectService? ItemEffects { get; set; }
+
     private readonly Func<string> _cacheRoot;
     private readonly Func<ushort?> _playerRace;
     private readonly Func<System.Threading.Tasks.Task<string?>> _redrawPlayer;

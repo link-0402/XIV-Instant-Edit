@@ -229,6 +229,32 @@ internal static class HipSolver
     }
 
     /// <summary>
+    /// Turns the hips (<paramref name="hips"/>) of the pose by <paramref name="turn"/> (model space) about their joint, the back they carry
+    /// turning with them about the same joint, then holds the <paramref name="anchors"/> as <see cref="Solve"/> does: the back leans to the
+    /// held hands, every chain bends to put its anchor back at its transform in <paramref name="startModel"/>, and each anchor holds its turn.
+    /// <paramref name="local"/> and <paramref name="model"/> are changed in place and kept in step.
+    /// </summary>
+    public static void Turn(SkeletonDescription skeleton, MotionTransform[] local, MotionTransform[] model, int hips, Quaternion turn,
+        ReadOnlySpan<HipAnchor> anchors, ReadOnlySpan<MotionTransform> startModel)
+    {
+        turn = Quaternion.Normalize(turn);
+        PinSolver.HoldTurn(skeleton, local, model, hips, Quaternion.Normalize(turn * Quaternion.Normalize(startModel[hips].Rotation)));
+        var carried = Carried(skeleton);
+        if (carried >= 0)
+        {
+            // The back's base swings round the hips' joint, its move taken into its parent's space, and turns as much.
+            var pivot = startModel[hips].Position;
+            var aim = pivot + Vector3.Transform(startModel[carried].Position - pivot, turn);
+            var parent = skeleton.Bones[carried].Parent;
+            var parentRotation = parent >= 0 ? Quaternion.Normalize(model[parent].Rotation) : Quaternion.Identity;
+            local[carried] = local[carried] with { Position = local[carried].Position + Vector3.Transform(aim - model[carried].Position, Quaternion.Inverse(parentRotation)) };
+            PinSolver.HoldTurn(skeleton, local, model, carried, Quaternion.Normalize(turn * Quaternion.Normalize(startModel[carried].Rotation)));
+        }
+        SettleBack(skeleton, local, model, anchors, startModel);
+        HoldAnchors(skeleton, local, model, anchors, startModel);
+    }
+
+    /// <summary>
     /// Puts every anchor back at its transform in <paramref name="startModel"/> on the moved body: the clavicles follow their arms, every
     /// chain bends (the shared ones twice over), then each anchor holds its turn.
     /// </summary>

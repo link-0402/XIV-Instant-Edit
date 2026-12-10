@@ -16,7 +16,117 @@ internal static class HipDragFixture
         Anchors(check);
         Solving(check);
         Keys(check, reject);
+        Turning(check, reject);
         Views(check);
+    }
+
+    /// <summary>A hip turn: the hips turn about their joint with the back they carry, the held bones stay put, and the keys it becomes.</summary>
+    private static void Turning(Action<bool, string> check, Action<Action, string> reject)
+    {
+        var body = Body();
+        var index = MotionEvaluator.Index(body);
+        var anchors = HipSolver.Anchors(body, HipSolver.Defaults);
+        // Both elbows bent 80 degrees: the hands sit well within the arms' reach.
+        var before = Rest();
+        before[ForearmL] = before[ForearmL] with { Rotation = Q(Vector3.UnitY, -80) };
+        before[ForearmR] = before[ForearmR] with { Rotation = Q(Vector3.UnitY, 80) };
+        var beforeModel = MotionEvaluator.ModelSpace(body, before);
+        var turn = Quaternion.Normalize(Q(Vector3.UnitY, 20) * Q(Vector3.UnitX, 10));
+        bool Held(MotionTransform[] pose, int bone) =>
+            Vector3.Distance(pose[bone].Position, beforeModel[bone].Position) < .001f && Degrees(pose[bone].Rotation, beforeModel[bone].Rotation) < .1f;
+        bool Swung(MotionTransform[] pose, Quaternion by) =>
+            Vector3.Distance(pose[SpineA].Position, beforeModel[Kosi].Position + Vector3.Transform(beforeModel[SpineA].Position - beforeModel[Kosi].Position, by)) < .001f &&
+            Degrees(pose[SpineA].Rotation, by * beforeModel[SpineA].Rotation) < .1f;
+        bool HipsTurned(MotionTransform[] pose, Quaternion by) =>
+            Degrees(pose[Kosi].Rotation, by * beforeModel[Kosi].Rotation) < .1f && Vector3.Distance(pose[Kosi].Position, beforeModel[Kosi].Position) < .001f;
+        (MotionTransform[] Local, MotionTransform[] Model) Solved(ImmutableArray<HipAnchor> held)
+        {
+            var (local, model) = (before.ToArray(), beforeModel.ToArray());
+            HipSolver.Turn(body, local, model, Kosi, turn, held.AsSpan(), beforeModel);
+            return (local, model);
+        }
+
+        var (tl, tm) = Solved(anchors);
+        check(HipsTurned(tm, turn), "a hip turn turns the hips about their own joint");
+        check(anchors.All(a => Held(tm, a.Bone)), "a hip turn holds both feet and both hands where they were");
+        check(Swung(tm, turn), "a hip turn swings the back's base round the hips' joint and turns it as much");
+        check(Degrees(tm[Chest].Rotation, turn * beforeModel[Chest].Rotation) < .01f, "hands within reach leave the back turning with the hips, unbent");
+        check(MotionEvaluator.ModelSpace(body, tl).Zip(tm).All(pair => Vector3.Distance(pair.First.Position, pair.Second.Position) < 1e-5f &&
+                  Degrees(pair.First.Rotation, pair.Second.Rotation) < .01f), "a hip turn keeps model space in step with the local pose");
+        var (nl, nm) = Solved([]);
+        check(Swung(nm, turn) && Degrees(nm[HandL].Rotation, turn * beforeModel[HandL].Rotation) < .01f && Degrees(nm[FootL].Rotation, turn * beforeModel[FootL].Rotation) < .01f &&
+              Enumerable.Range(0, nl.Length).Where(b => b != Kosi && b != SpineA).All(b => nl[b] == before[b]),
+            "with nothing held the whole body turns with the hips, and only the hips and the back's base change");
+
+        TimelineDocument Doc(MotionLayer layer) => new TimelineDocument(100, 100, null, [], 1) with { Motion = [layer] };
+        MotionLayer Keyed(TimelineDocument doc) => MotionEdits.Find(doc, "m1")!;
+        MotionTransform[] Landed(TimelineDocument doc) => MotionEvaluator.ApplyAt(body, before, [Keyed(doc)], 0);
+        // As BoneFrames.Space gives it for an offset or pose layer: the parent's model rotation, times the bone's own for an offset.
+        Func<string, Quaternion> Space(bool offset) => bone =>
+        {
+            var at = index[bone];
+            var parent = body.Bones[at].Parent;
+            var above = parent >= 0 ? beforeModel[parent].Rotation : Quaternion.Identity;
+            return Quaternion.Normalize(offset ? above * before[at].Rotation : above);
+        };
+        TimelineDocument Turned(TimelineDocument doc, Quaternion by, ImmutableArray<HipAnchor> held, TurnIkState state)
+        {
+            var layer = Keyed(doc);
+            var through = MotionEvaluator.ApplyAt(body, before, [layer], 0);
+            return PoseEdits.TurnHips(doc, layer, 0, body, before, through, before, by, held.AsSpan(), MotionEvaluator.Weight(layer, 0), 0, state,
+                Space(layer.Kind == MotionLayerKind.Offset));
+        }
+
+        var allowed = Names(HipSolver.Turned(anchors.AsSpan())).Append(PinChains.Hips).Append(HipSolver.BackBase).ToHashSet(StringComparer.Ordinal);
+        foreach (var kind in new[] { MotionLayerKind.Pose, MotionLayerKind.Offset })
+            foreach (var amount in new[] { 1f, .5f })
+            {
+                var name = $"{(kind == MotionLayerKind.Pose ? "a pose" : "an offset")} layer at {(amount < 1 ? "half" : "full")} weight";
+                var doc = Turned(Doc(BoneLayer(kind, amount)), turn, anchors, new TurnIkState());
+                var landed = MotionEvaluator.ModelSpace(body, Landed(doc));
+                var bones = Keyed(doc).Keys.Single().Bones;
+                check(HipsTurned(landed, turn) && Swung(landed, turn), $"a hip turn in {name} turns the hips and swings the back's base with them");
+                check(anchors.All(a => Held(landed, a.Bone)), $"a hip turn in {name} holds both feet and both hands where they were");
+                check(bones.Keys.All(allowed.Contains) && bones.ContainsKey(PinChains.Hips) && bones.ContainsKey(HipSolver.BackBase) && bones.ContainsKey("j_asi_b_l"),
+                    $"a hip turn in {name} keys the hips, the back's base and the bones its solve may turn, and nothing else");
+
+                var alone = Turned(Doc(BoneLayer(kind, amount)), turn, [], new TurnIkState());
+                var aloneLanded = MotionEvaluator.ModelSpace(body, Landed(alone));
+                check(Keyed(alone).Keys.Single().Bones.Keys.Order().SequenceEqual(new[] { PinChains.Hips, HipSolver.BackBase }.Order()) &&
+                      HipsTurned(aloneLanded, turn) && Swung(aloneLanded, turn),
+                    $"with nothing held a hip turn in {name} keys only the hips and the back's base");
+
+                // There and back: 10 turns out to 30 degrees, 10 back, each solved from where the turn began.
+                var trip = Doc(BoneLayer(kind, amount));
+                var state = new TurnIkState();
+                for (var step = 1; step <= 20; step++)
+                    trip = Turned(trip, Q(Vector3.UnitY, 3 * (step <= 10 ? step : 20 - step)), anchors, state);
+                var returned = Landed(trip);
+                check(returned.Zip(before).All(pair => Vector3.Distance(pair.First.Position, pair.Second.Position) < .001f && Degrees(pair.First.Rotation, pair.Second.Rotation) < .1f),
+                    $"hip turns in {name} out to 30 degrees and back leave every bone as it was");
+                check(Vector3.Distance(Keyed(trip).Keys.Single().Bones[HipSolver.BackBase].Position, kind == MotionLayerKind.Offset ? Vector3.Zero : before[SpineA].Position) < .001f,
+                    $"hip turns in {name} out and back add up to no move of the back base's key");
+
+                // Two turns at two frames, each a fresh turn from where the layers have the pose there: the second keeps the first's swing.
+                var two = Doc(BoneLayer(kind, amount));
+                foreach (var (at, by) in new[] { (10, 10f), (20, 5f) })
+                {
+                    var layer = Keyed(two);
+                    var through = MotionEvaluator.ApplyAt(body, before, [layer], at);
+                    two = PoseEdits.TurnHips(two, layer, at, body, before, through, through, Q(Vector3.UnitX, by), anchors.AsSpan(), MotionEvaluator.Weight(layer, at), 0,
+                        new TurnIkState(), Space(kind == MotionLayerKind.Offset));
+                }
+                var second = MotionEvaluator.ModelSpace(body, MotionEvaluator.ApplyAt(body, before, [Keyed(two)], 20));
+                check(HipsTurned(second, Q(Vector3.UnitX, 15)) && Swung(second, Q(Vector3.UnitX, 15)) && anchors.All(a => Held(second, a.Bone)),
+                    $"a second hip turn in {name} at another frame keeps the first turn's swing of the back's base and the holds");
+            }
+
+        var faintDoc = Doc(BoneLayer(MotionLayerKind.Pose, .01f));
+        check(ReferenceEquals(Turned(faintDoc, turn, anchors, new TurnIkState()), faintDoc), "a hip turn in a layer that barely applies keys nothing");
+        var hipless = body with { Bones = body.Bones.SetItem(Kosi, body.Bones[Kosi] with { Name = "j_kosi_x" }) };
+        var still = BoneLayer(MotionLayerKind.Pose, 1);
+        reject(() => PoseEdits.TurnHips(Doc(still), still, 0, hipless, before, before, before, turn, anchors.AsSpan(), 1, 0, new TurnIkState(), Space(false)),
+            "a hip turn on a skeleton without the hips is refused");
     }
 
     private static void Anchors(Action<bool, string> check)

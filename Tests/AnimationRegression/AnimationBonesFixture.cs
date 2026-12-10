@@ -133,7 +133,7 @@ internal static class AnimationBonesFixture
     /// <summary>
     /// The shapes found in real skeleton mods, shrunk: the game's own skeleton ends with
     /// n_hara_noanim_trans, IVCS appends iv_ bones and carries that game bone last, YAS
-    /// appends ya_ bones after IVCS's and lacks it, and an all-in-one rig like NFLB + YAS
+    /// appends ya_ bones after IVCS's and lacks it, and an all-in-one rig like nf_ + YAS
     /// moves IVCS's physics bones, YAS's bones and n_hara_noanim_trans far behind its own.
     /// </summary>
     internal static class Rigs
@@ -145,7 +145,7 @@ internal static class AnimationBonesFixture
         public static readonly SkeletonDescription Game = S("game", [.. Legacy, "n_hara_noanim_trans"]);
         public static readonly SkeletonDescription Ivcs = S("ivcs", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "iv_kyokin_phys_l", "n_hara_noanim_trans"]);
         public static readonly SkeletonDescription Yas = S("yas", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "iv_kyokin_phys_l", "ya_shiri_phys_l"]);
-        public static readonly SkeletonDescription AllInOne = S("nflb", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "nf_ear_a", "nf_ear_b",
+        public static readonly SkeletonDescription AllInOne = S("nf", [.. Legacy, "iv_ko_c_l", "iv_shiri_l", "nf_ear_a", "nf_ear_b",
             "iv_kyokin_phys_l", "nf_tail", "ya_shiri_phys_l", "n_hara_noanim_trans"]);
         public static readonly SkeletonDescription Head = S("head", [.. Legacy, "j_ago", "j_mimi_l", "j_mimi_r", "n_ear_a_l", "n_ear_a_r",
             "n_ear_b_l", "n_ear_b_r", "j_te_l", "n_hara_noanim_trans"]);

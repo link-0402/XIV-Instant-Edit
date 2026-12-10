@@ -9,7 +9,7 @@ internal enum StageId { Browse, Details, ModInfo, Build }
 internal enum StudioView { Overview, Resources, Browse, Check }
 
 /// <summary>What kind of object a <see cref="Target"/> points at.</summary>
-internal enum TargetKind { Item, Model, Material, Texture, Build, Project, Resource, Option, Group }
+internal enum TargetKind { Item, Model, Material, Texture, Build, Project, Resource, Option, Group, Meta, Effect }
 
 /// <summary>
 /// A reference to one object: the node a tree has selected, and the thing a validation issue or a
@@ -17,8 +17,9 @@ internal enum TargetKind { Item, Model, Material, Texture, Build, Project, Resou
 ///
 /// In Build mode, objects of the modpack are addressed by position: <see cref="Item"/> is the owning
 /// item's key; <see cref="Index"/> is the model or material within it; <see cref="SubIndex"/> is only
-/// used by textures, where <see cref="Index"/> is the owning material. <see cref="TargetKind.Build"/>
-/// is the build itself.
+/// used by textures, where <see cref="Index"/> is the owning material. <see cref="TargetKind.Meta"/>
+/// is an item's Penumbra metadata, its Metadata node in the set-up, and <see cref="TargetKind.Effect"/>
+/// the effect set up for it, its Effect node. <see cref="TargetKind.Build"/> is the build itself.
 ///
 /// In Edit mode, the mod's files are <see cref="TargetKind.Resource"/> targets: <see cref="Root"/>
 /// names the left-pane entry they are listed under, <see cref="Path"/> the game path and
@@ -45,7 +46,8 @@ internal readonly record struct Target(TargetKind Kind, uint Item = 0, int Index
     /// <summary>Whether this target is <paramref name="node"/> itself or lies underneath it in the tree.</summary>
     public bool IsWithin(Target node) => node.Kind switch
     {
-        TargetKind.Item     => Kind is TargetKind.Item or TargetKind.Model or TargetKind.Material or TargetKind.Texture && Item == node.Item,
+        TargetKind.Item     => Kind is TargetKind.Item or TargetKind.Model or TargetKind.Material or TargetKind.Texture or TargetKind.Meta or TargetKind.Effect
+                               && Item == node.Item,
         TargetKind.Material => Item == node.Item && Index == node.Index && Kind is TargetKind.Material or TargetKind.Texture,
         TargetKind.Resource when string.IsNullOrEmpty(node.Path)
                             => Kind == TargetKind.Resource && string.Equals(Root, node.Root, StringComparison.OrdinalIgnoreCase),

@@ -413,14 +413,65 @@ internal static class TimelineEditorFixture
         check(off.Events[3].Duration == 20 && TimelineDocument.Holds(off.Events[3]) && TimelineLayout.Build(off).EndOf(3) == 85,
             "turning it off keeps the stored length, which the face then ignores");
 
-        // A face over the whole of a looping clip plays on its first loop only, timed or held (seen in game 2026-11-28).
+        // A face from frame 0 to the end of a looping clip shows on the first loop only when a later face takes over; alone, ending
+        // earlier or starting on frame 1 it plays on every loop, timed or at its own speed (measured in game 2026-12-10).
         var kept = Face("kept", 0, TimelineDocument.KeptDuration, timed);
+        var alone = Doc(100, Face("whole", 0, 100, timed));
+        var lipsLater = Doc(100, Face("whole", 0, 100, timed),
+            Ev("lip", TimelineLane.LipSync, 40, 25, true, magic: "C010", path: "cfxl_lip_nor1") with { Values = free },
+            Face("blink", 50, 8, timed, "cfxb_blink1"));
         check(doc.FirstLoopOnly(Face("whole", 0, 100, timed), true) && doc.FirstLoopOnly(Face("past", 0, 120, timed), true) &&
-              doc.FirstLoopOnly(doc.Events[1], true) && !doc.FirstLoopOnly(Face("whole", 0, 100, timed), false) &&
-              !doc.FirstLoopOnly(Face("short", 0, 99, timed), true) && !doc.FirstLoopOnly(Face("late", 5, 100, timed), true) &&
-              !doc.FirstLoopOnly(doc.Events[3], true) && !doc.FirstLoopOnly(doc.Events[5], true) &&
+              doc.FirstLoopOnly(Face("own", 0, 100, free), true) && !doc.FirstLoopOnly(Face("whole", 0, 100, timed), false),
+            "a face from frame 0 to the end of a looping clip, timed or at its own speed, shows on the first loop only when a later face follows");
+        check(!alone.FirstLoopOnly(alone.Events[0], true) && !alone.FirstLoopOnly(Face("own", 0, 100, free), true) &&
+              !lipsLater.FirstLoopOnly(lipsLater.Events[0], true),
+            "alone, or followed only by lips or a blink, it plays on every loop");
+        check(!doc.FirstLoopOnly(Face("short", 0, 73, timed), true) && !doc.FirstLoopOnly(doc.Events[1], true) &&
+              !doc.FirstLoopOnly(Face("late", 1, 99, timed), true) && !doc.FirstLoopOnly(doc.Events[3], true) && !doc.FirstLoopOnly(doc.Events[5], true) &&
               !doc.FirstLoopOnly(Face("blink", 0, 100, timed, "cfxb_blink1"), true) && TimelineDocument.Kept(kept) && !doc.FirstLoopOnly(kept, true),
-            "only a face from frame 0 to the end of a looping clip, timed or held, plays on the first loop only; kept faces, lips and blinks don't");
+            "one ending mid-loop, an own-speed face storing a shorter length, one from frame 1, kept faces, lips and blinks play on every loop");
+
+        // Start on frame 1 keeps the face's end, time control and speed; one undo step.
+        var looping = Doc(168, Face("smile", 0, 168, timed), Face("wink", 73, 50, timed, "cfxf_wink"));
+        var started = TimelineEdits.StartOnFrameOne(looping, "smile");
+        var paced = Doc(168, Face("smile", 0, 168, free), Face("wink", 73, 50, timed, "cfxf_wink"));
+        var pacedStarted = TimelineEdits.StartOnFrameOne(paced, "smile");
+        check(started.Events[0] is { Start: 1, Duration: 167, Speed: null } && started.Events[0].Values[TmbEntrySchema.TimeControlField] == 1 &&
+              pacedStarted.Events[0] is { Start: 1, Duration: 167, Speed: null } && pacedStarted.Events[0].Values[TmbEntrySchema.TimeControlField] == 0 &&
+              !started.FirstLoopOnly(started.Events[0], true) && !pacedStarted.FirstLoopOnly(pacedStarted.Events[0], true) &&
+              ReferenceEquals(TimelineEdits.StartOnFrameOne(started, "smile"), started) && ReferenceEquals(TimelineEdits.StartOnFrameOne(looping, "wink"), looping),
+            "Start on frame 1 moves the face's start to frame 1 and keeps its end, time control and speed; other faces stay");
+        var fixer = Editor(looping);
+        check(fixer.Commit(TimelineEdits.StartOnFrameOne(fixer.Document, "smile")) && fixer.History.UndoCount == 1 && fixer.Undo() &&
+              ReferenceEquals(fixer.Document, looping),
+            "Start on frame 1 is one undo step");
+
+        // Saved, a timed moving face keeps its speed: its range follows the shorter length from 0.
+        var smileFrames = new Dictionary<string, int> { ["cfxf_smile"] = 168 };
+        var clip = new TmbFileFixture.Tmb().Head(168, null, 2).Actor(2, 3).Track(3, 4, 5)
+            .Face(4, 0, 168, 0x08000001, 168, "cfxf_smile").Face(5, 73, 50, 0x08000001, 1, "cfxf_wink").Build();
+        var read = TimelineConvert.Read(TmbFile.Parse(clip), 168);
+        var saved = TimelineConvert.Apply(clip, TimelineEdits.StartOnFrameOne(read, "t4", smileFrames), smileFrames);
+        var reread = TimelineConvert.Read(TmbFile.Parse(saved), 168);
+        var written = TmbFile.Parse(saved).Entries.Single(e => e.Text == "cfxf_smile");
+        check(read.FirstLoopOnly(read.Events[0], true) && reread.Events[0] is { Key: "t4", Start: 1, Duration: 167, Speed: null } &&
+              !reread.FirstLoopOnly(reread.Events[0], true) && (written.Int32(20) & 1) == 1 && written.Single(24) == 0 && written.Single(28) == 167,
+            "a face started on frame 1 saves and reads back there, timed at its own speed, and plays on every loop");
+        // Its length unknown, a timed face keeps its range over the shorter length; at its own speed or a timed pose it reads back alike.
+        foreach (var (flags, end, frames, to, what) in new (int, float, Dictionary<string, int>?, float, string)[]
+                 {
+                     (0x08000001, 168, null, 168, "a timed face of unknown length"), (0, 168, smileFrames, 167, "a face at its own speed"),
+                     (0x08000001, 1, null, 1, "a timed pose"),
+                 })
+        {
+            var other = new TmbFileFixture.Tmb().Head(168, null, 2).Actor(2, 3).Track(3, 4, 5)
+                .Face(4, 0, 168, flags, end, "cfxf_smile").Face(5, 73, 50, 0x08000001, 1, "cfxf_wink").Build();
+            var otherSaved = TimelineConvert.Apply(other, TimelineEdits.StartOnFrameOne(TimelineConvert.Read(TmbFile.Parse(other), 168), "t4", frames), frames);
+            var back = TimelineConvert.Read(TmbFile.Parse(otherSaved), 168);
+            var entry = TmbFile.Parse(otherSaved).Entries.Single(e => e.Text == "cfxf_smile");
+            check(back.Events[0] is { Start: 1, Duration: 167 } && !back.FirstLoopOnly(back.Events[0], true) && entry.Single(24) == 0 && entry.Single(28) == to,
+                $"{what} started on frame 1 saves and reads back there, its range 0 to {to}");
+        }
 
         // A timed face that starts while another plays fades in over the frames the other has left; the other never comes back
         // (measured in game 2026-11-28).

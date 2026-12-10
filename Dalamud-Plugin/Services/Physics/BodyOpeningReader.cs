@@ -9,7 +9,8 @@ using InstantEdit.Services.Skeletons;
 namespace InstantEdit.Services.Physics;
 
 /// <summary>
-/// Reads where a GPose actor's drawn body opens its skin, for the Timeline's penetration layers: its drawn body-slot models, read from the
+/// Reads where a GPose actor's drawn body opens its skin, for the Timeline's penetration layers, and where its soft areas' skin is, for
+/// its impact layers (<see cref="ReadImpactAsync"/>): its drawn body-slot models, read from the
 /// files its collection loads and reshaped for its race, measured on the clip's skeleton with its Customize+ profile baked in
 /// (<see cref="OpeningSkin"/>). Opens model files for reading only and writes nothing.
 /// </summary>
@@ -28,6 +29,24 @@ internal sealed class BodyOpeningReader(PenumbraIpc penumbra, ModelSkeletonResol
     /// </summary>
     public async Task<BodyOpenings> ReadAsync(ushort actor, Guid? profile, SkeletonDescription skeleton, CancellationToken token)
     {
+        var (meshes, shaped) = await ReadBodyAsync(actor, profile, skeleton, token).ConfigureAwait(false);
+        return await Task.Run(() => OpeningSkin.Measure(meshes, skeleton, shaped), token).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads GPose actor <paramref name="actor"/>'s drawn body as <see cref="ReadAsync"/> does and finds the skin of an impact layer's areas
+    /// on it (<see cref="ImpactSkin"/>). Throws <see cref="IOException"/> as <see cref="ReadAsync"/> does.
+    /// </summary>
+    public async Task<ImpactBody> ReadImpactAsync(ushort actor, Guid? profile, SkeletonDescription skeleton, CancellationToken token)
+    {
+        var (meshes, shaped) = await ReadBodyAsync(actor, profile, skeleton, token).ConfigureAwait(false);
+        return await Task.Run(() => ImpactSkin.Measure(meshes, skeleton, shaped), token).ConfigureAwait(false);
+    }
+
+    /// <summary>The meshes of the actor's drawn body-slot models and its rest pose shaped by its Customize+ profile, as <see cref="ReadAsync"/> reads them.</summary>
+    private async Task<(List<SkinnedMesh> Meshes, Dictionary<string, MotionTransform>? Shaped)> ReadBodyAsync(ushort actor, Guid? profile, SkeletonDescription skeleton,
+        CancellationToken token)
+    {
         var (capture, resolved, plus, plusProblem) = await framework.RunOnFrameworkThread(() =>
         {
             var (body, problem) = PhysicsLiveReader.ReadBody(objects, clientState.IsGPosing, actor);
@@ -45,7 +64,7 @@ internal sealed class BodyOpeningReader(PenumbraIpc penumbra, ModelSkeletonResol
             return (body, penumbra.GetResourcePaths(actor), shape, why);
         }).ConfigureAwait(false);
         if (plusProblem is not null)
-            log.Debug("Reading actor {Actor}'s openings without Customize+: {Problem}.", actor, plusProblem);
+            log.Debug("Reading actor {Actor}'s body without Customize+: {Problem}.", actor, plusProblem);
         var models = capture.Models.Where(model => !PhysicsPaths.IsAccessory(model.Slot)).ToList();
         if (models.Count == 0)
             throw new IOException("The character has no visible body right now.");
@@ -87,8 +106,7 @@ internal sealed class BodyOpeningReader(PenumbraIpc penumbra, ModelSkeletonResol
         }
         if (read == 0)
             throw new IOException("Couldn't read any of the character's body models.");
-        var shaped = plus is null ? null : Shaped(skeleton, plus);
-        return await Task.Run(() => OpeningSkin.Measure(meshes, skeleton, shaped), token).ConfigureAwait(false);
+        return (meshes, plus is null ? null : Shaped(skeleton, plus));
     }
 
     /// <summary>The meshes of model <paramref name="bytes"/> as <paramref name="drawn"/> draws them, their positions reshaped by <paramref name="deformer"/>.</summary>

@@ -47,6 +47,18 @@ internal static class MixedFaces
         return new(true, sets.Count > 1, faces.ToImmutable());
     }
 
+    /// <summary>The one set every face <paramref name="needs"/> lists comes from; null when there is none or several.</summary>
+    public static string? OnlySet(MixedFaceNeeds needs) => !needs.Mixed && needs.Faces.Length > 0 ? needs.Faces[0].Set : null;
+
+    /// <summary>
+    /// Whether a save copies <paramref name="needs"/>' faces into one pack: from several sets always; into the saved mod
+    /// (<paramref name="intoMod"/>, Expressions to This mod) also from one set that is one of your Instant Edit libraries
+    /// (<paramref name="ownLibrary"/>, said of <see cref="OnlySet"/>), so the mod plays them without the library. The game's
+    /// own sets and other mods' stay where they are.
+    /// </summary>
+    public static bool Copies(MixedFaceNeeds needs, bool intoMod, bool ownLibrary) =>
+        needs.Mixed || intoMod && ownLibrary && OnlySet(needs) != null;
+
     /// <summary>
     /// <paramref name="doc"/> after its faces were copied into the library that plays as <paramref name="pack"/>: every face
     /// from a set takes its name there (<paramref name="names"/>, by motion and set), no event keeps a set of its own, and

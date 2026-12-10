@@ -119,6 +119,9 @@ internal sealed class PhysicsBuilderService : IDisposable
 
     public PhysicsPreviewService Preview { get; }
 
+    /// <summary> The save history a save into another mod adds its row to; none without it. </summary>
+    public Services.History.HistoryLog? History { get; set; }
+
     /// <summary>Reads a GPose actor's skin openings from its drawn body, for the Timeline's penetration layers.</summary>
     public BodyOpeningReader Openings { get; }
 
@@ -556,6 +559,7 @@ internal sealed class PhysicsBuilderService : IDisposable
             await RedrawAfterPreviewAsync(target).ConfigureAwait(false);
             throw;
         }
+        await AddHistoryAsync(edit, offered.Label).ConfigureAwait(false);
         var warnings = saved.ToList();
         await FinishOwnerSaveAsync(target, warnings).ConfigureAwait(false);
         log.Information($"Saved {PhysicsSlots.Label(document.Slot).ToLowerInvariant()} physics for {edit.GamePath} into {edit.ModDirectory} " +
@@ -601,6 +605,7 @@ internal sealed class PhysicsBuilderService : IDisposable
             await RedrawAfterPreviewAsync(target).ConfigureAwait(false);
             throw;
         }
+        await AddHistoryAsync(edit, wanted.Name).ConfigureAwait(false);
         var warnings = saved.ToList();
         IReadOnlyList<string> turnedOff = [];
         try
@@ -688,8 +693,60 @@ internal sealed class PhysicsBuilderService : IDisposable
 
     /// <summary>
     /// Ends the preview, points the mod of an into-mod save back at its old file and redraws your character. Returns a warning, or null.
+    /// The save's history row is marked undone.
     /// </summary>
     public async Task<string?> UndoOwnerAsync(PhysicsTarget target, PhysicsOwnerEdit edit)
+    {
+        var warnings = await UndoOwnerAsync(target.Character.ObjectIndex, edit).ConfigureAwait(false);
+        // The redraw ends on the game thread: the log's write doesn't belong there.
+        await FrameworkThread.LeaveFrameworkThread();
+        MarkHistoryUndone(edit);
+        return warnings.Count == 0 ? null : string.Join(" ", warnings);
+    }
+
+    /// <summary>
+    /// The save history's undo of an into-mod save: as the window's Undo, redrawing your character (object 0, which Penumbra turns into the
+    /// posed copy in GPose). The history marks its row itself. Returns the warnings.
+    /// </summary>
+    public Task<IReadOnlyList<string>> UndoOwnerFromHistoryAsync(PhysicsOwnerEdit edit) => UndoOwnerAsync(0, edit);
+
+    /// <summary> Why <see cref="UndoOwnerFromHistoryAsync"/> would refuse now, or null. Writes nothing. </summary>
+    public Task<string?> UndoOwnerRefusalAsync(PhysicsOwnerEdit edit) => physicsMods.UndoOwnerRefusalAsync(edit);
+
+    /// <summary> Adds a save into another mod to the save history, once its files are written. A history fault never fails the save. </summary>
+    private async Task AddHistoryAsync(PhysicsOwnerEdit edit, string modName)
+    {
+        if (History is not { } history)
+            return;
+        try
+        {
+            var root = await framework.RunOnFrameworkThread(penumbra.GetModDirectory).ConfigureAwait(false);
+            await FrameworkThread.LeaveFrameworkThread();
+            if (string.IsNullOrWhiteSpace(root))
+                return;
+            root = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            history.Add(Services.History.HistoryEntries.Physics(edit, root, modName, Services.History.HistoryImport.HashFile, DateTimeOffset.UtcNow));
+        }
+        catch (Exception e)
+        {
+            // The files are written by now: whatever went wrong here, the save stands.
+            log.Warning(e, "Could not add the physics save to the save history.");
+        }
+    }
+
+    /// <summary> The window's own Undo took the save back: its history row is undone too. A history fault never fails the undo. </summary>
+    private void MarkHistoryUndone(PhysicsOwnerEdit edit)
+    {
+        if (History is not { } history)
+            return;
+        try { Services.History.HistoryUndoers.MarkPhysicsUndone(history, edit, DateTimeOffset.UtcNow); }
+        catch (Exception e)
+        {
+            log.Warning(e, "Could not mark the physics save undone in the save history.");
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> UndoOwnerAsync(int objectIndex, PhysicsOwnerEdit edit)
     {
         var warnings = new List<string>();
         // As a save does: your character then shows the mod with its old file, not the preview.
@@ -706,17 +763,17 @@ internal sealed class PhysicsBuilderService : IDisposable
         catch when (previewed)
         {
             // The preview is gone, so your character is redrawn without it even though nothing changed.
-            try { await penumbra.RedrawObjectAsync(target.Character.ObjectIndex).ConfigureAwait(false); }
+            try { await penumbra.RedrawObjectAsync(objectIndex).ConfigureAwait(false); }
             catch (Exception e) when (e is IOException or InvalidOperationException or Dalamud.Plugin.Ipc.Exceptions.IpcError)
             {
                 log.Warning(e, "Could not redraw your character after the preview ended.");
             }
             throw;
         }
-        if (await penumbra.RedrawObjectAsync(target.Character.ObjectIndex).ConfigureAwait(false) is { } redraw)
+        if (await penumbra.RedrawObjectAsync(objectIndex).ConfigureAwait(false) is { } redraw)
             warnings.Add(redraw);
         log.Information($"Put {edit.OldRelative} back for {edit.GamePath} in {edit.ModDirectory}.");
-        return warnings.Count == 0 ? null : string.Join(" ", warnings);
+        return warnings;
     }
 
     /// <summary>

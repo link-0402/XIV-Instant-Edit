@@ -59,14 +59,28 @@ internal static class NaturalJoints
     // mirrored), far tighter than Turn with IK's shared range: a sit pose's clavicles twisted 17° read as in range (user ruling 2026-12-02).
     private static readonly JointRange ClavicleTwist = new(-4.6f, 4.6f);
 
-    /// <summary><paramref name="bone"/>'s range for this fix: <see cref="JointLimits.For"/>, but the neck's, head's and clavicles' twist tighter; null for a bone that turns freely.</summary>
+    // The forearm bends only on its hinge: game-made clips never swing it sideways (Knowledge Vault, Arm and Leg Joint Ranges, 198
+    // clips of six races, 2026-12-09), where Turn with IK's shared range lets it swing -55..40°. The slack is for their compression
+    // noise. A clip whose elbow bends sideways goes back onto the hinge, and the hold keeps its hand.
+    private static readonly JointRange ForearmSideSwing = new(-.5f, .5f);
+
+    /// <summary>
+    /// <paramref name="bone"/>'s range for this fix: <see cref="JointLimits.For"/>, but the neck's, head's and clavicles' twist tighter
+    /// and the forearm's side swing none; null for a bone that turns freely.
+    /// </summary>
     public static JointLimit? Limit(SkeletonDescription skeleton, int bone)
     {
         var name = skeleton.Bones[bone].Name;
         if (Tighter.TryGetValue(name, out var tight))
             return tight;
-        var limit = JointLimits.For(skeleton, bone);
-        return limit is { } shared && name is "j_sako_l" or "j_sako_r" ? shared with { Twist = ClavicleTwist } : limit;
+        if (JointLimits.For(skeleton, bone) is not { } shared)
+            return null;
+        return name switch
+        {
+            "j_sako_l" or "j_sako_r" => shared with { Twist = ClavicleTwist },
+            "j_ude_b_l" or "j_ude_b_r" => shared with { SwingY = ForearmSideSwing },
+            _ => shared,
+        };
     }
 
     // The head against the chest, as (pitch: the face up, turn: toward +X, tilt) in degrees (HeadAngles), counted
@@ -78,6 +92,24 @@ internal static class NaturalJoints
     // ruling 2026-11-17).
     private static readonly Vector3 HeadShare = new(1 / 3f, 1 / 2f, 1 / 8f);
     private const string Chest = "j_sebo_c", Neck = "j_kubi", Head = "j_kao";
+
+    // The arm's helper bones, each with the bone it hangs from, as game-made clips hold them (Knowledge Vault, Arm and Leg Joint
+    // Ranges, 22 dances and 6 other clips, 2026-12-09): the shoulder and wrist helpers only ever twist, and the elbow helper bends
+    // by half of the forearm's bend from rest the other way. That is halfway between the upper arm and the forearm, and where it is
+    // held when the forearm rolls as well (theirs never does).
+    private const string ElbowHelper = "n_hhiji", WristHelper = "n_hte";
+    private static readonly (string Helper, string Parent)[] Helpers = [("n_hkata", "j_ude_a"), (ElbowHelper, "j_ude_b"), (WristHelper, "j_ude_b")];
+    private static readonly HashSet<string> HelperNames = [.. Helpers.SelectMany(helper => new[] { helper.Helper + "_l", helper.Helper + "_r" })];
+
+    /// <summary>
+    /// How far a helper may sit off its place before the fix moves it, in degrees: on an axis game-made clips never turn it on (their
+    /// compression leaves 0.1°), and off its half of the elbow's bend (theirs stays within 5° in all but one of 28 clips, and within
+    /// 2.3° on 99 of 100 samples).
+    /// </summary>
+    public const float HelperSlack = .5f, HelperBendSlack = 5;
+
+    /// <summary>Whether <paramref name="name"/> is one of the arm's helper bones, which the Helpers check holds to their joint.</summary>
+    public static bool IsHelper(string name) => HelperNames.Contains(name);
 
     // Degrees past a range below this are float noise.
     private const float Inside = 1e-3f;
@@ -192,8 +224,11 @@ internal static class NaturalJoints
     /// The fix on <paramref name="clip"/> over <paramref name="bones"/> (those with a range), by <paramref name="layer"/>'s weight
     /// (<see cref="MotionEvaluator.Weight"/>): each axis its checks look at goes back inside its range, blended over <see cref="Window"/>
     /// samples around each correction; with Stretch, each bone goes back to within <see cref="StretchFraction"/> and
-    /// <see cref="StretchDistance"/> of its rest length along the same line; then the head against the chest (<see cref="HeadOnChest"/>).
-    /// A joint inside its range is left bit for bit, and so are wrists and fingers when the layer lists no bones. Returns the frames it changed.
+    /// <see cref="StretchDistance"/> of its rest length along the same line; an elbow helper the layer allows follows its turned
+    /// forearm (<see cref="ElbowFollow"/>), whichever checks are on; then the head against the chest (<see cref="HeadOnChest"/>);
+    /// then, with Helpers, the arm's helper bones onto their joints (<see cref="HoldHelpers"/>).
+    /// A joint inside its range is left bit for bit, and so are wrists, their helpers and fingers when the layer lists no bones. Returns
+    /// the frames it changed.
     /// </summary>
     public static NaturalMarks Apply(MotionClip clip, MotionLayer layer, IReadOnlyCollection<int> bones, float end, CancellationToken token)
     {
@@ -215,6 +250,7 @@ internal static class NaturalJoints
         var skeleton = clip.Skeleton;
         var allowed = bones as IReadOnlySet<int> ?? bones.ToHashSet();
         var limbs = Limbs(skeleton, allowed);
+        var elbows = Elbows(skeleton, allowed);
         var worst = new (string Bone, float Degrees, float Stretch)?[clip.Samples];
         var moved = new bool[clip.Samples];
         for (var i = 0; i < clip.Samples; i++)
@@ -269,13 +305,94 @@ internal static class NaturalJoints
                 kept.CopyTo(local, 0);
                 model = MotionEvaluator.ModelSpace(skeleton, local);
             }
+            // The elbow helpers keep their place against their forearms, whatever turned them.
+            foreach (var (forearm, helper) in elbows)
+                if (local[forearm].Rotation != source[forearm].Rotation)
+                    local[helper] = local[helper] with
+                    {
+                        Rotation = ElbowFollow(skeleton.Bones[forearm].Reference.Rotation, skeleton.Bones[helper].Reference.Rotation,
+                            source[forearm].Rotation, local[forearm].Rotation, source[helper].Rotation),
+                    };
             for (var b = 0; b < local.Length; b++)
                 if (local[b] != source[b])
                     clip.Set(i, b, local[b]);
         }
         if (checks.HasFlag(NaturalChecks.Bends) || checks.HasFlag(NaturalChecks.Twist))
             HoldHead(clip, weights, allowed, checks, worst, token);
+        if (checks.HasFlag(NaturalChecks.Helpers))
+            HoldHelpers(clip, weights, allowed, listed, worst, token);
         return Spans(clip, worst, moved);
+    }
+
+    /// <summary>
+    /// Brings the arm's helper bones back to how game-made clips hold them (<see cref="Helpers"/>), after the joints' own fixes: the
+    /// shoulder and wrist helpers lose their swing and keep their twist; the elbow helper goes halfway between the upper arm and the
+    /// forearm as the fixes left them, half of the forearm's turn from rest back. Each goes to the nearest place within
+    /// <see cref="HelperSlack"/> and, for the elbow's bend, <see cref="HelperBendSlack"/>, by the layer's weight, so a helper already
+    /// there stays bit for bit. Only helpers the layer allows that hang from their joint's bone, and the wrist helper only when the
+    /// layer lists bones (<paramref name="listed"/>), as the wrists. A mark goes on the helper, where no joint has one.
+    /// </summary>
+    private static void HoldHelpers(MotionClip clip, float[] weights, IReadOnlySet<int> allowed, bool listed,
+        (string Bone, float Degrees, float Stretch)?[] worst, CancellationToken token)
+    {
+        var skeleton = clip.Skeleton;
+        var index = MotionEvaluator.Index(skeleton);
+        foreach (var (name, above) in Helpers)
+            foreach (var side in new[] { "_l", "_r" })
+            {
+                token.ThrowIfCancellationRequested();
+                if (name == WristHelper && !listed || !index.TryGetValue(name + side, out var helper) || !allowed.Contains(helper) ||
+                    !index.TryGetValue(above + side, out var parent) || skeleton.Bones[helper].Parent != parent)
+                    continue;
+                var (rest, parentRest, halfway) = (skeleton.Bones[helper].Reference.Rotation, skeleton.Bones[parent].Reference.Rotation, name == ElbowHelper);
+                for (var i = 0; i < clip.Samples; i++)
+                {
+                    if (weights[i] <= 0)
+                        continue;
+                    var local = clip.Get(i, helper);
+                    var at = JointLimits.Angles(rest, local.Rotation);
+                    var want = halfway ? JointLimits.Angles(rest, Halfway(parentRest, rest, clip.Get(i, parent).Rotation)) : at with { Y = 0, Z = 0 };
+                    var slack = new Vector3(HelperSlack, HelperSlack, halfway ? HelperBendSlack : HelperSlack);
+                    var to = Vector3.Clamp(at, want - slack, want + slack);
+                    var past = Vector3.Distance(at, to);
+                    if (past <= Inside)
+                        continue;
+                    clip.Set(i, helper, local with { Rotation = JointLimits.FromAngles(rest, Vector3.Lerp(at, to, Math.Min(weights[i], 1))) });
+                    if (worst[i] is not { } was || IsHelper(was.Bone) && past > was.Degrees)
+                        worst[i] = (skeleton.Bones[helper].Name, past, 0);
+                }
+            }
+    }
+
+    /// <summary>
+    /// The elbow helper's local turn halfway between the upper arm and <paramref name="forearm"/> (its local turn): half of the
+    /// forearm's turn from <paramref name="forearmRest"/>, back, on <paramref name="helperRest"/>.
+    /// </summary>
+    private static Quaternion Halfway(Quaternion forearmRest, Quaternion helperRest, Quaternion forearm) =>
+        MotionEvaluator.Pow(Quaternion.Inverse(forearm) * forearmRest, .5f) * helperRest;
+
+    /// <summary>
+    /// The elbow helper's local turn <paramref name="helper"/> after its forearm turned from <paramref name="before"/> to
+    /// <paramref name="after"/> (local turns): it keeps its place against halfway between the upper arm and the forearm
+    /// (<see cref="Halfway"/>), so a helper halfway stays halfway and one off it stays as far off.
+    /// </summary>
+    internal static Quaternion ElbowFollow(Quaternion forearmRest, Quaternion helperRest, Quaternion before, Quaternion after, Quaternion helper)
+    {
+        var (rest, own) = (Quaternion.Normalize(forearmRest), Quaternion.Normalize(helperRest));
+        return Quaternion.Normalize(Halfway(rest, own, Quaternion.Normalize(after)) * Quaternion.Inverse(Halfway(rest, own, Quaternion.Normalize(before))) *
+                                    Quaternion.Normalize(helper));
+    }
+
+    /// <summary>Each arm's forearm with the elbow helper that hangs from it, where the layer allows the helper.</summary>
+    private static List<(int Forearm, int Helper)> Elbows(SkeletonDescription skeleton, IReadOnlySet<int> allowed)
+    {
+        var index = MotionEvaluator.Index(skeleton);
+        var elbows = new List<(int, int)>();
+        foreach (var side in new[] { "_l", "_r" })
+            if (index.TryGetValue("j_ude_b" + side, out var forearm) && index.TryGetValue(ElbowHelper + side, out var helper) &&
+                skeleton.Bones[helper].Parent == forearm && allowed.Contains(helper))
+                elbows.Add((forearm, helper));
+        return elbows;
     }
 
     /// <summary>
@@ -525,9 +642,10 @@ internal static class NaturalJoints
         {
             if (worst[i] is not { } first)
                 continue;
-            var (start, top, anyMoved) = (i, first, moved[i]);
-            // A moved run and a held run are separate marks: they show in their own colours.
-            while (i + 1 < worst.Length && worst[i + 1] is { } next && moved[i + 1] == anyMoved)
+            var (start, top, anyMoved, helpers) = (i, first, moved[i], IsHelper(first.Bone));
+            // A moved run and a held run are separate marks: they show in their own colours. So are a run of joints and a run of only
+            // helpers, or helpers off their joint all through a clip would take every joint's mark into one.
+            while (i + 1 < worst.Length && worst[i + 1] is { } next && moved[i + 1] == anyMoved && IsHelper(next.Bone) == helpers)
             {
                 i++;
                 if (next.Degrees > top.Degrees || next.Degrees == top.Degrees && next.Stretch > top.Stretch)

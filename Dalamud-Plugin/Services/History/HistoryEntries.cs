@@ -1,4 +1,6 @@
+using System.Text.Json;
 using InstantEdit.Models;
+using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.TextureCompression;
 using InstantEdit.Studio.Services.Backups;
 
@@ -144,6 +146,8 @@ internal static class HistoryEntries
         {
             AnimationOperation.RepairSkeleton => "Repair skeleton",
             AnimationOperation.ExcludeBones => "Exclude bones",
+            // Use for's new mod: a library save's expression playing the saved face.
+            AnimationOperation.CopyFaces => "Expression mod",
             _ => "Timeline save",
         };
 
@@ -235,6 +239,46 @@ internal static class HistoryEntries
             Record = record,
             State = HistoryState.Done,
         };
+    }
+
+    public const string PhysicsLabel = "Saved physics";
+
+    /// <summary>
+    /// A physics save into another mod (the mod a loaded file comes from, or a hair's mod), keyed by the edit, which its undo takes back.
+    /// It lists the new file (no before-hash when the save made it) and, unchanged, each file the options mapped before: a later save that
+    /// replaced this one's file shares it, so undoing this one undoes that one first. meta.json isn't listed: Penumbra rewrites it.
+    /// <paramref name="modRoot"/> is Penumbra's mod folder; <paramref name="hashOf"/> hashes a file by its full path, "" when it is absent.
+    /// </summary>
+    public static HistoryEntry Physics(PhysicsOwnerEdit edit, string modRoot, string modName, Func<string, string> hashOf, DateTimeOffset at)
+    {
+        static string Key(string relative) => relative.Replace('\\', '/').Trim().TrimStart('/');
+        var name = modName.Length > 0 ? modName : edit.ModDirectory;
+        HistoryFile FileOf(string relative, bool created)
+        {
+            var file = new HistoryFile
+            {
+                ModDirectory = edit.ModDirectory, ModName = name, ModRoot = modRoot, RelativePath = relative, GamePath = edit.GamePath,
+            };
+            var hash = hashOf(file.FullPath);
+            return file with { BeforeHash = created ? string.Empty : hash, AfterHash = hash };
+        }
+        var added = Key(edit.NewRelative);
+        var previous = (edit.Mappings is { } set ? set.Select(mapping => mapping.Old) : [edit.OldRelative]).OfType<string>().Select(Key)
+            .Where(old => old.Length > 0 && !string.Equals(old, added, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        var entry = Preview(new HistoryNote(HistorySource.Physics, PhysicsLabel), [FileOf(added, edit.CreatedFile), .. previous.Select(old => FileOf(old, false))], at);
+        entry.Record = PhysicsRecord(edit);
+        return entry;
+    }
+
+    /// <summary>A physics save's <see cref="HistoryEntry.Record"/>: its edit as JSON, the same text for the same edit.</summary>
+    public static string PhysicsRecord(PhysicsOwnerEdit edit) => JsonSerializer.Serialize(edit);
+
+    /// <summary>The edit a physics row's record holds; null when it can't be read.</summary>
+    public static PhysicsOwnerEdit? PhysicsEditOf(HistoryEntry entry)
+    {
+        try { return JsonSerializer.Deserialize<PhysicsOwnerEdit>(entry.Record); }
+        catch (Exception e) when (e is JsonException or NotSupportedException or ArgumentException) { return null; }
     }
 
     /// <summary>

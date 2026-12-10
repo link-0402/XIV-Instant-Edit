@@ -267,6 +267,11 @@ internal sealed class ResourceRows
                     _textureTab.StartTextureCopyEdit(node, parent, actor);
             if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
                 ImGui.SetTooltip(blocked ?? "Edit a copy only this material uses.\nSaving gives it its own path; other materials keep the original.");
+            using (ImRaii.Disabled(blocked is not null || _textureTab.Busy.IsBusy))
+                if (ImGui.MenuItem("Make unique") && parent is not null)
+                    _textureTab.MakeUnique(node, parent, actor);
+            if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+                ImGui.SetTooltip(blocked ?? "Gives this material its own copy of the texture.\nOther materials keep the original.");
             // A texture from another mod, such as a MatCap library: the material's mod gets its own copy.
             if (TextureSessionsTab.FromOtherMod(node, parent))
             {

@@ -338,6 +338,32 @@ internal sealed class ItemEffectService : IDisposable
         return new ItemEffectSource(bytes, new Dictionary<string, byte[]>());
     }
 
+    /// <summary>
+    /// <paramref name="choice"/> as the effect of an item's set-up in the Mod Browser: a library effect as its file, with the files
+    /// it needs that the game lacks where the library has them; a game effect by its path. Off the framework thread.
+    /// </summary>
+    /// <exception cref="InvalidDataException">As <see cref="ReadChoice"/>.</exception>
+    public Studio.Models.ItemEffectSetup SetupOf(ItemEffectChoice choice)
+    {
+        var source = ReadChoice(choice);
+        if (choice is not { LibraryRoot: { } root, LibraryFile: { } file })
+            return new Studio.Models.ItemEffectSetup { GamePath = choice.GamePath, Label = choice.Label };
+        var setup = new Studio.Models.ItemEffectSetup { File = file, Label = choice.Label };
+        var beside = Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(file));
+        foreach (var dependency in source.Files.Keys)
+            if (ModMetadata.MappedFileBeside(root, choice.GamePath, beside, dependency) is { } relative)
+                setup.Files[dependency] = Path.Combine(root, relative);
+        return setup;
+    }
+
+    /// <summary>An effect file on disk as the effect of an item's set-up, with the refusals of <see cref="ReadFile"/>.</summary>
+    /// <exception cref="InvalidDataException">As <see cref="ReadFile"/>.</exception>
+    public Studio.Models.ItemEffectSetup SetupOfFile(string path)
+    {
+        ReadFile(path);
+        return new Studio.Models.ItemEffectSetup { File = path };
+    }
+
     // ── Sound ────────────────────────────────────────────────────────────────
 
     /// <summary>Why the movement sound can't be played, or null when it can.</summary>

@@ -42,6 +42,8 @@ internal sealed class ModEditor : IDisposable
 
     private Task<ReplaceDone>? _replacing;
     private CancellationTokenSource? _replaceCancel;
+    /// <summary>The copy running in <see cref="_replacing"/> is one of the mod's own files (<see cref="MakeUnique"/>).</summary>
+    private bool _replacingUnique;
 
     /// <summary>Why nothing else may change the mod's files while a local file is copied in.</summary>
     public const string ReplacingReason = "A file is being copied into the mod.";
@@ -626,30 +628,120 @@ internal sealed class ModEditor : IDisposable
         if (target == null)
             return false;
 
-        var reason = _pasting != null || _moving != null || _replacing != null ? ReplacingReason
-                   : Sync.Busy  ? "Wait until your changes finish saving to the mod."
-                   : Check.Busy ? "Wait for the repair or clean-up to finish."
-                   : string.Empty;
+        StartReplace(folder, gamePath, option, null, source, target);
+        return true;
+    }
+
+    /// <summary>
+    /// <see cref="ReplaceFile(string, OptionRef, string, bool)"/> for a file several options have at
+    /// <paramref name="gamePath"/> (one node of a group's view): copied in once for all of them (see
+    /// <see cref="ModFileReplace.SharedTarget"/>). Never a set-up: an option that has one there is named instead.
+    /// </summary>
+    public void ReplaceFile(string gamePath, IReadOnlyList<OptionRef> options, string source)
+    {
+        if (Session.Project is not { } project || options.Count == 0)
+            return;
+        if (ModFileReplace.Block(gamePath, vanilla: false) is { Length: > 0 } blocked)
+        {
+            Session.Notify(blocked, Severity.Warning);
+            return;
+        }
+        var folder = project.FolderPath;
+        var inUse = project.RelKeysInUse(readDisk: true);
+        var target = ModFileReplace.SharedTarget(project.Meta, project.Sidecar.Ledger, option => Session.FindReplacement(gamePath, option), options, gamePath,
+            rel => inUse.Contains(PathNormalizer.RelKey(rel)) || File.Exists(PathNormalizer.ToDiskPath(folder, rel)), out var odd);
+        if (target == null)
+        {
+            Session.Notify($"Open {project.Meta.OptionLabel(odd ?? options[0])} to replace it there.", Severity.Warning);
+            return;
+        }
+        StartReplace(folder, gamePath, options[0], options, source, target);
+    }
+
+    /// <summary>
+    /// Starts the copy of <paramref name="source"/> into the mod off the render thread, unless another change of the
+    /// mod still runs (said then). <paramref name="options"/>: every option the file is for, when it is for several.
+    /// </summary>
+    private void StartReplace(string folder, string gamePath, OptionRef option, IReadOnlyList<OptionRef>? options, string source, ReplaceTarget target)
+    {
+        var reason = ReplaceBusy;
         if (reason.Length > 0)
         {
             Session.Notify(reason, Severity.Warning);
-            return true;
+            return;
         }
 
         var host = Host;
         InstantEdit.Services.TextureCompression.TexConvert? check = host.PenumbraTextures.Available ? host.PenumbraTextures.ConvertChecked : null;
         _replaceCancel = new CancellationTokenSource();
         var token = _replaceCancel.Token;
+        _replacingUnique = false;
         _replacing = Task.Run(() =>
         {
             var content = ModFileReplace.Make(source, gamePath, check, token);
             token.ThrowIfCancellationRequested();
             var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
-            var backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), $"Replaced {Path.GetFileName(gamePath)}", cacheRoot);
+            var backup = host.Backups.Begin(folder, ModBackupStore.IdOf(folder), ModFileReplace.BackupLabel(gamePath), cacheRoot);
             var full = ModFileReplace.Write(folder, target, content, backup, token);
-            return new ReplaceDone(gamePath, option, source, target, full, backup);
+            return new ReplaceDone(gamePath, option, source, target, full, backup, Options: options);
         }, token);
         Session.Notify($"Copying {Path.GetFileName(source)} into the mod.", Severity.Info);
+    }
+
+    /// <summary>Why no file can be copied into the mod just now, or empty: another change of the mod still runs.</summary>
+    public string ReplaceBusy
+        => _pasting != null || _moving != null || _replacing != null ? ReplacingReason
+         : Sync.Busy  ? "Wait until your changes finish saving to the mod."
+         : Check.Busy ? "Wait for the repair or clean-up to finish."
+         : string.Empty;
+
+    /// <summary>
+    /// Why <paramref name="option"/> can't get its own copy of the mod's file <paramref name="source"/> at
+    /// <paramref name="gamePath"/> (see <see cref="MakeUnique"/>), or null. Says nothing of a change that
+    /// still runs (<see cref="ReplaceBusy"/>).
+    /// </summary>
+    public string? UniqueBlock(string gamePath, OptionRef option, string source)
+    {
+        if (Session.Project is not { } project)
+            return null;
+        ModFileReplace.UniqueTarget(project.Meta, project.Sidecar.Ledger, Session.FindReplacement(gamePath, option), option, gamePath,
+            File.Exists(source), _ => false, out var block);
+        return block.Length > 0 ? block : null;
+    }
+
+    /// <summary>
+    /// Gives <paramref name="option"/> its own copy of <paramref name="source"/>, a file of the mod, at
+    /// <paramref name="gamePath"/> (Make unique): a new file with an entry of its own, so the file the
+    /// option only used, or shared with another, stays as it is. meta.json goes into the mod's backups
+    /// first. False, with the reason shown, when nothing was started.
+    /// </summary>
+    public bool MakeUnique(string gamePath, OptionRef option, string source)
+    {
+        if (Session.Project is not { } project)
+            return false;
+        var folder = project.FolderPath;
+        HashSet<string>? inUse = null;
+        var target = ModFileReplace.UniqueTarget(project.Meta, project.Sidecar.Ledger, Session.FindReplacement(gamePath, option), option, gamePath,
+            File.Exists(source),
+            rel => (inUse ??= project.RelKeysInUse(readDisk: true)).Contains(PathNormalizer.RelKey(rel)) || File.Exists(PathNormalizer.ToDiskPath(folder, rel)),
+            out var block);
+        if (block.Length == 0)
+            block = ReplaceBusy;
+        if (target == null || block.Length > 0)
+        {
+            Session.Notify(block, Severity.Warning);
+            return false;
+        }
+
+        var host = Host;
+        _replaceCancel = new CancellationTokenSource();
+        var token = _replaceCancel.Token;
+        _replacingUnique = true;
+        _replacing = Task.Run(() => ModFileReplace.CopyUnique(folder, gamePath, option, source, target, () =>
+        {
+            var cacheRoot = BackupFolder.TryResolve(() => host.CacheRoot, out var problem) ?? throw new IOException(problem);
+            return host.Backups.Begin(folder, ModBackupStore.IdOf(folder), ModFileReplace.BackupLabel(gamePath), cacheRoot);
+        }, token), token);
         return true;
     }
 
@@ -663,7 +755,7 @@ internal sealed class ModEditor : IDisposable
         _replaceCancel = null;
         if (!replacing.IsCompletedSuccessfully)
         {
-            Session.Notify($"Nothing was replaced: {replacing.Exception?.GetBaseException().Message}", Severity.Error);
+            Session.Notify($"Nothing was {(_replacingUnique ? "copied" : "replaced")}: {replacing.Exception?.GetBaseException().Message}", Severity.Error);
             return;
         }
         var done = replacing.Result;
@@ -675,6 +767,7 @@ internal sealed class ModEditor : IDisposable
         {
             Project.TakeMetaWritten();   // reloaded here, once
             Host.PenumbraIpc.ReloadMod(Project.FolderName);
+            // Also for a copy of the mod's own file: one made from a copy that was not in use changes what loads.
             if (Models.Resources.ResourceKinds.NeedsRedraw(done.GamePath))
                 Host.RedrawPlayer();
         }

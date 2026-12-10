@@ -81,6 +81,10 @@ internal static class FaceLibraryMod
         }
     }
 
+    /// <summary>Whether the mod in <paramref name="modRoot"/> (null: none) is an Instant Edit library that plays as <paramref name="pack"/>, by its marker.</summary>
+    public static bool PlaysAs(string? modRoot, string pack) =>
+        !string.IsNullOrEmpty(modRoot) && TryRead(modRoot, out var marker) && string.Equals(marker.Pack, pack, StringComparison.OrdinalIgnoreCase);
+
     public static string Serialize(FaceLibraryMarker marker) => JsonSerializer.Serialize(marker, Json);
 
     // Well under MaxMarkerBytes, which a marker must fit to be read at all.

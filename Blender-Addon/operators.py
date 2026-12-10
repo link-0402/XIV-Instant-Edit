@@ -210,6 +210,13 @@ def _source_files(objects) -> list[str]:
         if isinstance(value, str) and value.strip()))
 
 
+def _source_stash_folders(objects) -> list[str]:
+    """The stash folders the plugin sent the meshes' files from (Send to Blender records them), each once, in order."""
+    return list(dict.fromkeys(
+        value for value in (obj.get("instant_edit_stash_folder") for obj in objects)
+        if isinstance(value, str) and value.strip()))
+
+
 def _stash_name(value: str) -> str:
     """Simple Export's file name as Save to Stash takes it, without '.mdl'; "" when it can't take it.
     The name may name a stash folder too, so it can't hold characters folder names can't have."""
@@ -223,7 +230,7 @@ def _stash_name(value: str) -> str:
     return name if name and sizes.file_part(name) == name else ""
 
 
-# (cache base, sources, file name) and the stash folder they pick, for the panel.
+# (cache base, sources, file name, source stash folders) and the stash folder they pick, for the panel.
 _automatic_stash_folder: tuple = (None, "")
 
 
@@ -238,10 +245,11 @@ def automatic_stash_folder(context: Context) -> str:
         objects = XIVIE_OT_simple_export._objects(context, persist=False)
     except ContextValidationError:
         objects = []
-    key = (cache.cache_base_directory(), tuple(_source_files(objects)), _stash_name(get_settings().export_name))
+    key = (cache.cache_base_directory(), tuple(_source_files(objects)), _stash_name(get_settings().export_name),
+           tuple(_source_stash_folders(objects)))
     if _automatic_stash_folder[0] != key:
         try:
-            folder = stash.target_folder(key[1], None, key[2]).name if key[2] else ""
+            folder = stash.target_folder(key[1], None, key[2], key[3]).name if key[2] else ""
         except ValueError:
             folder = ""
         _automatic_stash_folder = (key, folder)
@@ -400,8 +408,9 @@ class XIVIE_OT_simple_export(Operator):
         def failed(report, error):
             report({"ERROR"}, str(error) if isinstance(error, _StashListError) else f"Export failed: {error}")
 
-        # The stash folder: the one chosen, else the one holding a file the meshes came from, else
-        # a new one named after the file. The models go in its Blender folder.
+        # The stash folder: the one chosen, else the one the plugin sent the meshes' file from (inside
+        # the cache or not), else the one in the cache holding a file the meshes came from, else a new
+        # one named after the file. The models go in its Blender folder.
         folder, sources, hair_skeleton = None, [], None
         if to_stash:
             # A hair's own rig goes in the list too, so a mod pack built from the model gets its skeleton.
@@ -414,7 +423,8 @@ class XIVIE_OT_simple_export(Operator):
                 return {"CANCELLED"}
             source_files = _source_files(objects)
             try:
-                folder = stash.target_folder(source_files, settings.export_stash_folder, name)
+                folder = stash.target_folder(source_files, settings.export_stash_folder, name,
+                                             _source_stash_folders(objects))
             except ValueError:
                 self.report({"ERROR"}, "Choose a folder in the Stash menu.")
                 return {"CANCELLED"}

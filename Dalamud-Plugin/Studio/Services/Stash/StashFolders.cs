@@ -25,7 +25,7 @@ internal static class StashFolders
     /// <summary>
     /// The stash's extractions: those under <paramref name="outputDir"/> and, when the user picked another
     /// output folder, the folders under <paramref name="blenderDir"/> (the cache's package-imports, where
-    /// Blender always saves) that hold Blender's list of exports; newest first.
+    /// Blender saves a model that came from no stash folder) that hold Blender's list of exports; newest first.
     /// </summary>
     public static IReadOnlyList<string> ListStash(string outputDir, string? blenderDir)
     {
@@ -110,7 +110,8 @@ internal static class StashFolders
 
     // ── Opened folders ───────────────────────────────────────────────────────
     // Folders of loose files the user opened in the stash (a VRChat avatar's raw resources, say).
-    // They are only remembered: the stash never writes into them or deletes them.
+    // They are only remembered: the stash never writes into them or deletes them. Blender's Save to
+    // Stash saves a model sent from one back into it.
 
     /// <summary>Remembers <paramref name="folder"/> in <paramref name="saved"/> by its full path. Returns why it wasn't, or null.</summary>
     public static string? AddOpened(List<string> saved, string folder)
@@ -220,12 +221,40 @@ internal static class StashFolders
                 return "This folder is a link; remove it in Explorer.";
             if (!IsExtraction(target))
                 return "This folder was not created by an extraction, so it was not removed.";
+            // An opened folder of the user's own files becomes "from Blender" once Blender saves a model into it.
+            if (IsFromBlender(target) && Directory.EnumerateFileSystemEntries(target).Any(e => !IsBlenderEntry(Path.GetFileName(e))))
+                return "This folder holds files Blender didn't save; remove it in Explorer.";
             Directory.Delete(target, recursive: true);
             return null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return ex.Message;
+        }
+    }
+
+    /// <summary>Whether an entry directly in a stash folder is one Blender writes there: its list of exports, the list's .tmp, or its Blender folder.</summary>
+    private static bool IsBlenderEntry(string name)
+        => name.Equals(BlenderExports.FileName, StringComparison.OrdinalIgnoreCase)
+           || name.Equals(BlenderExports.FileName + ".tmp", StringComparison.OrdinalIgnoreCase)
+           || name.Equals(BlenderExports.FolderName, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The folder of <paramref name="folders"/> that holds <paramref name="file"/>, the deepest when several do, as a
+    /// full path; null for none. Blender's Save to Stash saves a model sent from the stash back into it.
+    /// </summary>
+    public static string? Holding(IEnumerable<string> folders, string file)
+    {
+        try
+        {
+            var full = Path.GetFullPath(file);
+            return folders.Select(f => Path.TrimEndingDirectorySeparator(Path.GetFullPath(f)))
+                          .Where(f => full.StartsWith(f + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                          .MaxBy(f => f.Length);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return null;
         }
     }
 }

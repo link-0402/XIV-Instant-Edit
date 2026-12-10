@@ -353,8 +353,9 @@ internal static class MotionEditsFixture
               MotionEdits.Find(smooth, smoothKey) is { Name: "Smooth motion 1", Amount: 1, Window: MotionSmoothing.DefaultWindow, Swing: null },
             "a swing starts with the default swing and a smooth motion with a 10-frame window, both at full strength");
         check(TimelineWindowViews.LayerKinds.SequenceEqual([MotionLayerKind.Pose, MotionLayerKind.Offset, MotionLayerKind.LookAt, MotionLayerKind.Pin, MotionLayerKind.Balance,
-                  MotionLayerKind.Amplitude, MotionLayerKind.Smooth, MotionLayerKind.Swing, MotionLayerKind.Noise,
-                  MotionLayerKind.Repeat, MotionLayerKind.Idle, MotionLayerKind.CopyMotion, MotionLayerKind.Symmetry, MotionLayerKind.Link, MotionLayerKind.Penetration]) &&
+                  MotionLayerKind.Amplitude, MotionLayerKind.Smooth, MotionLayerKind.Swing, MotionLayerKind.Noise, MotionLayerKind.Jiggle, MotionLayerKind.Tail,
+                  MotionLayerKind.Repeat, MotionLayerKind.Idle, MotionLayerKind.CopyMotion, MotionLayerKind.Symmetry, MotionLayerKind.Link, MotionLayerKind.Penetration,
+                  MotionLayerKind.Impact]) &&
               TimelineWindowViews.LayerKindHint(MotionLayerKind.CopyMotion) == "Play the chosen bones using another animation's motion." &&
               TimelineWindowViews.LayerKindHint(MotionLayerKind.Swing) == "Swing bones back and forth over the layer." &&
               TimelineWindowViews.LayerKindHint(MotionLayerKind.Smooth) == "Even out sudden movements." &&

@@ -11,7 +11,7 @@ using InstantEdit.Studio.Windows.UI;
 namespace InstantEdit.Studio.Windows.Panels;
 
 /// <summary>
-/// The lower half of Build mode's Set-up view: the Penumbra metadata an item needs beside its files.
+/// In the inspector when an item's Metadata node is picked: the Penumbra metadata it needs beside its files.
 /// EQDP follows the configured models and materials and is only reported; EQP (gear) and EST (hair)
 /// are edited here. EQP is written only while a flag differs from the game's own, EST for every race
 /// of a hair port, and EQDP only where the game does not already grant what the port writes.

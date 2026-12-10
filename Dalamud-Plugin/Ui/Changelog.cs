@@ -18,10 +18,27 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.0.0";
+    public const string CurrentVersion = "3.0.1";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.0.1",
+            Highlight("Animations: three new bone layers."),
+            Entry("A jiggle layer makes breasts, butt and belly bounce as the body moves.", 1),
+            Entry("An impact layer jiggles breasts and butt when hands or a partner hit them, with a sound on each hit.", 1),
+            Entry("A tail layer makes the tail trail the body's motion and swing on when it stops.", 1),
+            Entry("Animations: save bone layers as a preset and add them to any animation, stretched to its length."),
+            Entry("Animations: save an edited face into an expression library and play it on the animation's face, or on an emote such as /smile."),
+            Entry("Mod Browser: models, materials and textures show as nodes joined by wires, so you see which option each file lives in."),
+            Entry("Mod Browser: setting up materials from a model finds a pack's opacity, roughness, metallic and occlusion maps, also when each kind is in a folder of its own."),
+            Entry("Mod Browser: gear with colour variants can be made dyeable from the variant you pick, and a pack's black and white part masks each become a dye part of their own."),
+            Entry("Mod Browser: give gear a glow or particle effect while you set it up. New gear starts with breast physics on."),
+            Entry("Mod windows: the path menu offers the mod's own paths, and a file's game path can be changed."),
+            Entry("On Screen: Make unique in a texture's menu gives its material its own copy of the texture."),
+            Entry("Animations: turning the hips with IK keeps the held bones in place, and elbows stay hinges in Natural joints and Fix clipping."),
+            Entry("Animations: Smooth jitter no longer adds jitter to clean motion."),
+            Entry("Blender add-on: Save to Stash saves a model sent from the stash back into its own folder."),
+            Entry("Physics: saves into another mod show up in the save history.")),
         Release("3.0.0",
             Highlight("Mod Browser: every Penumbra mod is a tile now. Click one to open it in a window of its own."),
             Entry("See what a mod is made of: its options, models with their materials and textures, animations, effects and sounds.", 1),

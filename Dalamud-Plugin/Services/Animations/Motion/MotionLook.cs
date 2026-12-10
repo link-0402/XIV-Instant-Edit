@@ -83,11 +83,13 @@ internal static class MotionLooks
             : throw new ArgumentException("The layer doesn't follow a partner.", nameof(layer));
 
     /// <summary>
-    /// The partner's layers a look or a pin at it reads, in order: every one but links, penetrations and looks at a partner, with their pins
-    /// on a partner's bone left out, so two looks or pins at each other, or either and a link or a penetration, never depend on each other's result.
+    /// The partner's layers a look or a pin at it reads, in order: every one but links, penetrations, impacts and looks at a partner, with their
+    /// pins on a partner's bone left out, so two looks or pins at each other, or either and a link, a penetration or an impact, never depend on
+    /// each other's result.
     /// </summary>
     public static ImmutableArray<MotionLayer> PartnerOwn(IReadOnlyList<MotionLayer> partnerLayers) =>
-        MotionPins.WithoutPartnerPins(partnerLayers.Where(layer => layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration) && !FollowsPartner(layer)));
+        MotionPins.WithoutPartnerPins(partnerLayers.Where(layer =>
+            layer.Kind is not (MotionLayerKind.Link or MotionLayerKind.Penetration or MotionLayerKind.Impact) && !FollowsPartner(layer)));
 
     /// <summary>A bone's share of the turn before the picked bones' shares are made to add up to 1; 0 off the chain.</summary>
     public static float Share(string bone) => Chain.IndexOf(bone) is var at and >= 0 ? Shares[at] : 0;

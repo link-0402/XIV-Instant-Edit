@@ -149,6 +149,18 @@ internal sealed class CheckModel
 
     public CheckContainer? Find(OptionRef option) => Containers.FirstOrDefault(container => container.Option == option);
 
+    /// <summary>
+    /// Every file of the mod's folder the mod names, compared without case: what its redirections point
+    /// at (those Penumbra skips too) and the images it shows. A file not in here is one no option uses.
+    /// </summary>
+    public HashSet<string> ReferencedFiles()
+    {
+        var referenced = new HashSet<string>(Mappings.Select(m => m.RelPath), StringComparer.OrdinalIgnoreCase);
+        referenced.UnionWith(SkippedMappings.Select(s => s.RelPath));
+        referenced.UnionWith(AuxiliaryPaths);
+        return referenced;
+    }
+
     public static CheckModel Build(PenumbraModMeta meta, string folder)
     {
         var containers = new List<CheckContainer>();

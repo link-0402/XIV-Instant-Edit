@@ -10,21 +10,26 @@ using SixLabors.ImageSharp.Processing;
 namespace InstantEdit.Studio.Services;
 
 /// <summary>
-/// A hair mask for a ported hair, built the way hair mods build theirs: none of it follows the hair's own cards.
-/// Red (specular) and green (roughness) are highlight bands across the sheet, green the reverse of red, blue is
-/// flat, and the alpha is fine strands running down the sheet, bright and even. The levels and sizes are measured
-/// on the user's hair kit (see the vault's Shaders and Material Parameters): six bands per 2048, red 180 ± 33,
-/// green 127 ∓ 27, blue 51, alpha 191 ± 17 with strands 1 to 4 texels wide that hold for about 100. The hair's
-/// diffuse only gives the size. A base mask (the slot's own file, kept aside while it is on Generated) gives
-/// its red, green and blue instead of the bands, and its alpha too when that is not flat. Made once per size and
-/// base, like <see cref="DiffuseNormal"/>.
+/// A hair mask for a ported hair: the base mask's red (specular), green (roughness) and blue as they are, and the
+/// hair's diffuse in black and white as the alpha, its levels lifted (<see cref="Floor"/>) so it is lighter and
+/// softer than the diffuse. The base is the slot's own file, kept aside while it is on Generated; without one, red
+/// and green are highlight bands across the sheet, green the reverse of red, and blue is flat, at the levels
+/// measured on the user's hair kit (see the vault's Shaders and Material Parameters): six bands per 2048, red
+/// 180 ± 33, green 127 ∓ 27, blue 51. The see-through parts take the brightness of the strands around them, so
+/// the strand edges don't darken. Made once per diffuse and base, like <see cref="DiffuseNormal"/>.
 /// </summary>
 internal static class HairMask
 {
-    private const string Version = "4";   // 3 put the diffuse's brightness into the alpha, over flat colours without a base
+    private const string Version = "5";   // 4 made the alpha from noise strands, which came out too crunchy
 
-    /// <summary>The levels the bands and the strands run around.</summary>
-    public const byte Red = 180, Green = 127, Blue = 51, Alpha = 191;
+    /// <summary>The levels the bands run around.</summary>
+    public const byte Red = 180, Green = 127, Blue = 51;
+
+    /// <summary>The alpha black of the diffuse is lifted to: 0 to 255 becomes this to 255.</summary>
+    public const byte Floor = 96;
+
+    /// <summary>The diffuse's alpha from which a texel counts as a solid strand.</summary>
+    private const byte Solid = 204;
 
     /// <summary>Bands down a 2048 sheet.</summary>
     private const float Bands = 6f;
@@ -64,30 +69,31 @@ internal static class HairMask
         }
         catch (Exception ex)
         {
-            error = $"could not make a mask for the diffuse: {ex.Message}";
+            error = $"could not make a mask from the diffuse: {ex.Message}";
             return null;
         }
     }
 
-    /// <summary>The mask at the diffuse's size; <paramref name="basePath"/>'s channels are brought to it.</summary>
+    /// <summary>The mask at the diffuse's size; <paramref name="basePath"/>'s red, green and blue are brought to it.</summary>
     public static Image<Rgba32> Make(string diffusePath, string? basePath = null)
     {
         int w, h;
+        float[] shade;
         using (var diffuse = AlphaNormal.Load(diffusePath))
         {
             w = diffuse.Width;
             h = diffuse.Height;
+            shade = Shade(diffuse);
         }
 
         // Sizes are measured on 2048 sheets and scale with the image, so the pattern is the same on the hair.
         float k = Math.Min(w, h) / 2048f;
-        var fine = Strands(w, h, k, seed: 1);
+        var fine = basePath == null ? Strands(w, h, k, seed: 1) : null;
         var fray = basePath == null ? Strands(w, h, k, seed: 2) : null;
 
         var image = basePath == null ? new Image<Rgba32>(w, h) : AlphaNormal.Load(basePath);
         try
         {
-            bool ownAlpha = basePath != null && AlphaVaries(image);
             if (image.Width != w || image.Height != h)
                 image.Mutate(x => x.Resize(w, h, KnownResamplers.Bicubic));
             float period = Math.Min(w, h) / Bands;
@@ -98,18 +104,17 @@ internal static class HairMask
                     var row = rows.GetRowSpan(y);
                     for (int x = 0; x < w; x++)
                     {
-                        float strand = fine[y * w + x];
-                        if (fray != null)
+                        if (fine != null && fray != null)
                         {
                             // The bands' edges fray along the strands; two slower waves keep the bands from repeating exactly.
+                            float strand = fine[y * w + x];
                             float v = MathF.Tau * (y + 22f * k * fray[y * w + x]) / period;
                             float band = MathF.Cos(v) + 0.25f * MathF.Cos(v / 3f + 1.3f) + 0.2f * MathF.Cos(2f * v / 3f + 0.4f);
                             row[x].R = Level(Red + 35f * band + 6f * strand);
                             row[x].G = Level(Green - 29f * band - 5f * strand);
                             row[x].B = Blue;
                         }
-                        if (!ownAlpha)
-                            row[x].A = Level(Alpha + 17f * strand);
+                        row[x].A = Level(Floor + shade[y * w + x] * (255 - Floor) / 255f);
                     }
                 }
             });
@@ -126,20 +131,52 @@ internal static class HairMask
 
     private static byte Level(float value) => (byte)Math.Clamp((int)MathF.Round(value), 0, 255);
 
-    /// <summary>Whether a base mask carries an alpha of its own (strands), rather than a flat one.</summary>
-    private static bool AlphaVaries(Image<Rgba32> image)
+    /// <summary>
+    /// The diffuse's brightness, with everything but the solid strands (soft edges too) taking the strands'
+    /// brightness around it: the nearest first, wider for those further out, the strands' mean for any left.
+    /// Sizes are tuned on 2048 textures and scale with the image.
+    /// </summary>
+    private static float[] Shade(Image<Rgba32> diffuse)
     {
-        byte min = 255, max = 0;
-        image.ProcessPixelRows(rows =>
+        int w = diffuse.Width, h = diffuse.Height, n = w * h;
+        var shade = new float[n];
+        var solid = new float[n];
+        diffuse.ProcessPixelRows(rows =>
         {
-            for (int y = 0; y < rows.Height; y++)
-                foreach (var p in rows.GetRowSpan(y))
+            for (int y = 0; y < h; y++)
+            {
+                var row = rows.GetRowSpan(y);
+                for (int x = 0; x < w; x++)
                 {
-                    if (p.A < min) min = p.A;
-                    if (p.A > max) max = p.A;
+                    var p = row[x];
+                    shade[y * w + x] = 0.299f * p.R + 0.587f * p.G + 0.114f * p.B;
+                    solid[y * w + x] = p.A >= Solid ? 1f : 0f;
                 }
+            }
         });
-        return max - min > 8;
+
+        double sum = 0, count = 0;
+        for (int i = 0; i < n; i++)
+            if (solid[i] != 0) { sum += shade[i]; count++; }
+        if (count == 0)
+            return shade;   // no see-through part to fill from: the brightness as it is
+        float mean = (float)(sum / count);
+
+        float k = Math.Max(w, h) / 2048f;
+        var filled = (float[])solid.Clone();
+        foreach (var sigma in new[] { 2f * k, 8f * k, 32f * k, 128f * k })
+        {
+            var (fill, cover) = DiffuseNormal.MaskedBlur(shade, solid, w, h, sigma);
+            for (int i = 0; i < n; i++)
+                if (filled[i] == 0 && cover[i] > 0.05f)
+                {
+                    shade[i] = fill[i];
+                    filled[i] = 1;
+                }
+        }
+        for (int i = 0; i < n; i++)
+            if (filled[i] == 0) shade[i] = mean;
+        return shade;
     }
 
     /// <summary>
