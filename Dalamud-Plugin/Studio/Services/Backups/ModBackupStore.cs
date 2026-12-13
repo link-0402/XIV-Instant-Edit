@@ -299,7 +299,9 @@ internal sealed partial class ModBackupStore
     {
         lock (_lock)
         {
-            _journal.Entries.Add(entry);
+            // A retry after a save that failed finds it listed already.
+            if (!_journal.Entries.Contains(entry))
+                _journal.Entries.Add(entry);
             Save();
         }
         Recorded?.Invoke(entry);
@@ -354,6 +356,7 @@ internal sealed class BackupOperation : IDisposable
     private readonly BackupEntry _entry;
     private readonly string _modFolder;
     private readonly string _cacheRoot;
+    private readonly Dictionary<string, string> _written = new(StringComparer.OrdinalIgnoreCase);
     private bool _committed;
 
     internal BackupOperation(ModBackupStore store, BackupEntry entry, string modFolder, string cacheRoot)
@@ -431,13 +434,37 @@ internal sealed class BackupOperation : IDisposable
         _entry.Files.First(f => string.Equals(f.RelPath, relPath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase)).Pending = true;
     }
 
-    /// <summary>Records what each kept file holds now (a pending one as deleted), and saves the operation in the journal.</summary>
-    public void Commit()
+    /// <summary>Notes the hash of what the operation wrote to a file, for <see cref="Commit"/> to record when it can't read the file.</summary>
+    public void Wrote(string relPath, string sha) => _written[relPath.Replace('\\', '/')] = sha;
+
+    /// <summary>Notes that the operation put a kept file's old contents back.</summary>
+    public void WroteKept(string relPath)
+    {
+        if (_entry.Files.FirstOrDefault(f => string.Equals(f.RelPath, relPath.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase))?.ShaBefore is { } sha)
+            Wrote(relPath, sha);
+    }
+
+    /// <summary>
+    /// Records what each kept file holds now (a pending one as deleted), and saves the operation in the journal. With
+    /// <paramref name="recordHeld"/> a file another program holds is recorded as holding what the operation wrote there
+    /// (<see cref="Wrote"/>), or without its contents when it didn't write it: a restore leaves that one alone while it is
+    /// there (it may no longer hold what the operation left) and names it, and puts the rest back.
+    /// </summary>
+    public void Commit(bool recordHeld = false)
     {
         if (_committed || _entry.Files.Count == 0)
             return;
         foreach (var file in _entry.Files)
-            file.ShaAfter = file.Pending ? null : ModBackupStore.HashOf(ModPaths.Resolve(_modFolder, file.MovedTo ?? file.RelPath));
+        {
+            try
+            {
+                file.ShaAfter = file.Pending ? null : ModBackupStore.HashOf(ModPaths.Resolve(_modFolder, file.MovedTo ?? file.RelPath));
+            }
+            catch (Exception ex) when (recordHeld && ex is IOException or UnauthorizedAccessException)
+            {
+                file.ShaAfter = file.MovedTo is null ? _written.GetValueOrDefault(file.RelPath) : null;
+            }
+        }
         _store.Record(_entry);
         _committed = true;
     }

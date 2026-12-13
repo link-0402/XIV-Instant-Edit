@@ -131,6 +131,28 @@ internal sealed class PortEditor
         });
     }
 
+    /// <summary>Picks the .mdl option <paramref name="place"/> builds <paramref name="model"/>'s race from: the option's own copy (<see cref="PortSession.ChangeModelIn"/>).</summary>
+    public void BrowseModelIn(PortItem item, RaceModelEntry model, string place)
+    {
+        LocalWidgets.Dialogs.OpenFileDialog("Model file", "Model files{.mdl}", (ok, path) =>
+        {
+            // Found again: the item's models may have moved while the dialog was open.
+            if (!ok || item.Models.IndexOf(model) is not (>= 0 and var index)) return;
+            // An option's copy changes only its file: the item's materials and the other models' links stay as they are.
+            _session.ChangeModelIn(item, index, place, path);
+        });
+    }
+
+    /// <summary>Picks the image option <paramref name="place"/> writes for a texture slot (<see cref="PortSession.ChangeTextureIn"/>), its first or another.</summary>
+    public void BrowseTextureIn(PortItem item, MaterialSetup material, TextureSlot slot, string place)
+    {
+        LocalWidgets.Dialogs.OpenFileDialog("Texture image", "Image files{.png,.jpg,.jpeg,.tga,.dds,.tex}", (ok, path) =>
+        {
+            if (!ok || item.Materials.IndexOf(material) is not (>= 0 and var m) || material.Textures.IndexOf(slot) is not (>= 0 and var t)) return;
+            _session.ChangeTextureIn(item, m, t, place, path);
+        });
+    }
+
     /// <summary>
     /// A stash model set on an item without materials gets one for each material it names (of several files, the
     /// first's). A model from anywhere else keeps its own material paths. For every way a model is set: dropped,

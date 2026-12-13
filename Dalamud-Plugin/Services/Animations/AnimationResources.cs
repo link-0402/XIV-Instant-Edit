@@ -285,7 +285,7 @@ internal sealed class AnimationResources(PenumbraIpc penumbra, AnimationModServi
     }
 
     /// <summary>The file <paramref name="gamePath"/> resolved to: a mod's file at <paramref name="resolved"/>, or the game's at a swapped path.</summary>
-    private async Task<byte[]> ReadFileAsync(string gamePath, string resolved, CancellationToken token)
+    internal async Task<byte[]> ReadFileAsync(string gamePath, string resolved, CancellationToken token)
     {
         if (Path.IsPathRooted(resolved))
         {

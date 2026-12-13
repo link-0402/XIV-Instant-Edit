@@ -202,8 +202,10 @@ internal static class GameTextureScenarios
             $"game fit: the mask is made from the set's own roughness, metallic and occlusion, not another set's ({asaMask.SourcePath})");
 
         var other = fit.Materials[1];
-        Require(other.Textures.Single(t => t.Type == TextureType.Mask) is { UseWhiteDummy: true, UseMadeMask: false, SourcePath: "" } && !other.Translucent,
+        Require(other.Textures.Single(t => t.Type == TextureType.Mask) is { UseWhiteDummy: true, UseMadeMask: false, SourcePath: "" },
             "game fit: another game's mask with nothing to make one from is left white");
+        Require(asa is { ShowBackfaces: true } && other is { Translucent: true, ShowBackfaces: true },
+            "game fit: a gear material starts Translucent and showing its backfaces, opacity map or not");
 
         var hair = MaterialFit.Fit(new[] { "/ASA.mtrl" }, TexturesFor, new FeatureSubject(SubjectKind.Hair, female, 5), female,
             MaterialPresets.All.First(p => p.Name == "Hair"), _ => throw new InvalidOperationException("an alpha beside the textures is the one")).Materials.Single();
@@ -211,7 +213,8 @@ internal static class GameTextureScenarios
         Require(hairNormal is { UseDiffuseNormal: true, UseAlphaOverlay: false, UseWhiteDummy: false } && hairNormal.SourcePath == diffuse
                 && hairNormal.AlphaSourcePath == opacity,
             "game fit: a hair's normal is made from its diffuse, with its opacity map as the alpha");
-        Require(hair.Textures.All(t => !t.UseMadeMask) && !hair.Translucent, "game fit: a hair's mask is left as it was, and it isn't made Translucent");
+        Require(hair.Textures.All(t => !t.UseMadeMask) && hair is { Translucent: false, ShowBackfaces: false },
+            "game fit: a hair's mask is left as it was, and it isn't made Translucent or shown from behind");
 
         // A VRChat set: "Body_Alpha" beside "Body" is the diffuse with an alpha of its own, not an opacity map.
         var vrc = Path.Combine(root, "VRC");

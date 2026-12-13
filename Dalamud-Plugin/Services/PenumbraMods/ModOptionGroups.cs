@@ -413,12 +413,19 @@ internal static class ModOptionGroups
             });
         }
 
+        // A new option copies the source option's files, swaps and meta changes only in the source's own group, where
+        // picking it turns the source off. In any other group the source keeps serving them, and a copy at the higher
+        // priority would hide what the source group's other options change.
+        var carried = ReadGuid(sourceOption?["Id"]) is { } sourceId &&
+                      options.OfType<JsonObject>().Any(option => ReadGuid(option["Id"]) == sourceId)
+            ? sourceOption
+            : null;
         foreach (var optionFile in optionFiles)
         {
             var option = FindOption(options, optionFile.Name);
             if (option is null)
             {
-                var files = sourceOption?["Files"]?.DeepClone() as JsonObject ?? new JsonObject();
+                var files = carried?["Files"]?.DeepClone() as JsonObject ?? new JsonObject();
                 foreach (var key in files.Select(pair => pair.Key)
                              .Where(key => SameGamePath(key, sourceGamePath)).ToArray())
                     files.Remove(key);
@@ -429,9 +436,9 @@ internal static class ModOptionGroups
                     ["Name"] = optionFile.Name,
                     ["Files"] = files,
                 };
-                if (sourceOption?["FileSwaps"] is JsonNode fileSwaps)
+                if (carried?["FileSwaps"] is JsonNode fileSwaps)
                     option["FileSwaps"] = fileSwaps.DeepClone();
-                if (sourceOption?["Manipulations"] is JsonNode manipulations)
+                if (carried?["Manipulations"] is JsonNode manipulations)
                     option["Manipulations"] = manipulations.DeepClone();
                 options.Add(option);
             }

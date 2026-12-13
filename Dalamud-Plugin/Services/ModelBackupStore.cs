@@ -42,6 +42,9 @@ public sealed partial class ModelBackupStore
     /// </summary>
     public static ModelBackupStore Unavailable(string reason) => new(reason);
 
+    /// <summary>Why backups are refused; null for a store that has a folder.</summary>
+    public string? UnavailableReason => _unavailable;
+
     /// <summary>How long backups are kept: the days set in Settings, or <see cref="Retention"/>.</summary>
     public TimeSpan CurrentRetention => _retention?.Invoke() ?? Retention;
 

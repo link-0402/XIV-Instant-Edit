@@ -119,7 +119,7 @@ internal sealed record SetMaps(string? Opacity, string? Roughness, string? Metal
         {
             normal.UseAlphaOverlay = true;
             normal.AlphaSourcePath = Opacity;
-            material.Translucent = GameNormal.MostlySheer(Opacity);
+            material.Translucent = material.Translucent || GameNormal.MostlySheer(Opacity);
         }
 
         var mask = material.Textures.FirstOrDefault(t => t.Type == TextureType.Mask);

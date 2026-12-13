@@ -51,9 +51,21 @@ internal static class ModItemReaderScenarios
         Scenarios.Run(() => TextureVariants(root));
         Scenarios.Run(() => PlacesNotVariants(root));       // Review Focus 3
         Scenarios.Run(() => MaterialCopiedIntoOptions(root));
+        Scenarios.Run(() => OptionTextureIsAChange(root));
+        Scenarios.Run(() => OptionMaterialFileIsItsOwn(root));
+        Scenarios.Run(() => SharedOptionFileStaysOne(root));
+        Scenarios.Run(() => MaleAndFemaleStillFold(root));
+        Scenarios.Run(() => EstReadPerOption(root));
+        Scenarios.Run(() => DefaultMetaIsTheOptionItemsOwn(root));
+        Scenarios.Run(() => ChangedInEveryOptionReadsAsCopies(root));
+        Scenarios.Run(() => AnotherItemsSlotIsNoChange(root));
+        Scenarios.Run(() => PlaceholderTakesNoChange(root));
+        Scenarios.Run(() => OptionMaterialSwap(root));
+        Scenarios.Run(() => ContainerFilesFold(root));
         Scenarios.Run(() => IndexIds(root));                // Review Focus 4
         Scenarios.Run(() => KeptGroups(root));
         Scenarios.Run(() => PartToggleGroup(root));
+        Scenarios.Run(() => PartsSetupRead(root));
         Scenarios.Run(() => HairItem(root));
         Scenarios.Run(() => WeaponItem(root));
         Scenarios.Run(() => MinionItem(root));
@@ -398,7 +410,10 @@ internal static class ModItemReaderScenarios
         Require(read.Items.SingleOrDefault()?.Meta.Option == PackPlace.Default, "mod items: the item goes where most of its models are, the default files on a tie");
     }
 
-    /// <summary>A material pasted into options of a group: the same .mtrl in the default files and in two options, each its own file.</summary>
+    /// <summary>
+    /// A material pasted into options of a group: the same .mtrl in the default files and in two options, each its own file.
+    /// Each option's file is that option's own copy, after the default files' set-up, reading the textures the default files write.
+    /// </summary>
     private static void MaterialCopiedIntoOptions(string root)
     {
         var mod = new TestMod(root, "option-copies");
@@ -406,10 +421,259 @@ internal static class ModItemReaderScenarios
         var material = ModCheckFixtures.Mtrl([TopNormal]);
         mod.File(TopModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"])).File(TopNormal, ModCheckFixtures.Tex())
             .File(TopMaterial, material).File(TopMaterial, material, TestMod.Option(looks, 0)).File(TopMaterial, material, TestMod.Option(looks, 1));
-        var item = mod.Read().Items.SingleOrDefault();
-        var setUp = item?.Materials.SingleOrDefault();
-        Require(item?.Meta.Option == PackPlace.Default && setUp is { Option: null },
-            $"mod items: a material copied into options stays one set-up, the default files' own ({item?.Materials.Count} set-up(s), {setUp?.Option ?? "null"})");
+        var read = mod.Read();
+        var item = read.Items.SingleOrDefault();
+        var places = item?.Materials.Select(m => m.Option).ToList() ?? [];
+        Require(item?.Meta.Option == PackPlace.Default && item.Materials.All(m => m.Name == "mt_c0101e6000_top_a")
+                && places.SequenceEqual([null, read.Ids.Place(new OptionRef("#0", "#0")), read.Ids.Place(new OptionRef("#0", "#1"))]),
+            $"mod items: a material copied into options is the default files' set-up, then each option's own copy ({string.Join(", ", places.Select(p => p ?? "null"))})");
+        Require(item != null && item.Models.Single().MaterialLinks.SequenceEqual([0])
+                && item.Materials.Skip(1).All(m => m.Textures.SingleOrDefault() is { IsShared: true, SharedGamePath: TopNormal, SourcePath: "" })
+                && item.Materials[0].Textures.SingleOrDefault() is { IsShared: false } own && own.Changes.Count == 0,
+            "mod items: the model keeps the default files' material, and each copy reads the normal the default files write");
+    }
+
+    /// <summary>A texture an option has at the path the item's own slot writes: that slot's change in the option, no longer left in Other files.</summary>
+    private static void OptionTextureIsAChange(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-texture"));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        mod.File(TopNormal, ModCheckFixtures.Tex(8, 8, Bc7), TestMod.Option(looks, 1), "long/top_n_long.tex");
+        var read = mod.Read();
+        var item = read.Items.SingleOrDefault();
+        var slot = item?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
+        var change = slot?.Changes.SingleOrDefault();
+        Require(slot is { UseVariants: false, Option: null, IsShared: false } && Path.GetFileName(slot.SourcePath) == Path.GetFileName(TopNormal)
+                && change != null && change.Place == read.Ids.Place(new OptionRef("#0", "#1")) && Path.GetFileName(change.SourcePath) == "top_n_long.tex",
+            $"mod items: an option's own file at the slot's path is that slot's change there ({slot?.Changes.Count} change(s), {change?.Place}, {change?.SourcePath})");
+        Require(item?.Materials.Count == 1 && !read.OtherRoots.Contains(SetRoot),
+            $"mod items: the option's texture is the item's, not Other files ({string.Join(", ", read.OtherRoots)})");
+    }
+
+    /// <summary>
+    /// An option with its own .mtrl file and its own model: the material is that option's own copy, appended after the item's
+    /// own materials, and the option's model links through it; the default files' model keeps the item's materials.
+    /// </summary>
+    private static void OptionMaterialFileIsItsOwn(string root)
+    {
+        const string materialB = "chara/equipment/e6000/material/v0001/mt_c0101e6000_top_b.mtrl";
+        var mod = new TestMod(root, "option-material");
+        var looks = mod.Group("Looks", "Single", "Plain", "Shiny");
+        var model = ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl", "/mt_c0101e6000_top_b.mtrl"]);
+        mod.File(TopModel, model).File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal])).File(materialB, ModCheckFixtures.Mtrl([TopMask]))
+           .File(TopNormal, ModCheckFixtures.Tex()).File(TopMask, ModCheckFixtures.Tex())
+           .File(TopModel, model, TestMod.Option(looks, 1), "shiny/top.mdl")
+           .File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]), TestMod.Option(looks, 1), "shiny/mt_a.mtrl")
+           .File(TopNormal, ModCheckFixtures.Tex(8, 8), TestMod.Option(looks, 1), "shiny/top_n.tex");
+        var read = mod.Read();
+        var item = read.Items.SingleOrDefault();
+        var shiny = read.Ids.Place(new OptionRef("#0", "#1"));
+        var materials = item?.Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}").ToList() ?? [];
+        Require(materials.SequenceEqual(["mt_c0101e6000_top_a@null", "mt_c0101e6000_top_b@null", $"mt_c0101e6000_top_a@{shiny}"]),
+            $"mod items: the option's material file is its own copy, after the item's own materials ({string.Join(", ", materials)})");
+        var links = item?.Models.Select(m => $"{m.Option ?? "null"}:{string.Join("/", m.MaterialLinks)}").ToList() ?? [];
+        Require(links.SequenceEqual(["null:0/1", $"{shiny}:2/1"]),
+            $"mod items: the option's model links through its own copy, the default files' model through the item's ({string.Join(", ", links)})");
+        Require(item?.Materials.ElementAtOrDefault(2)?.Textures.SingleOrDefault() is { IsShared: true, SharedGamePath: TopNormal },
+            "mod items: the copy reads the normal at the path the original writes");
+        var change = item?.Materials.ElementAtOrDefault(0)?.Textures.SingleOrDefault()?.Changes.SingleOrDefault();
+        Require(change != null && change.Place == shiny && Path.GetFileName(change.SourcePath) == "top_n.tex",
+            $"mod items: the option's own normal there is the original slot's change, not the copy's own texture ({change?.Place})");
+    }
+
+    /// <summary>
+    /// The top's normal in the default files, and the legs, only in an option, with a material whose normal is at the same path:
+    /// the option's file is the legs' slot's own, not a change of the top's.
+    /// </summary>
+    private static void AnotherItemsSlotIsNoChange(string root)
+    {
+        const string legsMaterial = "chara/equipment/e6000/material/v0001/mt_c0101e6000_dwn_a.mtrl";
+        var mod = AddTop(new TestMod(root, "option-other-item"));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        var longer = TestMod.Option(looks, 1);
+        mod.File(LegsModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_dwn_a.mtrl"]), longer)
+           .File(legsMaterial, ModCheckFixtures.Mtrl([TopNormal]), longer)
+           .File(TopNormal, ModCheckFixtures.Tex(8, 8, Bc7), longer, "long/top_n_long.tex");
+        var read = mod.Read();
+        var top = read.Items.SingleOrDefault(i => i.Key == 1)?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
+        var legs = read.Items.SingleOrDefault(i => i.Key == 2)?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
+        Require(top is { Changes.Count: 0 },
+            $"mod items: another item's own file at the path is not this slot's change ({top?.Changes.Count} change(s): {string.Join(", ", top?.Changes.Select(c => Path.GetFileName(c.SourcePath)) ?? [])})");
+        Require(legs is { IsShared: false } && Path.GetFileName(legs.SourcePath) == "top_n_long.tex" && legs.Changes.Count == 0,
+            $"mod items: it is the legs' own ({legs?.SourcePath}, {legs?.Changes.Count} change(s))");
+    }
+
+    /// <summary>A placeholder slot takes no option's file as its change: the option's file stays under Other files.</summary>
+    private static void PlaceholderTakesNoChange(string root)
+    {
+        var mod = new TestMod(root, "placeholder-option")
+            .File(TopModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"]))
+            .File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]))
+            .File(TopNormal, ModCheckFixtures.Tex(16, 16));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        mod.File(TopNormal, ModCheckFixtures.Tex(8, 8, Bc7), TestMod.Option(looks, 1), "long/top_n_long.tex");
+        var read = mod.Read();
+        var slot = read.Items.SingleOrDefault()?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
+        Require(slot is { UseWhiteDummy: true, Changes.Count: 0 } && read.OtherRoots.Contains(SetRoot),
+            $"mod items: a placeholder takes no change; the option's file stays under Other files ({slot?.Changes.Count} change(s), {string.Join(", ", read.OtherRoots)})");
+    }
+
+    /// <summary>
+    /// A material swap: the model and its material in the default files, and an option with only its own .mtrl at the material's
+    /// path. The option's file is that option's own copy of the material, reading the normal the default files write.
+    /// </summary>
+    private static void OptionMaterialSwap(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-material-swap"));
+        var looks = mod.Group("Looks", "Single", "Plain", "Swap");
+        mod.File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal, TopMask]), TestMod.Option(looks, 1), "swap/mt_a.mtrl")
+           .File(TopMask, ModCheckFixtures.Tex());
+        var read = mod.Read();
+        var item = read.Items.SingleOrDefault();
+        var swap = read.Ids.Place(new OptionRef("#0", "#1"));
+        var materials = item?.Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}").ToList() ?? [];
+        Require(materials.SequenceEqual(["mt_c0101e6000_top_a@null", $"mt_c0101e6000_top_a@{swap} copy"]),
+            $"mod items: an option's own .mtrl at the material's path is its own copy ({string.Join(", ", materials)}; other files: {string.Join(", ", read.OtherRoots)})");
+        Require(item?.Models.SingleOrDefault()?.MaterialLinks.SequenceEqual([0]) == true && !read.OtherRoots.Contains(SetRoot),
+            $"mod items: the model keeps the default files' material, and nothing is left in Other files ({string.Join("/", item?.Models.SingleOrDefault()?.MaterialLinks ?? [])})");
+    }
+
+    /// <summary>A material and a skeleton entry in a Combining group's container, which the window shows no place for: folded into the item's, as before.</summary>
+    private static void ContainerFilesFold(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-container")).File(HairModel, ModCheckFixtures.Mdl(["/mt_c0101h0005_hir_a.mtrl"]));
+        var combo = mod.AddGroup(new JObject
+        {
+            ["Name"] = "Combo",
+            ["Type"] = "Combining",
+            ["Options"] = new JArray(new JObject { ["Name"] = "X" }),
+            ["Containers"] = new JArray(new JObject { ["Files"] = new JObject() }, new JObject
+            {
+                ["Files"] = new JObject(),
+                ["Manipulations"] = new JArray(
+                    Manipulation("Est", new JObject { ["Entry"] = 61, ["Gender"] = "Male", ["Race"] = "Midlander", ["SetId"] = 5, ["Slot"] = "Hair" })),
+            }),
+        });
+        mod.File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]), (JObject)((JArray)combo["Containers"]!)[1], "combo/mt_a.mtrl")
+           .File(TopNormal, ModCheckFixtures.Tex(8, 8), (JObject)((JArray)combo["Containers"]!)[1], "combo/top_n.tex");
+        var read = mod.Read();
+        var top = read.Items.SingleOrDefault(i => i.Key == 1);
+        var hair = read.Items.SingleOrDefault(i => i.Subject.Kind == SubjectKind.Hair);
+        Require(top?.Materials is [{ Option: null } one] && one.Textures.SingleOrDefault()?.Changes.Count == 0,
+            $"mod items: a container's own .mtrl and texture fold into the item's material ({top?.Materials.Count} set-up(s))");
+        Require(hair?.Meta.EstByRace.GetValueOrDefault("0101") == 61 && hair.Meta.InPlaces.Count == 0,
+            $"mod items: a container's skeleton entry is the item's ({hair?.Meta.EstByRace.GetValueOrDefault("0101")}, {hair?.Meta.InPlaces.Count} place(s))");
+    }
+
+    /// <summary>Options pointing at the default files' own .mtrl and .tex files: one material, and no change.</summary>
+    private static void SharedOptionFileStaysOne(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-shared-file"));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        mod.File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]), TestMod.Option(looks, 1), TopMaterial)
+           .File(TopNormal, ModCheckFixtures.Tex(), TestMod.Option(looks, 1), TopNormal);
+        var material = mod.Read().Items.SingleOrDefault()?.Materials;
+        Require(material is [{ Option: null } one] && one.Textures.SingleOrDefault()?.Changes.Count == 0,
+            $"mod items: an option pointing at the default files' own files stays one material, with no change ({material?.Count} set-up(s))");
+    }
+
+    /// <summary>The male and female files of one material in one place still fold into one set-up, in the default files and in an option.</summary>
+    private static void MaleAndFemaleStillFold(string root)
+    {
+        var mod = new TestMod(root, "option-genders");
+        var looks = mod.Group("Looks", "Single", "Plain", "Shiny");
+        mod.File(TopModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"])).File(TopModelF, ModCheckFixtures.Mdl(["/mt_c0201e6000_top_a.mtrl"]))
+           .File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal])).File(TopMaterialF, ModCheckFixtures.Mtrl([TopNormal])).File(TopNormal, ModCheckFixtures.Tex())
+           .File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]), TestMod.Option(looks, 1), "shiny/m.mtrl")
+           .File(TopMaterialF, ModCheckFixtures.Mtrl([TopNormal]), TestMod.Option(looks, 1), "shiny/f.mtrl");
+        var read = mod.Read();
+        var materials = read.Items.SingleOrDefault()?.Materials ?? [];
+        Require(materials.Count == 2 && materials.All(m => m.ModPaths.Count == 2 && m.ModPaths.ContainsKey("0101") && m.ModPaths.ContainsKey("0201"))
+                && materials[0].Option == null && materials[1].Option == read.Ids.Place(new OptionRef("#0", "#1")),
+            $"mod items: male and female copies fold per place: the default files' set-up and the option's ({string.Join(", ", materials.Select(m => $"{m.Option ?? "null"}:{m.ModPaths.Count}"))})");
+    }
+
+    /// <summary>Skeleton (EST) and EQP rows of an option are that option's own, beside the item's in its place.</summary>
+    private static void EstReadPerOption(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-meta")).File(HairModel, ModCheckFixtures.Mdl(["/mt_c0101h0005_hir_a.mtrl"]));
+        var looks = mod.Group("Looks", "Single", "Plain", "Long");
+        mod.Defaults["Manipulations"] = new JArray(
+            Manipulation("Eqp", new JObject { ["Entry"] = 1UL, ["SetId"] = 6000, ["Slot"] = "Body" }),
+            Manipulation("Est", new JObject { ["Entry"] = 42, ["Gender"] = "Male", ["Race"] = "Midlander", ["SetId"] = 5, ["Slot"] = "Hair" }));
+        TestMod.Option(looks, 1)["Manipulations"] = new JArray(
+            Manipulation("Eqp", new JObject { ["Entry"] = 3UL, ["SetId"] = 6000, ["Slot"] = "Body" }),
+            Manipulation("Est", new JObject { ["Entry"] = 77, ["Gender"] = "Male", ["Race"] = "Midlander", ["SetId"] = 5, ["Slot"] = "Hair" }));
+        TestMod.Option(looks, 0)["Manipulations"] = new JArray(
+            Manipulation("Est", new JObject { ["Entry"] = 88, ["Gender"] = "Male", ["Race"] = "Midlander", ["SetId"] = 5, ["Slot"] = "Hair" }));
+        var read = mod.Read();
+        var top = read.Items.SingleOrDefault(i => i.Key == 1);
+        var hair = read.Items.SingleOrDefault(i => i.Subject.Kind == SubjectKind.Hair);
+        string plain = read.Ids.Place(new OptionRef("#0", "#0")), long_ = read.Ids.Place(new OptionRef("#0", "#1"));
+        Require(hair?.Meta.EstByRace.GetValueOrDefault("0101") == 42 && hair.Meta.In(long_)?.EstByRace.GetValueOrDefault("0101") == 77
+                && hair.Meta.In(plain)?.EstByRace.GetValueOrDefault("0101") == 88,
+            $"mod items: each option's skeleton entry is its own, the default files' the item's ({hair?.Meta.EstByRace.GetValueOrDefault("0101")}, {hair?.Meta.InPlaces.Count} place(s))");
+        Require(top?.Meta.EqpEntry == 1 && top.Meta.In(long_)?.EqpEntry == 3 && top.Meta.In(plain) == null,
+            $"mod items: an option's EQP entry is its own ({top?.Meta.EqpEntry}, {top?.Meta.In(long_)?.EqpEntry})");
+        Require(hair?.Meta.In(plain) is { OwnEqp: false, EqpEntry: null } && top?.Meta.In(long_)?.OwnEqp == true,
+            $"mod items: an option with skeleton rows only has no EQP entry of its own, one with an EQP row has ({hair?.Meta.In(plain)?.EqpEntry}, {top?.Meta.In(long_)?.OwnEqp})");
+    }
+
+    /// <summary>
+    /// A hair whose model is only in an option: the default files' skeleton entries are its own while its option has none,
+    /// and the default files' own rows, read last, once its option has some.
+    /// </summary>
+    private static void DefaultMetaIsTheOptionItemsOwn(string root)
+    {
+        static JObject Est(int entry, string race) => Manipulation("Est", new JObject { ["Entry"] = entry, ["Gender"] = "Male", ["Race"] = race, ["SetId"] = 5, ["Slot"] = "Hair" });
+
+        var bare = new TestMod(root, "option-hair-default-meta");
+        var looks = bare.Group("Looks", "Single", "Plain", "Long");
+        bare.File(HairModel, ModCheckFixtures.Mdl(["/mt_c0101h0005_hir_a.mtrl"]), TestMod.Option(looks, 1), "long/hair.mdl");
+        bare.Defaults["Manipulations"] = new JArray(Est(42, "Midlander"));
+        var read = bare.Read();
+        var hair = read.Items.SingleOrDefault(i => i.Subject.Kind == SubjectKind.Hair);
+        Require(hair?.Meta.Option == read.Ids.Place(new OptionRef("#0", "#1")) && hair.Meta.EstByRace.GetValueOrDefault("0101") == 42 && hair.Meta.InPlaces.Count == 0,
+            $"mod items: an item in an option takes the default files' skeleton entry as its own when its option has none ({hair?.Meta.Option}, {hair?.Meta.EstByRace.Count}, {hair?.Meta.InPlaces.Count} place(s))");
+
+        var both = new TestMod(root, "option-hair-both-meta");
+        looks = both.Group("Looks", "Single", "Plain", "Long");
+        both.File(HairModel, ModCheckFixtures.Mdl(["/mt_c0101h0005_hir_a.mtrl"]), TestMod.Option(looks, 1), "long/hair.mdl");
+        both.Defaults["Manipulations"] = new JArray(Est(42, "Midlander"), Est(55, "Highlander"));
+        TestMod.Option(looks, 1)["Manipulations"] = new JArray(Est(88, "Midlander"));
+        read = both.Read();
+        hair = read.Items.SingleOrDefault(i => i.Subject.Kind == SubjectKind.Hair);
+        var under = hair?.Meta.In(PackPlace.Default);
+        Require(hair?.Meta.EstByRace.GetValueOrDefault("0101") == 88 && hair.Meta.EstByRace.Count == 1
+                && under?.EstByRace.GetValueOrDefault("0101") == 42 && under.EstByRace.GetValueOrDefault("0301") == 55,
+            $"mod items: with rows in its option, the item's own are its option's and the default files keep theirs ({hair?.Meta.EstByRace.Count}, {under?.EstByRace.Count})");
+        var highlander = new RaceGender(PlayerRace.Highlander, PlayerGender.Male);
+        Require(hair != null && PortSession.EffectiveHairSkeleton(hair, highlander, null, hair.Meta.Option!, (_, _) => null, (_, _) => true) == 55,
+            "mod items: a race its option sets nothing for reads the default files' entry, last");
+    }
+
+    /// <summary>
+    /// The default files and every option of a pick-one group carry the model and the normal: the default files' model plus a copy
+    /// in each option, and the normal changed in each, not variants. Without the default files' model, it is still variants (see <see cref="ModelVariants"/>).
+    /// </summary>
+    private static void ChangedInEveryOptionReadsAsCopies(string root)
+    {
+        var mod = AddTop(new TestMod(root, "option-every"));
+        var style = mod.Group("Style", "Single", "Short", "Long");
+        var model = ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"]);
+        mod.File(TopModel, model, TestMod.Option(style, 0), "short/top.mdl").File(TopModel, model, TestMod.Option(style, 1), "long/top.mdl")
+           .File(TopNormal, ModCheckFixtures.Tex(8, 8), TestMod.Option(style, 0), "short/top_n.tex")
+           .File(TopNormal, ModCheckFixtures.Tex(8, 8), TestMod.Option(style, 1), "long/top_n.tex");
+        var read = mod.Read();
+        var item = read.Items.SingleOrDefault();
+        string shortPlace = read.Ids.Place(new OptionRef("#0", "#0")), longPlace = read.Ids.Place(new OptionRef("#0", "#1"));
+        var places = item?.Models.Select(m => m.Option).ToList() ?? [];
+        Require(item?.Meta.Option == PackPlace.Default && item.Models.All(m => !m.UseVariants) && places.SequenceEqual([null, shortPlace, longPlace]),
+            $"mod items: the default files' model and a copy in each option, not variants ({string.Join(", ", places.Select(p => p ?? "null"))})");
+        var slot = item?.Materials.SingleOrDefault()?.Textures.SingleOrDefault();
+        Require(slot is { UseVariants: false } && slot.Changes.Select(c => c.Place).Order(StringComparer.Ordinal).SequenceEqual(new[] { shortPlace, longPlace }.Order(StringComparer.Ordinal)),
+            $"mod items: the normal in every option is a change in each, not variants ({slot?.Changes.Count} change(s))");
+        Require(read.Groups.SingleOrDefault()?.Options.All(o => o.Key.Length == 0) == true, "mod items: the options are not keyed as variants");
     }
 
     private static void IndexIds(string root)
@@ -465,6 +729,45 @@ internal static class ModItemReaderScenarios
         var read = mod.Read();
         Require(read.PartToggles.GetValueOrDefault(1u) == "#0" && read.KeptGroups.Select(g => g.Name).SequenceEqual(["Mixed"]),
             "mod items: an Imc group of single attributes on the item's model is its part toggles; one with a mixed mask is kept");
+    }
+
+    /// <summary>
+    /// The Parts group a build or a save made for the top (its id is the one a build gives it) reads back as the top's set-up:
+    /// the group's name, each option's name by the letter of its tag, and the parts not on by default. A group as made by
+    /// default reads as none, and so does a toggle group of the mod's own.
+    /// </summary>
+    private static void PartsSetupRead(string root)
+    {
+        var made = PartToggleGroups.IdFor(EquipSlot.Body, 6000).ToString();
+        PortItem? TopOf(string name, string id, string group, string[] options, long defaults)
+        {
+            var mod = AddTop(new TestMod(root, name));
+            var parts = mod.ImcGroup(group, 6000, "Body", 1, 4);
+            parts["Id"] = id;
+            parts["DefaultSettings"] = defaults;
+            for (int i = 0; i < options.Length; i++)
+                TestMod.Option(parts, i)["Name"] = options[i];
+            return mod.Read().Items.SingleOrDefault();
+        }
+
+        // Tags a and c; a renamed, c off.
+        var top = TopOf("parts-setup", made, "Top Bits", ["Sleeves", "C"], 1);
+        var setup = top?.Meta.Parts;
+        Require(setup is { LeftOut: false, Name: "Top Bits" } && setup.Parts.Keys.SequenceEqual(["a", "c"])
+                && setup.Parts["a"] is { Name: "Sleeves", Off: false } && setup.Parts["c"] is { Name: "", Off: true },
+            $"mod items: a Parts group made here reads back as the item's set-up ({setup?.Name}; {string.Join(", ", setup?.Parts.Select(p => $"{p.Key}={p.Value.Name}/{p.Value.Off}") ?? [])})");
+
+        var plain = TopOf("parts-default", made, "Top Parts", ["A", "C"], 3);
+        Require(plain != null && plain.Meta.Parts == null, "mod items: a Parts group as made by default reads as no set-up");
+
+        var own = TopOf("parts-own", "6b0e2d94-3c71-4f58-a2e6-81d5c4f7b039", "Top Bits", ["Sleeves", "C"], 1);
+        Require(own != null && own.Meta.Parts == null, "mod items: a toggle group of the mod's own gives the item no set-up");
+
+        // What is saved of the item changes with its set-up, so a renamed group is saved again.
+        var print = top == null ? string.Empty : ItemFingerprint.Of(top, top.IdentitySlots(), _ => null);
+        if (top != null)
+            top.Meta.Parts = PartToggleSetup.Normalised(new PartToggleSetup { Name = "Top Pieces" }, PartToggleGroups.DefaultName("Top"));
+        Require(top != null && ItemFingerprint.Of(top, top.IdentitySlots(), _ => null) != print, "mod items: the item's print takes in its Parts set-up");
     }
 
     private static void HairItem(string root)

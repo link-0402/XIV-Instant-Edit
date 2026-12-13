@@ -228,7 +228,7 @@ internal sealed class PreviewModWriter
     /// </summary>
     /// <param name="recheck">What to do after a conflict, such as "Measure the seam again".</param>
     /// <param name="additions">New files at their game paths, each with the source of the file it is added beside (a material, or for a face the model or material).</param>
-    /// <param name="changed">Gets each mod file the write replaced (an added file already there too), for the history; a file put back again is taken off.</param>
+    /// <param name="changed">Gets each mod file the write replaced or added, for the history; a file put back again is taken off.</param>
     internal async Task<IReadOnlyList<string>> WritePreviewSourcesAsync(IReadOnlyList<(PreviewSource Source, byte[] Bytes)> writes, int objectIndex,
         string recheck, IReadOnlyList<(PreviewSource Material, string GamePath, byte[] Bytes)>? additions = null, PreviewWriteUndo? undo = null,
         ICollection<HistoryFile>? changed = null)
@@ -453,7 +453,7 @@ internal sealed class PreviewModWriter
     /// made again from meta.json as it is now, under the gate every writer of a mod's meta.json takes, so a
     /// change since (another material's new files, a variant saved meanwhile) is kept.
     /// </summary>
-    /// <param name="replaced">Gets each file already there that the plan replaced.</param>
+    /// <param name="replaced">Gets each file already there that the plan replaced, and each file it added (no before-hash, no backup).</param>
     internal static void CommitFileAdditions(FileAdditionPlan plan, ModelBackupStore? backups, ICollection<HistoryFile>? replaced = null)
     {
         lock (Studio.Services.Project.ModFiles.Gate)
@@ -491,8 +491,11 @@ internal sealed class PreviewModWriter
             {
                 var existed = File.Exists(target);
                 string? backup = null;
-                var beforeHash = existed && replaced is not null ? PreviewSource.Hash(File.ReadAllBytes(target)) : null;
-                if (existed)
+                // Written by an earlier plan of the same write (another material's): it keeps that entry's before-hash and backup.
+                var listedEarlier = existed ? replaced?.FirstOrDefault(listed =>
+                    string.Equals(Path.GetFullPath(listed.FullPath), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase)) : null;
+                var beforeHash = existed && replaced is not null && listedEarlier is null ? PreviewSource.Hash(File.ReadAllBytes(target)) : null;
+                if (existed && listedEarlier is null)
                     backup = backups?.Create(target, plan.ModDirectory, relative);
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 var temporary = target + $".instant-edit-{Guid.NewGuid():N}.tmp";
@@ -508,8 +511,13 @@ internal sealed class PreviewModWriter
                 }
                 if (!existed)
                     created.Add(target);
-                else if (beforeHash is not null)
-                    replaced!.Add(ReplacedFile(plan.ModRoot, plan.ModDirectory, relative, gamePath, beforeHash, PreviewSource.Hash(bytes), backup));
+                if (replaced is null)
+                    continue;
+                if (listedEarlier is not null)
+                    replaced.Remove(listedEarlier);
+                replaced.Add(listedEarlier is not null
+                    ? listedEarlier with { AfterHash = PreviewSource.Hash(bytes) }
+                    : ReplacedFile(plan.ModRoot, plan.ModDirectory, relative, gamePath, beforeHash ?? string.Empty, PreviewSource.Hash(bytes), backup));
             }
             foreach (var entry in plan.Entries)
             {
@@ -541,7 +549,7 @@ internal sealed class PreviewModWriter
     /// mods as they were. A failure after that puts back every file and meta.json it changed (<paramref name="undo"/> keeps them,
     /// for a caller to put back later too) and throws the failure; when a file can't be put back, the error names it.
     /// </summary>
-    /// <param name="changed">Gets, once the write finished, each mod file it replaced (an added file already there too), passed through
+    /// <param name="changed">Gets, once the write finished, each mod file it replaced or added, passed through
     /// <paramref name="describe"/>; putting the write back with <paramref name="undo"/> takes them off again.</param>
     internal static void WriteInPlace(IReadOnlyList<FileAdditionPlan> plans,
         IReadOnlyList<(string File, string ModDirectory, string RelativePath, byte[] Bytes)> targets, ModelBackupStore? backups, PreviewWriteUndo undo,
@@ -764,6 +772,190 @@ internal sealed class PreviewModWriter
         }
         if (unmarked != null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(unmarked);
+    }
+
+    /// <summary>
+    /// Takes back the files a write added to mods (<see cref="HistoryUndoers.IsAdded"/>), then reloads the mods it changed and, when it
+    /// changed any, redraws the character. Returns the warnings.
+    /// </summary>
+    /// <param name="at">When the write was made, which the backups of the removed files are marked with.</param>
+    internal async Task<IReadOnlyList<string>> UndoAddedFilesAsync(IReadOnlyList<HistoryFile> added, DateTimeOffset at, int objectIndex)
+    {
+        var warnings = new List<string>();
+        IReadOnlyList<string> mods;
+        await _exportGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var (undoWarnings, changed) = UndoAddedFiles(added, _backups, at);
+            warnings.AddRange(undoWarnings);
+            mods = changed;
+        }
+        finally
+        {
+            _exportGate.Release();
+        }
+
+        foreach (var mod in mods)
+            if (await _framework.RunOnFrameworkThread(() => _activation.ReloadModOnFramework(mod)).ConfigureAwait(false) is { } reload)
+                warnings.Add(reload.Message);
+        await LeaveFrameworkThread();
+        if (mods.Count > 0 && await RedrawPreviewActorAsync(objectIndex).ConfigureAwait(false) is { } failed)
+            warnings.Add(failed);
+        await LeaveFrameworkThread();
+        return warnings;
+    }
+
+    /// <summary> <see cref="CheckAddedFiles"/> with the writer's backup store. </summary>
+    internal Task CheckAddedFilesAsync(IReadOnlyList<HistoryFile> added)
+    {
+        CheckAddedFiles(added, _backups);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// Whether <see cref="UndoAddedFiles"/> can take every added file back; writes nothing. Throws as the undo would, and when
+    /// <paramref name="backups"/> can't keep a backup of one: the undo would unmap them all and keep every file.
+    /// </summary>
+    internal static void CheckAddedFiles(IReadOnlyList<HistoryFile> added, ModelBackupStore backups)
+    {
+        List<(string Folder, string Path, HistoryFile File)> targets;
+        lock (Studio.Services.Project.ModFiles.Gate)
+            targets = AddedTargets(added);
+        if (targets.Count > 0 && backups.UnavailableReason is { } reason)
+            throw new IOException(reason);
+        foreach (var (_, _, file) in targets)
+        {
+            try { _ = backups.Describe(file.ModDirectory, file.RelativePath); }
+            catch (ArgumentException) { throw new IOException($"{Path.GetFileName(file.RelativePath)} can't be backed up."); }
+        }
+    }
+
+    /// <summary>
+    /// Takes back files a write added: per mod, every mapping of an added file's game path to it goes (in the default files, each option and
+    /// each container), then each added file nothing in the mod maps any more is backed up (the backup marked with <paramref name="at"/>, as
+    /// a restore's are) and deleted, with the folders it leaves empty up to the mod's folder. A file another mapping still uses stays, as
+    /// does a link. A file already gone, or one whose mod's folder is gone, is done. Returns a warning for each file that couldn't be
+    /// deleted, and the mods it changed.
+    /// </summary>
+    internal static (IReadOnlyList<string> Warnings, IReadOnlyList<string> Changed) UndoAddedFiles(IReadOnlyList<HistoryFile> added,
+        ModelBackupStore? backups, DateTimeOffset at)
+    {
+        var warnings = new List<string>();
+        var changed = new List<string>();
+        lock (Studio.Services.Project.ModFiles.Gate)
+        {
+            foreach (var mod in AddedTargets(added).GroupBy(target => target.Folder, StringComparer.OrdinalIgnoreCase))
+            {
+                var before = MappedFilesWhere(mod.Key, _ => true);
+                var unmapped = mod.Any(target => before.Any(mapping => SameGamePath(mapping.GamePath, target.File.GamePath) &&
+                                                                       SameModFile(mapping.RelativePath, target.File.RelativePath)));
+                RemoveAnimationResourceMappings(mod.Key, [.. mod.Select(target => (target.File.GamePath, target.File.RelativePath))]);
+                var mapped = MappedFilesWhere(mod.Key, _ => true).Select(mapping => ModFileKey(mapping.RelativePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var deleted = false;
+                foreach (var (folder, path, file) in mod)
+                {
+                    if (mapped.Contains(ModFileKey(file.RelativePath)) || !File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                        continue;
+                    var name = $"{file.ModDirectory}: {Path.GetFileName(path)}";
+                    if (backups is not null)
+                    {
+                        string backup;
+                        try { backup = backups.Create(path, file.ModDirectory, file.RelativePath); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+                        {
+                            warnings.Add($"{name} couldn't be backed up, so it was kept. Nothing maps it now.");
+                            continue;
+                        }
+                        // Unmarked, the backup only reads as one more save of a file that is gone.
+                        try { backups.WriteRestoredFrom(backup, at); }
+                        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    }
+                    if (DeleteAdded(folder, path))
+                        deleted = true;
+                    else
+                        warnings.Add($"{name} couldn't be deleted. Nothing maps it now.");
+                }
+                if (unmapped || deleted)
+                    changed.Add(mod.First().File.ModDirectory);
+            }
+        }
+        return (warnings, changed);
+    }
+
+    /// <summary> A mod-relative file as meta.json's mappings are compared: forward slashes, no leading "/" or "./". </summary>
+    private static string ModFileKey(string relative)
+    {
+        var key = relative.Replace('\\', '/').Trim().TrimStart('/');
+        while (key.StartsWith("./", StringComparison.Ordinal))
+            key = key[2..].TrimStart('/');
+        return key;
+    }
+
+    private static bool SameModFile(string first, string second) => string.Equals(ModFileKey(first), ModFileKey(second), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Each added file with its mod's folder and full path, checked: refuses when a mod's meta.json can't be read, another mod now sits in
+    /// its folder, or a path is unsafe. A mod whose folder is gone has nothing left to take back, so its files are left out.
+    /// </summary>
+    private static List<(string Folder, string Path, HistoryFile File)> AddedTargets(IReadOnlyList<HistoryFile> added)
+    {
+        var targets = new List<(string, string, HistoryFile)>();
+        var read = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in added)
+        {
+            var name = file.ModName.Length > 0 ? file.ModName : file.ModDirectory;
+            var relative = file.RelativePath.Replace('\\', '/');
+            if (!IsSafeModName(file.ModDirectory) || !IsSafeRelativeResourcePath(relative) || file.ModRoot.Length == 0)
+                throw new IOException($"{Path.GetFileName(relative)} is not a writable mod file.");
+            var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(file.ModRoot, file.ModDirectory)));
+            if (!Directory.Exists(folder))
+                continue;
+            if (read.Add(folder))
+            {
+                try { LoadV4ModMetadata(folder); }
+                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException)
+                {
+                    throw new IOException($"The meta.json of {name} can't be read.", e);
+                }
+            }
+            if (file.ModStableId is { } id && ReadModStableIdentifier(folder) != id)
+                throw new IOException($"Another mod is now in the folder of {name}.");
+            var path = Path.GetFullPath(Path.Combine(folder, relative.Replace('/', Path.DirectorySeparatorChar)));
+            if (!IsPathWithin(path, folder) || HasReparsePointInPath(folder, Path.GetDirectoryName(path)!))
+                throw new IOException($"{Path.GetFileName(relative)} is outside {name}'s folder.");
+            targets.Add((folder, path, file with { RelativePath = relative }));
+        }
+        return targets;
+    }
+
+    /// <summary> Deletes an added file and the folders between it and the mod's folder that are empty then; false when the file stayed. </summary>
+    private static bool DeleteAdded(string folder, string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+        try
+        {
+            for (var current = Path.GetDirectoryName(path); current != null && IsPathWithin(current, folder) &&
+                 !string.Equals(Path.TrimEndingDirectorySeparator(current), folder, StringComparison.OrdinalIgnoreCase);
+                 current = Path.GetDirectoryName(current))
+            {
+                if (!Directory.Exists(current) || (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0 ||
+                    Directory.EnumerateFileSystemEntries(current).Any())
+                    break;
+                Directory.Delete(current);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            // An empty folder left behind holds nothing.
+        }
+        return true;
     }
 
     private async Task<string?> RedrawPreviewActorAsync(int objectIndex)

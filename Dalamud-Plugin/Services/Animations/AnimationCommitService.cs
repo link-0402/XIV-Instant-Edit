@@ -37,6 +37,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// <paramref name="ownFiles"/> are the added files of library sounds and effects copied into the mod, journaled as
     /// <see cref="AnimationFileChange.SharedDependency"/>; in place, one whose file in the added folder is there already (another clip's
     /// copy) gets a fresh name, so each save holds and undoes its own.
+    /// In place, the added files of <paramref name="besideOwnFile"/> (an expression's timeline retimed for the face the save writes) are mapped
+    /// only where the edited file's own file, as this save writes it, is mapped, not wherever its game path is (the mod's options for other faces).
     /// </summary>
     public async Task<AnimationEditJournal> PrepareAsync(AnimationBakeRequest request, AnimationDependencyManifest manifest,
         ImmutableDictionary<string, byte[]> outputs, CancellationToken token,
@@ -46,7 +48,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         IReadOnlyList<(Timeline.TimelineLibraryFile File, string ModRoot)>? libraryFiles = null,
         IReadOnlyList<ImcManipulation>? imc = null, (string For, IReadOnlyCollection<ushort> Sets)? dropSlots = null,
         IReadOnlyList<LibraryFile>? raceLibraries = null, IReadOnlyDictionary<string, (string GamePath, string File)>? raceOwners = null,
-        IReadOnlyList<(string GamePath, byte[] Bytes)>? facePacks = null, string? facePacksFor = null, IReadOnlySet<string>? ownFiles = null)
+        IReadOnlyList<(string GamePath, byte[] Bytes)>? facePacks = null, string? facePacksFor = null, IReadOnlySet<string>? ownFiles = null,
+        IReadOnlySet<string>? besideOwnFile = null)
     {
         if (raceLibraries is { Count: > 0 } && library == null)
             throw new InvalidDataException("Race library files need the main library file.");
@@ -168,9 +171,11 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 if (!AnimationDependencies.SafeGamePath(owner) || (files.ContainsKey(owner) && owner != extra.For) || extra.Files.ContainsKey(owner))
                     throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.");
                 var copies = request.Destination == AnimationDestination.InPlace ? extra.Copies?.GetValueOrDefault(gamePath) : null;
-                // A race copy plays where the edited file does now: that file's rename is committed first, and the mappings follow it.
+                // A race copy plays where the edited file does now, and in place so does a file that goes only with the edited file's own
+                // (besideOwnFile): that file's rename is committed first, and the mappings follow it.
                 var raceCopy = IsRaceCopy(request, gamePath);
-                var ownerFile = raceCopy ? journal.Files.FirstOrDefault(file => file.AddedFor == null && file.GamePath == owner)?.RelativePath
+                var ownFile = raceCopy || request.Destination == AnimationDestination.InPlace && besideOwnFile?.Contains(gamePath) == true;
+                var ownerFile = ownFile ? journal.Files.FirstOrDefault(file => file.AddedFor == null && file.GamePath == owner)?.RelativePath
                     ?? throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.") : copies?.From;
                 await StageAddedAsync(gamePath, bytes, mod, root, relative, owner, ownerFile, raceCopy);
                 // The copies made from the original's other files share its game path, each in a file of its own.

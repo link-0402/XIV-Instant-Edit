@@ -104,9 +104,16 @@ internal sealed partial class PortSession
             foreach (var material in item.Materials)
             {
                 material.Option = Moved(material.Option) ?? material.Option;
+                material.CopiedFrom = Moved(material.CopiedFrom) ?? material.CopiedFrom;
                 foreach (var tex in material.Textures)
+                {
                     tex.Option = Moved(tex.Option) ?? tex.Option;
+                    foreach (var change in tex.Changes)
+                        change.Place = Moved(change.Place) ?? change.Place;
+                }
             }
+            foreach (var rows in item.Meta.InPlaces)
+                rows.Place = Moved(rows.Place) ?? rows.Place;
         }
         if (Selection is { Kind: TargetKind.Option } picked && Moved(picked.Option) is { } pickedPlace)
             Selection = Target.ForPackOption(pickedPlace);
@@ -165,7 +172,7 @@ internal sealed partial class PortSession
         }
 
         if (string.IsNullOrEmpty(drop.Place))
-            return HasVariantFiles(from, option) ? new("Variant files can only be placed in options.") : new(null, from, option);
+            return HasVariantFiles(from, option) ? new("Variant files can only be placed in options.") : Checked(new(null, from, option));
         if (Find(drop.Place) is not { } found)
             return new(OptionGone);
         if (found.Option == option)
@@ -177,22 +184,29 @@ internal sealed partial class PortSession
 
     /// <summary>
     /// The move tried on copies of the two groups: refused when a slot of variants would get two of its files
-    /// into one option (the same game file twice), else returned as it was.
+    /// into one option (the same game file twice), or when an item's model or material would meet its own copy
+    /// in one place (see <see cref="WhyNotPlace(PortItem, string)"/>), else returned as it was.
     /// </summary>
     private PackMove Checked(PackMove plan)
     {
+        // Into the default files: only the option's place changes.
+        if (plan.To == null)
+            return Clash(new Dictionary<string, string> { [PackPlace.Of(plan.From!.Id, plan.Option!.Id)] = PackPlace.Default }) is { } why ? new(why) : plan;
+
         var from = plan.From!.Clone();
-        var to = plan.To == plan.From ? from : plan.To!.Clone();
+        var to = plan.To == plan.From ? from : plan.To.Clone();
+        Dictionary<string, string> places;
         if (plan.Option == null)
-            MergeGroup(from, to);
+            places = MergeGroup(from, to);
         else if (plan.Target == null)
         {
             var brought = from.Find(plan.Option.Id)!;
             from.Options.Remove(brought);
             to.Options.Add(brought);
+            places = new() { [PackPlace.Of(from.Id, brought.Id)] = PackPlace.Of(to.Id, brought.Id) };
         }
         else
-            MergeOption(from, from.Find(plan.Option.Id)!, to, to.Find(plan.Target.Id)!);
+            places = MergeOption(from, from.Find(plan.Option.Id)!, to, to.Find(plan.Target.Id)!);
 
         foreach (var slot in VariantSlots().Where(s => s.Group == plan.From!.Id || s.Group == plan.To!.Id))
         {
@@ -201,7 +215,22 @@ internal sealed partial class PortSession
             if (SharesAnOption(after, slot.Slot) && !SharesAnOption(before, slot.Slot))
                 return new($"This would put two {slot.Label} files in the same option.");
         }
-        return plan;
+        return Clash(places) is { } clash ? new(clash) : plan;
+    }
+
+    /// <summary>Why moving places (old place to new) would bring an item's model or material together with its own copy, or null.</summary>
+    private string? Clash(Dictionary<string, string> places) => WhyNotMove(places, _ => true);
+
+    /// <summary>
+    /// Why moving places (old place to new) would bring a part of an item <paramref name="counts"/> together with its own copy
+    /// (see <see cref="WhyNotPlace(PortItem, string)"/>), or null. An open mod's window counts only the items it shows as the user has them.
+    /// </summary>
+    public string? WhyNotMove(IReadOnlyDictionary<string, string> places, Func<PortItem, bool> counts)
+    {
+        foreach (var item in Items)
+            if (Clash(item, (_, set) => set != null && places.TryGetValue(set, out var to) ? to : set) is { } why && counts(item))
+                return why;
+        return null;
     }
 
     /// <summary>Whether two variant files of <paramref name="slot"/> go into the same option of <paramref name="group"/>.</summary>

@@ -26,9 +26,14 @@ internal sealed record LocationPlan(IReadOnlyList<LocationMove> Moves, IReadOnly
 /// </summary>
 internal static class FileLocations
 {
-    public static LocationPlan Plan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys)
+    /// <param name="contentOf">
+    /// With it, one copy per content: every mapping of files with the same content (the same id from it) goes to the
+    /// place of the first one in the mod's order, the default files first. Without it, each option gets its own copy.
+    /// </param>
+    public static LocationPlan Plan(PenumbraModMeta meta, string folder, IReadOnlySet<string> ledgerRelKeys, Func<string, string>? contentOf = null)
     {
         var model = CheckModel.Build(meta, folder);
+        var placeOf = new Dictionary<string, string>(StringComparer.Ordinal);
         var groupNames = new Dictionary<int, string>();
         var usedGroups = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var optionNames = new Dictionary<OptionRef, string>();
@@ -59,6 +64,8 @@ internal static class FileLocations
                 }
                 target = $"{group}/{option}/{gamePath}";
             }
+            if (contentOf is not null && !placeOf.TryAdd(contentOf(mapping.RelPath), target))
+                target = placeOf[contentOf(mapping.RelPath)];
             if (!PathNormalizer.SameRel(mapping.RelPath, target))
                 moves.Add(new LocationMove(mapping.Container.Option, gamePath, mapping.RelPath, target));
         }
@@ -99,10 +106,16 @@ internal static class FileLocations
     /// </summary>
     public static HashSet<string> LedgerKeys(ModProject project)
     {
-        var keys = new HashSet<string>(StringComparer.Ordinal);
         var ledgers = new List<WriteLedger> { project.Sidecar.Ledger };
         if (StudioProjectStore.LoadLedger(project.FolderPath) is { } onDisk)
             ledgers.Add(onDisk);
+        return LedgerKeys(ledgers);
+    }
+
+    /// <summary>The files the given ledgers name, as comparison keys.</summary>
+    internal static HashSet<string> LedgerKeys(IEnumerable<WriteLedger> ledgers)
+    {
+        var keys = new HashSet<string>(StringComparer.Ordinal);
         foreach (var file in ledgers.SelectMany(l => l.Files))
         {
             if (!string.IsNullOrWhiteSpace(file.RelPath))
@@ -114,7 +127,7 @@ internal static class FileLocations
     }
 
     /// <summary>Files moving would break: this plugin's own, and anything under instant_edit.</summary>
-    private static bool Protected(string relPath, IReadOnlySet<string> ledgerRelKeys)
+    internal static bool Protected(string relPath, IReadOnlySet<string> ledgerRelKeys)
     {
         var key = PathNormalizer.RelKey(relPath);
         return ledgerRelKeys.Contains(key)
@@ -258,7 +271,7 @@ internal static class FileLocations
         }
     }
 
-    private static void DeleteCreated(IEnumerable<string> created)
+    internal static void DeleteCreated(IEnumerable<string> created)
     {
         foreach (var path in created)
         {
@@ -267,7 +280,7 @@ internal static class FileLocations
         }
     }
 
-    private static bool SameBytes(string first, string second)
+    internal static bool SameBytes(string first, string second)
     {
         var a = new FileInfo(first);
         var b = new FileInfo(second);

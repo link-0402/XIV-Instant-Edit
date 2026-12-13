@@ -23,8 +23,8 @@ internal sealed class FaceAsymmetryPreviewStore(string configDirectory)
 /// The "Make face asymmetric" workflow: reads the face a character draws, gives each side of the ticked
 /// parts (skin, brows and lashes) its own texture space (<see cref="FaceAsymmetryPlanner"/>), and puts the result in a preview mod, which
 /// is then applied to the source mods or discarded. Previews are remembered across plugin reloads.
-/// With the automatic mode on, each new face of the local player gets a preview once it has loaded,
-/// and a preview goes and is built again when a mod setting change can change its face.
+/// With the automatic mode on, each new face of the local player is written straight into its mods once it has loaded,
+/// as applying a preview writes it, with no preview; a preview made by hand goes when a mod setting change can change its face.
 /// </summary>
 internal sealed class FaceAsymmetryService : IDisposable
 {
@@ -119,7 +119,7 @@ internal sealed class FaceAsymmetryService : IDisposable
         get { lock (_lock) return _lastError; }
     }
 
-    /// <summary> Raised on a worker when the automatic mode made a preview, with what it made. </summary>
+    /// <summary> Raised on a worker when the automatic mode wrote a face, with what it wrote. </summary>
     public event Action<string>? AutomaticallyMade;
 
     /// <summary> Raised on a worker when the automatic mode failed, with why. </summary>
@@ -225,9 +225,11 @@ internal sealed class FaceAsymmetryService : IDisposable
     }
 
     /// <summary>
-    /// One run: reads the face, checks it and makes its preview. The automatic mode skips faces it
-    /// handled or was told to leave alone, and a face its preview already shows; a face other than
-    /// the preview's has the old preview discarded, and the next run builds the new one.
+    /// One run: reads the face, checks it and makes its preview; the automatic mode writes it straight into the mods instead,
+    /// and leaves a face it wrote alone in the character's collection, so undoing the write doesn't bring it back; a write that
+    /// GPose or a cutscene would interrupt waits for the next run. The automatic mode skips faces it
+    /// handled or was told to leave alone, and a face a preview made by hand already shows; a face other than
+    /// the preview's has the old preview discarded, and the next run writes the new one.
     /// </summary>
     private async Task RunAsync(OnScreenObject? given, bool automatic)
     {
@@ -302,9 +304,13 @@ internal sealed class FaceAsymmetryService : IDisposable
             // face's hash from before there were parts. Discards from before that covered the textures marked the model's and material's.
             var alone = FaceAutomationState.SourceHash(FaceSources(captured, face, FaceParts.Skin));
             var older = FaceAutomationState.SourceHash(FaceSources(captured, face, FaceParts.Skin).Take(2));
+            // An automatic write marks the face in the character's collection only: its fix mod may be enabled there alone.
+            var written = automatic
+                ? FaceAutomationState.InCollection(alone, await _framework.RunOnFrameworkThread(() => CollectionOf(actor.ObjectIndex)).ConfigureAwait(false))
+                : string.Empty;
             if (automatic)
                 lock (_lock)
-                    if (!_automation.ShouldRun(model, hash, alone, older))
+                    if (!_automation.ShouldRun(model, hash, alone, older, written))
                         return;
             _busyText = "Checking the face";
             var previewMods = captured.Sources.Values.Select(s => s.ModDirectory).Where(d => d.Length > 0 && HoldsPreview(d))
@@ -312,16 +318,36 @@ internal sealed class FaceAsymmetryService : IDisposable
             var check = await Task.Run(() => FaceAsymmetryPlanner.Check(face, previewMods, captured.Sources, parts, OneSideExtent(model)), token).ConfigureAwait(false);
             string? made = null;
             if (check.Plan is { } plan)
-                made = await CreatePreviewAsync(actor, plan, captured.Sources, alone, token).ConfigureAwait(false);
+            {
+                if (automatic)
+                {
+                    made = await WriteFaceAsync(actor, plan, captured.Sources, token).ConfigureAwait(false);
+                    if (made is null)
+                    {
+                        // GPose or a cutscene began while the face was made: nothing was written, and the run comes again once the player is free.
+                        Schedule(SettleMs);
+                        return;
+                    }
+                }
+                else
+                    made = await CreatePreviewAsync(actor, plan, captured.Sources, alone, token).ConfigureAwait(false);
+            }
+            var marked = false;
             lock (_lock)
             {
-                // A made preview keeps the automatic mode off the face while it lasts; once it goes, the face may get another.
+                // A made preview keeps the automatic mode off the face while it lasts; once it goes, the face may get another. A written
+                // face's files change, so the redraw's run finds it asymmetric; the old files come back only through an undo.
                 if (made is null)
                     _automation.Handled(model, hash);
+                // Undoing an automatic write brings the old files back, which stay alone in this collection until Make asymmetric.
+                if (automatic && made is not null)
+                    marked = _automation.LeftAlone(model, written);
                 _lastCheck = new FaceCheckResult(check, drawn, parts);
                 _lastError = null;
                 _failedDrop = null;
             }
+            if (marked)
+                SaveLeftAlone();
             if (automatic && made is not null)
                 Raise(AutomaticallyMade, made);
         }
@@ -352,25 +378,8 @@ internal sealed class FaceAsymmetryService : IDisposable
     private async Task<string> CreatePreviewAsync(OnScreenObject actor, FaceAsymmetryPlan plan, IReadOnlyDictionary<string, NeckSeamSource> sources,
         string sourceHash, CancellationToken token)
     {
-        _busyText = "Encoding the face textures";
         var id = Guid.NewGuid();
-        var encoded = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
-        var work = Path.Combine(Path.GetTempPath(), "InstantEdit", "face-asymmetry", id.ToString("N"));
-        Directory.CreateDirectory(work);
-        try
-        {
-            for (var i = 0; i < plan.Textures.Count; i++)
-            {
-                var job = plan.Textures[i];
-                encoded[job.GamePath] = await EncodeAsync(job, $"{i}-{NeckSeamFixer.Label(job.Sampler)}", work, token).ConfigureAwait(false);
-            }
-        }
-        finally
-        {
-            try { Directory.Delete(work, true); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log.Debug(e, "Could not remove the face asymmetry work folder."); }
-        }
-
+        var encoded = await EncodeTexturesAsync(plan, token).ConfigureAwait(false);
         var records = FaceAsymmetryPlanner.Records(plan, encoded, sources);
         _busyText = "Reading the face mod's options";
         var warnings = await OptionWarningsAsync(plan, sources).ConfigureAwait(false);
@@ -407,6 +416,72 @@ internal sealed class FaceAsymmetryService : IDisposable
             throw;
         }
         return Status($"Created the preview mod {mod.ModDirectory} in {mod.CollectionName}.", mod.Warnings);
+    }
+
+    /// <summary>
+    /// Encodes the textures and writes the face as applying its preview would, with no preview mod: mod files in place (backed up,
+    /// with one save history row), game files into a new "IE - Face Asymmetry" mod. Returns the status line, or null when GPose or
+    /// a cutscene began meanwhile (<see cref="Occupied"/>), so nothing was written.
+    /// </summary>
+    private async Task<string?> WriteFaceAsync(OnScreenObject actor, FaceAsymmetryPlan plan, IReadOnlyDictionary<string, NeckSeamSource> sources,
+        CancellationToken token)
+    {
+        var encoded = await EncodeTexturesAsync(plan, token).ConfigureAwait(false);
+        var records = FaceAsymmetryPlanner.Records(plan, encoded, sources);
+        _busyText = "Reading the face mod's options";
+        // Read before the write, which may map new files: nothing after a write that succeeded may fail.
+        var optionWarnings = await OptionWarningsAsync(plan, sources).ConfigureAwait(false);
+        // The records are the model, then the textures in the plan's order.
+        List<byte[]> bytes = [plan.Model, .. plan.Textures.Select(job => encoded[job.GamePath])];
+        var writes = PreviewModService.Writes(records.Zip(bytes));
+        token.ThrowIfCancellationRequested();
+        // The run started while the player was free; the write's reload and redraw would get in the way of what began since.
+        if (await _framework.RunOnFrameworkThread(Occupied).ConfigureAwait(false))
+            return null;
+        _busyText = "Writing the face";
+        var result = await _previews.WriteAsync(writes, actor.ObjectIndex, FixModName, "Face asymmetry made by XIV Instant Edit for game files " + actor.Name + " uses.",
+            FixModName, Recheck, new HistoryNote(HistorySource.FaceAsymmetry, "Face asymmetry fix")).ConfigureAwait(false);
+        var model = records[0].Source;
+        return Status(result.Describe("Made automatically"),
+            [.. result.Warnings, .. FaceAsymmetryPlanner.Warnings(model, records.Skip(1).Select(r => r.Source)), .. optionWarnings]);
+    }
+
+    /// <summary> The collection Penumbra draws the object with, on the framework thread; empty when it can't be read. </summary>
+    private Guid CollectionOf(int objectIndex)
+    {
+        try
+        {
+            var (valid, _, (id, _)) = _penumbra.GetCollectionForObject.Invoke(objectIndex);
+            return valid ? id : Guid.Empty;
+        }
+        catch (Exception e)
+        {
+            _log.Debug(e, "Could not read the collection of object {Index} for the face asymmetry.", objectIndex);
+            return Guid.Empty;
+        }
+    }
+
+    /// <summary> Has the texture tools encode the plan's textures in a temporary work folder; keyed by <see cref="FaceTextureJob.GamePath"/>. </summary>
+    private async Task<Dictionary<string, byte[]>> EncodeTexturesAsync(FaceAsymmetryPlan plan, CancellationToken token)
+    {
+        _busyText = "Encoding the face textures";
+        var encoded = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var work = Path.Combine(Path.GetTempPath(), "InstantEdit", "face-asymmetry", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(work);
+        try
+        {
+            for (var i = 0; i < plan.Textures.Count; i++)
+            {
+                var job = plan.Textures[i];
+                encoded[job.GamePath] = await EncodeAsync(job, $"{i}-{NeckSeamFixer.Label(job.Sampler)}", work, token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(work, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { _log.Debug(e, "Could not remove the face asymmetry work folder."); }
+        }
+        return encoded;
     }
 
     /// <summary>
@@ -454,7 +529,7 @@ internal sealed class FaceAsymmetryService : IDisposable
     /// the texture doubled in width, the right half copies the original unchanged, so the original's
     /// own blocks go back in there; a half-extent face's texture keeps its width and is encoded fresh.
     /// </summary>
-    /// <param name="label">A name for the work files, unique within the preview.</param>
+    /// <param name="label">A name for the work files, unique within the run.</param>
     private async Task<byte[]> EncodeAsync(FaceTextureJob job, string label, string work, CancellationToken token)
     {
         var type = TextureType.RgbaTex;
@@ -490,7 +565,7 @@ internal sealed class FaceAsymmetryService : IDisposable
     }
 
     /// <summary> Discards a preview for the automatic mode (not the user's choice, so the face isn't left alone) and schedules the next run. </summary>
-    /// <param name="model">The face model whose marks go, so the face is built again even with the same files; null to keep them.</param>
+    /// <param name="model">The face model whose marks go, so the face is made again even with the same files; null to keep them.</param>
     private async Task DropAsync(PreviewMod preview, string? model)
     {
         _busyText = "Discarding the preview";
@@ -512,7 +587,7 @@ internal sealed class FaceAsymmetryService : IDisposable
     /// <summary>
     /// The setting changes Penumbra reported: one in the collection of the local player's preview, for
     /// a mod among the preview's sources or one that maps its face model or another of its files, discards the
-    /// preview; the next run builds a new one for the face drawn then.
+    /// preview; the next run writes the face drawn then.
     /// </summary>
     private async Task SettingsChangedAsync(string actorName)
     {
@@ -640,7 +715,7 @@ internal sealed class FaceAsymmetryService : IDisposable
         _ = Task.Run(() => RunAsync(null, automatic: true));
     }
 
-    /// <summary> GPose, cutscenes, zoning and combat, where the redraw a preview brings would get in the way. </summary>
+    /// <summary> GPose, cutscenes, zoning and combat, where the redraw a write brings would get in the way. </summary>
     private bool Occupied()
         => _clientState.IsGPosing || _condition[ConditionFlag.InCombat] || _condition[ConditionFlag.BetweenAreas] ||
            _condition[ConditionFlag.BetweenAreas51] || _condition[ConditionFlag.OccupiedInCutSceneEvent] ||

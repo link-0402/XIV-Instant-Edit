@@ -19,6 +19,7 @@ internal static class GroupShrinkReloadScenarios
         public Dictionary<string, string[]>? Loaded = new() { ["Top"] = ["Plain", "Lace"], ["Glow"] = ["Off", "On"], ["Belt"] = ["None", "Gold"] };
         public Dictionary<string, string[]>? AfterReload = new() { ["Top"] = ["Plain"], ["Belt"] = ["None", "Gold"] };
         public readonly Dictionary<Guid, GroupShrinkReload.OwnSettings> Saved = [];
+        public HashSet<string> Single = [];
         public int ReloadThrows;
         public PenumbraApiEc InheritOffResult = PenumbraApiEc.Success;
         public PenumbraApiEc PicksResult = PenumbraApiEc.Success;
@@ -34,6 +35,7 @@ internal static class GroupShrinkReloadScenarios
 
         public string? FolderOf(string modDirectory) => folder;
         public IReadOnlyDictionary<string, string[]>? LoadedGroups(string modDirectory) => Loaded;
+        public IReadOnlySet<string> SingleGroups(string modDirectory) => Single;
         public IEnumerable<Guid> Collections() => [CollectionA, CollectionB, CollectionC];
         public GroupShrinkReload.OwnSettings? Own(Guid collection, string modDirectory) => Saved.GetValueOrDefault(collection);
 
@@ -143,6 +145,27 @@ internal static class GroupShrinkReloadScenarios
         Require(bareThrown && bare.Calls.SequenceEqual(["reload"]), "without own settings a throwing reload is passed on");
 
         KeepingPicks(threeInMeta, warnings, errors);
+        UntouchedSingleGroups(twoInMeta, threeInMeta, warnings, errors);
+    }
+
+    /// <summary>A single-select group that stays so gets its one noted pick back by name, through either reload.</summary>
+    private static void UntouchedSingleGroups(string twoInMeta, string threeInMeta, List<string> warnings, List<string> errors)
+    {
+        warnings.Clear();
+        errors.Clear();
+
+        var shrink = new FakePenumbra(twoInMeta) { Single = ["Top", "Belt"] };
+        shrink.Saved[CollectionA] = new(CollectionA, true, 7, new Dictionary<string, List<string>> { ["Top"] = ["Plain"], ["Belt"] = ["Gold"] });
+        Require(Run(shrink, warnings, errors) == PenumbraApiEc.Success
+                && shrink.Calls.SequenceEqual(["inherit A True", "reload", "inherit A False", "enabled A True", "priority A 7", "picks A Top=Plain", "picks A Belt=Gold"])
+                && errors.Count == 0,
+            "a set-aside reload puts a single-select group's one pick back as it was: " + string.Join(", ", shrink.Calls));
+
+        var reorder = new FakePenumbra(threeInMeta) { Single = ["Top", "Belt"], AfterReload = new() { ["Belt"] = ["Gold", "None"], ["Top"] = ["Lace", "Plain"] } };
+        reorder.Saved[CollectionA] = new(CollectionA, true, 7, new Dictionary<string, List<string>> { ["Top"] = ["Plain"], ["Belt"] = ["None"] });
+        Require(Keeping(reorder, warnings, errors) == PenumbraApiEc.Success
+                && reorder.Calls.SequenceEqual(["reload", "picks A Top=Plain", "picks A Belt=None"]) && errors.Count == 0,
+            "a reorder puts a single-select group's one pick back by name as it was: " + string.Join(", ", reorder.Calls));
     }
 
     /// <summary><see cref="GroupShrinkReload.RunKeepingPicks"/>: a reorder keeps every group, so nothing is set aside and the picks go back by name.</summary>
@@ -183,6 +206,29 @@ internal static class GroupShrinkReloadScenarios
         try { Keeping(bare, warnings, errors); }
         catch (NullReferenceException) { thrown = true; }
         Require(thrown && bare.Calls.SequenceEqual(["reload"]), "without own settings a reorder's throwing reload is passed on");
+
+        SwitchedGroupType(folder, warnings, errors);
+    }
+
+    /// <summary>A group switched between single and multi-select keeps each collection's picks by name: a single-select group the first of them.</summary>
+    private static void SwitchedGroupType(string folder, List<string> warnings, List<string> errors)
+    {
+        Dictionary<string, string[]> Colour() => new() { ["Colour"] = ["Red", "Blue", "Green"] };
+        warnings.Clear();
+        errors.Clear();
+
+        var toMulti = new FakePenumbra(folder) { Loaded = Colour(), AfterReload = Colour() };
+        toMulti.Saved[CollectionA] = new(CollectionA, true, 1, new Dictionary<string, List<string>> { ["Colour"] = ["Blue"] });
+        Require(Keeping(toMulti, warnings, errors) == PenumbraApiEc.Success && toMulti.Calls.SequenceEqual(["reload", "picks A Colour=Blue"]) && errors.Count == 0,
+            "a group made multi-select keeps its picked option by name: " + string.Join(", ", toMulti.Calls));
+
+        var toSingle = new FakePenumbra(folder) { Loaded = Colour(), AfterReload = Colour(), Single = ["Colour"] };
+        toSingle.Saved[CollectionA] = new(CollectionA, true, 1, new Dictionary<string, List<string>> { ["Colour"] = ["Green", "Blue"] });
+        toSingle.Saved[CollectionB] = new(CollectionB, true, 1, new Dictionary<string, List<string>> { ["Colour"] = [] });
+        Require(Keeping(toSingle, warnings, errors) == PenumbraApiEc.Success && toSingle.Calls.SequenceEqual(["reload", "picks A Colour=Blue"])
+                && errors.Count == 0 && warnings.Count == 0,
+            "a group made single-select keeps the first of several picks in its order, and one with none is left on its first option: "
+            + string.Join(", ", toSingle.Calls));
     }
 
     private static PenumbraApiEc Run(FakePenumbra penumbra, List<string> warnings, List<string> errors)

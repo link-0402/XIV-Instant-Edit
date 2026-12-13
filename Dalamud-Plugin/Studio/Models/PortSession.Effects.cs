@@ -57,8 +57,8 @@ internal sealed partial class PortSession
     /// <summary>
     /// Whether the part toggle group made here for a gear item could carry an effect's whole entry: with the effect the
     /// item has, by the rows its save hands the group; without one, as if it were given one
-    /// (<see cref="SetupEffectPlan.PartsCarry"/>). An open mod asks before it lets that group pass
-    /// (<see cref="SetupEffectPlan.ModProblem"/>). Worked out once per edit.
+    /// (<see cref="SetupEffectPlan.PartsCarry"/>); one left out (<see cref="PartsSetup"/>) is not made, so it carries. An open
+    /// mod asks before it lets that group pass (<see cref="SetupEffectPlan.ModProblem"/>). Worked out once per edit.
     /// </summary>
     public bool PartsCarryEffect(PortItem item, bool inOption)
     {
@@ -79,6 +79,9 @@ internal sealed partial class PortSession
 
         bool Carries()
         {
+            // A group left out is not made, so nothing stands in the effect's way.
+            if (PartsSetup(item) is { LeftOut: true })
+                return true;
             if (item.Subject is not GearSubject gear || SetupEffectPlan.TargetOf(item.Subject) is not { } target || ItemRequest(item) is not { } request)
                 return true;
             if (request.Effect != null)

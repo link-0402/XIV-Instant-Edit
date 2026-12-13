@@ -32,7 +32,8 @@ internal sealed partial class TextureEditorWindow
     private const int RowPairs = 16;
 
     // After and PreviewRect: the fill's undo tiles and the preview it refreshed, made on the worker so an 8K fill doesn't stall a frame.
-    private sealed record Filled(int Generation, PaintEdit Edit, IReadOnlyDictionary<int, byte[]> After, PixelRect PreviewRect);
+    // Layer: the overlay layer it filled; null for the texture.
+    private sealed record Filled(int Generation, PaintEdit Edit, IReadOnlyDictionary<int, byte[]> After, PixelRect PreviewRect, OverlayLayer? Layer);
 
     // Kept while the window is open, also from one texture to the next.
     private readonly BrushSettings brush = new();
@@ -41,6 +42,9 @@ internal sealed partial class TextureEditorWindow
     private float fillTolerance = 10;
     private bool fillContiguous = true;
     private PaintStroke? stroke;
+    // The overlay layers the stroke and the fill paint on; null for the texture.
+    private OverlayLayer? strokeLayer;
+    private OverlayLayer? fillLayer;
     private PixelRect strokeDirty;
     private Vector2? strokeLast;
     private Task<Filled>? filling;
@@ -48,7 +52,8 @@ internal sealed partial class TextureEditorWindow
     private IReadOnlyList<TextureAdjustment>? stackBefore;
 
     private bool CanEdit => TextureEditorStatus.CanEdit(saving != null, filling != null);
-    private bool CanPaint => TextureEditorStatus.CanPaint(saving != null, filling != null, before, MaskPending);
+    private bool CanPaint => TextureEditorStatus.CanPaint(saving != null, filling != null, before, MaskPending,
+        targetOff: document is { } doc && TargetCard(doc) is { Enabled: false });
 
     private Vector4 BrushColour
     {
@@ -95,17 +100,19 @@ internal sealed partial class TextureEditorWindow
         if (!panel.Success)
             return;
         using (ImRaii.ItemWidth(ImGui.GetContentRegionAvail().X))
-            DrawToolSettings();
+            DrawToolSettings(doc);
         ImGui.Spacing();
         DrawMaskPanel();
         ImGui.Spacing();
         DrawAdjustments(doc);
     }
 
-    private void DrawToolSettings()
+    private void DrawToolSettings(TextureEditorDocument doc)
     {
         Lu.SectionHeader(ToolButtons.First(button => button.Tool == tool).Label);
         using var disabled = ImRaii.Disabled(!CanEdit || stroke != null);
+        PaintOnRow(doc);
+        var target = TargetCard(doc);
         if (tool != EditorTool.Eraser)
         {
             ImGui.AlignTextToFramePadding();
@@ -135,8 +142,11 @@ internal sealed partial class TextureEditorWindow
         }
         if (tool == EditorTool.Picker)
             Lu.HintWrapped("Click the texture to take its colour.");
-        else
+        // On an overlay, its card's Paints decide the channels.
+        else if (target is null)
             ChannelsRow();
+        if (target is { ShownMirror: OverlayMirror.Both })
+            ImGui.TextColored(Theme.Muted, "Shows on both sides.");
     }
 
     /// <summary> The channels the tools paint; the others stay as they are. </summary>
@@ -259,7 +269,7 @@ internal sealed partial class TextureEditorWindow
         if (!pressed || !overImage)
             return;
         if (tool == EditorTool.Picker && CanEdit)
-            brush.Colour = doc.BasePixel(at.X, at.Y);
+            brush.Colour = TargetCard(doc)?.Layer.Pick(at.X, at.Y) ?? doc.BasePixel(at.X, at.Y);
         else if (tool == EditorTool.Fill && CanPaint)
             StartFill(doc, at.X, at.Y);
     }
@@ -267,7 +277,11 @@ internal sealed partial class TextureEditorWindow
     private void BeginStroke(TextureEditorDocument doc, Vector2 texel)
     {
         FlushStackStep(doc);
-        stroke = new PaintStroke(doc.BeginPaint(), doc.Original, brush, tool == EditorTool.Eraser ? PaintTool.Eraser : PaintTool.Brush, paintMask);
+        var paintTool = tool == EditorTool.Eraser ? PaintTool.Eraser : PaintTool.Brush;
+        strokeLayer = TargetCard(doc)?.Layer;
+        stroke = strokeLayer is { } layer
+            ? PaintStroke.OnLayer(layer.Full, brush, paintTool, paintMask)
+            : new PaintStroke(doc.BeginPaint(), doc.Original, brush, paintTool, paintMask);
         strokeDirty = PixelRect.Empty;
         strokeLast = null;
         ContinueStroke(doc, texel);
@@ -283,7 +297,10 @@ internal sealed partial class TextureEditorWindow
         if (dirty.IsEmpty)
             return;
         strokeDirty = strokeDirty.Union(dirty);
-        PaintChanged(doc, dirty);
+        if (strokeLayer is { } layer)
+            LayerChanged(doc, layer, dirty);
+        else
+            PaintChanged(doc, dirty);
     }
 
     /// <summary> The mouse let go: the stroke becomes one undo step. </summary>
@@ -291,9 +308,15 @@ internal sealed partial class TextureEditorWindow
     {
         if (stroke is null)
             return;
-        if (document is { Painted: { } painted } && !strokeDirty.IsEmpty)
-            history.RecordPaint(painted, stroke.Before, strokeDirty);
+        if (!strokeDirty.IsEmpty)
+        {
+            if (strokeLayer is { } layer)
+                history.RecordPaint(layer.Full, stroke.Before, strokeDirty, layer);
+            else if (document is { Painted: { } painted })
+                history.RecordPaint(painted, stroke.Before, strokeDirty);
+        }
         stroke = null;
+        strokeLayer = null;
         strokeLast = null;
         strokeDirty = PixelRect.Empty;
     }
@@ -301,19 +324,22 @@ internal sealed partial class TextureEditorWindow
     private void StartFill(TextureEditorDocument doc, int x, int y)
     {
         FlushStackStep(doc);
-        var painted = doc.BeginPaint();
+        var layer = TargetCard(doc)?.Layer;
+        var painted = layer?.Full ?? doc.BeginPaint();
         var settings = brush.Clone();
         var tolerance = TextureEditorStatus.FillTolerance((int)MathF.Round(fillTolerance));
         var contiguous = fillContiguous;
         var mask = paintMask;
         var started = generation;
+        fillLayer = layer;
         // A live compose already reading the texture must not reach the character with half a fill; none starts until it's done.
         doc.Touch();
         filling = Task.Run(() =>
         {
-            var edit = FloodFill.Run(painted, x, y, settings, tolerance, contiguous, mask);
-            // Nothing else writes the painted copy or its preview while the fill runs.
-            return new Filled(started, edit, EditHistory.AfterTiles(painted, edit.Before), doc.RefreshPreview(edit.Dirty));
+            var edit = FloodFill.Run(painted, x, y, settings, tolerance, contiguous, mask, over: layer != null);
+            // Nothing else writes the painted copy, the layer or their previews while the fill runs.
+            var previewRect = layer?.RefreshPreview(edit.Dirty) ?? doc.RefreshPreview(edit.Dirty);
+            return new Filled(started, edit, EditHistory.AfterTiles(painted, edit.Before), previewRect, layer);
         });
     }
 
@@ -322,7 +348,9 @@ internal sealed partial class TextureEditorWindow
         if (filling is not { IsCompleted: true } done)
             return;
         filling = null;
-        if (document is not { Painted: { } painted } doc)
+        var layer = fillLayer;
+        fillLayer = null;
+        if (document is not { } doc || layer is null && doc.Painted is null)
             return;
         if (!done.IsCompletedSuccessfully)
         {
@@ -330,8 +358,19 @@ internal sealed partial class TextureEditorWindow
             log.Warning(error!, "The Texture Editor could not fill.");
             Say(Theme.Error, $"Could not fill: {error?.Message}");
             // It may have stopped partway: the canvas and the character show the texture as it is now.
-            PaintChanged(doc, new PixelRect(0, 0, painted.Width, painted.Height));
-            cropStale = true;
+            var whole = new PixelRect(0, 0, doc.Original.Width, doc.Original.Height);
+            if (layer != null)
+            {
+                layer.RefreshPreview(whole);
+                doc.Touch();
+                RecomposePreview();
+                schedule.Changed(Environment.TickCount64);
+            }
+            else
+            {
+                PaintChanged(doc, whole);
+                cropStale = true;
+            }
             return;
         }
         if (done.Result.Generation != generation)
@@ -342,9 +381,9 @@ internal sealed partial class TextureEditorWindow
             schedule.Changed(Environment.TickCount64);
             return;
         }
-        history.RecordPaint(done.Result.Edit.Before, done.Result.After, done.Result.Edit.Dirty);
+        history.RecordPaint(done.Result.Edit.Before, done.Result.After, done.Result.Edit.Dirty, layer);
         doc.Touch();
-        ShowPaint(doc, done.Result.Edit.Dirty, done.Result.PreviewRect);
+        ShowPaint(doc, done.Result.Edit.Dirty, done.Result.PreviewRect, layer != null && ShowsMirrored(doc, layer));
     }
 
     // ---- Undo and redo ----
@@ -366,10 +405,18 @@ internal sealed partial class TextureEditorWindow
         if (document is not { } doc || !(undo ? CanUndo : CanRedo))
             return;
         FlushStackStep(doc);
+        // Where the paint target's card sits, and the layers the stack holds, so the target can follow Load another file undone.
+        var targetIndex = TargetCard(doc) is { } card ? doc.Stack.IndexOf(card) : -1;
+        var layersBefore = doc.Stack.OfType<OverlayAdjustment>().Select(overlay => overlay.Layer).ToList();
         if ((undo ? history.Undo(doc) : history.Redo(doc)) is not { } result)
             return;
         if (result.Stack)
+        {
+            paintTarget = OverlayLayer.FollowSwap(doc.Stack, paintTarget, targetIndex, layersBefore);
+            // The history's copies of the cards may be from before the texture's verdicts arrived.
+            SyncOverlays(doc);
             RecomposePreview();
+        }
         else
         {
             RecomposePreviewRect(result.PreviewRect);
@@ -405,9 +452,11 @@ internal sealed partial class TextureEditorWindow
     private void DropEdits()
     {
         stroke = null;
+        strokeLayer = null;
         strokeLast = null;
         strokeDirty = PixelRect.Empty;
         filling = null;
+        fillLayer = null;
         stackBefore = null;
         history.Clear();
     }

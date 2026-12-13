@@ -79,6 +79,32 @@ internal static class RaceExportScenarios
                 EqdpEntries(optionMeta["DefaultData"]).SequenceEqual([0b0000]) && Eqdp(Option(optionMeta, "Fit", "Other")).Length == 0,
             "scaled export: only the option holding the file gets the entry, with the default data's material flag");
 
+        // A variant in a new group outranks the option the model came from, which stays on beside it: its entry
+        // keeps that option's material flag, and needs none when that option already turns the model flag on.
+        var looks = Files((RacePath, "Files/a.mdl"));
+        looks["Manipulations"] = new JsonArray(ModelFlag(0b0100));
+        var variantMeta = Metadata(null, Group("Looks", ("A", looks)), Group("Variant", ("V", Files((RacePath, "Files/v.mdl")))));
+        Require(RaceExportService.EnsureRaceModelEqdpMeta(variantMeta, RacePath, "Files/v.mdl", 801, 0,
+                    Option(variantMeta, "Looks", "A").AsObject()) &&
+                EqdpEntries(Option(variantMeta, "Variant", "V")).SequenceEqual([0b1100]) &&
+                EqdpEntries(Option(variantMeta, "Looks", "A")).SequenceEqual([0b0100]),
+            "scaled export: a variant in another group gets the source option's material flag");
+        var looksOn = Files((RacePath, "Files/a.mdl"));
+        looksOn["Manipulations"] = new JsonArray(ModelFlag(0b1100));
+        variantMeta = Metadata(null, Group("Looks", ("A", looksOn)), Group("Variant", ("V", Files((RacePath, "Files/v.mdl")))));
+        Require(!RaceExportService.EnsureRaceModelEqdpMeta(variantMeta, RacePath, "Files/v.mdl", 801, 0,
+                    Option(variantMeta, "Looks", "A").AsObject()) &&
+                Eqdp(Option(variantMeta, "Variant", "V")).Length == 0,
+            "scaled export: a variant in another group needs no entry when the source option turns the model flag on");
+        // A sibling in the source option's own group is on instead of it, so the source's entry doesn't count there.
+        var sibling = Files((RacePath, "Files/a.mdl"));
+        sibling["Manipulations"] = new JsonArray(ModelFlag(0b1100));
+        variantMeta = Metadata(null, Group("Looks", ("A", sibling), ("Large", Files((RacePath, "Files/large.mdl")))));
+        Require(RaceExportService.EnsureRaceModelEqdpMeta(variantMeta, RacePath, "Files/large.mdl", 801, 0,
+                    Option(variantMeta, "Looks", "A").AsObject()) &&
+                EqdpEntries(Option(variantMeta, "Looks", "Large")).SequenceEqual([0b1000]),
+            "scaled export: an option in the source option's own group gets the game's material flag");
+
         var untouched = Metadata(Files((RacePath, "Files/miqo.mdl"), (TopPath, "Files/top.mdl")));
         var before = untouched.ToJsonString();
         Require(!RaceExportService.EnsureRaceModelEqdpMeta(untouched, RacePath, "Files/other.mdl", 801, 1) &&

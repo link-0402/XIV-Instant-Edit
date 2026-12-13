@@ -91,6 +91,7 @@ internal static class AnimationTimelineCommitFixture
 
             PerFileCopies(root, check, reject);
             AttachOverrides(root, check, reject);
+            RetimedTimelines(root, check, reject);
         }
         finally
         {
@@ -99,6 +100,54 @@ internal static class AnimationTimelineCommitFixture
     }
 
     private static byte[] Reverse(byte[] bytes) => [.. bytes.Reverse()];
+
+    /// <summary>
+    /// An expression's timeline retimed for a moving face saved in place: added only where the face's own file is mapped, not in an option
+    /// holding another face file at that path; a mod that maps the timeline already, an off option too, would refuse the save's mapping, so
+    /// the save keeps it; and the mod's own timeline is written over only when every option mapping it holds this face's file.
+    /// </summary>
+    private static void RetimedTimelines(string parent, Action<bool, string> check, Action<Action, string> reject)
+    {
+        var root = Path.Combine(parent, "Retimed");
+        Directory.CreateDirectory(root);
+        const string face = "chara/human/c0801/animation/f0002/nonresident/smile.pap";
+        const string tmb = "chara/action/facial/pose/smile.tmb";
+        const string added = "instant_edit/chara/action/facial/pose/smile.tmb";
+        static JsonObject Option(string name, JsonObject files) => new() { ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = name, ["Files"] = files };
+        var meta = ModMetadata.CreateV4ModMetadata("Face Mod", "Author", "Description", "1.0", new JsonObject
+        {
+            ["Files"] = new JsonObject { [face] = "faces/smile_a.pap" }, ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray(),
+        });
+        meta["Groups"] = new JsonArray(new JsonObject
+        {
+            ["Type"] = "Multi", ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Faces",
+            ["Options"] = new JsonArray(
+                Option("Same face", new JsonObject { [face] = "faces/smile_a.pap" }),
+                Option("Other face", new JsonObject { [face] = "faces/smile_b.pap" }),
+                Option("Old timeline", new JsonObject { [tmb] = "old/smile.tmb" })),
+        });
+        var metaPath = Path.Combine(root, "meta.json");
+        File.WriteAllText(metaPath, meta.ToJsonString());
+
+        check(ModMetadata.MapsGamePath(meta, tmb) && !ModMetadata.MapsGamePath(meta, "chara/action/facial/pose/grin.tmb"),
+            "retimed timeline: a timeline path an off option maps counts as mapped by the mod");
+        reject(() => ModMetadata.AddAnimationResourceMapping(root, face, tmb, added),
+            "retimed timeline: mapped wherever the face's game path is, an off option mapping the timeline refuses the save's mapping");
+        ModMetadata.AddAnimationResourceMapping(root, face, tmb, added, "faces/smile_a.pap");
+        var mapped = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+        JsonNode? In(int option) => mapped["Groups"]![0]!["Options"]![option]!["Files"]![tmb];
+        check(mapped["DefaultData"]!["Files"]![tmb]?.GetValue<string>() == added && In(0)?.GetValue<string>() == added && In(1) is null &&
+              In(2)?.GetValue<string>() == "old/smile.tmb",
+            "retimed timeline: mapped beside the face's own file only, not in an option holding another face file, other options as they were");
+        check(ModMetadata.MappedOnlyBeside(mapped, tmb, added, face, "faces/smile_a.pap") &&
+              !ModMetadata.MappedOnlyBeside(mapped, tmb, added, face, "faces/smile_b.pap") &&
+              !ModMetadata.MappedOnlyBeside(mapped, tmb, "old/smile.tmb", face, "faces/smile_a.pap") &&
+              !ModMetadata.MappedOnlyBeside(mapped, tmb, "missing.tmb", face, "faces/smile_a.pap"),
+            "retimed timeline: the mod's own goes only with this face's file when every option mapping it maps that file too");
+        mapped["Groups"]![0]!["Options"]![1]!["Files"]![tmb] = added;
+        check(!ModMetadata.MappedOnlyBeside(mapped, tmb, added, face, "faces/smile_a.pap"),
+            "retimed timeline: one an option for another face file shares isn't written over");
+    }
 
     /// <summary>
     /// A placed prop's attach override goes into every option that maps the animation. An option that already

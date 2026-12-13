@@ -40,6 +40,9 @@ internal sealed class ModelInspector
         _meta     = new ItemMetaPanel(host, session);
     }
 
+    /// <summary>Opens a Parts group from a model's part tags; no button where it is null.</summary>
+    public Action<PartsGroupView>? OpenParts { get; set; }
+
     public void Draw()
     {
         if (_session.Selection is not { } sel || _session.FindItem(sel.Item) is not { } item)
@@ -48,6 +51,78 @@ internal sealed class ModelInspector
             return;
         }
 
+        // Picked in an option's view: the option's own metadata is edited there; a part from underneath is only shown.
+        var access = _session.Access;
+        if (access != null && sel.Kind == TargetKind.Meta)
+        {
+            _meta.Draw(item, access);
+            return;
+        }
+        if (access is { OwnFile: { } file })
+        {
+            // The option's own file for the slot: the slot itself stays the one underneath.
+            ImGui.TextColored(Theme.Muted, "Only in " + _session.Label(access.Viewed));
+            Lu.LabeledValue("File", Path.GetFileName(file), file);
+            using (Lu.Disabled(ReadOnlyUi.Active))
+            {
+                if (Lu.IconTextButton(FontAwesomeIcon.FolderOpen, "Choose file", "Picks another file for this option."))
+                    BrowseIn(item, sel, access.Viewed);
+                ImGui.SameLine();
+                if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Use the one underneath", "Takes out this option's own file."))
+                    _session.UseUnderneath(sel, access.Viewed);
+            }
+            ImGui.Separator();
+            using (ReadOnlyUi.Begin())
+            using (Lu.Disabled(true))
+                DrawSelected(item, sel);
+            return;
+        }
+        if (access is { ReadOnly: true })
+        {
+            DrawFrom(item, sel, access);
+            using (ReadOnlyUi.Begin())
+            using (Lu.Disabled(true))
+                DrawSelected(item, sel);
+            return;
+        }
+        DrawSelected(item, sel);
+    }
+
+    /// <summary>
+    /// Above a part an option's view shows from underneath: where it comes from, and "Change in this option": a material
+    /// is copied now, a model or a texture takes a file picked for the option.
+    /// </summary>
+    private void DrawFrom(PortItem item, Target sel, PlaceAccess access)
+    {
+        ImGui.TextColored(Theme.Muted, "From " + access.FromLabel);
+        if (access.FromFile is { } fromFile)
+            Lu.LabeledValue("File", Path.GetFileName(fromFile), fromFile);   // that option's own file, not the slot's below
+        bool copied = sel.Kind == TargetKind.Material;
+        var why = access.WhyNot;
+        var help = copied ? $"Gives {_session.Label(access.Viewed)} its own copy." : $"Picks a file for {_session.Label(access.Viewed)}.";
+        using (Lu.Disabled(ReadOnlyUi.Active))
+            if (Lu.IconTextButton(FontAwesomeIcon.Copy, "Change in this option", why ?? help, enabled: why == null))
+            {
+                if (copied)
+                    _session.ChangeIn(sel, access.Viewed);
+                else
+                    BrowseIn(item, sel, access.Viewed);
+            }
+        ImGui.Separator();
+    }
+
+    /// <summary>Picks the file option <paramref name="place"/> has for the model or texture slot <paramref name="sel"/> names.</summary>
+    private void BrowseIn(PortItem item, Target sel, string place)
+    {
+        if (sel.Kind == TargetKind.Model && sel.Index >= 0 && sel.Index < item.Models.Count)
+            _tree.BrowseModelIn(item, item.Models[sel.Index], place);
+        else if (sel.Kind == TargetKind.Texture && sel.Index >= 0 && sel.Index < item.Materials.Count
+                 && sel.SubIndex >= 0 && sel.SubIndex < item.Materials[sel.Index].Textures.Count)
+            _tree.BrowseTextureIn(item, item.Materials[sel.Index], item.Materials[sel.Index].Textures[sel.SubIndex], place);
+    }
+
+    private void DrawSelected(PortItem item, Target sel)
+    {
         switch (sel.Kind)
         {
             case TargetKind.Model when sel.Index >= 0 && sel.Index < item.Models.Count:
@@ -147,7 +222,7 @@ internal sealed class ModelInspector
         Lu.LabeledValue("Materials", subject.MaterialFolder(subject.BaseRace), "Every .mtrl file for this item goes here.");
         Lu.LabeledValue("Textures", subject.TextureFolder);
         PackPlaceUi.Row(_session, "##itemplace", item.Meta.Option ?? PackPlace.Default, null, p => _session.SetPlace(item, p ?? PackPlace.Default),
-            "Where the item goes in the mod.");
+            "Where the item goes in the mod.", p => _session.WhyNotPlace(item, p ?? PackPlace.Default));
 
         ImGui.Spacing();
         Lu.Label("Setup");
@@ -305,7 +380,7 @@ internal sealed class ModelInspector
             ImGui.TextColored(Theme.Warn, "no — the game may not load this");
         if (!model.UseVariants || model.UseDummy)
             PackPlaceUi.Row(_session, "##modelplace", model.Option, $"With the item ({_session.Label(_session.PlaceOf(item))})", p => _session.SetPlace(model, p),
-                "Where this race's model goes in the mod.");
+                "Where this race's model goes in the mod.", p => _session.WhyNotPlace(model, p));
 
         ImGui.Spacing();
         Lu.Label("Source", "Where this race's .mdl comes from.");
@@ -335,6 +410,8 @@ internal sealed class ModelInspector
             DrawModelVariants(item, model, drop);
         else
             DrawFileSource(item, model, drop);
+        if (mode != 2 && subject is GearSubject gear)
+            DrawPartTags(model, gear);
 
         if (!subject.MultiRace || PortSession.IsBaseRace(item, model.RaceGender))
             return;
@@ -348,13 +425,55 @@ internal sealed class ModelInspector
         ImGui.PopStyleColor();
     }
 
+    /// <summary>
+    /// The part tags of a gear model's files: those of its slot make the Parts group, which opens from here where the
+    /// window can; another slot's are named with the tag they need here.
+    /// </summary>
+    private void DrawPartTags(RaceModelEntry model, GearSubject gear)
+    {
+        var paths = (model.UseVariants ? model.VariantPaths : [model.SourcePath]).Where(p => !string.IsNullOrWhiteSpace(p)).ToList();
+        if (paths.Count == 0)
+            return;
+        var slot = gear.Item.Slot;
+        var tags = PartsGroupViews.TagsOf(slot, paths.SelectMany(p => _host.ModelFiles.Read(p).Attributes));
+        var prefix = SlotInfo.VariantAttributePrefix(slot);
+
+        ImGui.Spacing();
+        Lu.Label("Parts");
+        if (tags.Letters.Count > 0)
+        {
+            ImGui.TextWrapped($"{tags.Letters.Count} part tag(s): {string.Join(", ", tags.Letters.Select(l => $"{prefix}{l}"))}");
+            if (OpenParts is { } open && _session.FindPartsGroup(PartToggleGroups.IdFor(slot, gear.Item.ModelId)) is { } view
+                && Lu.IconTextButton(FontAwesomeIcon.CheckSquare, $"Open {view.Name}"))
+                open(view);
+        }
+        else
+        {
+            ImGui.TextUnformatted("No part tags on this model.");
+            ImGui.TextColored(Theme.Muted, $"Tag mesh parts {prefix}a to {prefix}j in Blender.");
+        }
+        foreach (var (tag, renamed) in tags.OtherSlot)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Text, Theme.Warn);
+            ImGui.TextWrapped($"{tag} is another slot's tag. Use {renamed} here.");
+            ImGui.PopStyleColor();
+        }
+    }
+
     /// <summary>File mode: one .mdl copied into the mod, with its mesh parts pointed at this item's materials.</summary>
     private void DrawFileSource(PortItem item, RaceModelEntry model, FileDropRule drop)
     {
         Lu.Label("File");
         string src = model.SourcePath;
         if (LocalWidgets.PathPicker("ModelSrc", ref src, "path to a .mdl file", PathKind.File, "Model files{.mdl}",
-                picked => { model.SourcePath = picked; model.IsVanillaDummy = false; _session.MarkDirty(); _tree.FitNewModel(item, new[] { picked }); },
+                picked =>
+                {
+                    model.SourcePath = picked;
+                    model.IsVanillaDummy = false;
+                    _session.MarkDirty();
+                    if (!model.IsOptionCopy)   // an option's copy changes only its file
+                        _tree.FitNewModel(item, new[] { picked });
+                },
                 "Local .mdl copied into the mod at the game path above.", drop: drop))
         {
             model.SourcePath = src;
@@ -716,7 +835,7 @@ internal sealed class ModelInspector
         }
 
         PackPlaceUi.Row(_session, "##materialplace", mat.Option, $"With the item ({_session.Label(_session.PlaceOf(item))})", p => _session.SetPlace(mat, p),
-            "Where its .mtrl files and textures go in the mod.");
+            "Where its .mtrl files and textures go in the mod.", p => _session.WhyNotPlace(mat, p));
 
         Lu.Label("Mesh slot", "Material slots follow the tree order. Reorder with the buttons below.");
         ImGui.TextUnformatted($"{index + 1}");
@@ -816,7 +935,7 @@ internal sealed class ModelInspector
         {
             ImGui.Spacing();
             PackPlaceUi.Row(_session, "##texplace", tex.Option, $"With its material ({_session.Label(_session.PlaceOf(item, mat))})", p => _session.SetPlace(tex, p),
-                "Where this texture goes in the mod.");
+                "Where this texture goes in the mod.", p => _session.WhyNotPlace(tex, p));
         }
 
         ImGui.Spacing();

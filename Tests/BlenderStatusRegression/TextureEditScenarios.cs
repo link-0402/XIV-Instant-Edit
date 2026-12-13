@@ -82,11 +82,14 @@ internal static partial class TextureEditScenarios
             await ResizeAndEncodingAsync(Path.Combine(root, "resize"));
             await VersionsAsync(Path.Combine(root, "versions"));
             await HistoryAsync(Path.Combine(root, "history"));
+            WriteChains(Path.Combine(root, "write-chains"));
+            await OwnWritesAsync(Path.Combine(root, "own-writes"));
             await IncompleteSessionAsync(Path.Combine(root, "incomplete"));
             await VanillaAsync(Path.Combine(root, "vanilla"));
             await VariantsAsync(Path.Combine(root, "variants"));
             await VanillaVariantAsync(Path.Combine(root, "vanilla-variant"));
             await OwnOptionVariantAsync(Path.Combine(root, "own-option-variant"));
+            await MultiPathOwnOptionVariantAsync(Path.Combine(root, "multi-path-own-option-variant"));
             await WatcherAsync(Path.Combine(root, "watcher"));
             await UnchangedFilesAsync(Path.Combine(root, "unchanged"));
             await RestartAsync(Path.Combine(root, "restart"));
@@ -291,6 +294,454 @@ internal static partial class TextureEditScenarios
         await f.Service.RestoreAsync(id);
         Check(f.Backend.Commits == 5 && history.Entries.Count == 1 && Row().Saves.Count == 3 && Row().Files[0].AfterHash == hashes[3],
             "undoing a drop and restoring a backup add nothing to the history");
+    }
+
+    private const string TestRelative = "Files/chara/test.tex";
+
+    /// <summary>A history entry for one of the plugin's own writes to a file of the fixture's mod; <paramref name="modRoot"/> "" leaves Penumbra's folder out.</summary>
+    private static HistoryEntry OwnWrite(HistorySource source, Fixture f, string relativePath, string before, string after,
+        HistoryState state = HistoryState.Done, string? modRoot = null) => new()
+    {
+        Source = source, Label = "Own write", ModDirectory = "Mod", ModName = "Mod", At = DateTimeOffset.UtcNow, LastAt = DateTimeOffset.UtcNow, State = state,
+        Files = [new HistoryFile
+        {
+            ModDirectory = "Mod", ModName = "Mod", ModRoot = modRoot ?? Path.GetDirectoryName(f.Backend.ModRoot)!, RelativePath = relativePath,
+            BeforeHash = before, AfterHash = after,
+        }],
+    };
+
+    /// <summary>Which history entries are writes to a session's file, and which chains of them lead from one hash to another.</summary>
+    private static void WriteChains(string root)
+    {
+        var modRoot = Path.Combine(root, "Penumbra");
+        var file = Path.Combine(modRoot, "Mod", "Files", "chara", "test.tex");
+        Check(TextureWriteChain.IsFile(new HistoryFile { ModRoot = modRoot.ToUpperInvariant(), ModDirectory = "Mod", RelativePath = "files/chara/TEST.tex" },
+                file, "Elsewhere", "Files/other.tex"),
+            "write chains: a history file with Penumbra's folder matches by full path, ignoring case");
+        Check(TextureWriteChain.IsFile(new HistoryFile { ModDirectory = "mod", RelativePath = "./Files\\Chara\\TEST.tex" }, file, "Mod", "Files/chara/test.tex") &&
+              TextureWriteChain.IsFile(new HistoryFile { ModDirectory = "Mod", RelativePath = "/Files/chara/test.tex" }, "", "Mod", "Files\\chara\\test.tex"),
+            "write chains: without it, the mod and the path inside it match with either slash and any case");
+        Check(!TextureWriteChain.IsFile(new HistoryFile { ModDirectory = "Other", RelativePath = TestRelative }, file, "Mod", TestRelative) &&
+              !TextureWriteChain.IsFile(new HistoryFile { ModRoot = modRoot, ModDirectory = "Mod", RelativePath = "Files/chara/other.tex" }, file, "Mod", TestRelative),
+            "write chains: another mod's file or another file in the mod doesn't match");
+
+        HistoryEntry Entry(HistorySource source, string before, string after, HistoryState state = HistoryState.Done, string relative = TestRelative) => new()
+        {
+            Source = source, State = state,
+            Files = [new HistoryFile { ModRoot = modRoot, ModDirectory = "Mod", RelativePath = relative, BeforeHash = before, AfterHash = after }],
+        };
+        var session = Entry(HistorySource.TextureSession, "", "");
+        session.Saves = [new HistorySave { BeforeHash = "DD", AfterHash = "EE" }];
+        HistoryEntry[] entries =
+        [
+            Entry(HistorySource.NeckSeam, "AA", "BB"),
+            Entry(HistorySource.SkinSeam, "BB", "CC"),
+            Entry(HistorySource.Material, "CC", "DD", HistoryState.Undone),
+            Entry(HistorySource.NeckSeam, "CC", "ZZ", relative: "Files/chara/other.tex"),
+            Entry(HistorySource.Compression, "XX", "AA"),
+            Entry(HistorySource.Refit, "CC", "RR"),
+            Entry(HistorySource.Refit, "SS", "CC", HistoryState.Undone),
+            session,
+        ];
+        bool Reaches(string from, string to) => TextureWriteChain.Reaches(entries, file, "Mod", TestRelative, from, to);
+        Check(Reaches("AA", "CC") && Reaches("aa", "cc") && !Reaches("CC", "AA"),
+            "write chains: two writes one after the other lead on, and a done write doesn't lead back");
+        Check(Reaches("AA", "DD") && Reaches("DD", "CC"), "write chains: an undone write leads both ways");
+        Check(Reaches("AA", "XX") && Reaches("XX", "AA"), "write chains: a compression leads back too, as Restore originals writes the original outside the history");
+        Check(Reaches("AA", "EE"), "write chains: a texture row's saves are writes too");
+        Check(!Reaches("CC", "RR") && !Reaches("RR", "CC") && !Reaches("CC", "SS") && !Reaches("SS", "CC") &&
+              !TextureWriteChain.StartsFrom(entries, file, "Mod", TestRelative, "RR"),
+            "write chains: a refit, done or undone, leads nowhere");
+        Check(!Reaches("CC", "ZZ") && !Reaches("", "CC") && !Reaches("AA", "") && !Reaches("AA", "QQ"),
+            "write chains: another file's write, an empty hash or a hash no write left lead nowhere");
+        Check(TextureWriteChain.StartsFrom(entries, file, "Mod", TestRelative, "cc") && !TextureWriteChain.StartsFrom(entries, file, "Mod", TestRelative, "ZZ") &&
+              !TextureWriteChain.StartsFrom(entries, file, "Mod", TestRelative, ""),
+            "write chains: a chain can start only where a write to the file found it");
+    }
+
+    /// <summary>
+    /// The plugin's own features rewriting a session's file (Optimize textures, fixes, undos) don't stop the session:
+    /// the history shows the change, and the session takes the file as its last save.
+    /// </summary>
+    private static async Task OwnWritesAsync(string root)
+    {
+        var bc7 = (uint)TexFile.TextureFormat.BC7;
+        var history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "adopted"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 80));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var compressed = Tex(bc7, 8, 8, 4, 81);
+            File.WriteAllBytes(f.Backend.Target, compressed);
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, committed, TextureFiles.Hash(compressed)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false, Paused: false } adopted && adopted.LastCommittedHash == TextureFiles.Hash(compressed) &&
+                  f.Backend.Commits == 1,
+                "own writes: a session takes the plugin's own write over its file as its last save");
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 82));
+            await f.Service.ProcessPendingAsync(true);
+            var saved = f.Service.Sessions.Single();
+            Check(f.Backend.Commits == 2 && !saved.Conflict && File.ReadAllBytes(f.Backend.Target)[80] == 82 &&
+                  File.ReadAllBytes(saved.LastBackup).SequenceEqual(compressed) && saved.Versions[0].Saved is null,
+                "own writes: the next save goes over the adopted file and keeps it as a version, as after Reconnect");
+
+            // A skin seam fix, recorded without Penumbra's folder and with the path written another way.
+            var seamFixed = Tex(bc7, 8, 8, 4, 83);
+            File.WriteAllBytes(f.Backend.Target, seamFixed);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, "files\\Chara\\test.tex", saved.LastCommittedHash, TextureFiles.Hash(seamFixed), modRoot: ""));
+            var results = await f.Service.ApplyExternalAsync([new ExternalTextureSave(saved.Id, Tga(8, 8, 82))], CancellationToken.None);
+            Check(results.Single().Outcome == ExternalTextureOutcome.Unchanged && File.ReadAllBytes(f.Backend.Target).SequenceEqual(seamFixed) &&
+                  f.Backend.Commits == 2 && f.Service.Sessions.Single() is { Conflict: false } kept && kept.LastCommittedHash == TextureFiles.Hash(seamFixed),
+                "own writes: an unchanged Painter export after an own write keeps the written file");
+        }
+
+        // Not the plugin's own write: no entry, or one that didn't start from the session's save.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "not-own"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 84));
+            await f.Service.ProcessPendingAsync(true);
+            File.WriteAllBytes(f.Backend.Target, Tex(bc7, 8, 8, 4, 85));
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 86));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.Commits == 1 && f.Service.Sessions.Single() is { Conflict: true, Paused: true },
+                "own writes: a change the history doesn't show still conflicts");
+        }
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "other-start"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 84));
+            await f.Service.ProcessPendingAsync(true);
+            var other = Tex(bc7, 8, 8, 4, 87);
+            File.WriteAllBytes(f.Backend.Target, other);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, TextureFiles.Hash(f.Backend.Original), TextureFiles.Hash(other)));
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 86));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.Commits == 1 && f.Service.Sessions.Single() is { Conflict: true } && File.ReadAllBytes(f.Backend.Target).SequenceEqual(other),
+                "own writes: an own write that found another file than the session's save still conflicts");
+        }
+
+        // Two writes one after the other, then one undone.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "chain"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 88));
+            await f.Service.ProcessPendingAsync(true);
+            var h0 = f.Service.Sessions.Single().LastCommittedHash;
+            byte[] a = Tex(bc7, 8, 8, 4, 89), b = Tex(bc7, 8, 8, 4, 90), c = Tex(bc7, 8, 8, 4, 91);
+            File.WriteAllBytes(f.Backend.Target, a);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, h0, TextureFiles.Hash(a)));
+            File.WriteAllBytes(f.Backend.Target, b);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, TextureFiles.Hash(a), TextureFiles.Hash(b)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false } two && two.LastCommittedHash == TextureFiles.Hash(b),
+                "own writes: two own writes one after the other are taken as one");
+            File.WriteAllBytes(f.Backend.Target, c);
+            var seam = history.Add(OwnWrite(HistorySource.NeckSeam, f, TestRelative, TextureFiles.Hash(b), TextureFiles.Hash(c)));
+            await f.Service.ProcessPendingAsync(true);
+            File.WriteAllBytes(f.Backend.Target, b);
+            history.MarkUndone(seam.Id, DateTimeOffset.UtcNow);
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false } undone && undone.LastCommittedHash == TextureFiles.Hash(b),
+                "own writes: an undo of an own write is taken too");
+            File.WriteAllBytes(f.Backend.Target, a);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 92));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.Commits == 1 && f.Service.Sessions.Single() is { Conflict: true },
+                "own writes: the file put back to an earlier own write that wasn't undone conflicts");
+        }
+
+        // The own write lands, the session's save conflicts, and only then the writer adds its entry; the first rebase has to wait,
+        // and the owed rebase is kept across a restart.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "race"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 93));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var compressed = Tex(bc7, 8, 8, 4, 94);
+            File.WriteAllBytes(f.Backend.Target, compressed);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 95));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.Commits == 1 && f.Service.Sessions.Single() is { Conflict: true, Paused: true }, "own writes: a save before the entry conflicts");
+            f.Backend.Wait = "Penumbra isn't available right now.";
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, committed, TextureFiles.Hash(compressed)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: true, OwnWriteRebaseOwed: true } waiting && waiting.LastCommittedHash == TextureFiles.Hash(compressed),
+                "own writes: the write is taken while the conflict waits for Penumbra, and the check is owed");
+            f.Backend.Wait = null;
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: true, OwnWriteRebaseOwed: true } && f.Backend.Commits == 1,
+                "own writes: the owed check isn't tried again before its retry time");
+            f.Service.Dispose();
+            await f.Service.Completion;
+            using var restarted = new TextureEditService(f.Backend, f.Config, f.ConfigDir, f.Backups, (_, _) => { }, false, history: history);
+            await restarted.ProcessPendingAsync(true);
+            Check(restarted.Sessions.Single() is { Conflict: false, Paused: false, OwnWriteRebaseOwed: false } && f.Backend.Commits == 2 &&
+                  File.ReadAllBytes(f.Backend.Target)[80] == 95,
+                "own writes: after a restart the owed check ends the conflict, and the held save goes through");
+        }
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "retry"), bc7, history: history))
+        {
+            f.Service.OwnWriteRebaseRetry = TimeSpan.Zero;
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 93));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var seamFixed = Tex(bc7, 8, 8, 4, 94);
+            File.WriteAllBytes(f.Backend.Target, seamFixed);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 95));
+            await f.Service.ProcessPendingAsync(true);
+            f.Backend.Wait = "Penumbra isn't available right now.";
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, committed, TextureFiles.Hash(seamFixed)));
+            await f.Service.ProcessPendingAsync(true);
+            f.Backend.Wait = null;
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false, Paused: false, OwnWriteRebaseOwed: false } && f.Backend.Commits == 2,
+                "own writes: once its retry time passed, the owed check ends the conflict without a history change");
+        }
+
+        // The rebase that ends the conflict finds the mod mapping the file differently, or a variant's file changed outside.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "mapping"), bc7, withMeta: true, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 113));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var own = Tex(bc7, 8, 8, 4, 114);
+            File.WriteAllBytes(f.Backend.Target, own);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 115));
+            await f.Service.ProcessPendingAsync(true);
+            var metaPath = Path.Combine(f.Backend.ModRoot, "meta.json");
+            var meta = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+            meta["DefaultData"]!["Files"]!["chara/extra.tex"] = TestRelative;
+            File.WriteAllText(metaPath, meta.ToJsonString());
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, committed, TextureFiles.Hash(own)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: true } mapped && mapped.LastCommittedHash == TextureFiles.Hash(own) && f.Backend.Commits == 1,
+                "own writes: a conflict whose mod now maps the file differently stays, though the write is taken");
+        }
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "variant-changed"), bc7, withMeta: true, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(Path.Combine(s.Directory, "Red.tga"), Tga(8, 8, 116));
+            await f.Service.ProcessPendingAsync(true);
+            var red = f.Service.Sessions.Single().Variants.Single();
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var own = Tex(bc7, 8, 8, 4, 117);
+            File.WriteAllBytes(f.Backend.Target, own);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 118));
+            await f.Service.ProcessPendingAsync(true);
+            File.WriteAllBytes(s.VariantTargetFile(red), Tex(bc7, 8, 8, 4, 119));
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, committed, TextureFiles.Hash(own)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: true } changed && changed.LastCommittedHash == TextureFiles.Hash(own) && f.Backend.Commits == 0,
+                "own writes: a conflict stays while a variant's file holds something else than the session's save");
+        }
+
+        // A file already read and unchanged since is taken from the pass's cache; a file written since is read again.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "cache"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 120));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            // A write from the committed file that never landed, so passes read the file.
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, committed, TextureFiles.Hash(Tex(bc7, 8, 8, 4, 121))));
+            File.SetLastWriteTimeUtc(f.Backend.Target, DateTime.UtcNow.AddMinutes(-1));
+            await f.Service.ProcessPendingAsync(true);
+            var written = Tex(bc7, 8, 8, 4, 122);
+            File.WriteAllBytes(f.Backend.Target, written);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, committed, TextureFiles.Hash(written)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false } miss && miss.LastCommittedHash == TextureFiles.Hash(written),
+                "own writes: a file written after it was read is read again and taken");
+            var later = Tex(bc7, 8, 8, 4, 123);
+            File.WriteAllBytes(f.Backend.Target, later);
+            File.SetLastWriteTimeUtc(f.Backend.Target, DateTime.UtcNow.AddMinutes(-1));
+            history.Add(OwnWrite(HistorySource.NeckSeam, f, TestRelative, TextureFiles.Hash(written), TextureFiles.Hash(Tex(bc7, 8, 8, 4, 124))));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single().LastCommittedHash == TextureFiles.Hash(written), "own writes: a file no write left isn't taken");
+            history.Add(OwnWrite(HistorySource.NeckSeam, f, TestRelative, TextureFiles.Hash(written), TextureFiles.Hash(later)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false } hit && hit.LastCommittedHash == TextureFiles.Hash(later),
+                "own writes: an unchanged file known from an earlier pass is taken once the history shows the write");
+        }
+
+        // Refits and face asymmetry are never taken: they move the texture's layout.
+        async Task StillConflictsAsync(string name, string message, byte[]? captured, Func<Fixture, string, (byte[] File, HistoryEntry[] Entries)> setUp)
+        {
+            var log = new HistoryLog(null);
+            using var f = new Fixture(Path.Combine(root, name), bc7, original: captured, history: log);
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            var (file, entries) = setUp(f, s.LastCommittedHash);
+            File.WriteAllBytes(f.Backend.Target, file);
+            foreach (var entry in entries) log.Add(entry);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 107));
+            await f.Service.ProcessPendingAsync(true);
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.Commits == 0 && f.Service.Sessions.Single() is { Conflict: true } && File.ReadAllBytes(f.Backend.Target).SequenceEqual(file),
+                "own writes: " + message);
+        }
+        await StillConflictsAsync("refit", "a refit over the session's file conflicts", null, (f, committed) =>
+        {
+            var refit = Tex(bc7, 8, 8, 4, 108);
+            return (refit, [OwnWrite(HistorySource.Refit, f, TestRelative, committed, TextureFiles.Hash(refit))]);
+        });
+        await StillConflictsAsync("face-asymmetry", "a face asymmetry write over the session's file conflicts", null, (f, committed) =>
+        {
+            var split = Tex(bc7, 8, 8, 4, 125);
+            return (split, [OwnWrite(HistorySource.FaceAsymmetry, f, TestRelative, committed, TextureFiles.Hash(split))]);
+        });
+        await StillConflictsAsync("refit-undone", "an undone refit putting back an earlier file conflicts", null, (f, committed) =>
+        {
+            var before = Tex(bc7, 8, 8, 4, 109);
+            return (before, [OwnWrite(HistorySource.Refit, f, TestRelative, TextureFiles.Hash(before), committed, HistoryState.Undone)]);
+        });
+        var compressedRefit = Tex(bc7, 8, 8, 4, 110);
+        await StillConflictsAsync("refit-chain", "Restore originals back past a refit conflicts", compressedRefit, (f, committed) =>
+        {
+            byte[] unrefitted = Tex(bc7, 8, 8, 4, 111), refitted = Tex(bc7, 8, 8, 4, 112);
+            return (unrefitted,
+            [
+                OwnWrite(HistorySource.Refit, f, TestRelative, TextureFiles.Hash(unrefitted), TextureFiles.Hash(refitted)),
+                OwnWrite(HistorySource.Compression, f, TestRelative, TextureFiles.Hash(refitted), committed),
+            ]);
+        });
+
+        // Opening the texture again, and Restore, on a session conflicting over an own write whose entry came after the save.
+        async Task<(Fixture Fixture, Guid Id)> ConflictedAsync(string name)
+        {
+            var log = new HistoryLog(null);
+            var f = new Fixture(Path.Combine(root, name), bc7, history: log);
+            var id = await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 104));
+            await f.Service.ProcessPendingAsync(true);
+            var committed = f.Service.Sessions.Single().LastCommittedHash;
+            var own = Tex(bc7, 8, 8, 4, 105);
+            File.WriteAllBytes(f.Backend.Target, own);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 106));
+            await f.Service.ProcessPendingAsync(true);
+            log.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, committed, TextureFiles.Hash(own)));
+            return (f, id);
+        }
+        var (reopened, reopenedId) = await ConflictedAsync("reopen");
+        using (reopened)
+        {
+            Check(await reopened.Service.StartAsync(reopened.Request, false) == reopenedId &&
+                  reopened.Service.Sessions.Single() is { Conflict: false, Paused: false },
+                "own writes: opening the texture again takes the write and reuses the session");
+        }
+        var (restoring, restoringId) = await ConflictedAsync("restore");
+        using (restoring)
+        {
+            await restoring.Service.RestoreAsync(restoringId);
+            await restoring.Service.ProcessPendingAsync(true);
+            Check(restoring.Service.Sessions.Single() is { Conflict: false, Paused: true } && restoring.Backend.Commits == 2 &&
+                  File.ReadAllBytes(restoring.Backend.Target).SequenceEqual(restoring.Backend.Original),
+                "own writes: Restore takes the write, restores, and leaves the session paused with its TGA unsaved");
+        }
+
+        // A variant's own file.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "variant"), bc7, withMeta: true, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            var tga = Path.Combine(s.Directory, "Red.tga");
+            File.WriteAllBytes(tga, Tga(8, 8, 70));
+            await f.Service.ProcessPendingAsync(true);
+            var red = f.Service.Sessions.Single().Variants.Single();
+            var redTarget = s.VariantTargetFile(red);
+            var own = Tex(bc7, 8, 8, 4, 96);
+            File.WriteAllBytes(redTarget, own);
+            history.Add(OwnWrite(HistorySource.Compression, f, red.RelativePath, red.LastCommittedHash, TextureFiles.Hash(own)));
+            File.WriteAllBytes(tga, Tga(8, 8, 71));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Backend.VariantCommits == 2 && f.Service.Sessions.Single() is { Conflict: false } v && File.ReadAllBytes(redTarget)[80] == 71 &&
+                  v.Variants.Single().LastCommittedHash == TextureFiles.Hash(File.ReadAllBytes(redTarget)),
+                "own writes: a variant's next save goes over the plugin's own write to its file");
+        }
+
+        // An own write in a format the session's saves don't write.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "format"), bc7, history: history))
+        {
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 97));
+            await f.Service.ProcessPendingAsync(true);
+            var bc1 = Tex((uint)TexFile.TextureFormat.BC1, 8, 8, 4, 98);
+            File.WriteAllBytes(f.Backend.Target, bc1);
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, f.Service.Sessions.Single().LastCommittedHash, TextureFiles.Hash(bc1)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Conflict: false } adopted && adopted.LastCommittedHash == TextureFiles.Hash(bc1) && adopted.SavedFormat == bc7,
+                "own writes: a file in a format saves don't write is taken, keeping the saved format");
+            f.Service.Dispose();
+            await f.Service.Completion;
+            using var restarted = new TextureEditService(f.Backend, f.Config, f.ConfigDir, f.Backups, (_, _) => { }, false, history: history);
+            Check(restarted.StartupError.Length == 0 && restarted.Sessions.Single().LastCommittedHash == TextureFiles.Hash(bc1),
+                "own writes: the session list still loads after it");
+        }
+
+        // A paused session takes the write and stays paused.
+        history = new HistoryLog(null);
+        using (var f = new Fixture(Path.Combine(root, "paused"), bc7, history: history))
+        {
+            var id = await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 99));
+            await f.Service.ProcessPendingAsync(true);
+            await f.Service.SetPausedAsync(id, true);
+            var own = Tex(bc7, 8, 8, 4, 100);
+            File.WriteAllBytes(f.Backend.Target, own);
+            history.Add(OwnWrite(HistorySource.SkinSeam, f, TestRelative, f.Service.Sessions.Single().LastCommittedHash, TextureFiles.Hash(own)));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single() is { Paused: true, Conflict: false } paused && paused.LastCommittedHash == TextureFiles.Hash(own),
+                "own writes: a paused session takes the write and stays paused");
+        }
+
+        // Optimize textures' Restore originals puts the file the compression found back without a history change.
+        history = new HistoryLog(null);
+        var uncompressed = Tex(bc7, 8, 8, 4, 101);
+        var optimized = Tex(bc7, 8, 8, 4, 102);
+        using (var f = new Fixture(Path.Combine(root, "restore-originals"), bc7, original: optimized, history: history))
+        {
+            history.Add(OwnWrite(HistorySource.Compression, f, TestRelative, TextureFiles.Hash(uncompressed), TextureFiles.Hash(optimized)));
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            await f.Service.ProcessPendingAsync(true);
+            File.WriteAllBytes(f.Backend.Target, uncompressed);
+            File.WriteAllBytes(s.WorkingFile, Tga(8, 8, 103));
+            await f.Service.ProcessPendingAsync(true);
+            Check(f.Service.Sessions.Single().Conflict, "own writes: the first save after Restore originals conflicts, as nothing announced it");
+            await f.Service.ProcessPendingAsync(true);
+            var restored = f.Service.Sessions.Single();
+            Check(restored is { Conflict: false, Paused: false } && f.Backend.Commits == 1 && File.ReadAllBytes(f.Backend.Target)[80] == 103 &&
+                  File.ReadAllBytes(restored.LastBackup).SequenceEqual(uncompressed),
+                "own writes: the next pass takes the restored original, and the held save goes over it");
+        }
     }
 
     private static async Task IncompleteSessionAsync(string root)
@@ -557,6 +1008,119 @@ internal static partial class TextureEditScenarios
             s = f.Service.Sessions.Single();
             Check(s.VariantGroupId != groupId && VariantGroup(s).GetProperty("Name").GetString() == "test variants",
                 "an option holding more than the texture keeps it, and the variant gets its own group");
+        }
+    }
+
+    /// <summary>
+    /// A texture whose own option maps its one file at several game paths (one face texture for every face) gets its variants in
+    /// that option's group too, each mapping every one of those paths.
+    /// </summary>
+    private static async Task MultiPathOwnOptionVariantAsync(string root)
+    {
+        const string OwnFile = "Files/chara/test.tex", Other = "Files/chara/other.tex", Unrelated = "Files/chara/unrelated.tex";
+        // The session's game path, chara/test.tex, is the second of the eight.
+        string[] paths = ["chara/face1/test.tex", "chara/test.tex", "chara/face2/test.tex", "chara/face3/test.tex",
+            "chara/face4/test.tex", "chara/face5/test.tex", "chara/face6/test.tex", "chara/face7/test.tex"];
+        static JsonObject Map(IEnumerable<string> gamePaths, string file)
+        {
+            var files = new JsonObject();
+            foreach (var path in gamePaths) files[path] = file;
+            return files;
+        }
+        static JsonObject Option(Guid id, string name, JsonObject files) => new() { ["Id"] = id.ToString("D"), ["Name"] = name, ["Files"] = files };
+        static JsonObject Group(Guid id, string name, params JsonObject[] options) => new()
+        {
+            ["Type"] = "Single", ["Id"] = id.ToString("D"), ["Name"] = name, ["Priority"] = 0, ["DefaultSettings"] = 0,
+            ["Options"] = new JsonArray(options.Select(option => (JsonNode)option).ToArray()),
+        };
+        static void UseGroups(string modRoot, params JsonObject[] groups)
+        {
+            var path = Path.Combine(modRoot, "meta.json");
+            var meta = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+            meta["DefaultData"]!["Files"] = new JsonObject();
+            meta["Groups"] = new JsonArray(groups.Select(group => (JsonNode)group).ToArray());
+            File.WriteAllText(path, meta.ToJsonString());
+        }
+        static JsonObject OptionNamed(TextureEditSession s, string name)
+            => ((JsonArray)JsonNode.Parse(File.ReadAllText(Path.Combine(s.ModRoot, "meta.json")))!["Groups"]!).OfType<JsonObject>()
+                .SelectMany(group => ((JsonArray)group["Options"]!).OfType<JsonObject>())
+                .Single(option => (string?)option["Name"] == name);
+        static bool MapsExactly(JsonObject option, IEnumerable<string> gamePaths, string file)
+            => option["Files"] is JsonObject files && files.Count == gamePaths.Count() &&
+               gamePaths.All(path => (string?)files[path] == file);
+        static int GroupCount(TextureEditSession s)
+            => ((JsonArray)JsonNode.Parse(File.ReadAllText(Path.Combine(s.ModRoot, "meta.json")))!["Groups"]!).Count;
+
+        Guid groupId = Guid.NewGuid(), plainId = Guid.NewGuid(), ownId = Guid.NewGuid(), takenId = Guid.NewGuid();
+        using (var f = new Fixture(Path.Combine(root, "own"), (uint)TexFile.TextureFormat.BC7, withMeta: true))
+        {
+            var taken = Map(["chara/test.tex"], Other);
+            taken["chara/unrelated.tex"] = Unrelated;
+            UseGroups(f.Backend.ModRoot, Group(groupId, "Style",
+                Option(plainId, "Plain", Map(["chara/test.tex"], Other)),
+                Option(ownId, "Own", Map(paths, OwnFile)),
+                Option(takenId, "Taken", taken)));
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            // The first variant is named like an option of the group already.
+            File.WriteAllBytes(Path.Combine(s.Directory, "Taken.tga"), Tga(8, 8, 93));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            var files = (JsonObject)OptionNamed(s, "Taken")["Files"]!;
+            Check(GroupCount(s) == 1 && s.VariantGroupId == groupId && s.OriginalOptionId == ownId &&
+                  VariantGroup(s).GetProperty("Options").GetArrayLength() == 3 && s.Variants.Single().OptionId == takenId &&
+                  paths.All(path => (string?)files[path] == "Files/chara/test_Taken.tex") &&
+                  (string?)files["chara/unrelated.tex"] == Unrelated && files.Count == paths.Length + 1,
+                "a variant named like an option of the texture's own group saves into it at every game path the own option maps, keeping its other files");
+            Check(MapsExactly(OptionNamed(s, "Own"), paths, OwnFile) && MapsExactly(OptionNamed(s, "Plain"), ["chara/test.tex"], Other),
+                "the texture's own option and the group's other options keep their files");
+
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 94));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            var options = VariantGroup(s).GetProperty("Options");
+            Check(GroupCount(s) == 1 && s.VariantGroupId == groupId && s.OriginalOptionId == ownId && options.GetArrayLength() == 4 &&
+                  options[3].GetProperty("Name").GetString() == "Alt" &&
+                  s.Variants.Single(v => v.Name == "Alt").OptionId == options[3].GetProperty("Id").GetGuid() &&
+                  MapsExactly(OptionNamed(s, "Alt"), paths, "Files/chara/test_Alt.tex") && MapsExactly(OptionNamed(s, "Own"), paths, OwnFile),
+                "a further variant of a texture its own option maps at several game paths joins that option's group, mapping every one of them");
+
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 95));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            Check(GroupCount(s) == 1 && VariantGroup(s).GetProperty("Options").GetArrayLength() == 4 &&
+                  MapsExactly(OptionNamed(s, "Alt"), paths, "Files/chara/test_Alt.tex"),
+                "saving that variant again keeps every game path mapped to it");
+        }
+
+        using (var f = new Fixture(Path.Combine(root, "own-and-other"), (uint)TexFile.TextureFormat.BC7, withMeta: true))
+        {
+            var mixed = Map(paths, OwnFile);
+            mixed["chara/unrelated.tex"] = Unrelated;
+            UseGroups(f.Backend.ModRoot, Group(groupId, "Style", Option(ownId, "Own", mixed)));
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 96));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            Check(GroupCount(s) == 2 && s.VariantGroupId != groupId && VariantGroup(s).GetProperty("Name").GetString() == "test variants" &&
+                  MapsExactly(OptionNamed(s, "Alt"), ["chara/test.tex"], "Files/chara/test_Alt.tex"),
+                "an option holding the texture and another file isn't its own: the variant gets its own group at the session's game path");
+        }
+
+        using (var f = new Fixture(Path.Combine(root, "two-own"), (uint)TexFile.TextureFormat.BC7, withMeta: true))
+        {
+            UseGroups(f.Backend.ModRoot,
+                Group(groupId, "Style", Option(ownId, "Own", Map(paths, OwnFile))),
+                Group(Guid.NewGuid(), "Extra", Option(Guid.NewGuid(), "Same", Map(["chara/test.tex", "chara/face1/test.tex"], OwnFile))));
+            await f.Service.StartAsync(f.Request, false);
+            var s = f.Service.Sessions.Single();
+            File.WriteAllBytes(Path.Combine(s.Directory, "Alt.tga"), Tga(8, 8, 97));
+            await f.Service.ProcessPendingAsync(true);
+            s = f.Service.Sessions.Single();
+            Check(GroupCount(s) == 3 && s.VariantGroupId != groupId && VariantGroup(s).GetProperty("Name").GetString() == "test variants" &&
+                  MapsExactly(OptionNamed(s, "Alt"), ["chara/test.tex"], "Files/chara/test_Alt.tex"),
+                "with two options of the texture's own, the variant gets its own group as before");
         }
     }
 

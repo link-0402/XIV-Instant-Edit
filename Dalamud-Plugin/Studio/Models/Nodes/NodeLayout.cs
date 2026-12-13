@@ -6,14 +6,20 @@ using System.Numerics;
 namespace InstantEdit.Studio.Models.Nodes;
 
 /// <summary>The sizes a scene is laid out with, in pixels.</summary>
-internal readonly record struct NodeMetrics(float NodeWidth, float Header, float Row, float ColumnGap, float Left, float Top, float CardGap, float Button, float Dot)
+/// <param name="NodeWidth">The width of a column whose names fit.</param>
+/// <param name="Widest">The widest a column gets for a long name.</param>
+internal readonly record struct NodeMetrics(float NodeWidth, float Header, float Row, float ColumnGap, float Left, float Top, float CardGap, float Button, float Dot,
+    float Widest)
 {
-    /// <summary>The narrowest and the widest a node gets, at a 17 px font.</summary>
+    /// <summary>The narrowest and the widest a node gets from the room there is, at a 17 px font.</summary>
     public const float MinNodeWidth = 170, MaxNodeWidth = 240;
+
+    /// <summary>The widest a node gets for its name, at a 17 px font.</summary>
+    public const float MaxNameWidth = 480;
 
     /// <summary>The sizes at a 17 px font, times <paramref name="scale"/>.</summary>
     public static NodeMetrics At(float scale, float nodeWidth)
-        => new(nodeWidth, 54 * scale, 24 * scale, 26 * scale, 4 * scale, 9 * scale, 11 * scale, 26 * scale, 22 * scale);
+        => new(nodeWidth, 54 * scale, 24 * scale, 26 * scale, 4 * scale, 9 * scale, 11 * scale, 26 * scale, 22 * scale, MaxNameWidth * scale);
 
     public float ColumnX(int column) => Left + column * (NodeWidth + ColumnGap);
 
@@ -99,7 +105,11 @@ internal static class NodeLayout
     }
 
     /// <param name="focus">The hovered or selected node: the wires of its chain are lit.</param>
-    public static NodeArrangement Arrange(NodeScene scene, NodeViewState state, NodeMetrics m, string? focus = null)
+    /// <param name="wanted">
+    /// The width a node needs for its name and rows to show whole: a column of shown nodes takes its widest,
+    /// between the node width and <see cref="NodeMetrics.Widest"/>. Null keeps every column at the node width.
+    /// </param>
+    public static NodeArrangement Arrange(NodeScene scene, NodeViewState state, NodeMetrics m, string? focus = null, Func<NodeCard, float>? wanted = null)
     {
         var result = new NodeArrangement();
         int columns = Math.Max(3, scene.Cards.Count == 0 ? 0 : scene.Cards.Max(card => card.Column) + 1);
@@ -174,6 +184,8 @@ internal static class NodeLayout
 
         result.Width = m.Width(columns);
         result.Height = next.Max();
+        if (wanted != null)
+            Widen(scene, result, m, columns, wanted);
 
         var lit = Related(scene, result, focus);
         foreach (var id in result.Order)
@@ -194,6 +206,27 @@ internal static class NodeLayout
                 }
         }
         return result;
+    }
+
+    /// <summary>Gives each column the width its longest shown name needs and moves the columns after it over.</summary>
+    private static void Widen(NodeScene scene, NodeArrangement result, NodeMetrics m, int columns, Func<NodeCard, float> wanted)
+    {
+        var widths = Enumerable.Repeat(m.NodeWidth, columns).ToArray();
+        foreach (var id in result.Order)
+            if (scene.Find(id) is { } card)
+                widths[card.Column] = Math.Max(widths[card.Column], Math.Min(wanted(card), m.Widest));
+
+        var xs = new float[columns];
+        float x = m.Left;
+        for (int column = 0; column < columns; column++)
+        {
+            xs[column] = x;
+            x += widths[column] + m.ColumnGap;
+        }
+        foreach (var id in result.Order)
+            if (scene.Find(id) is { } card)
+                result.Boxes[id] = result.Boxes[id] with { X = xs[card.Column], W = widths[card.Column] };
+        result.Width = x - m.ColumnGap + m.Left;
     }
 
     /// <summary>A node, what it leads to and what leads to it, through the nodes that are shown and unfolded.</summary>

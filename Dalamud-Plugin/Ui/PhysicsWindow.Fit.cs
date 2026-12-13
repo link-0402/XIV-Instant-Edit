@@ -165,7 +165,7 @@ internal sealed partial class PhysicsWindow
                     var moved = item.Shape is { Distance: >= 0.005f } shape
                         ? string.Create(System.Globalization.CultureInfo.InvariantCulture, $", moved {shape.Distance * 100:0.0} cm")
                         : "";
-                    ImGui.TextColored(fitted > item.Current ? Theme.Accent : Theme.Info, FitValue(item, fitted) + moved);
+                    ImGui.TextColored(fitted > item.Current ? Theme.Accent : Theme.Info, item.Removes ? "none" : FitValue(item, fitted) + moved);
                 }
             }
         }

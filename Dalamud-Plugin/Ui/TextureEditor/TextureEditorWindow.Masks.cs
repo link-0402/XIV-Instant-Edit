@@ -19,11 +19,15 @@ internal sealed partial class TextureEditorWindow
     private sealed record ModelInput(string GamePath, string File, bool Vanilla, IReadOnlyList<string> Materials);
 
     // Models: every model on the character that draws the material (body skin sits under the top, hands, legs and feet).
+    // TextureGamePath: the edited texture's, which the material's normal slot is compared with.
     private sealed record MaskInputs(string MaterialGamePath, string MaterialFile, IReadOnlyList<(string GamePath, string File)> Textures,
-        IReadOnlyList<ModelInput> Models, int ObjectIndex, long Address);
+        IReadOnlyList<ModelInput> Models, int ObjectIndex, long Address, string TextureGamePath);
 
     // RowColours: the 32 rows' base colours, for the row swatches; null without a rows mask.
-    private sealed record MaskSources(int Generation, DecodedTexture? Index, Vector3[]? RowColours, IReadOnlyList<(Vector2[] Uvs, int[] Indices)> Meshes);
+    // Normal: whether the material uses the texture as its normal map; null when the material couldn't be read.
+    // Mirror: how the meshes lay out their sides, for the overlays.
+    private sealed record MaskSources(int Generation, DecodedTexture? Index, Vector3[]? RowColours, IReadOnlyList<(Vector2[] Uvs, int[] Indices)> Meshes,
+        bool? Normal, MirrorLayoutKind Mirror);
 
     private sealed record BuiltMask(int Generation, string Key, byte[]? Weights);
 
@@ -74,10 +78,13 @@ internal sealed partial class TextureEditorWindow
                 model.Children.Where(child => (child.Kinds & ResourceKinds.Material) != 0).Select(child => child.GamePath).ToList()))
             .ToList();
         var textures = material.Children.Where(child => (child.Kinds & ResourceKinds.Texture) != 0).Select(child => (child.GamePath, child.ActualPath)).ToList();
-        return new MaskInputs(material.GamePath, material.ActualPath, textures, models, entity.ObjectIndex, entity.Address.ToInt64());
+        return new MaskInputs(material.GamePath, material.ActualPath, textures, models, entity.ObjectIndex, entity.Address.ToInt64(), texture.GamePath);
     }
 
-    /// <summary> Reads the index map and the model's triangles for this material on a worker. Framework thread. </summary>
+    /// <summary>
+    /// Reads the index map, the model's triangles for this material and how they lay out the texture's sides on a worker, and
+    /// whether the material uses the texture as its normal map. Framework thread.
+    /// </summary>
     private void LoadMaskSources(MaskInputs? inputs)
     {
         maskInputsKnown = inputs != null;
@@ -86,7 +93,7 @@ internal sealed partial class TextureEditorWindow
         var loading = generation;
         maskSourcesTask = Task.Run(async () =>
         {
-            (DecodedTexture? Texture, Vector3[]? Colours) index = default;
+            (DecodedTexture? Texture, Vector3[]? Colours, bool? Normal) index = default;
             try
             {
                 index = await ReadIndexAsync(inputs).ConfigureAwait(false);
@@ -95,7 +102,7 @@ internal sealed partial class TextureEditorWindow
             {
                 log.Warning(error, "The Texture Editor could not read the material's index map; the rows mask is off.");
             }
-            IReadOnlyList<(Vector2[] Uvs, int[] Indices)> meshes = [];
+            IReadOnlyList<(Vector3[] Positions, Vector2[] Uvs, int[] Indices)> meshes = [];
             try
             {
                 meshes = await ReadMeshesAsync(inputs).ConfigureAwait(false);
@@ -104,41 +111,46 @@ internal sealed partial class TextureEditorWindow
             {
                 log.Warning(error, "The Texture Editor could not read the model's UVs; the UV mask and UV lines are off.");
             }
-            return new MaskSources(loading, index.Texture, index.Texture is null ? null : index.Colours, meshes);
+            return new MaskSources(loading, index.Texture, index.Texture is null ? null : index.Colours, meshes.Select(mesh => (mesh.Uvs, mesh.Indices)).ToList(),
+                index.Normal, MirrorLayout.Detect(meshes));
         });
     }
 
     /// <summary>
     /// The material's Dawntrail index map at full size, read from the file the character loads, and its rows' base colours;
-    /// nulls without one.
+    /// nulls without one. Normal: whether the material's normal slot holds the edited texture; null when the material can't be read.
     /// </summary>
-    private async Task<(DecodedTexture? Texture, Vector3[]? Colours)> ReadIndexAsync(MaskInputs inputs)
+    private async Task<(DecodedTexture? Texture, Vector3[]? Colours, bool? Normal)> ReadIndexAsync(MaskInputs inputs)
     {
         if (await ReadResourceAsync(inputs.MaterialGamePath, inputs.MaterialFile).ConfigureAwait(false) is not { } bytes)
             return default;
         var material = MaterialDocument.From(MtrlReader.Read(bytes));
+        var normalSlot = material.Slots.FirstOrDefault(s => s.SamplerId == MaterialDocument.NormalSampler && s.Path.Length > 0);
+        var normal = normalSlot != null && TextureKey(normalSlot.Path) == TextureKey(inputs.TextureGamePath);
         var slot = material.Slots.FirstOrDefault(s => s.SamplerId == LegacyConversion.IndexSampler && s.Path.Length > 0);
         var row = slot is null ? default : inputs.Textures.FirstOrDefault(t => TextureKey(t.GamePath) == TextureKey(slot.Path));
         if (!PaintMaskSource.RowsAvailable(material.Table?.Kind ?? ColorTableKind.None, row.GamePath != null))
-            return default;
+            return (null, null, normal);
         var colours = material.Table!.Rows.Select(r => r.Diffuse).ToArray();
-        return await ReadResourceAsync(row.GamePath!, row.File).ConfigureAwait(false) is { } tex ? (TextureDecoder.Decode(tex, int.MaxValue), colours) : default;
+        return await ReadResourceAsync(row.GamePath!, row.File).ConfigureAwait(false) is { } tex
+            ? (TextureDecoder.Decode(tex, int.MaxValue), colours, normal)
+            : (null, null, normal);
     }
 
-    /// <summary> The LOD-0 triangles for this material that the character draws, from every model that uses it. </summary>
-    private async Task<IReadOnlyList<(Vector2[] Uvs, int[] Indices)>> ReadMeshesAsync(MaskInputs inputs)
+    /// <summary> The LOD-0 triangles for this material that the character draws, from every model that uses it, with their positions. </summary>
+    private async Task<IReadOnlyList<(Vector3[] Positions, Vector2[] Uvs, int[] Indices)>> ReadMeshesAsync(MaskInputs inputs)
     {
         if (inputs.Models.Count == 0)
             return [];
         var character = await live.ReadAsync(inputs.ObjectIndex, inputs.Address).ConfigureAwait(false);
-        var meshes = new List<(Vector2[] Uvs, int[] Indices)>();
+        var meshes = new List<(Vector3[] Positions, Vector2[] Uvs, int[] Indices)>();
         foreach (var model in inputs.Models)
         {
             if (await ReadResourceAsync(model.GamePath, model.File).ConfigureAwait(false) is not { } bytes)
                 continue;
             var mesh = ModelMeshReader.Read(bytes);
             var masks = character?.MasksFor(new PainterModelRef(model.GamePath, model.Vanilla ? model.GamePath : model.File, model.Vanilla));
-            meshes.AddRange(PaintMaskSource.MeshesFor(mesh, model.GamePath, model.Materials, inputs.MaterialGamePath, masks is { Count: > 0 } ? masks : null));
+            meshes.AddRange(PaintMaskSource.PositionedMeshesFor(mesh, model.GamePath, model.Materials, inputs.MaterialGamePath, masks is { Count: > 0 } ? masks : null));
         }
         return meshes;
     }
@@ -168,7 +180,19 @@ internal sealed partial class TextureEditorWindow
         {
             maskSourcesTask = null;
             if (read.IsCompletedSuccessfully && read.Result.Generation == generation)
+            {
                 maskSources = read.Result;
+                mirrorLayout = read.Result.Mirror;
+                if (read.Result.Normal is { } normal)
+                    textureIsNormal = normal;
+                // Overlays already on the stack show the verdicts at once; not an undo step.
+                if (SyncOverlays(doc))
+                {
+                    doc.Touch();
+                    schedule.Changed(Environment.TickCount64);
+                    RecomposePreview();
+                }
+            }
         }
         if (maskBuild is { IsCompleted: true } built)
         {

@@ -17,6 +17,7 @@ internal sealed class ScriptedBuild
         Settings = new StudioSettings
         {
             MaterialLinkLayout = 1,   // nothing older to convert
+            OptionCopyLayout   = 1,
             ModAuthor          = mine.ModAuthor,
             ModVersion         = mine.ModVersion,
             ModWebsite         = mine.ModWebsite,

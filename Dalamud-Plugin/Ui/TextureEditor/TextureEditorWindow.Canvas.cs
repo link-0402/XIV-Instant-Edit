@@ -93,17 +93,28 @@ internal sealed partial class TextureEditorWindow
     /// <summary> Paint changed these full-size texels: the canvas shows it at once, the character a second after the last change. </summary>
     private void PaintChanged(TextureEditorDocument doc, PixelRect dirty) => ShowPaint(doc, dirty, doc.MarkPainted(dirty));
 
-    /// <summary> As <see cref="PaintChanged"/>, for paint whose preview a worker refreshed already (<paramref name="previewRect"/>). </summary>
-    private void ShowPaint(TextureEditorDocument doc, PixelRect dirty, PixelRect previewRect)
+    /// <summary>
+    /// As <see cref="PaintChanged"/>, for paint whose preview a worker refreshed already (<paramref name="previewRect"/>). With
+    /// <paramref name="mirrored"/> (an overlay's layer shown on the other side too) the texels mirrored across U 0.5 compose again as well.
+    /// </summary>
+    private void ShowPaint(TextureEditorDocument doc, PixelRect dirty, PixelRect previewRect, bool mirrored = false)
     {
         RecomposePreviewRect(previewRect);
+        if (mirrored)
+            RecomposePreviewRect(MirrorRect(previewRect, doc.BasePreview.Width));
         if (crop is { } shown && !cropFor.Before && !cropStale)
         {
             TextureCompose.ComposeCropInto(doc.Base, doc.Stack, shown, cropFor.Rect, dirty);
+            if (mirrored)
+                TextureCompose.ComposeCropInto(doc.Base, doc.Stack, shown, cropFor.Rect, MirrorRect(dirty, doc.Original.Width));
             cropUploadStale = true;
         }
         schedule.Changed(Environment.TickCount64);
     }
+
+    /// <summary> <paramref name="rect"/> flipped across the middle of an image <paramref name="width"/> wide. </summary>
+    private static PixelRect MirrorRect(PixelRect rect, int width)
+        => rect.IsEmpty ? rect : new PixelRect(width - rect.Right, rect.Y, rect.Width, rect.Height);
 
     /// <summary> Lets go of the canvas images, also ones still on their way. </summary>
     private void DropCanvas()

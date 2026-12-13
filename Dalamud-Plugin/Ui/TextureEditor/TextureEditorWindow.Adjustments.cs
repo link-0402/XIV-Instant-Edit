@@ -48,13 +48,20 @@ internal sealed partial class TextureEditorWindow
             using (var popup = ImRaii.Popup(AddPopup))
             {
                 if (popup.Success)
+                {
                     foreach (var (label, make) in Additions)
                         if (ImGui.MenuItem(label))
                         {
                             doc.Stack.Add(make());
                             Changed();
                         }
+                    // The card comes once the file is read.
+                    if (ImGui.MenuItem("Overlay", string.Empty, false, overlayReading == null))
+                        PickOverlay(null);
+                }
             }
+            if (overlayReading != null)
+                ImGui.TextColored(Theme.Muted, TextureEditorStatus.ReadingOverlay(overlayReadingName));
             ImGui.Spacing();
             if (doc.Stack.Count == 0)
                 Lu.HintWrapped("Add an adjustment to change the texture.");
@@ -87,6 +94,7 @@ internal sealed partial class TextureEditorWindow
         drawList.ChannelsSetCurrent(1);
         ImGui.SetCursorScreenPos(start + style.FramePadding);
         var deleted = false;
+        var painting = paintTarget != null && adjustment is OverlayAdjustment overlay && overlay.Layer == paintTarget;
         using (ImRaii.Group())
         {
             var on = adjustment.Enabled;
@@ -98,6 +106,11 @@ internal sealed partial class TextureEditorWindow
             ImGui.SameLine(0, Theme.Gap);
             ImGui.AlignTextToFramePadding();
             ImGui.TextColored(adjustment.Enabled ? Theme.Text : Theme.Muted, adjustment.Name);
+            if (painting)
+            {
+                ImGui.SameLine(0, Theme.Gap);
+                ImGui.TextColored(Theme.Muted, "painting");
+            }
             ImGui.SameLine(width - ImGui.GetFrameHeight() - style.FramePadding.X * 2);
             deleted = Lu.GhostIconButton("##delete", FontAwesomeIcon.Trash, "Delete");
             using (ImRaii.ItemWidth(width - style.FramePadding.X * 2))
@@ -106,6 +119,8 @@ internal sealed partial class TextureEditorWindow
         var end = new Vector2(start.X + width, ImGui.GetItemRectMax().Y + style.FramePadding.Y);
         drawList.ChannelsSetCurrent(0);
         drawList.AddRectFilled(start, end, ImGui.GetColorU32(Theme.RowAlt), Theme.Scaled(4));
+        if (painting)
+            drawList.AddRect(start, end, ImGui.GetColorU32(Theme.Accent), Theme.Scaled(4), ImDrawFlags.None, Theme.Scaled(2));
         drawList.ChannelsMerge();
         ImGui.SetCursorScreenPos(new Vector2(start.X, end.Y + style.ItemSpacing.Y));
         ImGui.Dummy(Vector2.Zero);
@@ -151,6 +166,9 @@ internal sealed partial class TextureEditorWindow
                 if (SliderRow("Saturation", "##saturation", ref saturation, 0, 2)) { hue.Saturation = saturation; Changed(); }
                 var brightness = hue.Brightness;
                 if (SliderRow("Brightness", "##brightness", ref brightness, 0, 2)) { hue.Brightness = brightness; Changed(); }
+                break;
+            case OverlayAdjustment overlay:
+                OverlayRows(overlay);
                 break;
         }
     }

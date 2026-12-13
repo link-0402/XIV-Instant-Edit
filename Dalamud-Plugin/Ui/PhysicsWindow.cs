@@ -61,6 +61,11 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     private Services.PenumbraMods.PhysicsOwnerEdit? lastOwnerEdit;
     private string lastOwnerName = string.Empty;
     private (PhysicsDocument Document, PhysicsSource Source, byte[] Saved)? beforeOwnerEdit;
+    // The last save into your own mod that replaced its file, which only the save history undoes, that mod's name, and the
+    // document's source and saved file before it.
+    private Services.PenumbraMods.PhysicsOwnerEdit? lastBuilderEdit;
+    private string lastBuilderName = string.Empty;
+    private (PhysicsDocument Document, PhysicsSource Source, byte[] Saved)? beforeBuilderEdit;
     // Changes when the window closes or a load or save starts, so a save finishing after that offers no Undo.
     // The Undo itself goes only once the load or save succeeds.
     private int ownerEditGeneration;
@@ -267,6 +272,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
                 // Undo belongs to the document it was saved from.
                 lastOwnerEdit = null;
                 beforeOwnerEdit = null;
+                lastBuilderEdit = null;
+                beforeBuilderEdit = null;
                 // Read now: while the preview is on, the hair's row names the preview, not the mod.
                 documentManagedHair = target?.File(document.Slot).ManagedHair == true;
                 documentFile = target?.File(document.Slot);
@@ -430,11 +437,13 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         });
     }
 
-    /// <summary> Drops the last into-mod save's Undo, also for a save still running. </summary>
+    /// <summary> Drops the last into-mod save's Undo, and the last re-save the history may undo, also for a save still running. </summary>
     private void ForgetOwnerEdit()
     {
         lastOwnerEdit = null;
         beforeOwnerEdit = null;
+        lastBuilderEdit = null;
+        beforeBuilderEdit = null;
         ownerEditGeneration++;
     }
 
@@ -812,7 +821,7 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         if (target is not { } found || Prepare(current, found) is not { } bytes || working != null)
             return;
         // The last into-mod save's Undo stays should this save be refused.
-        ownerEditGeneration++;
+        var generation = ++ownerEditGeneration;
         PhysicsSaveResult? result = null;
         Run(async () =>
         {
@@ -822,10 +831,19 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         {
             lastOwnerEdit = null;
             beforeOwnerEdit = null;
+            lastBuilderEdit = null;
+            beforeBuilderEdit = null;
             // The character as the save read it; the read after the save's redraw follows.
             if (result?.Target is { } fresh)
                 target = fresh;
             var into = result?.Directory ?? name;
+            // A re-save the save history can undo: the document goes back to how it was then. Not when closed or another document loaded meanwhile.
+            if (result?.Edit is { } edit && generation == ownerEditGeneration)
+            {
+                lastBuilderEdit = edit;
+                lastBuilderName = into;
+                beforeBuilderEdit = (current, current.Source, current.SavedBytes);
+            }
             current.MarkSaved(new PhysicsSource(PhysicsSourceKind.Mine, into, into, into), bytes);
             var off = result is { TurnedOff.Count: > 0 } ? $" {string.Join(", ", result.TurnedOff)} {(result.TurnedOff.Count == 1 ? "is" : "are")} off." : "";
             return (warning ?? $"Saved into {into}. Your character uses it now.") + off;
@@ -858,6 +876,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
                 target = fresh;
             lastOwnerEdit = null;
             beforeOwnerEdit = null;
+            lastBuilderEdit = null;
+            beforeBuilderEdit = null;
             // Closed or another document loaded meanwhile: Undo belongs to that window and document, so it isn't offered.
             if (generation == ownerEditGeneration)
             {
@@ -883,6 +903,8 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
         var name = lastOwnerName;
         var before = beforeOwnerEdit;
         beforeOwnerEdit = null;
+        lastBuilderEdit = null;
+        beforeBuilderEdit = null;
         Run(() => service.UndoOwnerAsync(found, edit), warning =>
         {
             // The mod has the old file again, so the document's edits are unsaved again.
@@ -897,20 +919,30 @@ internal sealed partial class PhysicsWindow : LinkUi.ToolWindow, IDisposable
     internal string? HistoryUndoBlock => working is { IsCompleted: false } ? "Wait for the Physics window to finish." : null;
 
     /// <summary>
-    /// The save history undid an into-mod save. When it is this window's last one, its Undo goes and the document's edits are unsaved
-    /// again, as after the window's own Undo. Framework thread.
+    /// The save history undid an into-mod save, or a re-save into your own mod. When it is this window's last one, its Undo goes and the
+    /// document's edits are unsaved again, as after the window's own Undo. Framework thread.
     /// </summary>
     internal void HistoryUndone(Services.PenumbraMods.PhysicsOwnerEdit edit)
     {
-        if (lastOwnerEdit is not { } last || !string.Equals(last.ModDirectory, edit.ModDirectory, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(last.GamePath, edit.GamePath, StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(last.NewRelative, edit.NewRelative, StringComparison.OrdinalIgnoreCase))
+        bool Same(Services.PenumbraMods.PhysicsOwnerEdit? last)
+            => last is not null && string.Equals(last.ModDirectory, edit.ModDirectory, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(last.GamePath, edit.GamePath, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(last.NewRelative, edit.NewRelative, StringComparison.OrdinalIgnoreCase);
+        (PhysicsDocument Document, PhysicsSource Source, byte[] Saved)? before;
+        string name;
+        if (Same(lastOwnerEdit))
+            (before, name) = (beforeOwnerEdit, lastOwnerName);
+        else if (Same(lastBuilderEdit))
+            (before, name) = (beforeBuilderEdit, lastBuilderName);
+        else
             return;
-        if (beforeOwnerEdit is { } state)
+        if (before is { } state)
             state.Document.MarkSaved(state.Source, state.Saved);
         lastOwnerEdit = null;
         beforeOwnerEdit = null;
-        Say(FeedbackSeverity.Success, $"Restored {lastOwnerName}'s previous physics.");
+        lastBuilderEdit = null;
+        beforeBuilderEdit = null;
+        Say(FeedbackSeverity.Success, $"Restored {name}'s previous physics.");
         // The undo redrew your character, as the window's own does.
         motionCheckDue = Environment.TickCount64 + MotionCheckDelayMs;
         if (IsOpen)

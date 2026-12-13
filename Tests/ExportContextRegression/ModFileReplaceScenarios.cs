@@ -76,8 +76,11 @@ internal static class ModFileReplaceScenarios
                 && ResourceKinds.NeedsRedraw("chara/human/c0201/obj/body/b0001/model/c0201b0001_top.mdl")
                 && ResourceKinds.NeedsRedraw("chara/monster/m0001/obj/body/b0001/model/m0001b0001.mdl")
                 && ResourceKinds.NeedsRedraw("chara/demihuman/d1001/obj/equipment/e0001/model/d1001e0001_met.mdl")
-                && !ResourceKinds.NeedsRedraw(Model) && !ResourceKinds.NeedsRedraw(null),
-            "a replaced face, hair, tail, body, mount or minion file redraws the character; gear shows without");
+                && !ResourceKinds.NeedsRedraw(Texture) && !ResourceKinds.NeedsRedraw("chara/equipment/e0279/material/v0001/mt_c0201e0279_dwn_a.mtrl")
+                && !ResourceKinds.NeedsRedraw(null),
+            "a replaced face, hair, tail, body, mount or minion file redraws the character; gear textures and materials show without");
+        Require(ResourceKinds.NeedsRedraw(Model) && ResourceKinds.NeedsRedraw("chara/equipment/e0279/model/c0201e0279_dwn.MDL"),
+            "a gear model redraws the character: the game keeps the one it loaded when the file is rewritten in place");
         Require(ResourceKinds.NeedsRedraw("Chara/Human/C0201/Obj/Hair/H0178/Model/c0201h0178_hir.mdl"),
             "the redraw check ignores the path's case");
 
@@ -330,8 +333,11 @@ internal static class ModFileReplaceScenarios
             report.RetractedPaths.AddRange(retracted);
             return report;
         }
-        Require(Report(Face).NeedsRedraw && !Report(Model).NeedsRedraw && !Report().NeedsRedraw,
-            "a face entry removed redraws the character; a gear one doesn't");
+        Require(Report(Face).NeedsRedraw && !Report(Texture).NeedsRedraw && !Report().NeedsRedraw,
+            "a face entry removed redraws the character; a gear texture doesn't");
+        var model = Report();
+        model.Add(WriteOutcome.Ok, "Model", Model);
+        Require(model.NeedsRedraw, "a gear model written redraws the character");
         var written = Report();
         written.Add(WriteOutcome.Ok, "Face", Face);
         var failed = Report();

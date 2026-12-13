@@ -70,17 +70,39 @@ internal sealed class ModStore : IPackStore
         _catalog = catalog;
         editor.Session.Adopted += ForgetAdopted;
         editor.Session.Readdressed += Readdress;
+        editor.Session.GroupsRemoved += ForgetGroups;
+    }
+
+    /// <summary>
+    /// Groups were taken out of the mod here: what this window kept of them as made here goes, so no later save of an item
+    /// puts one back as it was before its first save (see <see cref="LiveReconciler"/>).
+    /// </summary>
+    private void ForgetGroups(IReadOnlyCollection<string> ids)
+    {
+        foreach (var id in ids)
+        {
+            _groupsBefore.Remove(id);
+            foreach (var touched in _touched.Values)
+            {
+                touched.GroupsApplied.Remove(id);
+                touched.GroupOriginal.Remove(id);
+            }
+        }
     }
 
     /// <summary>
     /// Options left the mod or changed address (on a mod without ids a reorder, removal, move or merge moves
     /// others): what this window kept by option follows them, so a save never compares with, or puts back, what
-    /// was kept of another option at that address. What it kept of the options that went goes, as their set-ups did.
+    /// was kept of another option at that address. What it kept of the options that went goes, as their set-ups did;
+    /// the items' parts placed in an option whose entries joined another follow it there (<paramref name="joined"/>).
     /// </summary>
-    private void Readdress(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved)
+    private void Readdress(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved, IReadOnlyDictionary<OptionRef, OptionRef> joined)
     {
         if (gone.Count == 0 && moved.Count == 0)
             return;
+        // Only the items held as the user has them follow, decided before anything changes: the others take the next read,
+        // and one changed here would no longer match what it was shown as, so the hold would keep it over that read.
+        var held = Items?.Invoke() is { } items ? HeldOf(items) : [];
         var went = gone.ToHashSet();
         Readdress(_before, went, moved, Retargeted);
         Readdress(_metaBefore, went, moved, (edit, to) => edit == null ? null : edit with { Option = to });
@@ -91,6 +113,9 @@ internal sealed class ModStore : IPackStore
             Readdress(touched.MetaApplied, went, moved, (place, to) => (to, place.Identity));
             Readdress(touched.MetaOriginal, went, moved, (entry, to) => entry == null ? null : entry with { Option = to });
         }
+        foreach (var item in FollowPlaces(held, went, moved, joined))
+            Reindexed?.Invoke(item);
+        Readdressed?.Invoke(PlaceMap(went, moved, joined));
 
         static ResourceReplacement? Retargeted(ResourceReplacement? recipe, OptionRef to)
         {
@@ -103,7 +128,159 @@ internal sealed class ModStore : IPackStore
     }
 
     /// <summary>
-    /// One memory keyed as <see cref="WriteConflict.KeyFor"/> keys it ("option|path"), after <see cref="Readdress(IReadOnlyCollection{OptionRef}, IReadOnlyDictionary{OptionRef, OptionRef})"/>:
+    /// The places the parts of the items held here name (one kept as the user has it still names the options as they were),
+    /// each looked up once on the old addresses: the parts of one that moved follow it; the parts of one whose entries joined
+    /// another (<paramref name="joined"/>) go there and replace that option's part of the same kind, as the move replaced its
+    /// file (in the item's own place the item's own part takes the joined one's file); and what was put into one that went
+    /// comes back or goes as removing the option does (<see cref="PortSession.ForgetGone"/>). Returns the items whose models
+    /// or materials were taken out, whose positions moved.
+    /// </summary>
+    internal static List<PortItem> FollowPlaces(IEnumerable<PortItem> items, IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved,
+        IReadOnlyDictionary<OptionRef, OptionRef>? joined = null)
+    {
+        const string Went = "\0gone";
+        var ids = new PackIds([]);
+        joined ??= new Dictionary<OptionRef, OptionRef>();
+        var went = gone.Where(option => !joined.ContainsKey(option)).Select(ids.Place).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var to = moved.ToDictionary(p => ids.Place(p.Key), p => ids.Place(p.Value), StringComparer.OrdinalIgnoreCase);
+        var joining = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (from, into) in joined)
+        {
+            to[ids.Place(from)] = ids.Place(into);
+            joining.Add(ids.Place(from));
+        }
+        static bool Same(string? a, string? b) => string.Equals(a ?? PackPlace.Default, b ?? PackPlace.Default, StringComparison.OrdinalIgnoreCase);
+
+        var reindexed = new List<PortItem>();
+        foreach (var item in items)
+        {
+            // Every place looked up once, on the old addresses: a place that went is marked, so an option moving up into its address isn't taken for it.
+            var arrived = new HashSet<object>(ReferenceEqualityComparer.Instance);
+            string? Now(object part, string? place)
+            {
+                if (place == null)
+                    return null;
+                if (went.Contains(place))
+                    return Went;
+                if (joining.Contains(place))
+                    arrived.Add(part);
+                return to.TryGetValue(place, out var now) ? now : place;
+            }
+            item.Meta.Option = Now(item.Meta, item.Meta.Option);
+            arrived.Remove(item.Meta);
+            foreach (var model in item.Models) model.Option = Now(model, model.Option);
+            foreach (var material in item.Materials)
+            {
+                material.Option = Now(material, material.Option);
+                // Where its file was copied from follows that option (into the one it joined), and is forgotten with it.
+                if (material.CopiedFrom is { } copiedFrom)
+                    material.CopiedFrom = went.Contains(copiedFrom) ? null : to.TryGetValue(copiedFrom, out var now) ? now : copiedFrom;
+                foreach (var slot in material.Textures)
+                {
+                    slot.Option = Now(slot, slot.Option);
+                    arrived.Remove(slot);
+                    foreach (var change in slot.Changes) change.Place = Now(change, change.Place)!;
+                }
+            }
+            foreach (var rows in item.Meta.InPlaces) rows.Place = Now(rows, rows.Place)!;
+
+            int models = item.Models.Count, materials = item.Materials.Count;
+            if (arrived.Count > 0)
+                Join(item, arrived);
+            bool taken = PortSession.ForgetGone(item, place => place == Went, arrived);
+            if (taken || item.Models.Count != models || item.Materials.Count != materials)
+                reindexed.Add(item);
+        }
+        return reindexed;
+
+        // A part that joined another option replaces that option's part of its kind; in the item's own place the item's own part takes its file.
+        static void Join(PortItem item, HashSet<object> arrived)
+        {
+            var home = item.Meta.Option;
+            foreach (var rows in item.Meta.InPlaces.Where(arrived.Contains).ToList())
+            {
+                item.Meta.InPlaces.RemoveAll(other => other != rows && !arrived.Contains(other) && Same(other.Place, rows.Place));
+                if (!Same(rows.Place, home))
+                    continue;
+                if (rows.OwnEqp)
+                    (item.Meta.EqpEntry, item.Meta.EqpIsDefault) = (rows.EqpEntry, rows.EqpIsDefault);
+                foreach (var (race, id) in rows.EstByRace)
+                    item.Meta.EstByRace[race] = id;
+                item.Meta.InPlaces.Remove(rows);
+            }
+            foreach (var model in item.Models.Where(arrived.Contains).ToList())
+            {
+                if (Same(model.Option, home) && item.Models.Find(o => o != model && !arrived.Contains(o) && !o.IsOptionCopy
+                        && o.RaceGender == model.RaceGender && Same(o.Option ?? home, home)) is { } own)
+                {
+                    own.SourcePath    = model.SourcePath;
+                    own.MaterialLinks = model.MaterialLinks.ToList();
+                    item.Models.Remove(model);
+                    continue;
+                }
+                item.Models.RemoveAll(o => o != model && !arrived.Contains(o) && o.RaceGender == model.RaceGender && o.Option != null && Same(o.Option, model.Option));
+            }
+            foreach (var material in item.Materials.Where(arrived.Contains).ToList())
+            {
+                int at = item.Materials.IndexOf(material);
+                if (Same(material.Option, home) && item.Materials.FindIndex(o => o != material && !arrived.Contains(o) && !o.IsOptionCopy
+                        && string.Equals(o.Name, material.Name, StringComparison.OrdinalIgnoreCase) && Same(o.Option ?? home, home)) is var own and >= 0)
+                {
+                    TakeOver(item.Materials[own], material);
+                    item.Materials.RemoveAt(at);
+                    ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Removed(at));
+                    continue;
+                }
+                for (int i = item.Materials.Count - 1; i >= 0; i--)
+                {
+                    var other = item.Materials[i];
+                    if (other != material && !arrived.Contains(other) && other.Option != null && Same(other.Option, material.Option)
+                        && string.Equals(other.Name, material.Name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        item.Materials.RemoveAt(i);
+                        ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Removed(i));
+                        PortSession.WriteWhatTheyRead(item, other);
+                    }
+                }
+            }
+            foreach (var material in item.Materials)
+                foreach (var slot in material.Textures)
+                    foreach (var change in slot.Changes.Where(arrived.Contains).ToList())
+                    {
+                        slot.Changes.RemoveAll(other => other != change && !arrived.Contains(other) && Same(other.Place, change.Place));
+                        if (!Same(change.Place, slot.Option ?? material.Option ?? home))
+                            continue;
+                        slot.SourcePath = change.SourcePath;
+                        slot.Changes.Remove(change);
+                    }
+        }
+
+        // The own material takes the joined copy's .mtrl: its settings, and the textures the copy writes itself (one it reads from the original stays the own one's).
+        static void TakeOver(MaterialSetup own, MaterialSetup copy)
+        {
+            own.ShaderType    = copy.ShaderType;
+            own.Translucent   = copy.Translucent;
+            own.ShowBackfaces = copy.ShowBackfaces;
+            own.Template      = copy.Template;
+            own.ModShader     = copy.ModShader;
+            foreach (var slot in copy.Textures.Where(s => !s.IsShared))
+            {
+                var taken = slot.Clone();
+                taken.Option = null;
+                int at = own.Textures.FindIndex(s => s.Type == slot.Type);
+                if (at >= 0)
+                {
+                    taken.Changes = own.Textures[at].Changes;
+                    own.Textures[at] = taken;
+                }
+                else
+                    own.Textures.Add(taken);
+            }
+        }
+    }
+
+    /// <summary>
+    /// One memory keyed as <see cref="WriteConflict.KeyFor"/> keys it ("option|path"), after <see cref="Readdress(IReadOnlyCollection{OptionRef}, IReadOnlyDictionary{OptionRef, OptionRef}, IReadOnlyDictionary{OptionRef, OptionRef})"/>:
     /// each key is looked up once, so two options that traded addresses trade what was kept of them.
     /// </summary>
     private static void Readdress<T>(Dictionary<string, T> memory, HashSet<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved,
@@ -157,6 +334,9 @@ internal sealed class ModStore : IPackStore
     /// <summary>What a build needs for one item, from the session showing this mod (set once it exists).</summary>
     public Func<PortItem, ItemBuildRequest?>? Requests { get; set; }
 
+    /// <summary>The session's items, so the places their changes name follow the options (see <see cref="FollowPlaces"/>; set once the session exists).</summary>
+    public Func<IReadOnlyList<PortItem>>? Items { get; set; }
+
     /// <summary>The problems of the session's items (see <c>PortValidator</c>): a part with an error is held back from saving.</summary>
     public Func<IReadOnlyList<PortIssue>>? Issues { get; set; }
 
@@ -207,6 +387,7 @@ internal sealed class ModStore : IPackStore
             StudioServices.Log.Warning(ex, "[Studio] Could not read {0} as builder items", project.FolderPath);
             Read = ModItems.Empty with { OtherRoots = graph.Roots.Select(r => r.Id).ToList() };
         }
+        LeaveOutUnmadeParts();
 
         // A save is read back once the sync has gone still and the graph was taken after that.
         if (!busy && graph.BuiltAt > _busyAt)
@@ -224,6 +405,61 @@ internal sealed class ModStore : IPackStore
 
     /// <summary>The mod's Single and Multi groups as last read, in a list of this store's own.</summary>
     public List<PackGroup> Groups => _groups;
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Parts groups
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The attribute names of a model file (render thread); the plugin's model cache when null.</summary>
+    public Func<string, IReadOnlyList<string>>? ModelAttributes { get; set; }
+
+    /// <summary>
+    /// A gear item the mod has no toggle group for, whose models carry its slot's part tags as read, has its Parts group left
+    /// out: the mod was made without one. Before any compile uses the read, so its baseline makes none either.
+    /// </summary>
+    private void LeaveOutUnmadeParts()
+    {
+        var attributes = ModelAttributes ?? HostAttributes;
+        foreach (var item in Read.Items)
+        {
+            if (item.Subject is not GearSubject gear || item.Meta.Parts != null || Read.PartToggles.ContainsKey(item.Key))
+                continue;
+            var tags = item.Models.Where(m => !m.UseDummy)
+                .SelectMany(m => m.UseVariants ? m.VariantPaths : [m.SourcePath])
+                .Where(path => !string.IsNullOrWhiteSpace(path))
+                .SelectMany(path => attributes(path));
+            if (PartToggleGroups.Tags(gear.Item.Slot, tags).Letters.Count > 0)
+                item.Meta.Parts = new PartToggleSetup { LeftOut = true };
+        }
+    }
+
+    // Its own method, so the suites never compile the host's types; none without a host (a window made for a suite).
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private IReadOnlyList<string> HostAttributes(string path) => _editor.Host is { } host ? host.ModelFiles.Read(path).Attributes : [];
+
+    /// <summary>Whether a group of the mod is the Parts group made here for the item <paramref name="key"/> (the id a build gives it).</summary>
+    private bool MadeHere(uint key, string groupId)
+        => Guid.TryParse(groupId, out var id) && Read.Items.FirstOrDefault(i => i.Key == key)?.Subject is GearSubject gear
+           && id == PartToggleGroups.IdFor(gear.Item.Slot, gear.Item.ModelId);
+
+    /// <summary>Whether a group of the mod is a Parts group made here for one of its items: renamed through its items' set-ups only.</summary>
+    public bool IsMadeHereParts(string groupId)
+        => Read.PartToggles.Any(p => string.Equals(p.Value, groupId, StringComparison.OrdinalIgnoreCase) && MadeHere(p.Key, p.Value));
+
+    /// <summary>Whether the item has a toggle group of the mod's own (not made here): it gets no Parts group.</summary>
+    public bool HasOwnToggleGroup(uint key) => Read.PartToggles.TryGetValue(key, out var id) && !MadeHere(key, id);
+
+    /// <summary>The names of the mod's groups but its Parts groups made here: a Parts group can't take them.</summary>
+    private List<string> ModGroupNames()
+        => _editor.Session.Project?.Meta.Groups.Where(g => !IsMadeHereParts(g.Id)).Select(g => g.Name).ToList() ?? [];
+
+    /// <summary>The names a Parts group can't take: the mod's groups but its Parts groups made here, and this window's own.</summary>
+    public List<string> PartsTakenNames() => ModGroupNames().Concat(_groups.Select(g => g.Name)).ToList();
+
+    /// <summary>How this mod's window lists its Parts groups, as its saves make them (see <see cref="PartsGroupRules"/>).</summary>
+    public PartsGroupRules PartsRules() => new(PartsTakenNames, r => Read.Ids.OptionOf(r.Option) is { IsDefault: false }, HasOwnToggleGroup,
+        () => HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(Read), _editor.Session.Project?.Meta is { } meta
+            ? HashCode.Combine(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(meta), meta.Revision) : 0));
 
     public string ModName => _editor.Project.Meta.Name;
     public string ModDescription => _editor.Project.Meta.Description;
@@ -266,6 +502,46 @@ internal sealed class ModStore : IPackStore
             if (!read.Contains(item.Key) && Hold.Keeps(item.Key, Fingerprint(item, mineRefs), string.Empty))
                 merged.Add(item);
         return merged;
+    }
+
+    /// <summary>
+    /// Whether the window shows <paramref name="item"/> as the user has it rather than as the mod was last read (see <see cref="Merge"/>):
+    /// what it sets up in an option is then the window's alone, and is not read back from the mod after a move.
+    /// </summary>
+    public bool Holds(PortItem item) => HeldOf(Items?.Invoke() is { } all && all.Contains(item) ? all : [item]).Contains(item);
+
+    /// <summary>
+    /// The items of <paramref name="items"/> the window holds (see <see cref="Holds"/>): also one shown as read for now that waits
+    /// for its write or has parts held back, since the next read may yet be kept over by it.
+    /// </summary>
+    private List<PortItem> HeldOf(IReadOnlyList<PortItem> items)
+    {
+        var mineRefs = MaterialRefs(items);
+        var readRefs = MaterialRefs(Read.Items);
+        return items.Where(item => Hold.Waits(item.Key) || (Read.Items.FirstOrDefault(i => i.Key == item.Key) is { } read
+            ? Hold.Keeps(item.Key, Fingerprint(item, mineRefs), Fingerprint(read, readRefs))
+            : Hold.Keeps(item.Key, Fingerprint(item, mineRefs), string.Empty))).ToList();
+    }
+
+    /// <summary>Called for an item held here whose models or materials a removed or joined option took out: one picked by its position may have moved.</summary>
+    public Action<PortItem>? Reindexed { get; set; }
+
+    /// <summary>
+    /// Called once options changed address, with where each place (see <see cref="PackPlace"/>) is now: null for one that went.
+    /// What the window picked by place follows.
+    /// </summary>
+    public Action<Func<string, string?>>? Readdressed { get; set; }
+
+    /// <summary>Where each place is after options changed address: one that moved or joined another is there, one that went is null.</summary>
+    internal static Func<string, string?> PlaceMap(IReadOnlyCollection<OptionRef> gone, IReadOnlyDictionary<OptionRef, OptionRef> moved,
+        IReadOnlyDictionary<OptionRef, OptionRef> joined)
+    {
+        var ids = new PackIds([]);
+        var went = gone.Where(option => !joined.ContainsKey(option)).Select(ids.Place).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var to = moved.ToDictionary(p => ids.Place(p.Key), p => ids.Place(p.Value), StringComparer.OrdinalIgnoreCase);
+        foreach (var (from, into) in joined)
+            to[ids.Place(from)] = ids.Place(into);
+        return place => went.Contains(place) ? null : to.TryGetValue(place, out var now) ? now : place;
     }
 
     /// <summary>
@@ -330,7 +606,8 @@ internal sealed class ModStore : IPackStore
                 Hold.Saved(item.Key, print);
             else
                 Hold.Accept(item.Key, print);
-            Hold.Pending(item.Key, edited.Unplaced.Count > 0 || edited.Held.Count > 0, ProblemsOf(problems, item.Key));
+            // A Parts group asked for and refused is kept as the user has it too, or the next read would untick it.
+            Hold.Pending(item.Key, edited.Unplaced.Count > 0 || edited.Held.Count > 0 || edited.PartsRefused, ProblemsOf(problems, item.Key));
             if (edited.Held.Count > 0)
                 _notSaved[item.Key] = edited.Held[0];
             else
@@ -422,7 +699,11 @@ internal sealed class ModStore : IPackStore
 
         LiveCompile? compile = null;
         if (Read.Items.FirstOrDefault(i => i.Key == key) is { } read && Requests?.Invoke(read) is { } request)
+        {
+            // Its Parts group named as the mod's items name it, as the reader read its set-up.
+            request.PartsItemName = PartToggleGroups.NamingName(Read.Items, read);
             compile = LiveCompiler.Compile(request, Inputs(Read.Ids));
+        }
         _baselines[key] = compile;
         return compile;
     }
@@ -527,6 +808,7 @@ internal sealed class ModStore : IPackStore
         VariantOptions = Read.VariantOptions,
         PartToggles    = Read.PartToggles,
         GroupPriority  = GroupPriority(),
+        TakenNames     = ModGroupNames(),
     };
 
     /// <summary>One above the highest priority of the mod's groups, as a build sets its part toggle groups.</summary>
@@ -633,13 +915,18 @@ internal sealed class ModStore : IPackStore
             foreach (var material in item.Materials)
             {
                 material.Option = Moved(material.Option);
+                material.CopiedFrom = Moved(material.CopiedFrom);
                 foreach (var tex in material.Textures)
                 {
                     tex.Option = Moved(tex.Option);
                     if (tex.VariantGroup is { } g && groups.TryGetValue(g, out var to))
                         tex.VariantGroup = to;
+                    foreach (var change in tex.Changes)
+                        change.Place = Moved(change.Place)!;
                 }
             }
+            foreach (var rows in item.Meta.InPlaces)
+                rows.Place = Moved(rows.Place)!;
         }
 
         string? Moved(string? place) => place != null && places.TryGetValue(place, out var to) ? to : place;

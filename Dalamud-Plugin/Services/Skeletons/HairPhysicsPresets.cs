@@ -49,6 +49,13 @@ internal static class HairPhysicsPresets
         new(0.02f, 0, 0.01f, 1, 90, Narrows: false), new(0.02f, 0, 0.004f, 0.25f, 90, Narrows: false), new(0.02f, 0, 0.004f, 0.2f, 180),
         Friction: 0.5f);
 
+    // First values for a bun or topknot on a short upright chain (2026-12-10, not yet tested in game): weightless and pulled
+    // back to the animated pose like vanilla tails (attract 0.05 / 0.025, gravity 0, dampening 0.15), so it springs upright
+    // instead of falling to the edge of its cone. Narrow cones, as the bun's mesh tears beyond about 20 degrees of total swing
+    // (measured in Blender: worst edge 1.41x at 8 degrees, 2.09x at 20).
+    private static readonly HairPhysicsPreset Bun = new(0.15f, 0.05f,
+        new(0.02f, 0, 0.002f, 0, 10, Narrows: false), new(0.02f, 0.05f, 0.002f, 0, 10, Narrows: false), new(0.02f, 0.025f, 0.002f, 0, 180));
+
     private static readonly string[] BackShapes = ["backhair_nplane", "hair_capsule_sako_l", "hair_capsule_sako_r"];
     private static readonly string[] LeftShapes = ["sidehair_nplane", "hair_sphere_kao_l", "sidehair_capsule_sako_l"];
     private static readonly string[] RightShapes = ["sidehair_nplane", "hair_sphere_kao_r", "sidehair_capsule_sako_r"];
@@ -59,22 +66,23 @@ internal static class HairPhysicsPresets
         "side" => Side,
         "back" => Back,
         "ponytail" => Ponytail,
+        "bun" => Bun,
         _ => throw Unknown(kind),
     };
 
-    /// <summary>The PhysicsGroup row: 3 for front hair, 23 for back hair, 24 and 25 for left and right side hair.</summary>
+    /// <summary>The PhysicsGroup row: 3 for front hair, 23 for back hair (ponytails and buns too), 24 and 25 for left and right side hair.</summary>
     public static byte Group(string kind, bool left) => kind switch
     {
         "bangs" => 3,
-        "back" or "ponytail" => 23,
+        "back" or "ponytail" or "bun" => 23,
         "side" => left ? (byte)24 : (byte)25,
         _ => throw Unknown(kind),
     };
 
-    /// <summary>The donor shapes a kind collides with, in vanilla's order; front hair collides with none.</summary>
+    /// <summary>The donor shapes a kind collides with, in vanilla's order; front hair and buns collide with none.</summary>
     public static IReadOnlyList<string> Shapes(string kind, bool left) => kind switch
     {
-        "bangs" => [],
+        "bangs" or "bun" => [],
         "back" or "ponytail" => BackShapes,
         "side" => left ? LeftShapes : RightShapes,
         _ => throw Unknown(kind),

@@ -23,6 +23,8 @@ internal static class MaterialCopy
         var copy = source.Clone();
         copy.Id   = Guid.NewGuid();
         copy.Name = UniqueName(taken.ToList(), RetargetName(source.Name, from, to));
+        copy.IsOptionCopy = false;
+        copy.CopiedFrom = null;
         // The paths an open mod has the original at say which folder its item's models look in: a copy on
         // that item is written beside them under its new name, one on another item in that item's own folder.
         if (from.Key != to.Key)
@@ -35,6 +37,9 @@ internal static class MaterialCopy
                 : WrittenPath(from, source, tex);
             // The path an open mod has the original's texture at is the original's: a texture of the copy's own goes under the copy's name.
             tex.GamePath = string.Empty;
+            // What the original writes in options stays with the original's item.
+            if (from.Key != to.Key)
+                tex.Changes.Clear();
         }
         return copy;
     }
@@ -47,18 +52,30 @@ internal static class MaterialCopy
 
     /// <summary>
     /// A copy of <paramref name="source"/> under the same name, going into <paramref name="place"/>:
-    /// the same .mtrl, written again for that option. Its textures read what the original writes, so
-    /// it writes none of its own (and fills no group with variants).
+    /// the same .mtrl, written again for that option, copied from place <paramref name="from"/>. A slot
+    /// <paramref name="readsSlot"/> says yes to (all without it: one written in the default files) reads
+    /// what the original writes; any other (one written in an option, which isn't there while only the
+    /// copy's option is on) is written again in its place. A slot already reading another material's
+    /// texture, or one of variants (which reads what its group's options write), keeps reading. It fills
+    /// no group with variants and changes none in an option.
     /// </summary>
-    public static MaterialSetup IntoPlace(MaterialSetup source, PortSubject subject, string place)
+    public static MaterialSetup IntoPlace(MaterialSetup source, PortSubject subject, string place, Func<TextureSlot, bool>? readsSlot = null, string? from = null)
     {
         var copy = For(source, subject, subject, [], shareTextures: true);
         copy.Option = place;
-        foreach (var tex in copy.Textures)
+        copy.IsOptionCopy = true;
+        copy.CopiedFrom = from;
+        foreach (var (tex, original) in copy.Textures.Zip(source.Textures))
         {
+            if (readsSlot != null && !readsSlot(original) && !original.IsShared && !(original.UseVariants && !original.UseWhiteDummy))
+            {
+                tex.SharedFrom     = null;
+                tex.SharedGamePath = string.Empty;
+            }
             tex.UseVariants  = false;
             tex.VariantGroup = null;
             tex.Option       = null;
+            tex.Changes.Clear();
         }
         return copy;
     }

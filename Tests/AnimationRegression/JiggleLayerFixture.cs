@@ -34,6 +34,22 @@ internal static class JiggleLayerFixture
         Limits(check);
         SinglePose(check);
         Views(check);
+        RaceCopiesHold(check);
+    }
+
+    /// <summary>An All races save: a copy picks a standard that holds the bones a jiggle bounces, though the layer lists none.</summary>
+    private static void RaceCopiesHold(Action<bool, string> check)
+    {
+        var layer = Jiggle(new MotionJiggle(), 60);
+        check(RaceCopies.MovedBones([], [layer], []).SequenceEqual([Belly, Butt, "iv_shiri_r", Breast, "j_mune_r"]) &&
+              RaceCopies.MovedBones([], [layer with { Jiggle = MotionJiggles.WithPart(new MotionJiggle(), new JigglePart(JiggleArea.Butt, false)) }], [])
+                  .SequenceEqual([Belly, Breast, "j_mune_r"]) &&
+              RaceCopies.MovedBones([], [layer with { Jiggle = new MotionJiggle([new JigglePart(JiggleArea.Butt), new JigglePart(JiggleArea.Belly, true, 0)]) }], [])
+                  .SequenceEqual([Butt, "iv_shiri_r"]) &&
+              RaceCopies.MovedBones([], [layer with { Jiggle = new MotionJiggle([null!, new JigglePart(JiggleArea.Breasts)]) }], []).SequenceEqual([Breast, "j_mune_r"]) &&
+              RaceCopies.MovedBones([], [layer], [Butt]).SequenceEqual([Belly, "iv_shiri_r", Breast, "j_mune_r"]) &&
+              RaceCopies.MovedBones([], [layer with { Enabled = false }], []).IsEmpty,
+            "jiggle race copies: a copy's standard holds the bones of the parts the layer bounces, less the bones left out");
     }
 
     private static void Views(Action<bool, string> check)

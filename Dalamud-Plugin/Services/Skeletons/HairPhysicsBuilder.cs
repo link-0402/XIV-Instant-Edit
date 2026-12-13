@@ -14,7 +14,7 @@ internal static class HairPhysicsBuilder
 {
     // Simulator order; Left only matters for side hair.
     private static readonly (string Kind, bool Left)[] Simulators =
-        [("bangs", true), ("back", true), ("ponytail", true), ("side", true), ("side", false)];
+        [("bangs", true), ("back", true), ("ponytail", true), ("bun", true), ("side", true), ("side", false)];
 
     /// <summary><c>chara/human/c0801/skeleton/hair/h4321/phy_c0801h4321.phyb</c>; the mod holds it under <see cref="PenumbraMods.HairSkeletonFiles.ContentPath"/>.</summary>
     public static string PhysicsPath(int genderRace, int skeletonId)
@@ -36,7 +36,7 @@ internal static class HairPhysicsBuilder
     /// Neighbouring ponytail chains, and neighbouring side chains on each side, are tied together by soft springs
     /// (<see cref="LinkNeighbours"/>), with or without a body; back chains are not.
     /// Back hair and ponytails collide with the donor's shoulders; with a body that has a back yoke (<see cref="HairBodyFit.Yoke"/>)
-    /// the right shoulder is the left one mirrored and the yoke lies between them.
+    /// the right shoulder is the left one mirrored and the yoke lies between them. Buns collide with nothing and get no anchors or springs.
     /// Anchors, springs, body shapes and the back shoulders are always rebuilt.
     /// </summary>
     public static PhybFile Build(HairSkeletonRequest rig, ImmutableArray<SkeletonBone> bones, PhybFile? donor, PhybFile? previous,
@@ -195,7 +195,7 @@ internal static class HairPhysicsBuilder
     {
         if (previous is null)
             return null;
-        // Back and ponytail share a group, so only the recorded kind tells a changed kind apart.
+        // Back, ponytail and bun share a group, so only the recorded kind tells a changed kind apart.
         if (kinds is not null && (!kinds.TryGetValue(request.Bones![0], out var kind) || kind != request.Kind))
             return null;
         foreach (var simulator in previous.Simulators.Where(s => s.Group == group))

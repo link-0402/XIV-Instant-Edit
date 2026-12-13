@@ -313,6 +313,9 @@ internal static class ModelSkeletonFixture
                   [("ponytail", "j_ex_hair_01_a,j_ex_hair_01_b"), ("bangs", "j_ex_hair_02_a")]) &&
               fromGroups.Chains.Select(chain => chain.Kind).SequenceEqual(["back", "bangs"]) && warnings.Count == 1,
             "the rig's chains are the physics chains over rig bones, with their recorded kinds, else their groups'");
+        check(HairSkeletonRigs.Read(skeleton, "c0801", physics, new Dictionary<string, string> { ["j_ex_hair_01_a"] = "bun" }, new List<string>())
+                  .Chains[0].Kind == "bun",
+            "a chain recorded as a bun reads back as a bun, though its group is back hair's");
         var lastB = Matrix4x4.CreateTranslation(0.07f, 0, 0) * hairModel[2];
         var lastA = Matrix4x4.CreateTranslation(0.05f, 0.01f, 0) * hairModel[3];
         check(Vector3.Distance(rig.Chains[0].Tip, lastB.Translation) < 1e-5f && Vector3.Distance(rig.Chains[1].Tip, lastA.Translation) < 1e-5f,

@@ -148,10 +148,12 @@ public static class ResourceKinds
 
     /// <summary>
     /// Whether a changed file at <paramref name="gamePath"/> shows only once redrawn: a face, hair, tail, ear or body
-    /// file, or a monster or demihuman one (mounts, minions, summons). Gear shows once Penumbra reloads the mod.
+    /// file, or a monster or demihuman one (mounts, minions, summons), and any model: the game keeps a gear model it has
+    /// loaded when the mod's file at the same path is rewritten. Gear's other files show once Penumbra reloads the mod.
     /// </summary>
     public static bool NeedsRedraw(string? gamePath)
-        => gamePath != null && RedrawFolders.Any(gamePath.Replace('\\', '/').ToLowerInvariant().Contains);
+        => gamePath != null && (gamePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase)
+                                || RedrawFolders.Any(gamePath.Replace('\\', '/').ToLowerInvariant().Contains));
 
     private static readonly string[] RedrawFolders =
         { "/obj/face/", "/obj/hair/", "/obj/tail/", "/obj/zear/", "/obj/body/", "chara/monster/", "chara/demihuman/" };

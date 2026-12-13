@@ -95,6 +95,13 @@ internal sealed class DraftContentsActions : IContentsActions
         _editor    = editor;
         _structure = structure;
         _thumbs    = thumbs;
+
+        // Listed by item the list shows no groups: a group made there turns it to options, where the new one is.
+        _structure.GroupMade = () =>
+        {
+            if (!ByOption)
+                ByOption = true;
+        };
     }
 
     public bool Ready => _session.Loaded;
@@ -125,7 +132,7 @@ internal sealed class DraftContentsActions : IContentsActions
 
     // A modpack is small, and its places change without a revision to key on: listed every frame, as before.
     public List<ContentsRow> Rows(string filter, ContentsFolding folding, ContentsRowCache cache)
-        => ContentsRows.Draft(_session.Items, _session.Groups, _session.PlaceOf, ByOption, filter, folding);
+        => ContentsRows.Draft(_session.Items, _session.Groups, _session.PlaceOf, ByOption, filter, folding, ByOption ? _session.PartsGroups() : null);
 
     public void DrawEmpty(bool filtered)
     {
@@ -161,6 +168,8 @@ internal sealed class DraftContentsActions : IContentsActions
     private static Target? TargetOf(ContentsRow row) => row switch
     {
         { Kind: ContentsRowKind.Item, Item: { } item }   => new Target(TargetKind.Item, item.Key),
+        { Kind: ContentsRowKind.Part, Group.Parts: { } view, Part: { } part } => PartsGroupViews.PartTarget(view, part),
+        { Kind: ContentsRowKind.Group, Group.Parts: { } view } => Target.ForPackGroup(view.Id),
         { Kind: ContentsRowKind.Group, Group: { } group } => Target.ForPackGroup(group.Pack!.Id),
         { Kind: ContentsRowKind.Place, Place: { } place } => Target.ForPackOption(place.Place),
         _                                                => null,
@@ -170,7 +179,8 @@ internal sealed class DraftContentsActions : IContentsActions
     {
         { Kind: ContentsRowKind.Item, Item: { } item } => _session.ActiveStage != StageId.ModInfo && !_structure.Shows(_session.Selection)
                                                           && _session.Selection is { } s && s.Item == item.Key,
-        { Kind: ContentsRowKind.Group, Group: { } group } => _session.Selection is { Kind: TargetKind.Group } s && s.Root == group.Key,
+        { Kind: ContentsRowKind.Part, Group.Parts: { } view, Part: { } part } => _session.Selection == PartsGroupViews.PartTarget(view, part),
+        { Kind: ContentsRowKind.Group, Group: { } group } => _session.Selection is { Kind: TargetKind.Group, Index: < 0 } s && s.Root == group.Key,
         { Kind: ContentsRowKind.Place, Place: { } place } => _session.Selection == Target.ForPackOption(place.Place),
         _ => false,
     };
@@ -231,6 +241,12 @@ internal sealed class DraftContentsActions : IContentsActions
         switch (row)
         {
             case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(item, size, indent, picked); break;
+            case { Kind: ContentsRowKind.Group, Group: { Parts: { } view } group }:
+                PartsGroupTiles.DrawGroup(group, view, size, picked, folding, () => _session.Focus(Target.ForPackGroup(view.Id)));
+                break;
+            case { Kind: ContentsRowKind.Part, Group.Parts: { } view, Part: { } part }:
+                PartsGroupTiles.DrawPart(view, part, size, indent, picked, () => _session.Focus(PartsGroupViews.PartTarget(view, part)));
+                break;
             case { Kind: ContentsRowKind.Group, Group: { } group }: DrawGroup(group, size, picked, folding); break;
             case { Kind: ContentsRowKind.Place, Place: { } place }: DrawPlace(place, size, indent, picked); break;
         }
@@ -310,6 +326,8 @@ internal sealed class DraftContentsActions : IContentsActions
         if (items > 0) parts.Add($"{items} item(s)");
         if (own > 0) parts.Add($"{own} separate file(s)");
         if (variants > 0) parts.Add($"{variants} variant file(s)");
+        bool ownMeta = _session.HasOwnMeta(place);
+        if (ownMeta) parts.Add("own metadata");
         if (parts.Count == 0) parts.Add(option == null ? "nothing yet" : "nothing here yet");
 
         var image = contents.FirstOrDefault(c => c.File != null && FileDrop.IsImage(c.File))?.File;
@@ -320,7 +338,7 @@ internal sealed class DraftContentsActions : IContentsActions
             Indent    = indent,
             Title     = option?.Name ?? ContentsRows.DefaultName,
             Subtitle  = option == null ? $"Always on · {string.Join(" · ", parts)}" : string.Join(" · ", parts),
-            SubtitleColor = contents.Count == 0 && option != null ? Theme.Faint : null,
+            SubtitleColor = contents.Count == 0 && !ownMeta && option != null ? Theme.Faint : null,
             Icon      = group == null ? FontAwesomeIcon.CheckCircle : group.Multi ? FontAwesomeIcon.CheckSquare : FontAwesomeIcon.DotCircle,
             IconColor = Theme.Muted,
             DrawThumb = image != null && _host.Configuration.ShowThumbnails ? side => _thumbs.DrawFile(image, side) : null,

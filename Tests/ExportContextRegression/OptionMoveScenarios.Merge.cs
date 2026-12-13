@@ -5,7 +5,7 @@ using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
 /// Move up and Move down in an open mod (<see cref="PenumbraModMeta.MoveOption"/>, <see cref="PenumbraModMeta.MoveGroup"/>),
-/// and a group dragged onto another group (<see cref="GroupMerge"/>): same-named options join, the others
+/// a group switched between single and multi-select (<see cref="PenumbraModMeta.SetGroupType"/>), and a group dragged onto another group (<see cref="GroupMerge"/>): same-named options join, the others
 /// come along as new options, the emptied group goes, and what is set up for them follows.
 /// </summary>
 internal static partial class OptionMoveScenarios
@@ -14,6 +14,7 @@ internal static partial class OptionMoveScenarios
     {
         AnOptionMovesUpAndDown();
         AGroupMovesUpAndDown();
+        AGroupSwitchesBetweenSingleAndMulti();
         ReorderedPositionsTradeTheirSetUps();
         AnOptionGoesIntoAnotherGroupWhole();
         WhatAGroupCantBeDroppedOn();
@@ -87,6 +88,77 @@ internal static partial class OptionMoveScenarios
         Require(!meta.MoveGroup(DwnId, -1, out _) && !meta.MoveGroup(PartsId, 1, out _) && !meta.MoveGroup("no-such-group", 1, out _),
             "the first group can't move up, the last not down");
         Require(meta.MoveGroup(PartsId, -1, out _) && meta.Groups[^1].Name == "Layers", "groups of every kind move");
+    }
+
+    private static void AGroupSwitchesBetweenSingleAndMulti()
+    {
+        using var mod = DressMod();
+        EditGroups(mod, groups =>
+        {
+            groups[4]["DefaultSettings"] = 6;   // Extras: Shine too picked, and a bit past its options
+            groups[5]["DefaultSettings"] = 5;   // Body: an index past its one option
+            groups[6]["DefaultSettings"] = 1;   // Gloves: Short picked
+        });
+        var meta = PenumbraModMeta.Load(mod.Path);
+        var revision = meta.Revision;
+        Require(meta.SetGroupType(GlovesId, ModGroupType.Multi) && meta.FindGroupView(GlovesId)?.Type == ModGroupType.Multi
+                && (string?)meta.CopyGroup(GlovesId)?["Type"] == "Multi" && DefaultOf(meta, GlovesId) == 2 && meta.Revision > revision,
+            $"a single-select group becomes multi-select, its default pick as that option's bit ({DefaultOf(meta, GlovesId)})");
+        Require(meta.SetGroupType(GlovesId, ModGroupType.Single) && (string?)meta.CopyGroup(GlovesId)?["Type"] == "Single" && DefaultOf(meta, GlovesId) == 1,
+            $"and back, the same option picked ({DefaultOf(meta, GlovesId)})");
+        Require(meta.SetGroupType(ExtrasId, ModGroupType.Single) && DefaultOf(meta, ExtrasId) == 1,
+            $"a multi-select group becomes single-select, picking its first default pick ({DefaultOf(meta, ExtrasId)})");
+        Require(meta.SetGroupType(BodyId, ModGroupType.Multi) && DefaultOf(meta, BodyId) == 1,
+            $"a default pick past the options is its last option, as Penumbra reads it ({DefaultOf(meta, BodyId)})");
+        Require(meta.SetGroupType(TopId, ModGroupType.Multi) && DefaultOf(meta, TopId) == 1,
+            $"a single-select group without a default pick picks its first option, as Penumbra shows it ({DefaultOf(meta, TopId)})");
+        Require(meta.SetGroupType(PartsId, ModGroupType.Single) && DefaultOf(meta, PartsId) == null
+                && meta.SetGroupType(PartsId, ModGroupType.Multi) && DefaultOf(meta, PartsId) == 1,
+            $"a multi-select group without default picks stays so single-select, and back picks its first ({DefaultOf(meta, PartsId)})");
+        var empty = PenumbraModMeta.Parse("""{ "FileVersion": 4, "Name": "Top", "Groups": [ { "Id": "g", "Name": "Empty", "Type": "Single", "Options": [] } ] }""");
+        Require(empty.SetGroupType("g", ModGroupType.Multi) && empty.CopyGroup("g")?["DefaultSettings"] == null,
+            "a group without options gets no default pick");
+
+        revision = meta.Revision;
+        Require(!meta.SetGroupType(GlovesId, ModGroupType.Single) && !meta.SetGroupType(ImcId, ModGroupType.Multi)
+                && !meta.SetGroupType(CombineId, ModGroupType.Single) && !meta.SetGroupType(GlovesId, ModGroupType.Imc)
+                && !meta.SetGroupType("no-such-group", ModGroupType.Multi)
+                && meta.Revision == revision && (string?)meta.CopyGroup(ImcId)?["Type"] == "Imc",
+            "the type it has already, an IMC or combining group, another type or a missing group change nothing");
+
+        meta.Save(mod.Path, backupFirst: false);
+        var saved = PenumbraModMeta.Load(mod.Path);
+        Require(saved.FindGroupView(GlovesId)?.Type == ModGroupType.Single && saved.FindGroupView(ExtrasId)?.Type == ModGroupType.Single
+                && saved.FindGroupView(BodyId)?.Type == ModGroupType.Multi, "the types are what is saved");
+
+        using var past = DressMod();
+        EditGroups(past, groups =>
+        {
+            groups[4]["DefaultSettings"] = 4;   // Extras: only a bit past its two options
+            groups[6]["DefaultSettings"] = 5;   // Gloves: an index past its two options
+            groups[0]["Description"] = global::InstantEdit.Services.PenumbraMods.ModOptionGroups.VariantGroupDescriptionPrefix + "top variants -> " + TopMaterial;
+        });
+        var pastMeta = PenumbraModMeta.Load(past.Path);
+        Require(pastMeta.SetGroupType(ExtrasId, ModGroupType.Single) && DefaultOf(pastMeta, ExtrasId) == 0,
+            $"a multi-select group whose only pick is past its options picks its first once single-select ({DefaultOf(pastMeta, ExtrasId)})");
+        Require(pastMeta.SetGroupType(GlovesId, ModGroupType.Multi) && DefaultOf(pastMeta, GlovesId) == 2,
+            $"a single-select index past the options becomes its last option's bit ({DefaultOf(pastMeta, GlovesId)})");
+        Require(!pastMeta.SetGroupType(TopId, ModGroupType.Multi) && pastMeta.FindGroupView(TopId)?.Type == ModGroupType.Single
+                && pastMeta.WhyNotMulti(pastMeta.FindGroupView(TopId)!) == "Its options are variants of one file.",
+            "a group the plugin keeps as variants of one file can't become multi-select, and says why");
+
+        using var big = DressMod();
+        EditGroups(big, groups =>
+        {
+            var body = (JArray)groups[5]["Options"]!;
+            for (int i = body.Count; i < 33; i++)
+                body.Add(new JObject { ["Id"] = Guid.NewGuid().ToString(), ["Name"] = $"Fit {i}" });
+        });
+        var full = PenumbraModMeta.Load(big.Path);
+        Require(!full.SetGroupType(BodyId, ModGroupType.Multi) && full.FindGroupView(BodyId)?.Type == ModGroupType.Single
+                && full.WhyNotMulti(full.FindGroupView(BodyId)!) is { } why && why.Contains("33", StringComparison.Ordinal)
+                && full.WhyNotMulti(full.FindGroupView(GlovesId)!) == null,
+            "a single-select group of 33 options can't become multi-select, and says why");
     }
 
     private static void ReorderedPositionsTradeTheirSetUps()

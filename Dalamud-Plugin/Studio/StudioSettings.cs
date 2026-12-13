@@ -48,6 +48,12 @@ public sealed class StudioSettings
     /// </summary>
     public int MaterialLinkLayout { get; set; }
 
+    /// <summary>
+    /// How an option's own copy of a race model or material is told apart: 0 = by its place (set-ups saved before copies
+    /// were marked), 1 = by <see cref="RaceModelEntry.IsOptionCopy"/> and <see cref="MaterialSetup.IsOptionCopy"/>. Converted on load.
+    /// </summary>
+    public int OptionCopyLayout { get; set; }
+
     /// <summary>Dummy-model material slot assignments keyed by item row ID.</summary>
     public Dictionary<uint, List<ModelMaterialSlot>> ModelMaterialSlotsByItem { get; set; } = new();
 
@@ -107,6 +113,9 @@ public sealed class StudioSettings
 
     /// <summary>Size multiplier for tiles in the tree and the mod library.</summary>
     public float TileScale { get; set; } = 1f;
+
+    /// <summary>Zoom of the node views in both windows (Ctrl and the mouse wheel over the nodes).</summary>
+    public float NodeZoom { get; set; } = 1f;
 
     /// <summary>Width of the modpack list (left of the build window), at 100% UI scale.</summary>
     public float BrowserWidth { get; set; } = 300;

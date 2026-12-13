@@ -51,9 +51,7 @@ internal sealed class PreviewModService(PreviewModWriter writer)
         string recheck, HistoryNote? note = null)
     {
         var folder = await PreviewFolderAsync(preview).ConfigureAwait(false);
-        var modWrites = new List<(PreviewSource Source, byte[] Bytes)>();
-        var additions = new List<(PreviewSource Material, string GamePath, byte[] Bytes)>();
-        var gameFiles = new List<PreviewModEntry>();
+        var files = new List<(PreviewModFile File, byte[] Bytes)>();
         foreach (var file in preview.Files)
         {
             var path = Path.GetFullPath(Path.Combine(folder, file.PreviewRelativePath.Replace('/', Path.DirectorySeparatorChar)));
@@ -62,8 +60,28 @@ internal sealed class PreviewModService(PreviewModWriter writer)
             var bytes = await File.ReadAllBytesAsync(path).ConfigureAwait(false);
             if (!string.Equals(PreviewSource.Hash(bytes), file.PreviewSha256, StringComparison.OrdinalIgnoreCase))
                 throw new IOException($"The preview mod's {file.Kind} was edited. Discard the preview and make a new one.");
-            if (file.TextureRewrites.Count > 0)
-                bytes = MashupPlanning.RewriteMaterialTexturePaths(bytes, file.TextureRewrites);
+            files.Add((file, bytes));
+        }
+
+        var result = await WriteAsync(Writes(files), preview.ObjectIndex, fixModName, fixModDescription, fallbackName, recheck, note)
+            .ConfigureAwait(false);
+        var (_, delete) = await writer.DeletePreviewModAsync(preview.ModDirectory, preview.ModIdentifier, preview.ObjectIndex).ConfigureAwait(false);
+        return delete is null ? result : result with { Warnings = [.. result.Warnings, delete] };
+    }
+
+    /// <summary>
+    /// Where each preview file goes when written: materials get their original texture paths back first; a new
+    /// file beside a mod file joins that file's mod; a mod file is written over its source unless its bytes are
+    /// the source's; a game-data file goes into the new mod at Files/&lt;game path&gt;. Dalamud-free.
+    /// </summary>
+    public static PreviewWrites Writes(IEnumerable<(PreviewModFile File, byte[] Bytes)> files)
+    {
+        var modWrites = new List<(PreviewSource Source, byte[] Bytes)>();
+        var additions = new List<(PreviewSource Material, string GamePath, byte[] Bytes)>();
+        var gameFiles = new List<PreviewModEntry>();
+        foreach (var (file, written) in files)
+        {
+            var bytes = file.TextureRewrites.Count > 0 ? MashupPlanning.RewriteMaterialTexturePaths(written, file.TextureRewrites) : written;
             if (file.NewFile && file.Source.IsModFile)
                 additions.Add((file.Source, PathRules.NormalizeGamePath(file.GamePath), bytes));
             else if (file.Source.IsModFile)
@@ -74,18 +92,13 @@ internal sealed class PreviewModService(PreviewModWriter writer)
             else
                 gameFiles.Add(new PreviewModEntry("Files/" + PathRules.NormalizeGamePath(file.GamePath), bytes, file.FixGamePaths));
         }
-
-        var result = await WriteAsync(new PreviewWrites(modWrites, additions, gameFiles), preview.ObjectIndex, fixModName, fixModDescription, fallbackName, recheck,
-                note)
-            .ConfigureAwait(false);
-        var (_, delete) = await writer.DeletePreviewModAsync(preview.ModDirectory, preview.ModIdentifier, preview.ObjectIndex).ConfigureAwait(false);
-        return delete is null ? result : result with { Warnings = [.. result.Warnings, delete] };
+        return new PreviewWrites(modWrites, additions, gameFiles);
     }
 
     /// <summary>
     /// Writes mod files over their sources (backed up, after checking each source still hashes as it
     /// did) and game files into a new mod named <paramref name="fixModName"/>, with no preview mod. With <paramref name="note"/>, a write
-    /// that replaced mod files adds one history entry once its fix mod is made.
+    /// that replaced or added mod files adds one history entry once its fix mod is made.
     /// </summary>
     public async Task<PreviewApplyResult> WriteAsync(PreviewWrites writes, int objectIndex, string fixModName, string fixModDescription, string fallbackName,
         string recheck, HistoryNote? note = null)

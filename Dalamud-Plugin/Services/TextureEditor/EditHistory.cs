@@ -2,14 +2,17 @@ using InstantEdit.Services.Painter;
 
 namespace InstantEdit.Services.TextureEditor;
 
-/// <summary> What an undo or redo changed: the adjustment stack, or painted texels whose preview rect it updated. </summary>
+/// <summary>
+/// What an undo or redo changed: the adjustment stack or an overlay's layer (<paramref name="Stack"/>: the whole canvas composes
+/// again), or painted texels whose preview rect it updated.
+/// </summary>
 internal sealed record HistoryResult(bool Stack, PixelRect PreviewRect);
 
 /// <summary>
 /// The Texture Editor's undo and redo: paint steps keep the tiles a stroke or fill touched before and after it,
-/// stack steps keep copies of the adjustment stack before and after an edit. Past the byte cap the oldest steps
-/// drop; the newest step always stays. Save and Revert clear it: their original is no longer the one the
-/// tiles were taken from.
+/// on the painted texture or on an overlay's layer, and stack steps keep copies of the adjustment stack before and
+/// after an edit. Past the byte cap the oldest steps drop; the newest step always stays. Save and Revert clear it:
+/// their original is no longer the one the tiles were taken from.
 /// </summary>
 internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
 {
@@ -17,10 +20,29 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
 
     private abstract record Step(long Bytes);
 
-    private sealed record PaintStep(IReadOnlyDictionary<int, byte[]> Before, IReadOnlyDictionary<int, byte[]> After, PixelRect Dirty, long Bytes)
-        : Step(Bytes);
+    // Layer: the overlay layer the step painted; null for the painted texture.
+    private sealed record PaintStep(IReadOnlyDictionary<int, byte[]> Before, IReadOnlyDictionary<int, byte[]> After, PixelRect Dirty, long Bytes,
+        OverlayLayer? Layer) : Step(Bytes);
 
-    private sealed record StackStep(TextureAdjustment[] Before, TextureAdjustment[] After) : Step(64L * (Before.Length + After.Length));
+    private sealed record StackStep(TextureAdjustment[] Before, TextureAdjustment[] After) : Step(StackBytes(Before, After));
+
+    /// <summary>
+    /// A stack step's size: a little per card, and the images of every overlay layer only one side holds (an overlay added,
+    /// deleted or loaded again), which the step alone may keep alive.
+    /// </summary>
+    private static long StackBytes(TextureAdjustment[] before, TextureAdjustment[] after)
+    {
+        var bytes = 64L * (before.Length + after.Length);
+        var earlier = before.OfType<OverlayAdjustment>().Select(card => card.Layer).ToHashSet();
+        var later = after.OfType<OverlayAdjustment>().Select(card => card.Layer).ToHashSet();
+        foreach (var layer in earlier)
+            if (!later.Contains(layer))
+                bytes += layer.Bytes;
+        foreach (var layer in later)
+            if (!earlier.Contains(layer))
+                bytes += layer.Bytes;
+        return bytes;
+    }
 
     private readonly LinkedList<Step> undo = [];
     private readonly Stack<Step> redo = [];
@@ -30,19 +52,22 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
     /// <summary> What the kept steps hold, both directions. </summary>
     public long Bytes { get; private set; }
 
-    /// <summary> A stroke or fill that changed <paramref name="dirty"/>: its tiles before, and after as <paramref name="painted"/> holds them now. </summary>
-    public void RecordPaint(RgbaImage painted, IReadOnlyDictionary<int, byte[]> before, PixelRect dirty)
-        => RecordPaint(before, AfterTiles(painted, before), dirty);
+    /// <summary>
+    /// A stroke or fill that changed <paramref name="dirty"/>: its tiles before, and after as <paramref name="painted"/> holds them now.
+    /// <paramref name="layer"/> is the overlay layer it painted (<paramref name="painted"/> is its <see cref="OverlayLayer.Full"/>).
+    /// </summary>
+    public void RecordPaint(RgbaImage painted, IReadOnlyDictionary<int, byte[]> before, PixelRect dirty, OverlayLayer? layer = null)
+        => RecordPaint(before, AfterTiles(painted, before), dirty, layer);
 
     /// <summary> A paint step whose after-tiles were copied already (by <see cref="AfterTiles"/>, on the worker that painted). </summary>
-    public void RecordPaint(IReadOnlyDictionary<int, byte[]> before, IReadOnlyDictionary<int, byte[]> after, PixelRect dirty)
+    public void RecordPaint(IReadOnlyDictionary<int, byte[]> before, IReadOnlyDictionary<int, byte[]> after, PixelRect dirty, OverlayLayer? layer = null)
     {
         if (before.Count == 0)
             return;
         long bytes = 0;
         foreach (var tile in before.Values)
             bytes += tile.Length * 2L;
-        Push(new PaintStep(before, after, dirty, bytes));
+        Push(new PaintStep(before, after, dirty, bytes, layer));
     }
 
     /// <summary> The tiles <paramref name="before"/> holds, as <paramref name="painted"/> holds them now. </summary>
@@ -100,6 +125,13 @@ internal sealed class EditHistory(long cap = EditHistory.DefaultCap)
     {
         switch (step)
         {
+            case PaintStep { Layer: { } layer } paint:
+                // A layer's texels change what the whole stack shows, mirrored copies included: the canvas composes again.
+                foreach (var (key, tile) in forward ? paint.After : paint.Before)
+                    WriteTile(layer.Full, key & 0xFFFF, key >> 16, tile);
+                layer.RefreshPreview(paint.Dirty);
+                document.Touch();
+                return new HistoryResult(true, PixelRect.Empty);
             case PaintStep paint:
                 var painted = document.BeginPaint();
                 foreach (var (key, tile) in forward ? paint.After : paint.Before)

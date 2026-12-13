@@ -5,8 +5,8 @@ namespace InstantEdit.Services.FaceAsymmetry;
 
 /// <summary>
 /// Which faces the automatic mode looks after. A face is its model's game path and the hash of its
-/// source files: each one is checked once, and one whose preview the user discarded is left alone
-/// until Make asymmetric is pressed on it. Not thread-safe; the service locks around it. Dalamud-free.
+/// source files: each one is checked once, and one whose preview the user discarded, or whose automatic
+/// write was undone (in that write's collection), is left alone until Make asymmetric is pressed on it. Not thread-safe; the service locks around it. Dalamud-free.
 /// </summary>
 internal sealed class FaceAutomationState
 {
@@ -37,8 +37,17 @@ internal sealed class FaceAutomationState
     /// <summary> The face was checked and needs nothing more: found asymmetric or unsupported, or failed. </summary>
     public void Handled(string modelPath, string sourceHash) => _handled.Add(Key(modelPath, sourceHash));
 
-    /// <summary> The user discarded the face's preview. True when the mark is new. </summary>
+    /// <summary>
+    /// The user discarded the face's preview, or the automatic mode wrote the face (so undoing that write leaves it alone; marked
+    /// <see cref="InCollection"/>). True when the mark is new.
+    /// </summary>
     public bool LeftAlone(string modelPath, string sourceHash) => _leftAlone.Add(Key(modelPath, sourceHash));
+
+    /// <summary>
+    /// A hash that holds only in one Penumbra collection: an automatic write's fix mod may be enabled in that collection alone, so
+    /// the same files drawn through another collection are still another face. <see cref="Cleared"/> removes it with the rest.
+    /// </summary>
+    public static string InCollection(string sourceHash, Guid collection) => sourceHash + "@" + collection.ToString("N");
 
     /// <summary>
     /// Forgets every mark of the model, whatever its files: Make asymmetric was pressed on it, or its

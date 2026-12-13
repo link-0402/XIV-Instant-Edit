@@ -60,6 +60,7 @@ internal static class LiveCompileScenarios
         Scenarios.Run(EqdpCompiles);
         Scenarios.Run(UnchangedMetaWritesNothing);
         Scenarios.Run(PartToggleGroupCompiles);
+        Scenarios.Run(PartSetupCompiles);
         Scenarios.Run(HeldPartWritesNothing);
         Scenarios.Run(WeaponRecipe);
         Scenarios.Run(EmoteRecipe);
@@ -67,6 +68,32 @@ internal static class LiveCompileScenarios
         Scenarios.Run(DyeableEditRebuildsTheThree);
         Scenarios.Run(PastedCopyOfADyeable);
         Scenarios.Run(PastedReadMaterial);
+        Scenarios.Run(TextureChangeRecipe);
+        Scenarios.Run(UseUnderneathRemoves);
+        Scenarios.Run(MadeFilesNeedNoSource);
+    }
+
+    /// <summary> The mod editor's check leaves out what the update makes on its own, and still checks what it makes from a file. </summary>
+    private static void MadeFilesNeedNoSource()
+    {
+        var compile = Compile(DyeableRequest());
+        var placeholders = compile.Files.Values.Where(r => r.Generated?.Slot is { UseWhiteDummy: true }).ToList();
+        Require(placeholders.Count > 0 && placeholders.All(ReplacementValidator.MadeWithoutFile),
+            "mod check: a placeholder texture needs no file of the user's");
+        Require(DyeableAt(compile, TextureType.Index) is { } index && ReplacementValidator.MadeWithoutFile(index),
+            "mod check: a dyeable's index needs no file of the user's");
+        Require(DyeableAt(compile, TextureType.Normal) is { } normal && !ReplacementValidator.MadeWithoutFile(normal),
+            "mod check: a slot with an image is still checked as a file");
+        Require(compile.Files.Values.SingleOrDefault(r => r.Generated?.Kind == GeneratedKind.Model) is { } model && !ReplacementValidator.MadeWithoutFile(model),
+            "mod check: a model is still checked as a file");
+        Require(ReplacementValidator.MadeWithoutFile(new ResourceReplacement { Removes = true })
+                && ReplacementValidator.MadeWithoutFile(new ResourceReplacement { Generated = new GeneratedFile { Kind = GeneratedKind.DummyModel } }),
+            "mod check: a removal and a dummy model need no file");
+        Require(!ReplacementValidator.MadeWithoutFile(new ResourceReplacement
+            {
+                Generated = new GeneratedFile { Kind = GeneratedKind.Texture, Slot = new TextureSlot { Type = TextureType.Normal } },
+            }),
+            "mod check: a set-up slot with no image is still named as skipped");
     }
 
     // ── Make dyeable ─────────────────────────────────────────────────────────
@@ -333,7 +360,8 @@ internal static class LiveCompileScenarios
         return a.Count == expected.Count && a.Zip(expected).All(p => Newtonsoft.Json.Linq.JToken.DeepEquals(p.First, Newtonsoft.Json.Linq.JObject.Parse(p.Second)));
     }
 
-    private static ItemBuildRequest MetaRequest(ModEqpOverride? eqp = null, bool elezen = false, IReadOnlyCollection<string>? parts = null, bool materials = false)
+    private static ItemBuildRequest MetaRequest(ModEqpOverride? eqp = null, bool elezen = false, IReadOnlyCollection<string>? parts = null, bool materials = false,
+        PartToggleSetup? setup = null)
     {
         var models = new List<RaceModelEntry> { Model(HyurM, @"C:\made\up\mod\top.mdl") };
         if (elezen)
@@ -354,6 +382,7 @@ internal static class LiveCompileScenarios
             EqpOverride         = eqp,
             ImcOverrides        = Variants(),
             PartAttributes      = parts ?? [],
+            Parts               = setup,
         };
     }
 
@@ -438,6 +467,24 @@ internal static class LiveCompileScenarios
             PartToggles = new Dictionary<uint, string> { [Top.Key] = "made-in-penumbra" },
         });
         Require(own.Groups.Count == 0, "live compile: an item whose toggle group is the mod's own makes none");
+    }
+
+    private static void PartSetupCompiles()
+    {
+        string[] tags = ["atr_tv_a", "atr_tv_b"];
+        var setup = new PartToggleSetup { Name = "Layers", Parts = { ["b"] = new PartSetup { Name = "Jacket", Off = true } } };
+        var compile = Compile(MetaRequest(parts: tags, setup: setup));
+        Require(compile.Groups.SingleOrDefault() is { Name: "Layers", DefaultSettings: 1 } group && group.Options.Select(o => o.Name).SequenceEqual(["A", "Jacket"]),
+            $"live compile: the part set-up names the group and its options and says which start on ({compile.Groups.Count})");
+
+        var baseline = Compile(MetaRequest(parts: tags));
+        var renamed = LiveReconciler.Plan(baseline, Compile(MetaRequest(parts: tags, setup: new PartToggleSetup { Name = "Layers" })), NoneBefore, NoneApplied, NoneShared);
+        Require(renamed.SetGroups.SingleOrDefault() is { } set && set.Id == baseline.Groups[0].Id.ToString() && set.Json.Contains("\"Layers\"", StringComparison.Ordinal)
+                && renamed.Write.Count == 0 && renamed.Set.Count == 0,
+            "live reconcile: a rename alone writes the group again, under its id");
+
+        Require(Compile(MetaRequest(parts: tags, setup: new PartToggleSetup { LeftOut = true })).Groups.Count == 0,
+            "live compile: a group left out is not compiled");
     }
 
     // ── Hold ─────────────────────────────────────────────────────────────────
@@ -1007,6 +1054,56 @@ internal static class LiveCompileScenarios
         Require(material is { CloneModMaterial: true, TemplatePath: was }
                 && material.GamePath == PathNormalizer.GamePath(Coat.MaterialGamePath(Coat.MaterialNameFor(onCoat.Name, HyurM), HyurM)),
             $"live compile: pasted onto another item, it is written in that item's folder ({material?.GamePath} from {material?.TemplatePath})");
+    }
+
+    // ── Texture changes in an option ─────────────────────────────────────────
+
+    private const string LongNormal = @"C:\made\up\mod\long\top_n.tex";
+    private static readonly OptionRef LongOption = new("#0", "#1");
+
+    /// <summary>The mod's options for <see cref="OptionA"/>: option A is the mod's "#0"/"#1".</summary>
+    private static OptionRef? WithOptionA(string? place)
+        => place == PackPlace.Default ? OptionRef.Default : place == PackPlace.Of(GroupId, OptionA) ? LongOption : null;
+
+    /// <summary><see cref="ReadRequest"/> with the normal changed in option A to <paramref name="file"/>.</summary>
+    private static ItemBuildRequest ChangedRequest(string file = LongNormal)
+    {
+        var request = ReadRequest();
+        request.Materials[0].Textures[0].Changes.Add(new TextureChange { Place = PackPlace.Of(GroupId, OptionA), SourcePath = file });
+        return request;
+    }
+
+    /// <summary>
+    /// A texture change compiles to one recipe in its option at the slot's path, from its file as the texture itself; the
+    /// slot's own recipe stays as it was, so adding the change sets that option's entry only, and a change read from the mod writes nothing.
+    /// </summary>
+    private static void TextureChangeRecipe()
+    {
+        var compile = Compile(ChangedRequest(), WithOptionA);
+        var key = WriteConflict.KeyFor(LongOption, TopNormal);
+        Require(compile.Files.TryGetValue(key, out var recipe) && recipe is { SourcePath: LongNormal, Generated.Slot: { SourcePath: LongNormal, Changes.Count: 0 } }
+                && recipe.Generated.Slot.Compression == TextureCompression.Bc7 && recipe.Option == LongOption.Serialize(),
+            $"live compile: a texture change is a recipe in its option at the slot's path, from its own file ({recipe?.SourcePath})");
+        var own = compile.Files.GetValueOrDefault(WriteConflict.KeyFor(OptionRef.Default, TopNormal));
+        Require(own?.Generated?.Slot is { Changes.Count: 0 } && own.SourcePath != LongNormal, "live compile: the slot's own recipe carries no change");
+
+        var added = LiveReconciler.Plan(Compile(ReadRequest(), WithOptionA), compile, NoneBefore, NoneApplied, NoneShared);
+        Require(added.Set.Count == 1 && added.Set[0].Option == LongOption.Serialize() && added.Set[0].GamePath == TopNormal && added.Clear.Count == 0,
+            $"live reconcile: a change added sets the option's entry only ({string.Join(", ", added.Set.Select(r => $"{r.Option}|{r.GamePath}"))})");
+        Require(LiveReconciler.Plan(compile, Compile(ChangedRequest(), WithOptionA), NoneBefore, NoneApplied, NoneShared).IsEmpty,
+            "live reconcile: a change read from the mod compiles to what the mod has, so nothing is written");
+
+        var shared = ChangedRequest();
+        shared.Materials[0].Textures[0].SharedGamePath = "chara/equipment/e6000/texture/v01_c0101e6000_top_other_n.tex";
+        Require(!Compile(shared, WithOptionA).Files.ContainsKey(key), "live compile: a change on a shared slot writes nothing");
+    }
+
+    /// <summary>"Use the one underneath": the change dropped takes the option's entry out of the mod, the default files' kept.</summary>
+    private static void UseUnderneathRemoves()
+    {
+        var plan = LiveReconciler.Plan(Compile(ChangedRequest(), WithOptionA), Compile(ReadRequest(), WithOptionA), NoneBefore, NoneApplied, NoneShared);
+        Require(plan.Set is [{ Removes: true } removes] && removes.Option == LongOption.Serialize() && removes.GamePath == TopNormal && plan.Clear.Count == 0,
+            $"live reconcile: the change dropped removes the option's entry and nothing else ({string.Join(", ", plan.Set.Select(r => $"{r.Option}|{r.GamePath}|{r.Removes}"))})");
     }
 
     private static void VariantFiles()

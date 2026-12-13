@@ -62,6 +62,9 @@ internal static class HistoryUndoers
 
     internal static bool HasBackup(HistoryFile file) => file.BackupName.Length > 0 && file.BackupTargetId.Length > 0;
 
+    /// <summary>A file a preview-family save added to its mod: nothing was there before it, so it has no backup.</summary>
+    internal static bool IsAdded(HistoryFile file) => file.BeforeHash.Length == 0 && !HasBackup(file) && file.BackupPath.Length == 0;
+
     internal static string NoBackup(HistoryFile file) => $"No backup for {Path.GetFileName(file.RelativePath)}.";
 
     internal static void Warn(ICollection<string>? warnings, IEnumerable<string>? items)
@@ -76,16 +79,38 @@ internal static class HistoryUndoers
 /// <summary>
 /// Preview-family saves (materials, seams, face asymmetry, heels, texture copies and variants, imported backups of other files): each
 /// file is put back from its managed backup through the preview writer's restore, which reloads the mods and redraws the player. It
-/// never compares the file's hash, so overwriting a file changed since needs nothing more.
+/// never compares the file's hash, so overwriting a file changed since needs nothing more. A row's files the save added to a mod
+/// (<see cref="HistoryUndoers.IsAdded"/>) are taken back after the others are restored, through <paramref name="undoAdded"/> (given the
+/// save's time; it reloads and redraws once it changed anything), so a failure there leaves only a mapped file too many; both checks
+/// (<paramref name="checkAdded"/> for them) run before either writes.
 /// </summary>
-/// <remarks><paramref name="restore"/> returns the restore's warnings.</remarks>
+/// <remarks><paramref name="restore"/> and <paramref name="undoAdded"/> return their warnings.</remarks>
 internal sealed class PreviewUndoer(Func<IReadOnlyList<(PreviewSource Source, ManagedBackup Backup)>, Task> check,
-    Func<IReadOnlyList<(PreviewSource Source, ManagedBackup Backup)>, Task<IReadOnlyList<string>>> restore, Func<string, string> hashOf) : IHistoryUndoer
+    Func<IReadOnlyList<(PreviewSource Source, ManagedBackup Backup)>, Task<IReadOnlyList<string>>> restore, Func<string, string> hashOf,
+    Func<IReadOnlyList<HistoryFile>, Task>? checkAdded = null,
+    Func<IReadOnlyList<HistoryFile>, DateTimeOffset, Task<IReadOnlyList<string>>>? undoAdded = null) : IHistoryUndoer
 {
-    public Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token) => CheckFilesAsync(entry.Files, entry.LastAt);
+    public async Task CheckAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token)
+    {
+        var (added, replaced) = Split(entry.Files);
+        if (replaced.Count > 0)
+            await CheckFilesAsync(replaced, entry.LastAt).ConfigureAwait(false);
+        if (added.Count > 0)
+            await (checkAdded ?? throw new IOException(HistoryUndoers.NoBackup(added[0])))(added).ConfigureAwait(false);
+    }
 
-    public Task UndoAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token, ICollection<string>? warnings = null)
-        => RestoreFilesAsync(entry.Files, entry.LastAt, warnings);
+    public async Task UndoAsync(HistoryEntry entry, int? save, bool overwrite, CancellationToken token, ICollection<string>? warnings = null)
+    {
+        var (added, replaced) = Split(entry.Files);
+        var undo = added.Count == 0 ? null : undoAdded ?? throw new IOException(HistoryUndoers.NoBackup(added[0]));
+        if (replaced.Count > 0)
+            await RestoreFilesAsync(replaced, entry.LastAt, warnings).ConfigureAwait(false);
+        if (undo is not null)
+            HistoryUndoers.Warn(warnings, await undo(added, entry.LastAt).ConfigureAwait(false));
+    }
+
+    private static (List<HistoryFile> Added, List<HistoryFile> Replaced) Split(IReadOnlyList<HistoryFile> files)
+        => (files.Where(HistoryUndoers.IsAdded).ToList(), files.Where(file => !HistoryUndoers.IsAdded(file)).ToList());
 
     /// <summary>Every backup resolves and every mod is registered; writes nothing.</summary>
     internal Task CheckFilesAsync(IReadOnlyList<HistoryFile> files, DateTimeOffset at) => check(Pairs(files, at));
@@ -596,11 +621,14 @@ internal sealed class ModBrowserUndoer(ModBackupStore store, Func<string> cacheR
 }
 
 /// <summary>
-/// A physics save into another mod, through the physics builder's own undo of its edit: <paramref name="undo"/> points the mod's options back
-/// at the files they mapped before, reloads the mod and redraws the player, and gives back its warnings. <paramref name="refusal"/> says why
+/// A physics save into another mod, or a re-save into one of the builder's own mods, through the physics builder's own undo of its edit:
+/// <paramref name="undo"/> points the mod's options back at the files they mapped before, reloads the mod and redraws the player, and gives
+/// back its warnings. <paramref name="refusal"/> says why
 /// that undo would refuse whatever the run undoes before it (null when nothing does): the runner checks every step first, and a newer step
 /// can bring back what an older one needs. <paramref name="busy"/> says why the Physics window can't take one now (null when it can).
-/// The undo goes by meta.json's mappings and writes no file, so overwriting a file changed since needs nothing more.
+/// An into-mod save's undo goes by meta.json's mappings and writes no file, so overwriting a file changed since needs nothing more. A
+/// re-save's undo also writes the version it replaced back from its copy when that file is gone or changed; the runner keeps a copy of a
+/// changed file before it overwrites one.
 /// </summary>
 internal sealed class PhysicsUndoer(Func<PhysicsOwnerEdit, Task<string?>> refusal, Func<PhysicsOwnerEdit, Task<IReadOnlyList<string>>> undo,
     Func<string?>? busy = null) : IHistoryUndoer

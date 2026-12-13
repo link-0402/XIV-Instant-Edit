@@ -153,7 +153,7 @@ internal sealed class PackContents
             int current = rows.FindIndex(_actions.IsPicked);
             for (int i = current < 0 ? (dir > 0 ? 0 : rows.Count - 1) : current + dir; i >= 0 && i < rows.Count; i += dir)
             {
-                if (rows[i].Kind is ContentsRowKind.Item or ContentsRowKind.Root or ContentsRowKind.Place or ContentsRowKind.Group)
+                if (rows[i].Kind is ContentsRowKind.Item or ContentsRowKind.Root or ContentsRowKind.Place or ContentsRowKind.Group or ContentsRowKind.Part)
                 {
                     _actions.Pick(rows[i], fromKeys: true);
                     _keyboardTo = i;

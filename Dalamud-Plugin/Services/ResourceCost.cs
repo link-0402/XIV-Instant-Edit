@@ -15,6 +15,9 @@ internal readonly record struct ResourceCostTotals(long TextureBytes, long Model
     public long Vram => TextureBytes + ModelBytes;
 }
 
+/// <summary> What one top-level item (a gear slot, a character feature) costs on its own. </summary>
+internal readonly record struct ResourceCostShare(string Label, long Vram, long Triangles);
+
 /// <summary>
 /// Totals a character's modded files the way sync plugins do: every texture and model a mod
 /// supplies, once each, including gear other gear hides, since the game keeps it loaded.
@@ -25,30 +28,51 @@ internal static class ResourceCost
     private const int ModelHeaderSize = 68;
     private const int MaxModelFront = 64 * 1024 * 1024;
 
+    public const string SharedLabel = "Shared by several items";
+
     public static ResourceCostTotals Measure(IEnumerable<ResourceNode> roots, Func<string, FileCost?> read)
+        => MeasureByItem(roots.ToList(), read).Totals;
+
+    /// <summary>
+    /// The totals plus one share per root, in root order. A file two or more roots load goes to one
+    /// extra <see cref="SharedLabel"/> share at the end; unreadable files are in no share.
+    /// </summary>
+    public static (ResourceCostTotals Totals, IReadOnlyList<ResourceCostShare> Shares) MeasureByItem(IReadOnlyList<ResourceNode> roots, Func<string, FileCost?> read)
     {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var pending = new Stack<ResourceNode>(roots);
-        long textureBytes = 0, modelBytes = 0, triangles = 0;
-        int textures = 0, models = 0, unreadable = 0;
-        while (pending.Count > 0)
+        // Each modded file once, with the root that reaches it, or Shared once another root does too.
+        var shared = roots.Count;
+        var owners = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var pending = new Stack<ResourceNode>();
+        for (var root = 0; root < roots.Count; root++)
         {
-            var node = pending.Pop();
-            foreach (var child in node.Children)
-                pending.Push(child);
-            if (node.SourceState != ResourceSourceState.LoadedMod || !Path.IsPathRooted(node.ActualPath))
-                continue;
-            var texture = node.ActualPath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase);
-            if (!texture && !node.ActualPath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (!seen.Add(node.ActualPath))
-                continue;
-            if (read(node.ActualPath) is not { } cost)
+            pending.Push(roots[root]);
+            while (pending.Count > 0)
+            {
+                var node = pending.Pop();
+                foreach (var child in node.Children)
+                    pending.Push(child);
+                if (node.SourceState != ResourceSourceState.LoadedMod || !Path.IsPathRooted(node.ActualPath)
+                    || !node.ActualPath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase) && !node.ActualPath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!owners.TryGetValue(node.ActualPath, out var owner))
+                    owners[node.ActualPath] = root;
+                else if (owner != root)
+                    owners[node.ActualPath] = shared;
+            }
+        }
+
+        var vram = new long[roots.Count + 1];
+        var tris = new long[roots.Count + 1];
+        long textureBytes = 0, modelBytes = 0, triangles = 0;
+        int textures = 0, models = 0, unreadable = 0, sharedFiles = 0;
+        foreach (var (path, owner) in owners)
+        {
+            if (read(path) is not { } cost)
             {
                 unreadable++;
                 continue;
             }
-            if (texture)
+            if (path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
             {
                 textureBytes += cost.Bytes;
                 textures++;
@@ -59,9 +83,33 @@ internal static class ResourceCost
                 triangles += cost.Triangles;
                 models++;
             }
+            vram[owner] += cost.Bytes;
+            tris[owner] += cost.Triangles;
+            if (owner == shared)
+                sharedFiles++;
         }
-        return new ResourceCostTotals(textureBytes, modelBytes, triangles, textures, models, unreadable);
+
+        var shares = new List<ResourceCostShare>(roots.Count + 1);
+        for (var root = 0; root < roots.Count; root++)
+            shares.Add(new ResourceCostShare(ShareLabel(roots[root]), vram[root], tris[root]));
+        if (sharedFiles > 0)
+            shares.Add(new ResourceCostShare(SharedLabel, vram[shared], tris[shared]));
+        return (new ResourceCostTotals(textureBytes, modelBytes, triangles, textures, models, unreadable), shares);
     }
+
+    /// <summary> A root's slot and item name, marked when other gear hides it. </summary>
+    public static string ShareLabel(ResourceNode root)
+    {
+        var slot = string.IsNullOrWhiteSpace(root.SlotLabel) ? null : root.SlotLabel;
+        var label = string.IsNullOrWhiteSpace(root.Name) || string.Equals(root.Name, root.SlotLabel, StringComparison.OrdinalIgnoreCase) ? slot ?? "Other"
+            : slot is null ? root.Name
+            : $"{slot}: {root.Name}";
+        return root.Hidden ? label + " (hidden)" : label;
+    }
+
+    /// <summary> The shares that cost something by <paramref name="cost"/>, largest first; equal ones keep their order. </summary>
+    public static IReadOnlyList<ResourceCostShare> Largest(IEnumerable<ResourceCostShare> shares, Func<ResourceCostShare, long> cost)
+        => shares.Where(share => cost(share) > 0).OrderByDescending(cost).ToList();
 
     /// <summary> A texture's video memory from its header, or null for an unknown format. </summary>
     public static FileCost? ReadTexture(ReadOnlySpan<byte> head)

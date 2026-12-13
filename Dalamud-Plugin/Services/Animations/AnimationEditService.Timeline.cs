@@ -1094,7 +1094,12 @@ internal sealed partial class AnimationEditService
             // Warned of, not refused: the saved mod may be meant for characters with a bigger skeleton.
             var tooSmall = !source.Standalone && await framework.RunOnFrameworkThread(() =>
                 PlayProblem(capture.ActorIndex, source.Clip.Partial, built.Bytes, built.BindingFingerprint)) == SkeletonTooSmall;
-            var (files, reusedFrom, owners, copies, kept) = await AddedFilesAsync(capture, destination, source.Resource, added, beside, rebuild, aliases, ownFiles, token);
+            // A face opened on its own and made to move: the expressions that play it get their timelines retimed to play it whole, beside it.
+            var retimed = IsFaceCapture(capture) && !source.Standalone && document.Face is { Still: false } moving && destination != AnimationDestination.Library
+                ? await RetimedExpressionsAsync(source, moving, destination, option, token) : RetimedExpressions.None;
+            var withExpressions = retimed.Added.IsEmpty ? added
+                : added.Concat(retimed.Added.Where(file => !added.ContainsKey(file.Key))).ToDictionary(StringComparer.Ordinal);
+            var (files, reusedFrom, owners, copies, kept) = await AddedFilesAsync(capture, destination, source.Resource, withExpressions, beside, rebuild, aliases, ownFiles, token);
             var reused = reusedFrom.Select(file => file.GamePath).ToList();
             var written = built.Also.IsEmpty || timelineChanged ? ImmutableDictionary<string, byte[]>.Empty.Add(built.GamePath, built.Bytes)
                 : ImmutableDictionary<string, byte[]>.Empty;
@@ -1102,6 +1107,15 @@ internal sealed partial class AnimationEditService
             // The mod's own sounds the edit changes are written over like the animation, at a fresh path.
             if (replaced is { Count: > 0 })
                 outputs = TimelineSoundUsage.ReplacedOutputs(outputs, manifest.Resources, source.Resource, replaced);
+            // So are the mod's own expression timelines a moving face retimes, in place; the save checks them as read.
+            foreach (var (resource, before, after) in retimed.Replaced)
+            {
+                outputs = outputs.SetItem(resource.GamePath, after);
+                manifest = manifest with
+                {
+                    Resources = [.. manifest.Resources, resource], Files = manifest.Files.SetItem(resource.GamePath, before),
+                };
+            }
             var attachOverrides = built.Manipulations;
             // The option each race copy renamed in place belongs to: only its mappings take the copy.
             IReadOnlyDictionary<string, (string GamePath, string File)>? raceOwners = null;
@@ -1197,7 +1211,7 @@ internal sealed partial class AnimationEditService
                 files.Count > 0 ? (edited, files, owners, copies, kept) : null,
                 attachOverrides.IsEmpty && imc.IsEmpty ? null : (built.GamePath, attachOverrides), mixed?.Library, libraryRoots, imc, dropSlots,
                 raceLibraries: raceBuild?.Files, raceOwners: raceOwners, facePacks: facePacks.Count > 0 ? facePacks : null, facePacksFor: edited,
-                ownFiles: ownFiles);
+                ownFiles: ownFiles, besideOwnFile: retimed.Added.IsEmpty ? null : retimed.Added.Keys.ToHashSet(StringComparer.Ordinal));
             if (motionBase != null)
                 KeepMotionBase(journal.Id, motionBase);
             foreach (var (set, file) in propBases)
@@ -1271,7 +1285,7 @@ internal sealed partial class AnimationEditService
                 : racePlan != null ? SavedForEveryRace + unkeptNote
                 : FaceChanged(document) ? source.Face != null && timelineChanged ? "Expression saved." : "Face saved."
                 : document.Face == null && AnimationBakeRules.NewMotion(document, request.RepairTarget) ? "Animation saved." : "Timeline saved.")
-                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note);
+                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note;
             journals.Save(journal); Status = journal.Message;
         }, request.Id, source.Clip);
         return request.Id;

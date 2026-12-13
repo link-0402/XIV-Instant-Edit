@@ -29,6 +29,7 @@ internal static class PhysicsFitScenarios
         CheckSymmetric();
         CheckSkirtShapes();
         CheckSkirtButtAndWaist();
+        CheckSkirtButtRoom();
     }
 
     /// <summary> A body mod whose right breast is weighted and meshed a little differently fits both sides the same, unless the pose shapes them differently. </summary>
@@ -273,6 +274,103 @@ internal static class PhysicsFitScenarios
         PhysicsFit.Apply(crowded, butts);
         Require(crowded.Collision.Spheres.Count == 1 && PhysicsCollisions.State(crowded, [(0, 0)], crowded.Collision.Spheres[0].Name.Text) == PhysicsBumps.All,
             "physics fit: a ball the skirt has no bit left for isn't added");
+    }
+
+    /// <summary> Two skirt chains on one bone, tips at their offsets, with a connector between the tips when it has a size. </summary>
+    private static PhybFile SkirtPair(Vector3 first, Vector3 second, float? connector)
+    {
+        var file = new PhybFile();
+        var simulator = new PhybSimulator { Group = 2 };
+        foreach (var offset in new[] { first, second })
+            simulator.Chains.Add(new PhybChain
+            {
+                LastBoneOffset = offset,
+                Nodes = [new PhybNode { Bone = PhybName.From("j_sk_f_a_l") }, new PhybNode { Radius = 0.04f }],
+            });
+        if (connector is { } radius)
+            simulator.Connectors.Add(new PhybConnector { Chain1 = 0, Node1 = 1, Chain2 = 1, Node2 = 1, CollisionRadius = radius });
+        file.Simulators.Add(simulator);
+        return file;
+    }
+
+    /// <summary> The butt balls stay 1 cm clear of where the skirt hangs at rest: its points, a line chain's lines and connectors (seen in game 2026-12-11). </summary>
+    private static void CheckSkirtButtRoom()
+    {
+        // The balls' middles, as the fit measures them on the cheeks; the skirt bone doesn't change them.
+        var (body, skeleton) = HipsBody(0.12f, new Vector3(0.1f, 1, 0));
+        var (unshaped, _) = HipsBody(0.09f, new Vector3(0.1f, 1, 0));
+        var free = PhysicsFit.Measure(SkirtFile(), body, skeleton, unshaped: unshaped).Items
+            .Where(item => item.Name.StartsWith(PhysicsFit.SkirtButtPrefix, StringComparison.Ordinal)).ToList();
+        var full = free.Max(item => item.Fitted);
+        var hips = new Vector3(0, 1, 0);
+        var left = hips + free.First(item => item.Name.EndsWith("_l", StringComparison.Ordinal)).Shape!.Start;
+        List<PhysicsFitItem> Butts(PhysicsFitResult fit) => fit.Items.Where(item => item.Name.StartsWith(PhysicsFit.SkirtButtPrefix, StringComparison.Ordinal)).ToList();
+        PhysicsFitResult Fit(PhybFile file, Vector3 start)
+            => PhysicsFit.Measure(file, HipsBody(0.12f, start).Body, skeleton, unshaped: HipsBody(0.09f, start).Body);
+        bool Told(PhysicsFitResult fit, string side) => fit.Notes.Any(note => note.StartsWith($"{side} butt for skirt: your skirt", StringComparison.Ordinal));
+
+        // A chain across the back through both cheeks, its root and tip 18 cm past them.
+        var across = new Vector3(0.25f, left.Y, left.Z);
+        PhybFile Across(uint type)
+        {
+            var chained = SkirtFile();
+            chained.Simulators[0].Chains[0].Type = type;
+            chained.Simulators[0].Chains[0].LastBoneOffset = new Vector3(-0.5f, 0, 0);
+            return chained;
+        }
+        var lines = Fit(Across(1), across);
+        Require(Butts(lines).Count == 0 && Told(lines, "Left") && Told(lines, "Right"),
+            "physics fit: a skirt chain whose line runs through the butt cheeks gets no balls, and a note for each side");
+        var points = Fit(Across(0), across);
+        Require(Butts(points) is { Count: 2 } offered && offered.All(item => MathF.Abs(item.Fitted - full) < 1e-6f && !item.Detail.Contains("Kept 1 cm off", StringComparison.Ordinal)),
+            "physics fit: the same chain colliding as points, clear of the cheeks, still gets both balls at full size");
+
+        // The same line 6.2 cm behind the cheeks' middles: 1.2 cm left for each ball, less than the cheek leaves.
+        var behind = across - new Vector3(0, 0, 0.062f);
+        var room = MathF.Sqrt((left.Y - behind.Y) * (left.Y - behind.Y) + (left.Z - behind.Z) * (left.Z - behind.Z)) - 0.04f - PhysicsFitClearance.Margin;
+        var near = Fit(Across(1), behind);
+        Require(room < full && Butts(near) is { Count: 2 } kept && kept.All(item => item is { Optional: true, Changes: true } && item.Fitted <= room + 1e-5f &&
+                item.Fitted > room - 0.001f && MathF.Abs(item.Fitted * 1000 - MathF.Round(item.Fitted * 1000)) < 1e-3f &&
+                item.Detail.Contains("Kept 1 cm off", StringComparison.Ordinal)),
+            $"physics fit: a skirt line near the cheeks leaves the balls as big as the room less 1 cm, to the millimetre below, and says so ({room * 1000:0.0} mm room, " +
+            $"{string.Join(", ", Butts(near).Select(item => item.Fitted * 1000))} mm)");
+
+        // Two chains clear of the cheeks, with a connector between their tips across both.
+        var middle = new Vector3(0, left.Y, left.Z);
+        var pair = Fit(SkirtPair(new Vector3(0.25f, 0, 0), new Vector3(-0.25f, 0, 0), null), middle);
+        var linked = Fit(SkirtPair(new Vector3(0.25f, 0, 0), new Vector3(-0.25f, 0, 0), 0.02f), middle);
+        Require(Butts(pair).Count == 2 && Butts(linked).Count == 0 && Told(linked, "Left") && Told(linked, "Right"),
+            "physics fit: a connector between two skirt chains that runs through the cheeks holds the balls back too");
+
+        // Balls added while the skirt hung clear; then it hangs with its connector through the left cheek, clear of the right.
+        var file = SkirtPair(new Vector3(-0.2f, 0.12f, 0), new Vector3(-0.2f, -0.12f, 0), 0.02f);
+        var added = Butts(Fit(file, new Vector3(0.1f, 1, 0)));
+        PhysicsFit.Apply(file, added);
+        var leftName = PhysicsFit.SkirtButtPrefix + "l";
+        var rightName = PhysicsFit.SkirtButtPrefix + "r";
+        Require(added.Count == 2 && file.Collision.Spheres.Count == 2 && file.Simulators[0].Connectors[0].CollisionFlags == 3,
+            "physics fit: balls added while the skirt hangs clear of them take a bit on its points and connector");
+        var thickness = file.Collision.Spheres.First(sphere => sphere.Name.Text == leftName).Thickness;
+        var hanging = Butts(Fit(file, left + new Vector3(0.2f, 0, 0)));
+        Require(hanging.FirstOrDefault(item => item.Name == leftName) is { Removes: true, Changes: true, Optional: false, Fitted: 0, Target: PhysicsFitTarget.Sphere } gone &&
+                gone.Current == thickness && hanging.FirstOrDefault(item => item.Name == rightName) is { Removes: false },
+            "physics fit: a ball the skirt now hangs inside is offered, ticked, for removal; the other one is measured as before");
+        // Once the skirt is off the ball (something else still naming it keeps it in the file), it isn't offered for removal again.
+        var skirtOff = file.Clone();
+        PhysicsCollisions.Remove(skirtOff, [(0, 0), (0, 1)], leftName);
+        Require(skirtOff.Collision.Spheres.Any(sphere => sphere.Name.Text == leftName) &&
+                Butts(Fit(skirtOff, left + new Vector3(0.2f, 0, 0))).All(item => item.Name != leftName),
+            "physics fit: a ball the skirt no longer bumps into isn't offered for removal again");
+        PhysicsFit.Apply(file, hanging.Where(item => item.Removes));
+        var simulator = file.Simulators[0];
+        Require(file.Collision.Spheres is [{ } remaining] && remaining.Name.Text == rightName &&
+                simulator.Collisions.All(reference => reference.Name.Text != leftName) &&
+                PhysicsCollisions.State(file, [(0, 0), (0, 1)], leftName) == PhysicsBumps.None &&
+                PhysicsCollisions.State(file, [(0, 0), (0, 1)], rightName) == PhysicsBumps.All &&
+                simulator.Connectors[0].CollisionFlags == 1u << simulator.Collisions.FindIndex(reference => reference.Name.Text == rightName),
+            "physics fit: removing a ball takes it out of the file and off the skirt's points and connector, and the other ball keeps its bit");
+        var bytes = file.ToBytes();
+        Require(PhybFile.Parse(bytes).ToBytes().AsSpan().SequenceEqual(bytes), "physics fit: a file with a skirt ball removed writes and reads back the same");
     }
 
     private static void CheckDrawnModels()

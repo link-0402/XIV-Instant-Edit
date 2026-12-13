@@ -14,7 +14,7 @@ public sealed partial class HairSkeletonRequest
 {
     public const int MaximumBones = 64;
     internal const string Root = "j_kao";
-    private static readonly string[] ChainKinds = ["bangs", "side", "back", "ponytail"];
+    private static readonly string[] ChainKinds = ["bangs", "side", "back", "ponytail", "bun"];
 
     [GeneratedRegex("^j_ex_hair_[0-9]{2}_[a-z]$", RegexOptions.CultureInvariant)]
     private static partial Regex BoneName();
@@ -123,7 +123,7 @@ public sealed class HairSkeletonBoneRequest
     public float[]? Model { get; set; }
 }
 
-/// <summary>A physics chain: its kind (bangs, side, back, ponytail), its rig bones from root to tip and its tip.</summary>
+/// <summary>A physics chain: its kind (bangs, side, back, ponytail, bun), its rig bones from root to tip and its tip.</summary>
 public sealed class HairSkeletonChainRequest
 {
     [JsonPropertyName("kind")]

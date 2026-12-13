@@ -575,6 +575,9 @@ class XIVIE_PT_export_scope_popover(Panel):
         toggles = layout.column(align=True)
         toggles.use_property_split = False
         toggles.prop(props, "create_attribute_groups", text="Create Penumbra Attribute Group")
+        toggles.prop(get_settings(), "hair_wind")
+        if get_settings().hair_wind:
+            toggles.prop(get_settings(), "hair_wind_strength", slider=True)
         if magic_fit_api() is not None:
             toggles.prop(props, "export_sizes", text="Export Magic Fit Sizes")
             if props.export_sizes:
@@ -1432,6 +1435,9 @@ class XIVIE_PT_options_export(Panel):
         column.prop(settings, "keep_shapekeys")
         column.prop(settings, "reset_scaling_on_export")
         column.prop(settings, "auto_triangulate")
+        column.prop(settings, "hair_wind")
+        if settings.hair_wind:
+            column.prop(settings, "hair_wind_strength", slider=True)
         column.prop(settings, "calculate_heels_offset")
         _draw_hint(layout, context, "Every export requires triangulated meshes with bone weights.")
 

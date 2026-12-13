@@ -598,6 +598,16 @@ internal static class PhysicsScenarios
         files = JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "meta.json")))!["DefaultData"]!["Files"]!.AsObject();
         Require(third.EndsWith(".3.phyb", StringComparison.Ordinal) && files.Count == 2, "physics mod: game paths match whatever their case");
 
+        // A file an undo left unmapped goes with the next save, which numbers after it: a number never comes back with other bytes.
+        var left = Path.Combine(folder, "physics", "phy_c0801b0001.5.phyb");
+        var notes = Path.Combine(folder, "physics", "phy_c0801b0001.notes.phyb");
+        File.WriteAllBytes(left, [7]);
+        File.WriteAllBytes(notes, [8]);
+        var fourth = PhysicsModService.UpdatePhysicsModFiles(folder, gamePath, [9]);
+        Require(fourth == "physics/phy_c0801b0001.6.phyb" && !File.Exists(left) && !File.Exists(Path.Combine(folder, third.Replace('/', Path.DirectorySeparatorChar))) &&
+                File.Exists(notes) && File.Exists(Path.Combine(folder, "physics", "phy_c1801b0001.1.phyb")),
+            $"physics mod: a save sweeps the game path's numbered files nothing maps and numbers after them, leaving other files alone (got {fourth})");
+
         // Renamed in Penumbra, the mod keeps its identifier, and saves follow it.
         var identifier = ModMetadata.ReadModStableIdentifierForRegression(folder)!.Value;
         Require(PhysicsModService.FindPhysicsModFolder(testRoot, "PhysicsMod", identifier, null) == "PhysicsMod" &&

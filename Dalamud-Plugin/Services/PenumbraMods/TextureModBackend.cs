@@ -656,7 +656,8 @@ internal sealed class TextureModBackend : ITextureEditBackend
     /// Maps the session's game path to <paramref name="relative"/> in the variant's option,
     /// creating the group, its Original option and the variant option as needed. The group and
     /// options are found by identity first, so renaming them in Penumbra keeps them in use. A texture
-    /// that already has an option of its own gets its variants in that option's group instead.
+    /// that already has an option of its own gets its variants in that option's group instead, each mapping
+    /// every game path that option maps.
     /// </summary>
     private static (Guid GroupId, Guid OriginalId, Guid OptionId) WriteTextureVariantGroup(
         TextureEditSession session, TextureVariant variant, string relative)
@@ -713,11 +714,14 @@ internal sealed class TextureModBackend : ITextureEditBackend
             target = new JsonObject { ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = variant.Name };
             options.Add(target);
         }
+        // The texture's own option may map its file at several game paths; the variant takes all of them, so picking it shows the variant wherever the texture showed.
+        var gamePaths = TextureOwnGamePaths(original, session) ?? [session.GamePath];
         if (target["Files"] is not JsonObject files)
             target["Files"] = files = new JsonObject();
-        foreach (var key in files.Select(pair => pair.Key).Where(key => SameGamePath(key, session.GamePath)).ToArray())
+        foreach (var key in files.Select(pair => pair.Key).Where(key => gamePaths.Any(path => SameGamePath(key, path))).ToArray())
             files.Remove(key);
-        files[session.GamePath] = relative;
+        foreach (var path in gamePaths)
+            files[path] = relative;
 
         TouchV4ModMetadata(meta);
         WriteJsonAtomic(Path.Combine(session.ModRoot, "meta.json"), meta);
@@ -733,21 +737,30 @@ internal sealed class TextureModBackend : ITextureEditBackend
     /// </summary>
     private static (JsonObject Group, JsonObject Option)? FindTextureOwnOption(JsonArray groups, TextureEditSession session)
     {
-        var file = ModRelativeKey(session.RelativePath);
         var found = groups.OfType<JsonObject>()
             .Where(group => ReadGuid(group["Id"]) is not null &&
                             string.Equals(JsonString(group["Type"]), "Single", StringComparison.OrdinalIgnoreCase))
             .SelectMany(group => (group["Options"] as JsonArray ?? []).OfType<JsonObject>().Select(option => (group, option)))
-            .Where(pair => ReadGuid(pair.option["Id"]) is not null && HoldsOnlyTexture(pair.option))
+            .Where(pair => ReadGuid(pair.option["Id"]) is not null && TextureOwnGamePaths(pair.option, session) is not null)
             .Take(2).ToList();
         return found.Count == 1 ? found[0] : null;
+    }
 
-        bool HoldsOnlyTexture(JsonObject option)
-            => option["Files"] is JsonObject { Count: 1 } files && files.First() is var (gamePath, mapped) &&
-               SameGamePath(gamePath, session.GamePath) &&
-               JsonString(mapped) is { } path && string.Equals(ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase) &&
-               (option["FileSwaps"] as JsonObject)?.Count is null or 0 &&
-               (option["Manipulations"] as JsonArray)?.Count is null or 0;
+    /// <summary>
+    /// The game paths of an option that holds nothing but the session's texture: every file it maps is the session's file,
+    /// at any number of game paths, the session's among them, and it has no file swaps or manipulations. Null for any other option.
+    /// </summary>
+    private static List<string>? TextureOwnGamePaths(JsonObject option, TextureEditSession session)
+    {
+        var file = ModRelativeKey(session.RelativePath);
+        if (option["Files"] is not JsonObject { Count: > 0 } files ||
+            (option["FileSwaps"] as JsonObject)?.Count is not (null or 0) ||
+            (option["Manipulations"] as JsonArray)?.Count is not (null or 0))
+            return null;
+        if (!files.All(pair => JsonString(pair.Value) is { } path && string.Equals(ModRelativeKey(path), file, StringComparison.OrdinalIgnoreCase)) ||
+            !files.Any(pair => SameGamePath(pair.Key, session.GamePath)))
+            return null;
+        return files.Select(pair => pair.Key).ToList();
     }
 
     private static bool MapsGamePath(JsonObject option, string gamePath)

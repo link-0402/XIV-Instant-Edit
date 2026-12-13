@@ -12,10 +12,12 @@ internal static class PackPlaceUi
 {
     /// <summary>
     /// A combo of every place a file can go — the default files, then each group's options — and,
-    /// when <paramref name="inherited"/> is given, going with what it belongs to (null). Returns the
-    /// new choice when one was made.
+    /// when <paramref name="inherited"/> is given, going with what it belongs to (null). A place
+    /// <paramref name="whyNot"/> refuses is greyed, with the reason as its tooltip. Returns the new
+    /// choice when one was made.
     /// </summary>
-    public static bool Combo(string id, PortSession session, string? place, string? inherited, out string? picked, float width = -1)
+    public static bool Combo(string id, PortSession session, string? place, string? inherited, out string? picked, float width = -1,
+        Func<string?, string?>? whyNot = null)
     {
         picked = place;
         bool changed = false;
@@ -31,16 +33,17 @@ internal static class PackPlaceUi
             foreach (var group in session.Groups)
                 foreach (var option in group.Options)
                     places.Add(PackPlace.Of(group.Id, option.Id));
+            places.RemoveAll(p => p != place && whyNot?.Invoke(p) != null);
             picked = LinkUi.ComboWheel.Pick(places, place, steps);
             return picked != place;
         }
 
-        if (inherited != null && ImGui.Selectable(inherited, place == null))
+        if (inherited != null && Entry(inherited, null, place == null))
         {
             picked = null;
             changed = true;
         }
-        if (ImGui.Selectable("Default files", place == string.Empty))
+        if (Entry("Default files", PackPlace.Default, place == string.Empty))
         {
             picked = PackPlace.Default;
             changed = true;
@@ -53,7 +56,7 @@ internal static class PackPlaceUi
             foreach (var option in group.Options)
             {
                 var value = PackPlace.Of(group.Id, option.Id);
-                if (ImGui.Selectable($"    {option.Name}##{value}", place == value))
+                if (Entry($"    {option.Name}##{value}", value, place == value))
                 {
                     picked = value;
                     changed = true;
@@ -64,13 +67,26 @@ internal static class PackPlaceUi
             ImGui.TextColored(Theme.Faint, "No option groups yet. Create one in the left pane (By option).");
         ImGui.EndCombo();
         return changed;
+
+        // One place to pick, greyed with its reason when it is refused.
+        bool Entry(string label, string? value, bool selected)
+        {
+            var why = selected ? null : whyNot?.Invoke(value);
+            bool clicked;
+            using (Lu.Disabled(why != null))
+                clicked = ImGui.Selectable(label, selected);
+            if (why != null)
+                Lu.Tooltip(why);
+            return clicked && why == null;
+        }
     }
 
-    /// <summary>A labelled place picker on one line of an inspector.</summary>
-    public static void Row(PortSession session, string id, string? place, string? inherited, Action<string?> set, string help)
+    /// <summary>A labelled place picker on one line of an inspector. <paramref name="whyNot"/>: see <see cref="Combo"/>.</summary>
+    public static void Row(PortSession session, string id, string? place, string? inherited, Action<string?> set, string help,
+        Func<string?, string?>? whyNot = null)
     {
         Lu.Label("Goes into", help);
-        if (Combo(id, session, place, inherited, out var picked))
+        if (Combo(id, session, place, inherited, out var picked, whyNot: whyNot))
             set(picked);
     }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Keys;
 using Dalamud.Interface;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Services;
@@ -37,6 +38,8 @@ internal sealed class DraftPage : IScreenPage
     private readonly PackStructureView _structure;
     private readonly AnimationSetupView _animation;
     private readonly DyeableFitPopup _fitPopup;
+    private readonly TextureSlotEditor _textures;
+    private readonly DraftFilesView _files;
 
     private int _validatedRevision = -1;
     private readonly Stopwatch _sinceValidated = new();
@@ -49,7 +52,7 @@ internal sealed class DraftPage : IScreenPage
         _session = host.Pack;
         _builds  = host.Builds;
 
-        var textures = new TextureSlotEditor(_session, thumbnails);
+        var textures = _textures = new TextureSlotEditor(_session, thumbnails);
         _editor    = new PortEditor(host, _session);
         var nodes  = new SetupNodes(host, _session, thumbnails, textures, _editor);
         _structure = new PackStructureView(_session, nodes);
@@ -58,10 +61,18 @@ internal sealed class DraftPage : IScreenPage
         _overview  = new PackOverview(_session, contents, new DraftDetails(_session, host.Configuration));
         _setup     = new ItemSetupView(host, _session, _editor, nodes);
         _inspector = new ModelInspector(host, _session, textures, _editor);
+        // A Parts group is listed by option only: opening one from a model turns the list to options.
+        _inspector.OpenParts = view =>
+        {
+            if (!contents.ByOption)
+                contents.ByOption = true;
+            _session.Focus(Target.ForPackGroup(view.Id));
+        };
         _browse    = new BrowsePanel(host, _session);
         _buildView = new BuildView(host, _session, _builds);
         _animation = new AnimationSetupView(_session, _editor);
         _fitPopup  = new DyeableFitPopup(_session, thumbnails);
+        _files     = new DraftFilesView(host, _session);
     }
 
     public PortSession Session => _session;
@@ -87,7 +98,37 @@ internal sealed class DraftPage : IScreenPage
         _session.EnsureLoaded();
         _session.ApplyFinishedFit();
         Revalidate();
+        HandleUndoKeys();
         return true;
+    }
+
+    /// <summary>
+    /// Undo and Redo wait while a build, a fit or Find masks runs, a fit's choices are open, or a file dialog is: what those
+    /// hand back later would go to the set-up the undo replaced.
+    /// </summary>
+    private bool UndoBlocked => _builds.IsRunning || _session.AnyFitRunning || _session.PendingDyeableFit != null
+                                || _textures.FindingMasks || LocalWidgets.DialogOpen;
+
+    private void StepUndo(bool undo)
+    {
+        if (UndoBlocked)
+            return;
+        if (undo) _session.Undo();
+        else      _session.Redo();
+    }
+
+    /// <summary>Ctrl+Z undoes, Ctrl+Y and Ctrl+Shift+Z redo, while the window has the focus and nothing is held or typed.</summary>
+    private void HandleUndoKeys()
+    {
+        if (_host.Keys is not { } keys || !ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows))
+            return;
+        keys.Claim();
+        if (ImGui.GetIO().WantTextInput || ImGui.IsAnyItemActive() || ImGui.IsPopupOpen("", ImGuiPopupFlags.AnyPopupId | ImGuiPopupFlags.AnyPopupLevel))
+            return;
+        if (keys.Ctrl && keys.Pressed(ImGuiKey.Z, VirtualKey.Z, ctrl: true))
+            StepUndo(undo: !keys.Shift);
+        else if (keys.Ctrl && keys.Pressed(ImGuiKey.Y, VirtualKey.Y, ctrl: true))
+            StepUndo(undo: false);
     }
 
     /// <summary>Re-runs the validator after edits, and every few seconds for files changing on disk.</summary>
@@ -126,10 +167,18 @@ internal sealed class DraftPage : IScreenPage
     public float ToolbarButtonsWidth
         => Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.FileImport, "File Stash")
          + Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.File, "Start over")
-         + ImGui.GetFrameHeight() + ImGui.GetStyle().ItemSpacing.X * 2;
+         + ImGui.GetFrameHeight() * 3 + ImGui.GetStyle().ItemSpacing.X * 4;
 
     public void DrawToolbarButtons()
     {
+        bool blocked = UndoBlocked;
+        if (Lu.IconButton("##undo", FontAwesomeIcon.Undo, "Undo (Ctrl+Z)", _session.CanUndo && !blocked))
+            StepUndo(undo: true);
+        ImGui.SameLine();
+        if (Lu.IconButton("##redo", FontAwesomeIcon.Redo, "Redo (Ctrl+Y)", _session.CanRedo && !blocked))
+            StepUndo(undo: false);
+
+        ImGui.SameLine();
         if (Lu.IconTextButton(FontAwesomeIcon.FileImport, "File Stash",
                 "Extracts models and textures from a Sims 4 .package or Unity .unitypackage."))
             _host.TogglePackageImport();
@@ -161,7 +210,7 @@ internal sealed class DraftPage : IScreenPage
         {
             ImGui.TextUnformatted($"Remove all {_session.Items.Count} item(s) and start a new mod?");
             ImGui.TextColored(Theme.Muted, "The name and description will be cleared. Any built mod stays in Penumbra.");
-            ImGui.TextColored(Theme.Bad, "Item set-ups cannot be restored.");
+            ImGui.TextColored(Theme.Muted, "Undo brings them back.");
         }, "Start over", () => _session.ResetModpack(), danger: true);
     }
 
@@ -194,7 +243,10 @@ internal sealed class DraftPage : IScreenPage
             case StageId.Browse:  _browse.DrawCanvas();    break;
             case StageId.Build:   _buildView.DrawCanvas(); break;
             default:
-                if (_structure.Shows(_session.Selection)) _structure.DrawCanvas();
+                if (FilesSwitch.Draw(_files.Shown, "View what is picked on the left.", "View every file Build will write.") is { } files)
+                    _files.Shown = files;
+                if (_files.Shown)                              _files.Draw();
+                else if (_structure.Shows(_session.Selection)) _structure.DrawCanvas();
                 else if (AnimationItem is { } animation)  _animation.Draw(animation);
                 else                                      _setup.Draw();
                 break;
@@ -204,7 +256,7 @@ internal sealed class DraftPage : IScreenPage
     /// <summary>The Set-up view's nodes ask for the room of three columns; the other views take what the panes leave.</summary>
     public float WantedCanvasWidth
         => _session.ActiveStage is not (StageId.ModInfo or StageId.Browse or StageId.Build)
-           && (_structure.Shows(_session.Selection) ? _structure.ShowsNodes : AnimationItem == null && _setup.ShowsNodes)
+           && (_files.Shown || (_structure.Shows(_session.Selection) ? _structure.ShowsNodes : AnimationItem == null && _setup.ShowsNodes))
             ? NodeCanvas.WantedWidth
             : 0;
 
@@ -216,7 +268,9 @@ internal sealed class DraftPage : IScreenPage
             case StageId.Browse:  _browse.DrawInspector();    break;
             case StageId.Build:   _buildView.DrawInspector(); break;
             default:
-                if (_structure.Shows(_session.Selection)) _structure.DrawInspector();
+                if (_files.Shown)                              _files.DrawInspector();
+                else if (_structure.PickedIn != null)          _inspector.Draw();   // a part picked in an option's view
+                else if (_structure.Shows(_session.Selection)) _structure.DrawInspector();
                 else if (AnimationItem is { } animation)  _animation.DrawInspector(animation);
                 else                                      _inspector.Draw();
                 break;

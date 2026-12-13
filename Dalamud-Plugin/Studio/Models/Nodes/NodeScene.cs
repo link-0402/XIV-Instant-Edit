@@ -22,7 +22,15 @@ internal enum NodeOrigin
     Add,
     /// <summary>A slot of a set-up that has nothing in it yet.</summary>
     Empty,
+    /// <summary>
+    /// In an option's view, a part of a place underneath it (the default files, another group's option) that applies
+    /// there while the option has none of its own; <see cref="NodeCard.From"/> names that place.
+    /// </summary>
+    Beneath,
 }
+
+/// <summary>Another group whose part applies over an option's own: the group, its options that do, and the first of them.</summary>
+internal sealed record NodeOutranked(string Group, IReadOnlyList<NodePlace> With, NodePlace Winner);
 
 /// <summary>What a scene shows: the files of one place, a group's options, every file of the mod, or an item's set-up.</summary>
 internal enum NodeSceneKind { Option, Group, Files, Item }
@@ -101,6 +109,15 @@ internal sealed class NodeCard
 
     public bool FoldedByDefault { get; init; }
 
+    /// <summary>An option's own part that other places on with it have too: the option it is only in.</summary>
+    public NodePlace? OnlyIn { get; init; }
+
+    /// <summary>An option's own part whose copy in another group applies over it.</summary>
+    public NodeOutranked? OutrankedBy { get; init; }
+
+    /// <summary>The options that change this part with a copy or a file of their own.</summary>
+    public List<NodePlace> ChangedBy { get; init; } = new();
+
     /// <summary>The places using the file, one row each, in the Files view; empty when nothing uses it, null in other views.</summary>
     public List<NodePlace>? UsedBy { get; init; }
 
@@ -138,6 +155,9 @@ internal sealed class NodeScene
 
     /// <summary>What the view says instead of nodes when it has none ("No files yet"); null otherwise.</summary>
     public string? Note { get; init; }
+
+    /// <summary>An option's view of what it could change: the place it shows (see <c>SetupSceneBuilder.ForOptionView</c>); null otherwise.</summary>
+    public string? Viewed { get; init; }
 
     public IReadOnlyList<NodeCard> Cards => _cards;
 

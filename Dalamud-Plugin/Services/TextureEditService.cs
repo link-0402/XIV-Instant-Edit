@@ -38,6 +38,8 @@ public sealed class TextureEditService : IDisposable
         /// <summary>1 while the in-game Texture Editor owns the session; in memory only.</summary>
         public int Claimed;
         public long VariantGeneration;
+        /// <summary>When an owed rebase (<see cref="TextureEditSession.OwnWriteRebaseOwed"/>) is tried again (tick count); 0, due, until it was tried here.</summary>
+        public long RebaseRetryAt;
         /// <summary>Save tracking per variant TGA name; only touched while holding the queue gate.</summary>
         public readonly Dictionary<string, VariantState> Variants = new(StringComparer.OrdinalIgnoreCase);
         public void Changed() { Interlocked.Exchange(ref ChangedAt, Environment.TickCount64); Interlocked.Increment(ref Generation); }
@@ -91,6 +93,16 @@ public sealed class TextureEditService : IDisposable
     private readonly bool _watch;
     private readonly TimeSpan _cacheCleanupInterval;
     private TextureEditSession[] _snapshot = [];
+    /// <summary>
+    /// 1 when the save history changed or a save conflicted since sessions last looked for the plugin's own writes over their files
+    /// (<see cref="AdoptOwnWritesAsync"/>). Starts at 1, so sessions left in conflict by such writes come back at startup.
+    /// </summary>
+    private int _ownWritesPending = 1;
+    /// <summary>
+    /// Each file those passes read, with its size, write time and hash, so a file that didn't change isn't read again on every
+    /// history change. Touched under the queue gate.
+    /// </summary>
+    private readonly Dictionary<string, (long Length, long Write, string Hash)> _checkedFiles = new(StringComparer.OrdinalIgnoreCase);
     public IReadOnlyList<TextureEditSession> Sessions => Volatile.Read(ref _snapshot);
     public string StartupError { get; private set; } = "";
 
@@ -102,6 +114,9 @@ public sealed class TextureEditService : IDisposable
 
     /// <summary> How long saves wait for Penumbra to list a session's mod again before the session pauses. </summary>
     internal TimeSpan UnlistedModPause { get; set; } = TimeSpan.FromMinutes(10);
+
+    /// <summary> How long a session waits before the rebase that ends its own-write conflict is tried again after it had to wait. </summary>
+    internal TimeSpan OwnWriteRebaseRetry { get; set; } = TimeSpan.FromSeconds(5);
 
     private void RaiseFileChanged(string path)
     {
@@ -184,8 +199,15 @@ public sealed class TextureEditService : IDisposable
         Publish();
         foreach (var runtime in _sessions.Values.Where(runtime => runtime.Enabled))
             ArmWatcher(runtime);
+        if (_history is not null) _history.Changed += OnHistoryChanged;
         _worker = watch ? Task.Run(WatchLoopAsync) : Task.CompletedTask;
     }
+
+    /// <summary>
+    /// Raised from writers' threads, and from this service's own history rows while it holds the queue gate, so it only
+    /// marks the next pass; it never waits for the gate.
+    /// </summary>
+    private void OnHistoryChanged() => Volatile.Write(ref _ownWritesPending, 1);
 
     public string EnsureConfiguredCache()
     {
@@ -265,6 +287,8 @@ public sealed class TextureEditService : IDisposable
         try
         {
             EnsureReady();
+            // A session only conflicting over the plugin's own write is reused, not opened twice.
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
             // A copy only changes the one material, so even a shared texture such as white.tex can be copied.
             var blocked = request.Copy is null ? SharedTextures.EditBlock(request.GamePath, string.IsNullOrEmpty(request.ModDirectory)) : "";
             if (blocked.Length > 0) throw new IOException(blocked);
@@ -438,6 +462,7 @@ public sealed class TextureEditService : IDisposable
         try
         {
             EnsureReady();
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
             var runtime = Get(id);
             var s = runtime.Session;
             if (s.Conflict) throw new IOException(s.Status);
@@ -673,12 +698,162 @@ public sealed class TextureEditService : IDisposable
             runtime.Variants.Clear();
             s.ExternalBaseline = true;
             s.Conflict = false;
+            s.OwnWriteRebaseOwed = false;
             ApplyPaused(runtime, false);
             // A save that the conflict stopped goes through now.
             runtime.Changed();
             runtime.VariantChanged();
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>
+    /// After the save history changed or a save conflicted: a session whose file (or variant's file) the plugin's own features
+    /// rewrote since its last save, as the history shows from its committed hash to the file's, takes that file as its last
+    /// save, so its next save goes over it. The working TGA stays as it is, as after Reconnect. A session in conflict comes
+    /// back once its mod still maps the file; one whose check for that had to wait is checked again once its retry time passed.
+    /// Callers hold the queue gate.
+    /// </summary>
+    private async Task AdoptOwnWritesAsync()
+    {
+        if (_history is null) return;
+        var pending = Interlocked.Exchange(ref _ownWritesPending, 0) == 1;
+        if (!pending && !_sessions.Values.Any(RebaseDue)) return;
+        // Without a history change only owed rebases are due, which need no history.
+        IReadOnlyList<HistoryEntry> entries = pending ? _history.Entries : [];
+        var changed = false;
+        foreach (var runtime in _sessions.Values)
+        {
+            var s = runtime.Session;
+            if (s.NeedsMod || s.PendingCopy is not null || s.PixelHash.Length == 0 || s.ModRoot.Length == 0 || s.RelativePath.Length == 0) continue;
+            try
+            {
+                var adopted = false;
+                if (OwnWrite(entries, s.TargetFile, s.ModDirectory, s.RelativePath, s.LastCommittedHash) is { } own)
+                {
+                    s.LastCommittedHash = own.Hash;
+                    s.Width = own.Header.Width;
+                    s.Height = own.Header.Height;
+                    // A format saves don't write would stop the session list loading; the next save writes the file again anyway.
+                    if (TextureFiles.IsSessionFormat(own.Header.Format, s)) s.SavedFormat = own.Header.Format;
+                    s.ExternalBaseline = true;
+                    adopted = changed = true;
+                }
+                foreach (var variant in s.Variants)
+                {
+                    if (variant.RelativePath.Length == 0 ||
+                        OwnWrite(entries, s.VariantTargetFile(variant), s.ModDirectory, variant.RelativePath, variant.LastCommittedHash) is not { } ownVariant)
+                        continue;
+                    variant.LastCommittedHash = ownVariant.Hash;
+                    if (TextureFiles.IsSessionFormat(ownVariant.Header.Format, s)) variant.SavedFormat = ownVariant.Header.Format;
+                    runtime.Variants.Remove(variant.Name);
+                    adopted = changed = true;
+                }
+                if (s.Conflict && (adopted || RebaseDue(runtime)))
+                {
+                    // Any outcome can change the owed mark, which is kept with the session.
+                    changed = true;
+                    await EndOwnWriteConflictAsync(runtime).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_life.IsCancellationRequested) { throw; }
+            catch (Exception error)
+            {
+                _log(error, "A texture session couldn't take the plugin's own change to its file; Reconnect takes it back.");
+            }
+        }
+        if (!changed) return;
+        try { Persist(); }
+        catch (OperationCanceledException) when (_life.IsCancellationRequested) { throw; }
+        catch (Exception error)
+        {
+            _log(error, "Texture session data couldn't be saved after taking the plugin's own changes.");
+            Publish();
+        }
+    }
+
+    /// <summary>
+    /// The file's hash and header when the history leads from <paramref name="committed"/> to what the file holds now through the
+    /// plugin's own writes; null when it doesn't, the file already holds it, or it can't be read.
+    /// </summary>
+    private (string Hash, TextureHeader Header)? OwnWrite(IReadOnlyList<HistoryEntry> entries, string file, string modDirectory, string relativePath,
+        string committed)
+    {
+        if (committed.Length == 0 || !TextureWriteChain.StartsFrom(entries, file, modDirectory, relativePath, committed)) return null;
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists) return null;
+            byte[]? bytes = null;
+            string hash;
+            if (_checkedFiles.TryGetValue(file, out var known) && known.Length == info.Length && known.Write == info.LastWriteTimeUtc.Ticks)
+                hash = known.Hash;
+            else
+            {
+                bytes = TextureFiles.Read(file);
+                hash = TextureFiles.Hash(bytes);
+                // A file written moments ago could change again within the same write time, so it is read again next time.
+                if (DateTime.UtcNow - info.LastWriteTimeUtc > TimeSpan.FromSeconds(2))
+                    _checkedFiles[file] = (info.Length, info.LastWriteTimeUtc.Ticks, hash);
+                else
+                    _checkedFiles.Remove(file);
+            }
+            if (string.Equals(hash, committed, StringComparison.OrdinalIgnoreCase) ||
+                !TextureWriteChain.Reaches(entries, file, modDirectory, relativePath, committed, hash))
+                return null;
+            if (bytes is null)
+            {
+                bytes = TextureFiles.Read(file);
+                // Changed since it was last read: looked at again on the next pass.
+                if (!string.Equals(TextureFiles.Hash(bytes), hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    _checkedFiles.Remove(file);
+                    Volatile.Write(ref _ownWritesPending, 1);
+                    return null;
+                }
+            }
+            return (hash, TextureFiles.ReadOriginal(bytes).Header);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException)
+        {
+            _log(error, "A texture file couldn't be read to check the plugin's own change to it.");
+            return null;
+        }
+    }
+
+    /// <summary>Whether the session owes a rebase for its own-write conflict and its retry time passed.</summary>
+    private static bool RebaseDue(Runtime runtime)
+        => runtime.Session is { OwnWriteRebaseOwed: true, Conflict: true } && Environment.TickCount64 >= Interlocked.Read(ref runtime.RebaseRetryAt);
+
+    /// <summary>
+    /// Ends the conflict of a session that took an own write, as Reconnect would, once its mod still maps the file and every file
+    /// holds what the session now has. A rebase that has to wait is owed, and tried again after <see cref="OwnWriteRebaseRetry"/>.
+    /// True when the conflict ended.
+    /// </summary>
+    private async Task<bool> EndOwnWriteConflictAsync(Runtime runtime)
+    {
+        var s = runtime.Session;
+        s.OwnWriteRebaseOwed = false;
+        if (SharedTextures.EditBlock(s.GamePath, s.NeedsMod || s.ResolvedGamePath.Length > 0).Length > 0) return false;
+        TextureRebase rebase;
+        try { rebase = await _backend.RebaseAsync(s, _life.Token).ConfigureAwait(false); }
+        catch (TextureWaitException)
+        {
+            s.OwnWriteRebaseOwed = true;
+            Interlocked.Exchange(ref runtime.RebaseRetryAt, Environment.TickCount64 + (long)OwnWriteRebaseRetry.TotalMilliseconds);
+            return false;
+        }
+        if (rebase.MappingFingerprint != s.MappingFingerprint ||
+            !string.Equals(rebase.Hash, s.LastCommittedHash, StringComparison.OrdinalIgnoreCase) ||
+            rebase.VariantHashes.Any(pair => FindVariant(s, pair.Key) is not { } variant ||
+                !string.Equals(pair.Value, variant.LastCommittedHash, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        s.Conflict = false;
+        ApplyPaused(runtime, false);
+        // A save that the conflict stopped goes through now.
+        runtime.Changed();
+        runtime.VariantChanged();
+        return true;
     }
 
     /// <summary> How many earlier saves Restore offers besides the captured original. </summary>
@@ -747,6 +922,9 @@ public sealed class TextureEditService : IDisposable
         await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
         try
         {
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
+            // Adopting may have ended the session's conflict, which resumes it; a restore leaves it paused.
+            if (!Get(id).Session.Paused) ApplyPaused(Get(id), true);
             var s = Get(id).Session;
             if (s.NeedsMod || s.Conflict) throw new IOException("There is no safe file to restore to.");
             if (s.PendingCopy is not null) throw new IOException("Nothing was saved yet, so the original is still in place.");
@@ -779,6 +957,8 @@ public sealed class TextureEditService : IDisposable
         {
             Get(id).Session.Conflict = true;
             Get(id).Session.Status = error.Message;
+            // As for a failed save: the file may hold an own write no history change announced.
+            Volatile.Write(ref _ownWritesPending, 1);
             Persist();
             throw;
         }
@@ -1013,6 +1193,7 @@ public sealed class TextureEditService : IDisposable
         await _gate.WaitAsync(_life.Token).ConfigureAwait(false);
         try
         {
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
             foreach (var runtime in _sessions.Values)
             {
                 if (!runtime.Enabled || Volatile.Read(ref runtime.Claimed) == 1) continue;
@@ -1070,6 +1251,8 @@ public sealed class TextureEditService : IDisposable
             s.Paused = true;
             s.Waiting = false;
             runtime.Enabled = false;
+            // The file may hold one of the plugin's own writes that no history change announced, such as Restore originals.
+            Volatile.Write(ref _ownWritesPending, 1);
         }
         // Penumbra running without listing the mod can last, as when its mod folder moved and the old
         // one was kept. After a while of that, the session pauses instead of trying again forever.
@@ -1445,6 +1628,8 @@ public sealed class TextureEditService : IDisposable
         try
         {
             EnsureReady();
+            // Before the unchanged check, so an unchanged export doesn't go over a compression or fix the plugin made since.
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
             foreach (var save in saves)
             {
                 token.ThrowIfCancellationRequested();
@@ -1617,6 +1802,18 @@ public sealed class TextureEditService : IDisposable
         return results.Single();
     }
 
+    /// <summary>
+    /// The pixels of an image file for the Texture Editor's overlays on the session's texture, read as a drop is: PNG, JPEG
+    /// and TGA here, DDS and TEX through the converter. The editor places them. Its scratch files have names of their own, so
+    /// a drop on the same texture can't meet them.
+    /// </summary>
+    internal async Task<RgbaImage> ReadOverlayAsync(Guid session, string file, CancellationToken token)
+    {
+        var s = Sessions.FirstOrDefault(candidate => candidate.Id == session) ?? throw new IOException("The texture edit is no longer available.");
+        var bytes = await ReadImageFileAsync(file, token).ConfigureAwait(false);
+        return await ReadImageAsync(s, Path.GetFileName(file), bytes, $"overlay-{Guid.NewGuid():N}").ConfigureAwait(false);
+    }
+
     /// <summary> The pixels of the image <paramref name="read"/> gives; <paramref name="name"/> is its file name. </summary>
     private async Task<RgbaImage> ReadImageAsync(TextureEditSession session, string name, Func<CancellationToken, Task<byte[]>> read)
     {
@@ -1670,9 +1867,10 @@ public sealed class TextureEditService : IDisposable
 
     /// <summary>
     /// The image's pixels. PNG, JPEG and TGA are decoded here; DDS and TEX go through the converter,
-    /// which reads the game's formats (a TEX with its mip offsets normalized first).
+    /// which reads the game's formats (a TEX with its mip offsets normalized first), through scratch files named
+    /// <paramref name="scratch"/> that are removed afterwards.
     /// </summary>
-    private async Task<RgbaImage> ReadImageAsync(TextureEditSession s, string name, byte[] bytes)
+    private async Task<RgbaImage> ReadImageAsync(TextureEditSession s, string name, byte[] bytes, string scratch = "dropped")
     {
         var extension = Path.GetExtension(name).ToLowerInvariant();
         RgbaImage pixels;
@@ -1681,8 +1879,8 @@ public sealed class TextureEditService : IDisposable
             var work = Path.Combine(s.Directory, DropWorkFolder);
             TextureFiles.EnsureLocalPath(work);
             Directory.CreateDirectory(work);
-            var input = Path.Combine(work, "dropped" + extension);
-            var output = Path.Combine(work, "dropped.tga");
+            var input = Path.Combine(work, scratch + extension);
+            var output = Path.Combine(work, scratch + ".tga");
             try
             {
                 File.WriteAllBytes(input, extension == ".tex" ? TextureFiles.NormalizeMipOffsets(bytes) : bytes);
@@ -1737,6 +1935,7 @@ public sealed class TextureEditService : IDisposable
         try
         {
             EnsureReady();
+            await AdoptOwnWritesAsync().ConfigureAwait(false);
             var runtime = Get(id);
             var s = runtime.Session;
             if (!CanUndoReplace(s) || s.Replacement is not { } drop)
@@ -1780,6 +1979,7 @@ public sealed class TextureEditService : IDisposable
             conflicted.Session.Waiting = false;
             conflicted.Session.Status = error.Message;
             conflicted.Enabled = false;
+            Volatile.Write(ref _ownWritesPending, 1);
             Persist();
             throw;
         }
@@ -1901,6 +2101,7 @@ public sealed class TextureEditService : IDisposable
 
     public void Dispose()
     {
+        if (_history is not null) _history.Changed -= OnHistoryChanged;
         _life.Cancel();
         foreach (var r in _sessions.Values) r.Dispose();
         // Never block the game thread: a converter or refresh can be waiting on it.

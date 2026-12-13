@@ -28,6 +28,8 @@ internal static class NodeSceneScenarios
         WiresDropOnTheRightKindInTheNextColumn();
         LockedSocketsSayWhereTheFileLives();
         PanesGiveWayToThreeColumns();
+        ColumnsWidenToTheirLongestName();
+        ZoomScalesTheSceneAboutTheMouse();
         SavedFoldsKeepTheNewest();
         WiresLandOnlyWhereTheUserSees();
         RefusedWiresSayWhy();
@@ -443,6 +445,54 @@ internal static class NodeSceneScenarios
         Require(NodeFit.MaxInspector(884, 300, wanted, min, split) == min, "and never under its minimum");
     }
 
+    private static void ColumnsWidenToTheirLongestName()
+    {
+        var scene = Chain();
+        // One material's name needs 400, a texture's more than any node gets; everything else fits.
+        float Wanted(NodeCard card) => card.Id == "mb" ? 400 : card.Id == "n" ? 900 : 100;
+        var a = NodeLayout.Arrange(scene, new NodeViewState(), M, wanted: Wanted);
+        Require(a.Boxes["mdl"].W == M.NodeWidth && a.Boxes["mdl"].X == M.ColumnX(0), "a column whose names fit keeps the node width");
+        Require(a.Boxes["ma"].W == 400 && a.Boxes["mb"].W == 400 && a.Boxes["ma"].X == M.ColumnX(1),
+            "a column takes the width of its longest name, for every node in it");
+        Require(a.Boxes["n"].W == M.Widest && a.Boxes["a_d"].W == M.Widest && a.Boxes["n"].X == a.Boxes["ma"].Right + M.ColumnGap,
+            "a name wider than the widest node stops there, and the next column moves over");
+        Require(a.Width == a.Boxes["n"].Right + M.Left, "the scene is as wide as its columns");
+        var boxes = a.Boxes.Values.ToList();
+        Require(!boxes.Any(one => boxes.Any(other => one != other && one.Overlaps(other))), "wider columns do not overlap");
+        Require(a.Wires.Count > 0 && a.Wires.All(wire => wire.Start.X == a.Boxes[wire.From].Right && wire.End.X == a.Boxes[wire.To].X),
+            "wires run from the widened nodes' edges");
+
+        var state = new NodeViewState();
+        state.SetFold(scene, scene.Find("mdl")!, true);
+        var folded = NodeLayout.Arrange(scene, state, M, wanted: Wanted);
+        Require(folded.Width == M.Width(3), "a name folded out of view widens nothing");
+    }
+
+    private static void ZoomScalesTheSceneAboutTheMouse()
+    {
+        Require(NodeFit.Zoomed(1, 1) > 1 && NodeFit.Zoomed(1, -1) < 1 && NodeFit.Zoomed(1, 0) == 1, "the wheel zooms in and out");
+        Require(NodeFit.Zoomed(1.9f, 5) == NodeFit.MaxZoom && NodeFit.Zoomed(0.6f, -5) == NodeFit.MinZoom, "only between the limits");
+        Require(NodeFit.ClampZoom(float.NaN) == 1 && NodeFit.ClampZoom(0) == 1 && NodeFit.ClampZoom(9) == NodeFit.MaxZoom,
+            "a broken saved zoom reads as 100%, a large one as the largest");
+
+        // Every size follows the zoom, the names' widths too, so the scene only gets larger.
+        var scene = Chain();
+        float Wanted(NodeCard card) => card.Id == "mb" ? 400 : 100;
+        var plain = NodeLayout.Arrange(scene, new NodeViewState(), NodeMetrics.At(1, 170), wanted: Wanted);
+        var zoomed = NodeLayout.Arrange(scene, new NodeViewState(), NodeMetrics.At(1.5f, 170 * 1.5f), wanted: card => Wanted(card) * 1.5f);
+        static bool Near(float a, float b) => MathF.Abs(a - b) < 0.01f;
+        Require(plain.Boxes.All(pair => zoomed.Boxes[pair.Key] is var box && Near(box.X, pair.Value.X * 1.5f) && Near(box.Y, pair.Value.Y * 1.5f)
+                && Near(box.W, pair.Value.W * 1.5f) && Near(box.H, pair.Value.H * 1.5f)) && Near(zoomed.Width, plain.Width * 1.5f),
+            "a zoomed scene is the same scene, larger");
+
+        var scroll = new Vector2(120, 300);
+        var mouse = new Vector2(250, 90);
+        var after = NodeFit.ScrollAfterZoom(scroll, mouse, 1.5f);
+        Require(Vector2.Distance(after + mouse, (scroll + mouse) * 1.5f) < 0.01f, "the point under the mouse stays under it");
+        Require(NodeFit.ScrollAfterZoom(new Vector2(10, 10), new Vector2(200, 200), 0.5f) == Vector2.Zero, "zooming out near the top left stops at the start");
+        Require(NodeFit.ScrollAfterZoom(scroll, mouse, 1) == scroll, "Ctrl and the wheel at a limit leave the view where it was");
+    }
+
     private static void SavedFoldsKeepTheNewest()
     {
         var state = new NodeViewState();
@@ -554,8 +604,9 @@ internal static class NodeSceneScenarios
 
         var option = new NodeScene { Kind = NodeSceneKind.Option, Key = "o" };
         var item = new NodeScene { Kind = NodeSceneKind.Item, Key = "i" };
-        Require(NodeRules.FileDropHint(Texture("other", NodeOrigin.Elsewhere, Long), option) == NodeRules.FileDropHint(material, option),
-            "a file dropped on another option's file replaces it there");
+        Require(NodeRules.FileDropHint(Texture("other", NodeOrigin.Elsewhere, Long), option) == NodeRules.FileDropHint(material, option) + " in " + Long.Label
+                && NodeRules.FileDropHint(Texture("other", NodeOrigin.Elsewhere), option) == NodeRules.FileDropHint(material, option),
+            $"a file dropped on another option's file replaces it there, and says where ({NodeRules.FileDropHint(Texture("other", NodeOrigin.Elsewhere, Long), option)})");
         Require(NodeRules.FileDropHint(Texture("game", NodeOrigin.Game), option) == null
                 && NodeRules.FileDropHint(new NodeCard { Id = "race", Kind = NodeKind.Model, Column = 0, Title = "c0101.mdl" }, item) == null,
             "where the drop's result depends on more than the node, no hint is given");

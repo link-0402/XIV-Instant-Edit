@@ -61,6 +61,7 @@ internal static class FaceAsymmetryScenarios
         RecordsFollowTheModel();
         SharedTexturesRefusePart();
         AutomationRunsEachFaceOnce();
+        AutomationWriteMarksPerCollection();
         AutomationRelevantChanges();
         AutomationHashMatchesPreview();
     }
@@ -88,6 +89,26 @@ internal static class FaceAsymmetryScenarios
         var older = new FaceAutomationState(["chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl\nMODEL_AND_MATERIAL"]);
         Require(older.IsLeftAlone(FaceModelPath, "MODEL_AND_MATERIAL") && older.ShouldRun(FaceModelPath, "WITH_TEXTURES"),
             "an older mark is found by the model's and material's hash, not the new one");
+    }
+
+    /// <summary> An automatic write's mark holds in its character's collection only, and Make asymmetric clears it like any other. </summary>
+    private static void AutomationWriteMarksPerCollection()
+    {
+        var mine = Guid.Parse("6b2e9f41-0c7d-4a58-b3e6-1f9a5d2c8e70");
+        var alt = Guid.Parse("d43a7c10-5e8b-4f26-9a1d-7c0e3b6f2a95");
+        var state = new FaceAutomationState();
+        Require(state.LeftAlone(FaceModelPath, FaceAutomationState.InCollection("SKIN", mine)), "an automatic write's mark is new");
+        Require(!state.ShouldRun(FaceModelPath, "H1", "SKIN", "OLDER", FaceAutomationState.InCollection("SKIN", mine)),
+            "the undone face is left alone in the write's collection");
+        Require(state.ShouldRun(FaceModelPath, "H1", "SKIN", "OLDER", FaceAutomationState.InCollection("SKIN", alt)),
+            "the same files in another collection still run");
+        Require(!state.IsLeftAlone(FaceModelPath, "SKIN") && state.ShouldRun(FaceModelPath, "H1", "SKIN", "OLDER"),
+            "a scoped mark doesn't leave the face alone unscoped");
+        var reloaded = new FaceAutomationState(state.LeftAloneKeys);
+        Require(!reloaded.ShouldRun(FaceModelPath, "H1", FaceAutomationState.InCollection("SKIN", mine)), "a scoped mark outlasts a reload");
+        Require(reloaded.Cleared(FaceModelPath) && reloaded.LeftAloneKeys.Count == 0 &&
+                reloaded.ShouldRun(FaceModelPath, "H1", FaceAutomationState.InCollection("SKIN", mine)),
+            "Make asymmetric clears a scoped mark");
     }
 
     private static void AutomationRelevantChanges()
@@ -266,38 +287,18 @@ internal static class FaceAsymmetryScenarios
 
         Require(FaceAsymmetryPlanner.OptionWarnings("Face Mod", drawn, Mappings(Meta(smooth))).Count == 0, "a mod whose options all use the drawn files needs no warning");
         var others = FaceAsymmetryPlanner.OptionWarnings("Face Mod", drawn, Mappings(Meta(smooth, freckles, scars)));
-        Require(others.SequenceEqual(["Face Mod: options Face: Freckles, Face: Scars use other face files and won't get the new layout."]),
-            $"options that map the face's model or material to other files are named (got {string.Join(" | ", others)})");
-        var one = FaceAsymmetryPlanner.OptionWarnings("Face Mod", drawn, Mappings(Meta(smooth, scars)));
-        Require(one.SequenceEqual(["Face Mod: option Face: Scars uses other face files and won't get the new layout."]),
-            $"a single other option is named in the singular (got {string.Join(" | ", one)})");
-        // A game-data model with this mod's material: an option that maps the model's path at all brings another model.
+        Require(others.Count == 0, $"other options that map the face's model or material to other files give no warning (got {string.Join(" | ", others)})");
+        // A game-data model with this mod's material, and an option that maps another model at its path.
         var plain = ("Plain", "c46a9e03-5d1b-4b8f-92e7-0f3a6c8d1b54", new[] { (FaceMaterialPath, smoothMaterial) });
         var sculpted = ("Sculpted", "8e0b7f25-c3d9-4a16-b4f2-5a9d1e6c3f70", new[] { (FaceModelPath, "sculpted/c0801f0002_fac.mdl") });
         var vanillaModel = FaceAsymmetryPlanner.OptionWarnings("Face Mod", [(FaceModelPath, null), (FaceMaterialPath, smoothMaterial)], Mappings(Meta(plain, sculpted)));
-        Require(vanillaModel.SequenceEqual(["Face Mod: option Face: Sculpted uses other face files and won't get the new layout."]),
-            $"with a game-data model, every file the mod maps at the model's path is another one (got {string.Join(" | ", vanillaModel)})");
+        Require(vanillaModel.Count == 0, $"with a game-data model, another option's model gives no warning (got {string.Join(" | ", vanillaModel)})");
 
         const string otherFace = "chara/human/c0801/obj/face/f0003/model/c0801f0003_fac.mdl";
         var shared = ("Smooth", "b2c84f17-6e3a-4d95-a0f8-2c7e1b5d9a43", new[] { (FaceModelPath, smoothModel), (FaceMaterialPath, smoothMaterial), (otherFace, smoothModel) });
         var reused = FaceAsymmetryPlanner.OptionWarnings("Face Mod", drawn, Mappings(Meta(shared)));
         Require(reused.SequenceEqual(["Face Mod: c0801f0002_fac.mdl is also used for other faces."]),
             $"a drawn file the mod also maps to another face is named (got {string.Join(" | ", reused)})");
-
-        // Another option's material that the mod also maps to another face is still another face file.
-        const string otherMaterial = "chara/human/c0801/obj/face/f0003/material/mt_c0801f0003_fac_a.mtrl";
-        var twin = ("Twin", "5b8d2e74-9c1a-4f63-a7e0-3d6f9b2c4e81", new[] { (FaceMaterialPath, "twin/mt_fac_a.mtrl"), (otherMaterial, "twin/mt_fac_a.mtrl") });
-        var several = FaceAsymmetryPlanner.OptionWarnings("Face Mod", drawn, Mappings(Meta(smooth, twin)));
-        Require(several.SequenceEqual(["Face Mod: option Face: Twin uses other face files and won't get the new layout."]),
-            $"another option's file mapped to several game paths is named (got {string.Join(" | ", several)})");
-
-        // Options that swap only the face's textures: the widened texture is the drawn one, so the others aren't widened.
-        const string baseTexture = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_base.tex";
-        var plainSkin = ("Plain skin", "a3e7c19d-4b2f-4e85-b06a-8d1f5c9e2a37", new[] { (baseTexture, "plain/fac_base.tex") });
-        var freckledSkin = ("Freckled skin", "d06f4b8a-7e3c-4a19-95d2-1b8e6a4f0c73", new[] { (baseTexture, "freckled/fac_base.tex") });
-        var swaps = FaceAsymmetryPlanner.OptionWarnings("Skin Mod", [(FaceModelPath, null), (baseTexture, "plain/fac_base.tex")], Mappings(Meta(plainSkin, freckledSkin)));
-        Require(swaps.SequenceEqual(["Skin Mod: option Face: Freckled skin uses other face files and won't get the new layout."]),
-            $"an option swapping a widened texture to another file is named, the drawn one isn't (got {string.Join(" | ", swaps)})");
     }
 
     private static void PlannerKeepsDx11Names()

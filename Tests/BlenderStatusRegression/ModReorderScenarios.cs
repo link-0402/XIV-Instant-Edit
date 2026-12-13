@@ -23,6 +23,9 @@ internal static class ModReorderScenarios
         try
         {
             SetUpsFollowAReorderByPosition(mod);
+            var other = Path.Combine(root, "Mods", "Ring Mod Two");
+            Directory.CreateDirectory(other);
+            LetWinOrdersAndRaises(other);
         }
         finally
         {
@@ -76,5 +79,58 @@ internal static class ModReorderScenarios
         session.Selection = Target.ForRoot(ResourceGraph.GroupRootId("#1"));
         Require(session.MoveGroup("#1", -1) && session.Selection == Target.ForRoot(ResourceGraph.GroupRootId("#0")),
             $"mod reorder: an open group stays open where it went ({session.Selection})");
+    }
+
+    /// <summary>
+    /// "Let win" in a mod window's option view (<see cref="ModSession.LetWin"/>) on a mod without ids: the group moves to just after the
+    /// winner's and takes its priority when that is higher; inside a Multi group the option moves to just before the winner and takes its
+    /// option priority when that is higher. meta.json keeps it, and the mod's order then lets the option win.
+    /// </summary>
+    private static void LetWinOrdersAndRaises(string mod)
+    {
+        JsonObject Option(string name, int priority = 0) => new() { ["Name"] = name, ["Priority"] = priority };
+        JsonObject Of(string name, string type, int priority, params JsonObject[] options) => new()
+        {
+            ["Type"] = type, ["Name"] = name, ["Priority"] = priority, ["Options"] = new JsonArray(options.Select(o => (JsonNode)o).ToArray()),
+        };
+        File.WriteAllText(Path.Combine(mod, "meta.json"), new JsonObject
+        {
+            ["FileVersion"] = 4,
+            ["Name"]        = "Ring Mod Two",
+            ["Groups"]      = new JsonArray(Of("Colour", "Single", 5, Option("Red"), Option("Blue")), Of("Size", "Single", 0, Option("Small"), Option("Large")),
+                                            Of("Extras", "Multi", 0, Option("Shine"), Option("Gloss", 3))),
+        }.ToJsonString());
+        var (_, session) = AdoptionScenarios.Open(mod);
+        PenumbraModMeta Saved() => PenumbraModMeta.Load(mod);
+        OptionRef Where(PenumbraModMeta meta, string group, string option)
+            => meta.Groups.Single(g => g.Name == group).Options.Single(o => o.Name == option).Ref;
+        bool Wins(string group, string option, string overGroup, string overOption)
+        {
+            var meta = Saved();
+            var ids = new PackIds(meta.Groups);
+            return InstantEdit.Studio.Services.Nodes.PlacePrecedence.ForMod(meta, mod)
+                .Outranks(ids.Place(Where(meta, group, option)), ids.Place(Where(meta, overGroup, overOption)));
+        }
+        string Order() => string.Join(", ", Saved().Groups.Select(g => $"{g.Name} {Saved().GroupPriority(g.Id)}"));
+
+        Require(!Wins("Size", "Small", "Colour", "Red") && session.LetWin(Where(Saved(), "Size", "Small"), Where(Saved(), "Colour", "Red"))
+                && Saved().Groups.Select(g => g.Name).SequenceEqual(["Colour", "Size", "Extras"]) && Saved().GroupPriority("#1") == 5
+                && Wins("Size", "Small", "Colour", "Red"),
+            $"mod let win: a later group with a lower priority takes the winner's priority and stays where it is ({Order()})");
+
+        Require(session.LetWin(Where(Saved(), "Colour", "Red"), Where(Saved(), "Extras", "Shine"))
+                && Saved().Groups.Select(g => g.Name).SequenceEqual(["Size", "Extras", "Colour"]) && Saved().GroupPriority("#2") == 5
+                && Wins("Colour", "Red", "Extras", "Shine"),
+            $"mod let win: an earlier group moves to just after the winner's, keeping its higher priority ({Order()})");
+
+        string Options() => string.Join(", ", Saved().Groups.Single(g => g.Name == "Extras").Options.Select(o => $"{o.Name} {Saved().OptionPriority(o.Ref)}"));
+        Require(!Wins("Extras", "Shine", "Extras", "Gloss") && session.LetWin(Where(Saved(), "Extras", "Shine"), Where(Saved(), "Extras", "Gloss"))
+                && Options() == "Shine 3, Gloss 3" && Wins("Extras", "Shine", "Extras", "Gloss"),
+            $"mod let win: an earlier option of a pick-any group takes the winner's higher option priority ({Options()})");
+        Require(session.LetWin(Where(Saved(), "Extras", "Gloss"), Where(Saved(), "Extras", "Shine"))
+                && Options() == "Gloss 3, Shine 3" && Wins("Extras", "Gloss", "Extras", "Shine"),
+            $"mod let win: a later option moves to just before the winner ({Options()})");
+        Require(!session.LetWin(Where(Saved(), "Extras", "Gloss"), Where(Saved(), "Extras", "Shine")),
+            "mod let win: one that wins already changes nothing");
     }
 }

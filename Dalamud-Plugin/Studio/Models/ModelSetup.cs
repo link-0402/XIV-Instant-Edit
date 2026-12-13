@@ -135,12 +135,16 @@ public class RaceModelEntry
     /// <summary>Where this race's model goes in the mod — see <see cref="PackPlace"/>. Null goes with the item.</summary>
     public string? Option { get; set; }
 
+    /// <summary>An option's own copy of a race model the item has elsewhere ("Change in this option"): "Use the one underneath" takes it away.</summary>
+    public bool IsOptionCopy { get; set; }
+
     /// <summary>The group whose options the variant files become, one per file (matched by file name).</summary>
     public Guid? VariantGroup { get; set; }
 
     public RaceModelEntry Clone() => new()
     {
         Option               = Option,
+        IsOptionCopy         = IsOptionCopy,
         VariantGroup         = VariantGroup,
         Race                 = Race,
         Gender               = Gender,

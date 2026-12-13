@@ -69,6 +69,8 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     private readonly ITargetManager targets;
     // The spawned partners, whose presets get workspaces of their own; null until the plugin attaches them.
     private PartnerService? partners;
+    // Slappy & Grabby's pairs for the action bar's Slappy popup; null until the plugin attaches Slappy's IPC.
+    private SlappyPairs? slappy;
     // Tells the main window which partner shows (null for you): Playing now names it and the recorder records it.
     private Action<string?>? showingPartner;
     private string? shownPartner;
@@ -163,6 +165,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     PoseBrowserWindow ITimelineHost.Poses => poseBrowserWindow;
     ShortcutKeys ITimelineHost.Keys => keys;
     FreeCamera ITimelineHost.FreeCamera => freeCamera;
+    SlappyPairs? ITimelineHost.Slappy => slappy;
 
     /// <summary>The free camera, which /ie cam also turns on and off.</summary>
     internal FreeCamera FreeCamera => freeCamera;
@@ -450,6 +453,30 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
                     workspace.ShowProp(set);
             },
             HasUnsaved, PresetDeleted, PartnerMoved, saveStates.DrawButtons);
+    }
+
+    /// <summary>Slappy &amp; Grabby's IPC, for the action bar's Slappy popup.</summary>
+    internal void AttachSlappy(Services.ISlappy ipc) =>
+        slappy = new SlappyPairs(ipc, () => clientState.IsGPosing, SlappyActors,
+            index => index >= 0 && index < objects.Length && objects[index] is { Address: not 0 } actor ? actor.Name.TextValue : null);
+
+    /// <summary>
+    /// The actors the Slappy popup offers: You, the actor your workspace plays on in GPose (<see cref="WorkspaceChoice.SelfIndex"/>),
+    /// then each spawned partner that is ready and not hidden, by preset name as the actor list shows them.
+    /// </summary>
+    private IReadOnlyList<SlappyActor> SlappyActors()
+    {
+        var offered = new List<SlappyActor>();
+        var target = targets.GPoseTarget is ICharacter { Address: not 0 } character ? character.ObjectIndex : (ushort?)null;
+        var posed = objects[AnimationPlayback.GPosePlayerIndex] is ICharacter { Address: not 0 };
+        if (WorkspaceChoice.SelfIndex(clientState.IsGPosing, target, index => partners?.PresetAt(index), posed) is { } self)
+            offered.Add(new SlappyActor(self, TimelineWindowViews.PinYou, true));
+        if (partners == null)
+            return offered;
+        foreach (var preset in partners.Store.Presets.OrderBy(preset => preset.Name, StringComparer.OrdinalIgnoreCase))
+            if (partners.Find(preset.Id) is { Stage: PartnerStage.Ready } view && partners.Actors.Visible(view.ObjectIndex) != false)
+                offered.Add(new SlappyActor(view.ObjectIndex, view.Name));
+        return offered;
     }
 
     /// <summary>The preset's partner was moved to you: its playback stops holding the draw offset it found.</summary>

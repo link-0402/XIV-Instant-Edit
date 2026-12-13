@@ -1592,7 +1592,13 @@ def run_staging_isolation_regression(addon) -> None:
             _require(payload is None and "65" in issue and "64" in issue,
                      "hair rig: more than 64 rig bones are refused with the count")
             payload, issue = rig_issue(rig_with(chains=[{"kind": "tail", "bones": ["j_ex_hair_01_a"]}]))
-            _require(payload is None and "tail" in issue, "hair rig: an unknown chain kind is named")
+            _require(payload is None and "tail" in issue and "bangs, side, back, ponytail, bun" in issue,
+                     "hair rig: an unknown chain kind is named, with the five kinds")
+            payload, issue = rig_issue(rig_with(chains=[{"kind": "bun", "bones": ["j_ex_hair_01_a", "j_ex_hair_01_b"]}]))
+            _require(issue == "" and payload is not None and
+                     [(chain["kind"], chain["bones"]) for chain in payload["chains"]] ==
+                     [("bun", ["j_ex_hair_01_a", "j_ex_hair_01_b"])],
+                     "hair rig: a two-bone bun chain is sent")
             payload, issue = rig_issue(rig_with(chains=[{"kind": "back", "bones": ["j_ex_hair_09_z"]}]))
             _require(payload is None and "j_ex_hair_09_z" in issue,
                      "hair rig: a chain bone the rig lacks is named")

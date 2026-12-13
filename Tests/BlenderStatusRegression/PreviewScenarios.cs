@@ -219,6 +219,57 @@ internal static class PreviewScenarios
         });
         Require(totals == new ResourceCostTotals(4096, 1000, 12, 1, 1, 1) && totals.Vram == 5096 && reads.Count == 3,
             "the cost counts each modded texture and model once and reports unreadable ones");
+        ShareChecks();
+    }
+
+    private static void ShareChecks()
+    {
+        // Body and a hidden top both load shared.tex; the top also loads its own texture twice; the hands are
+        // game data with a modded texture; a slotless root has only an unreadable file.
+        var shared = @"C:\mods\a\shared.tex";
+        var top = @"C:\mods\a\top.tex";
+        var roots = new[]
+        {
+            CostNode(@"C:\mods\a\body.mdl", ResourceSourceState.LoadedMod,
+                CostNode(@"C:\mods\a\body.mtrl", ResourceSourceState.LoadedMod, CostNode(shared, ResourceSourceState.LoadedMod))) with { SlotLabel = "Body", Name = "body" },
+            CostNode(@"C:\mods\a\top.mdl", ResourceSourceState.LoadedMod,
+                CostNode(@"C:\mods\a\top.mtrl", ResourceSourceState.LoadedMod, CostNode(shared.ToUpperInvariant(), ResourceSourceState.LoadedMod), CostNode(top, ResourceSourceState.LoadedMod)),
+                CostNode(@"C:\mods\a\top_b.mtrl", ResourceSourceState.LoadedMod, CostNode(top, ResourceSourceState.LoadedMod)))
+                with { SlotLabel = "Top", Name = "Ring Mod Top", Hidden = true },
+            CostNode("chara/equipment/e0001/model/c0101e0001_glv.mdl", ResourceSourceState.GameData,
+                CostNode(@"C:\mods\b\hands.tex", ResourceSourceState.LoadedMod)) with { SlotLabel = "Hands", Name = "Ring Mod Gloves" },
+            CostNode(@"C:\mods\b\broken.tex", ResourceSourceState.LoadedMod),
+        };
+        var reads = new List<string>();
+        FileCost? Read(string path)
+        {
+            reads.Add(path);
+            return path.EndsWith("broken.tex", StringComparison.Ordinal) ? null
+                : path.EndsWith("body.mdl", StringComparison.Ordinal) ? new FileCost(1000, 12)
+                : path.EndsWith("top.mdl", StringComparison.Ordinal) ? new FileCost(500, 30)
+                : path.EndsWith("top.tex", StringComparison.Ordinal) ? new FileCost(8192, 0)
+                : path.EndsWith("hands.tex", StringComparison.Ordinal) ? new FileCost(2048, 0)
+                : new FileCost(4096, 0);
+        }
+        var (totals, shares) = ResourceCost.MeasureByItem(roots, Read);
+        Require(totals == new ResourceCostTotals(4096 + 8192 + 2048, 1500, 42, 3, 2, 1) && shares.Count == 5
+                && shares.Sum(share => share.Vram) == totals.Vram && shares.Sum(share => share.Triangles) == totals.Triangles,
+            "the item shares add up to the totals, unreadable files in none of them");
+        Require(shares[^1] == new ResourceCostShare(ResourceCost.SharedLabel, 4096, 0)
+                && reads.Count(path => path.Equals(shared, StringComparison.OrdinalIgnoreCase)) == 1 && reads.Count == 6,
+            "a file two items load goes to the shared share and is read once");
+        Require(shares[0] == new ResourceCostShare("Body", 1000, 12) && shares[1] == new ResourceCostShare("Top: Ring Mod Top (hidden)", 8692, 30),
+            "a file one item loads twice stays with it, and hidden gear is marked");
+        Require(shares[2] == new ResourceCostShare("Hands: Ring Mod Gloves", 2048, 0) && shares[3] == new ResourceCostShare("Other", 0, 0),
+            "game data with a modded file is its own item, and a root without a slot is Other");
+        Require(ResourceCost.Measure(roots, path => Read(path)) == totals, "the totals match the plain measure");
+
+        Require(ResourceCost.Largest(shares, share => share.Vram).Select(share => share.Vram).SequenceEqual([8692L, 4096, 2048, 1000])
+                && ResourceCost.Largest(shares, share => share.Triangles).Select(share => share.Label).SequenceEqual(["Top: Ring Mod Top (hidden)", "Body"]),
+            "items list largest first, leaving out those that cost nothing");
+        var ties = new[] { new ResourceCostShare("A", 5, 0), new ResourceCostShare("B", 7, 0), new ResourceCostShare("C", 5, 0) };
+        Require(ResourceCost.Largest(ties, share => share.Vram).Select(share => share.Label).SequenceEqual(["B", "A", "C"]),
+            "equal items keep their order");
     }
 
     private static async Task CachePolicyAsync()

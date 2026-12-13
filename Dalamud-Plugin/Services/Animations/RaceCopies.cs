@@ -235,6 +235,11 @@ internal static class RaceCopies
             if (layer.Impact is { } impact)
                 foreach (var area in MotionImpacts.AreaList.Where(area => (impact.Areas & MotionImpacts.Flag(area)) != 0))
                     bones.UnionWith(BodyJiggleBones.Bones(area));
+            // A jiggle bounces its ticked parts' bones, which it doesn't list.
+            if (layer.Jiggle is { } jiggle)
+                foreach (var part in jiggle.Parts)
+                    if (part is { On: true, Strength: > 0 })
+                        bones.UnionWith(BodyJiggleBones.Bones(part.Area));
         }
         bones.ExceptWith(excluded);
         return [.. bones.Order(StringComparer.Ordinal)];

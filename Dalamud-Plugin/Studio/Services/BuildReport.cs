@@ -129,11 +129,23 @@ internal sealed class ItemBuildRequest
     /// <summary>Extra skeleton entries the user set per race (hair only).</summary>
     public List<ModEstOverride>?            EstOverrides       { get; init; }
 
+    /// <summary>What each place with metadata of its own for the item writes there (see <see cref="ItemMeta.InPlaces"/>).</summary>
+    public IReadOnlyList<PlaceMetaBuild>    MetaInPlaces       { get; init; } = Array.Empty<PlaceMetaBuild>();
+
     /// <summary>
     /// The attribute names of the item's model files (gear), for its part toggle group. Live saving
     /// reads them from here; a build reads its own copies on the worker.
     /// </summary>
     public IReadOnlyCollection<string>      PartAttributes     { get; init; } = Array.Empty<string>();
+
+    /// <summary>How the part toggle group of the item's model is set up (gear; see <see cref="PortSession.PartsSetup"/>); null for the default.</summary>
+    public PartToggleSetup?                 Parts              { get; init; }
+
+    /// <summary>
+    /// The name of the item the Parts group of the item's model is named after (see <see cref="PartToggleGroups.NamingItem"/>), so every
+    /// item of the model gives the group one name; empty for the item's own.
+    /// </summary>
+    public string                           PartsItemName      { get; set; } = string.Empty;
 
     /// <summary>
     /// The vanilla model each race whose entry is set to "dummy" builds its placeholder from,
@@ -155,6 +167,9 @@ internal sealed class ItemBuildRequest
     /// <summary>An animation item's files, each at its game path (planned on the render thread with the PAP load table); null for other items.</summary>
     public IReadOnlyList<Animation.AnimationFilePlan>? AnimationFiles { get; init; }
 }
+
+/// <summary>The EQP and skeleton rows one place sets for an item itself, written into that place's part of the mod.</summary>
+internal sealed record PlaceMetaBuild(string Place, ModEqpOverride? Eqp, IReadOnlyList<ModEstOverride> Est);
 
 /// <summary>
 /// Writes a custom hair skeleton for the model at <paramref name="modelRelativePath"/> of a mod just written: the

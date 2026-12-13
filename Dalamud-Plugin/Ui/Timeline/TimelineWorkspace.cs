@@ -86,6 +86,9 @@ internal interface ITimelineHost
     PoseBrowserWindow Poses { get; }
     ShortcutKeys Keys { get; }
     FreeCamera FreeCamera { get; }
+
+    /// <summary>Slappy &amp; Grabby's pairs for the action bar's Slappy popup, the same for every workspace; null until the plugin attaches them.</summary>
+    SlappyPairs? Slappy { get; }
     PoseThumbnails Thumbnails { get; }
     string? AnimationError { get; }
 
@@ -398,7 +401,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         // The animation service is every workspace's: a job another workspace's save row or preview build started reports there.
         dock = new TimelineDock(session, host.Layout, host, loader, blenderMotion, () => sidePanel.Recorder,
             job => host.Workspaces.Any(workspace => workspace.Footer.OwnsJob(job) || workspace.Preview.OwnsJob(job)));
-        toolbar = new TimelineToolbar(session, pickers, loader, livePose, texts, saveFooter, bonesWindow, blenderMotion, playBar, host.FreeCamera, curveView);
+        toolbar = new TimelineToolbar(session, pickers, loader, livePose, texts, saveFooter, bonesWindow, blenderMotion, playBar, host.FreeCamera, curveView,
+            () => host.Slappy);
         lengthPopup = new LengthPopup(session, blenderMotion);
         bonesKept = new BonesKeptPage(session, timelinePreview);
         bonesPanel = new BonesPanel(session, host.AnimationError, posing, boneEditor, poseSources, timelinePreview, playBar,

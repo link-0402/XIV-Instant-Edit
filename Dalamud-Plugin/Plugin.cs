@@ -435,7 +435,7 @@ public sealed class Plugin : IDalamudPlugin
             _physics = new Services.Physics.PhysicsBuilderService(pi, _penumbra.Ipc, _penumbra.Physics, _penumbra.Previews, data, framework, objects, clientState, skeletons,
                 hairSkeletons, log, _config, SaveConfiguration,
                 configDirectory, () => TextureFiles.EnsureCacheRoot(_config.TextureCacheDirectory));
-            // A save into another mod adds a save history row, which undoes it.
+            // A save into another mod, or a re-save into your own, adds a save history row, which undoes it.
             _physics.History = _history;
             // Hair skeleton exports fit chest and butt shapes to your body when the hair is for your race.
             _penumbra.HairSkeletons.PlayerRace = () => framework.RunOnFrameworkThread(
@@ -469,6 +469,8 @@ public sealed class Plugin : IDalamudPlugin
                 new GlamourerIpc(pi, log), new CustomizePlusProfiles(pi, log), warn: message => log.Warning("{Message}", message));
             // Each spawned preset gets a Timeline workspace of its own, shown while it is the GPose target; the dock lists them.
             _timelineWindow.AttachPartnerService(_partners, _window.ShowingPartner);
+            // The action bar's Slappy popup pairs you and the partners for Slappy & Grabby's GPose DPS.
+            _timelineWindow.AttachSlappy(new SlappyIpc(pi, log));
             // Recording a partner takes its preset's profile off for the recording and puts it back after.
             _recorder.Partners = _partners;
             // A partner workspace's preview left by a crash goes now, whether or not that workspace is opened again.
@@ -568,6 +570,7 @@ public sealed class Plugin : IDalamudPlugin
                     ? Studio.Models.RaceInfo.FromCustomize(player.Customize[0], player.Customize[1], player.Customize[4])
                     : null,
                 () => framework.RunOnFrameworkThread(_penumbra.Activation.RedrawPlayerOwnedEntitiesOnFramework), recoveryRoot);
+            _studio.Keys = _materialKeys;   // the build window's Ctrl+Z and Ctrl+Y
             // A hair the Mod Browser builds from a Blender stash model with a hair rig gets its skeleton, physics and EST entry.
             var hairSkeletonService = _penumbra.HairSkeletons;
             _studio.HairSkeletons = (rig, modFolder, modDirectory, model) =>
@@ -895,7 +898,15 @@ public sealed class Plugin : IDalamudPlugin
                     _log.Warning($"Save history undo: {warning}");
                 return warnings;
             },
-            Services.History.HistoryImport.HashFile);
+            Services.History.HistoryImport.HashFile,
+            writer.CheckAddedFilesAsync,
+            async (added, at) =>
+            {
+                var warnings = await writer.UndoAddedFilesAsync(added, at, 0).ConfigureAwait(false);
+                foreach (var warning in warnings)
+                    _log.Warning($"Save history undo: {warning}");
+                return warnings;
+            });
 
         _historyPreview = preview;
         var models = _penumbra.ModelBackups;
@@ -1023,7 +1034,7 @@ public sealed class Plugin : IDalamudPlugin
 
         // Where each source keeps its backups: the main store; the animation saves' own store beside their records (another folder until a
         // cache folder is confirmed); a full path for compression and refits; the Mod Browser's copies in the cache by content, the Sound
-        // library's too (else where its save put them).
+        // library's and a physics re-save's too (else where their save put them; an into-mod physics save keeps none).
         var mainBackups = _backups;
         var animationBackups = _animations?.RecoveryBackups;
         static bool InStore(ModelBackupStore? store, Services.History.HistoryFile file)
@@ -1045,13 +1056,13 @@ public sealed class Plugin : IDalamudPlugin
         {
             Services.History.HistorySource.Animation or Services.History.HistorySource.AnimationBatch => InAnimationStores(file),
             Services.History.HistorySource.Compression or Services.History.HistorySource.Refit => File.Exists(file.BackupPath),
-            Services.History.HistorySource.SoundLibrary => file.BackupPath.Length > 0 &&
+            Services.History.HistorySource.SoundLibrary or Services.History.HistorySource.Physics => file.BackupPath.Length > 0 &&
                 (File.Exists(Path.Combine(ModBrowserCopies(), file.BeforeHash)) || File.Exists(file.BackupPath)),
             Services.History.HistorySource.ModBrowser => File.Exists(Path.Combine(ModBrowserCopies(), file.BeforeHash)),
             _ => InStore(mainBackups, file),
         };
 
-        // A physics save into another mod through the builder's own undo of its edit; refused while the Physics window works (asked on the
+        // A physics save into another mod, or a re-save into a builder mod, through the builder's own undo of its edit; refused while the Physics window works (asked on the
         // framework thread, the window is made after this), and that window drops its own Undo for it after.
         var physics = _physics;
         var physicsUndo = new Services.History.PhysicsUndoer(physics.UndoOwnerRefusalAsync, async edit =>

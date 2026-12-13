@@ -302,7 +302,7 @@ internal sealed class SizesExportService
                         warnings.Add(warning);
             foreach (var (relative, _) in targets)
                 foreach (var warning in _race.TryEnsureRaceModelEqdp(
-                             resolved.Target.Folder, sourceGamePath, relative, racialScalingRace))
+                             resolved.Target.Folder, sourceGamePath, relative, racialScalingRace, sourceOptionTemplate))
                     if (!warnings.Contains(warning))
                         warnings.Add(warning);
 

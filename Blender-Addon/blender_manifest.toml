@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "xiv_instant_edit"
-version = "3.0.1"
+version = "3.0.2"
 name = "XIV Instant Edit"
 tagline = "Instant FFXIV model editing and focused model export"
 maintainer = "Luci_xiv"
@@ -10,7 +10,6 @@ website = "https://github.com/link-0402/XIV-Instant-Edit"
 
 tags = ["Import-Export", "Modeling", "Mesh", "Rigging", "User Interface"]
 blender_version_min = "4.5.0"
-blender_version_max = "5.3.0"
 license = ["SPDX:GPL-3.0-or-later"]
 
 [permissions]

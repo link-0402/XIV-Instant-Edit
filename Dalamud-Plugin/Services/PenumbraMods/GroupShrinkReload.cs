@@ -24,6 +24,8 @@ internal static class GroupShrinkReload
         string? FolderOf(string modDirectory);
         /// <summary> The mod's groups as Penumbra has them loaded, with their option names; null when Penumbra doesn't know the mod. </summary>
         IReadOnlyDictionary<string, string[]>? LoadedGroups(string modDirectory);
+        /// <summary> The names of the mod's single-select groups as Penumbra has them loaded. </summary>
+        IReadOnlySet<string> SingleGroups(string modDirectory);
         IEnumerable<Guid> Collections();
         /// <summary> The collection's own settings for the mod; null when it inherits them or has none. </summary>
         OwnSettings? Own(Guid collection, string modDirectory);
@@ -82,9 +84,10 @@ internal static class GroupShrinkReload
         }
 
         var groups = penumbra.LoadedGroups(modDirectory);
+        var single = penumbra.SingleGroups(modDirectory);
         foreach (var settings in saved)
         {
-            if (SetPicks(penumbra, modDirectory, settings, groups).All(code => code is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
+            if (SetPicks(penumbra, modDirectory, settings, groups, single).All(code => code is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged))
                 continue;
             error($"Could not put back the picks of {modDirectory} in collection {settings.Collection}: "
                   + string.Join("; ", settings.Picks.Select(pair => $"{pair.Key} = {string.Join(", ", pair.Value)}")) + ".");
@@ -128,7 +131,8 @@ internal static class GroupShrinkReload
         }
 
         var groups = penumbra.LoadedGroups(modDirectory);
-        var lost = saved.Where(settings => !Restore(penumbra, modDirectory, settings, groups)).ToList();
+        var single = penumbra.SingleGroups(modDirectory);
+        var lost = saved.Where(settings => !Restore(penumbra, modDirectory, settings, groups, single)).ToList();
         foreach (var settings in lost)
             error($"Could not put back the settings of {modDirectory} in collection {settings.Collection}: enabled {settings.Enabled}, priority {settings.Priority}, picks "
                   + string.Join("; ", settings.Picks.Select(pair => $"{pair.Key} = {string.Join(", ", pair.Value)}")) + ".");
@@ -138,7 +142,8 @@ internal static class GroupShrinkReload
         return lost.Count > 0 && result is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged ? PenumbraApiEc.UnknownError : result;
     }
 
-    private static bool Restore(IPenumbra penumbra, string modDirectory, OwnSettings settings, IReadOnlyDictionary<string, string[]>? groups)
+    private static bool Restore(IPenumbra penumbra, string modDirectory, OwnSettings settings, IReadOnlyDictionary<string, string[]>? groups,
+        IReadOnlySet<string> single)
     {
         var codes = new List<PenumbraApiEc>
         {
@@ -146,12 +151,16 @@ internal static class GroupShrinkReload
             penumbra.SetEnabled(settings.Collection, modDirectory, settings.Enabled),
             penumbra.SetPriority(settings.Collection, modDirectory, settings.Priority),
         };
-        codes.AddRange(SetPicks(penumbra, modDirectory, settings, groups));
+        codes.AddRange(SetPicks(penumbra, modDirectory, settings, groups, single));
         return codes.All(code => code is PenumbraApiEc.Success or PenumbraApiEc.NothingChanged);
     }
 
-    /// <summary> Sets a collection's noted picks again, by group and option name, in the groups the mod still has. </summary>
-    private static List<PenumbraApiEc> SetPicks(IPenumbra penumbra, string modDirectory, OwnSettings settings, IReadOnlyDictionary<string, string[]>? groups)
+    /// <summary>
+    /// Sets a collection's noted picks again, by group and option name, in the groups the mod still has. A single-select
+    /// group (<paramref name="single"/>; one just switched from multi-select) gets the first of them in its option order.
+    /// </summary>
+    private static List<PenumbraApiEc> SetPicks(IPenumbra penumbra, string modDirectory, OwnSettings settings, IReadOnlyDictionary<string, string[]>? groups,
+        IReadOnlySet<string> single)
     {
         var codes = new List<PenumbraApiEc>();
         foreach (var (group, picks) in settings.Picks)
@@ -162,6 +171,13 @@ internal static class GroupShrinkReload
             var kept = picks.Where(options.Contains).ToList();
             if (picks.Count > 0 && kept.Count == 0)
                 continue;
+            if (single.Contains(group))
+            {
+                // Penumbra takes a single-select group's last name and refuses none; with none it stays on its first option.
+                if (kept.Count == 0)
+                    continue;
+                kept = [options.First(kept.Contains)];
+            }
             codes.Add(penumbra.SetPicks(settings.Collection, modDirectory, group, kept));
         }
         return codes;

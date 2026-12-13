@@ -15,6 +15,7 @@ internal static class PackStoreScenarios
         SaveCopies();
         RestoreRoundTrip();
         EffectSavedWithTheDraft();
+        PartsSavedWithTheDraft();
         ResetClears();
         ModIdStable();
         HasSavedWork();
@@ -91,6 +92,32 @@ internal static class PackStoreScenarios
             $"draft store: an effect file comes back from the saved settings with its name and the files it needs ({effect?.File}, {effect?.Files.Count})");
         Require(back.Restore(ring.Subject, out _).Meta.Effect is { GamePath: "vfx/test/eff/glow.avfx", File: "", Files.Count: 0 },
             "draft store: and a game effect with its game path");
+    }
+
+    /// <summary>An item whose only set-up is its Parts group's keeps it through a save and a reload of the settings.</summary>
+    private static void PartsSavedWithTheDraft()
+    {
+        var settings = new StudioSettings();
+        var store = new DraftStore(settings, () => { });
+        var top = new PortItem(Top().Subject);
+        var setup = new PartToggleSetup { Name = "Layers", Parts = { ["c"] = new PartSetup { Name = "Jacket", Off = true } } };
+        top.Meta.Parts = setup;
+        store.Save([top], "Ring Mod", string.Empty);
+        Require(!top.Meta.IsEmpty && settings.MetaByItem.GetValueOrDefault(1u)?.Parts is { } kept && !ReferenceEquals(kept, setup) && store.HasSavedSetup(1),
+            "draft store: an item's Parts set-up alone is a set-up, saved as a copy");
+
+        var how = new Newtonsoft.Json.JsonSerializerSettings
+        {
+            TypeNameHandling = Newtonsoft.Json.TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = Newtonsoft.Json.TypeNameAssemblyFormatHandling.Simple,
+        };
+        var loaded = Newtonsoft.Json.JsonConvert.DeserializeObject<StudioSettings>(Newtonsoft.Json.JsonConvert.SerializeObject(settings, how), how)!;
+        var parts = new DraftStore(loaded, () => { }).Restore(top.Subject, out _).Meta.Parts;
+        Require(parts is { LeftOut: false, Name: "Layers", Parts.Count: 1 } && parts.Parts.GetValueOrDefault("c") is { Name: "Jacket", Off: true },
+            $"draft store: the Parts set-up comes back from the saved settings ({parts?.Name}, {parts?.Parts.Count})");
+
+        top.Meta.Parts = new PartToggleSetup { LeftOut = true };
+        store.Save([top], "Ring Mod", string.Empty);
+        Require(settings.MetaByItem.GetValueOrDefault(1u)?.Parts is { LeftOut: true }, "draft store: and so does a group left out");
     }
 
     private static void ResetClears()

@@ -177,11 +177,24 @@ internal static class MotionReplacementFixture
         short[] original = [0, 3, 5];
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit(original, [0, 3, 5, 7]) &&
               InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 5, 7, 9], [0, 3, 5]) &&
-              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit(original, [0, 5, 3, 7]),
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 5, 3], [0, 3, 5, 7]),
             "Live takes the playing clip whose tracks begin the motion from Blender's, or the other way round");
         check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 5, 9], [0, 3, 5]) &&
-              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 9, 5], [0, 3, 5]),
-            "Live takes a save that left out a track (unticked, or still at the reference) and added its own after");
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([5, 0, 3, 9], [5, 0, 3]) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 9, 5], [0, 3, 5]) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([5, 3, 0], [5, 0, 3]),
+            "Live takes a save that left out a track (unticked, or still at the reference) and added its own after, in the clip's order");
+        // Saves write their tracks in bone order (since 2026-12-05): Edit again decodes the file from before, which may not be.
+        check(InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 5, 7], [5, 0, 7, 3]) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 4, 7], [5, 0, 7, 3]) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 4, 5], [0, 3, 5]) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit(original, [0, 5, 3, 7]),
+            "Live takes a save in bone order: of a clip out of order, with a bone added among the clip's, or one left out");
+        check(!InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 4, 5], [0, 3, 5], partitioned: true) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksFit([0, 3, 5, 9], [0, 3, 5], partitioned: true) &&
+              !InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksMatch([0, 3, 4, 5], [0, 3, 5], [0, 3, 5], partitioned: true) &&
+              InstantEdit.Services.Animations.Preview.MotionLiveDisplay.TracksMatch([0, 3, 4, 5], [0, 3, 5], []),
+            "a partitioned binding keeps its order in a save, so only the clip's order fits it");
         // A motion put in the clip's place leaves a bone the clip tracks at rest, so its bake has no track for it, mid-list.
         short[] own = [3, 1, 7, 0, 4];
         short[] placed = [3, 1, 0, 4, 9];

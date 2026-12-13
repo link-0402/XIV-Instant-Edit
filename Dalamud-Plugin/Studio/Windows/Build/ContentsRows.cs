@@ -3,18 +3,20 @@ using System.Collections.Generic;
 using System.Linq;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Windows.Build;
 
-internal enum ContentsRowKind { Heading, Section, Note, Place, Group, Item, Root }
+internal enum ContentsRowKind { Heading, Section, Note, Place, Group, Item, Root, Part }
 
 /// <summary>
-/// A group of options as the left pane lists it: one the draft makes (<see cref="Pack"/>) or one the
-/// open mod has (<see cref="Mod"/>). <see cref="WhyNoOption"/> is null while an option can be added.
+/// A group of options as the left pane lists it: one the draft makes (<see cref="Pack"/>), one the
+/// open mod has (<see cref="Mod"/>), or the Parts group made from a gear model's part tags (<see cref="Parts"/>).
+/// <see cref="WhyNoOption"/> is null while an option can be added.
 /// </summary>
 internal sealed record ContentsGroup(string Key, string Name, ModGroupType Type, int OptionCount, int FileSetCount, string? WhyNoOption,
-    PackGroup? Pack, ModGroupView? Mod)
+    PackGroup? Pack, ModGroupView? Mod, PartsGroupView? Parts = null)
 {
     public bool Multi => Type == ModGroupType.Multi;
 }
@@ -25,9 +27,9 @@ internal sealed record ContentsPlace(string Place, string Name, ContentsGroup? G
     public bool IsDefault => Group == null;
 }
 
-/// <summary>One row of the left pane.</summary>
+/// <summary>One row of the left pane. A <see cref="ContentsRowKind.Part"/> row is one part of the Parts group <see cref="Group"/>.</summary>
 internal sealed record ContentsRow(ContentsRowKind Kind, int Depth = 0, string? Text = null, int Count = 0, ResourceSection Section = default,
-    ContentsGroup? Group = null, ContentsPlace? Place = null, PortItem? Item = null, ResourceRoot? Root = null);
+    ContentsGroup? Group = null, ContentsPlace? Place = null, PortItem? Item = null, ResourceRoot? Root = null, PartView? Part = null);
 
 /// <summary>What is folded in the left pane: groups, kinds of files and the two headings of an open mod.</summary>
 internal sealed class ContentsFolding
@@ -88,8 +90,9 @@ internal static class ContentsRows
 
     // ── The modpack being built ──────────────────────────────────────────────
 
+    /// <param name="parts">The Parts groups the gear makes, listed by option after the draft's groups.</param>
     public static List<ContentsRow> Draft(IReadOnlyList<PortItem> items, IReadOnlyList<PackGroup> groups, Func<PortItem, string> placeOf,
-        bool byOption, string filter, ContentsFolding folding)
+        bool byOption, string filter, ContentsFolding folding, IReadOnlyList<PartsGroupView>? parts = null)
     {
         filter = filter.Trim();
         if (!byOption)
@@ -124,8 +127,34 @@ internal static class ContentsRows
                 rows.AddRange(ItemsIn(place).Select(i => new ContentsRow(ContentsRowKind.Item, Depth: 2, Item: i)));
             }
         }
+
+        foreach (var view in parts ?? [])
+            AddParts(rows, PartsGroup(view), view, filter, folding);
         return rows;
     }
+
+    /// <summary>A Parts group lists its parts as a group its options, while it goes into the mod; <paramref name="group"/> is its row.</summary>
+    private static void AddParts(List<ContentsRow> rows, ContentsGroup group, PartsGroupView view, string filter, ContentsFolding folding)
+    {
+        bool groupMatches = filter.Length == 0 || view.Name.Contains(filter, StringComparison.OrdinalIgnoreCase);
+        var shown = PartsGroupViews.Made(view)
+            ? view.Parts.Where(p => groupMatches || p.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList()
+            : new List<PartView>();
+        if (!groupMatches && shown.Count == 0)
+            return;
+
+        rows.Add(new ContentsRow(ContentsRowKind.Group, Group: group));
+        if (folding.IsFolded(ContentsFolding.GroupKey(group)) && filter.Length == 0)
+            return;
+        rows.AddRange(shown.Select(p => new ContentsRow(ContentsRowKind.Part, Depth: 1, Group: group, Part: p)));
+    }
+
+    /// <summary>Why a Parts group takes no option of the user's.</summary>
+    public const string PartsMadeFromTags = "Made from the model's part tags.";
+
+    /// <summary>A Parts group, as the left pane lists it.</summary>
+    public static ContentsGroup PartsGroup(PartsGroupView view)
+        => new(view.Id.ToString("D"), view.Name, ModGroupType.Imc, view.Parts.Count, 0, PartsMadeFromTags, null, null, view);
 
     /// <summary>A group the draft makes, as the left pane lists it.</summary>
     public static ContentsGroup DraftGroup(PackGroup pack)
@@ -139,12 +168,18 @@ internal static class ContentsRows
 
     /// <param name="items">The mod's items as the window has them (with edits not yet read back).</param>
     /// <param name="reading">Whether the game's items are still being read, so the mod's items are not known yet.</param>
+    /// <param name="parts">The Parts groups the items make, listed by option: the mod's own row for one it has, after its groups for one it lacks.</param>
     public static List<ContentsRow> Live(IReadOnlyList<PortItem> items, ModItems read, bool reading, ResourceGraph graph, PenumbraModMeta meta,
-        bool byOption, string filter, ContentsFolding folding)
+        bool byOption, string filter, ContentsFolding folding, IReadOnlyList<PartsGroupView>? parts = null)
     {
         filter = filter.Trim();
-        return byOption ? LiveByOption(items, read, reading, graph, meta, filter, folding) : LiveByItem(items, read, reading, graph, filter, folding);
+        return byOption ? LiveByOption(items, read, reading, graph, meta, filter, folding, parts ?? [])
+                        : LiveByItem(items, read, reading, graph, filter, folding);
     }
+
+    /// <summary>A Parts group the open mod has, as the left pane lists it: the mod's group, named and counted as its view says.</summary>
+    public static ContentsGroup LivePartsGroup(ModGroupView group, PartsGroupView view)
+        => LiveGroup(group) with { Name = view.Name, OptionCount = view.Parts.Count, Parts = view };
 
     /// <summary>A group of the open mod, as the left pane lists it.</summary>
     public static ContentsGroup LiveGroup(ModGroupView group)
@@ -193,7 +228,7 @@ internal static class ContentsRows
     }
 
     private static List<ContentsRow> LiveByOption(IReadOnlyList<PortItem> items, ModItems read, bool reading, ResourceGraph graph, PenumbraModMeta meta,
-        string filter, ContentsFolding folding)
+        string filter, ContentsFolding folding, IReadOnlyList<PartsGroupView> parts)
     {
         var rows = new List<ContentsRow>();
 
@@ -219,8 +254,15 @@ internal static class ContentsRows
         if (OptionMatches(OptionRef.Default, DefaultName))
             AddPlace(new ContentsPlace(PackPlace.Default, DefaultName, null, OptionRef.Default, null), 0, null);
 
+        var listed = new HashSet<Guid>();
         foreach (var view in meta.Groups)
         {
+            if (Guid.TryParse(view.Id, out var id) && parts.FirstOrDefault(p => p.Id == id) is { } own)
+            {
+                listed.Add(id);
+                AddParts(rows, LivePartsGroup(view, own), own, filter, folding);
+                continue;
+            }
             var group = LiveGroup(view);
             bool groupMatches = filter.Length > 0 && view.Name.Contains(filter, StringComparison.OrdinalIgnoreCase);
             var options = view.FileSets.Where(o => groupMatches || OptionMatches(o.Ref, o.Name)).ToList();
@@ -237,6 +279,11 @@ internal static class ContentsRows
             foreach (var option in options)
                 AddPlace(new ContentsPlace(read.Ids.Place(option.Ref), option.Name, group, option.Ref, null), 1, group);
         }
+
+        // The Parts groups the mod doesn't have yet (left out, held back, or not saved yet).
+        foreach (var view in parts)
+            if (!listed.Contains(view.Id))
+                AddParts(rows, PartsGroup(view), view, filter, folding);
         return rows;
     }
 

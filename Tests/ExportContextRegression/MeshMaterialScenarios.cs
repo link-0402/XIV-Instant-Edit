@@ -184,6 +184,13 @@ internal static class MeshMaterialScenarios
 
         var picked = ModelMaterialLinks.Plan(new[] { "/x.mtrl", "/x.mtrl" }, new[] { ModelMaterialLinks.Auto, 1 }, written);
         Require(picked.SequenceEqual(new[] { "/mt_a.mtrl", "/mt_b.mtrl" }), "one mesh of a shared material can be picked on its own");
+
+        // An option's copy of mt_a (same name, after the item's own) takes no mesh by position.
+        var withCopy = new[] { "/mt_a.mtrl", "/mt_b.mtrl", "/mt_a.mtrl" };
+        var unmatched = ModelMaterialLinks.Plan(new[] { "/x.mtrl", "/y.mtrl", "/z.mtrl" }, null, withCopy);
+        Require(unmatched.SequenceEqual(new[] { "/mt_a.mtrl", "/mt_b.mtrl", null }),
+            $"an unmatched mesh past the item's own materials keeps its own, not a copy's ({string.Join(", ", unmatched.Select(n => n ?? "kept"))})");
+        Require(ModelMaterialLinks.Resolve(2, 0, new[] { "/x.mtrl" }, withCopy) == 2, "a mesh set to the copy still goes to it");
     }
 
     private static void SavedSlotLinksBecomeMeshLinks()

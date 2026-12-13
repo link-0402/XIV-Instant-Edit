@@ -36,6 +36,118 @@ internal static partial class TmbFileFixture
         Props(check, reject);
         LibraryFaceOnEvent(check);
         ExpressionUses(check, reject);
+        ExpressionRetimes(check);
+    }
+
+    /// <summary>
+    /// A face opened on its own and saved moving: each expression whose timeline plays it from its file is retimed to play it whole
+    /// (0 to 168 over 168, measured in game 2026-12-12); the game's is added, the saved mod's own written over in place, another mod's left
+    /// as it is and named in the message.
+    /// </summary>
+    private static void ExpressionRetimes(Action<bool, string> check)
+    {
+        const string smilePap = "chara/human/c0801/animation/f0002/nonresident/smile.pap";
+        const string residentPap = "chara/human/c0801/animation/f0002/resident/face.pap";
+        var resident = new HashSet<string>(StringComparer.Ordinal) { "cfxf_base" };
+        // A vanilla-shaped /smile: its face from its own pack, timed as a pose (0 to 1 over 150 frames), and a blink.
+        var smile = new Tmb().Head(150, "smile", 2).Actor(2, 3, 4).Track(3, 5).Track(4, 6)
+            .Face(5, 0, 150, 0x08000001, 1, "cfxf_smile").Face(6, 40, 10, 1, 1, "cfxb_blink1").Build();
+        check(ExpressionRetime.PlaysFace(smile, "cfxf_smile", smilePap, resident) &&
+              ExpressionRetime.PlaysFace(smile, "cfxf_smile", smilePap.Replace('/', '\\').ToUpperInvariant(), resident),
+            "retime: /smile plays smile.pap's cfxf_smile from its timeline's pack, however the path is spelled");
+        check(!ExpressionRetime.PlaysFace(smile, "cfxf_angry", smilePap, resident) &&
+              !ExpressionRetime.PlaysFace(smile, "cfxf_smile", "chara/human/c0801/animation/f0002/nonresident/grin.pap", resident) &&
+              !ExpressionRetime.PlaysFace(smile, "cfxf_smile", residentPap, resident),
+            "retime: an expression playing another motion, or this one from another file, doesn't play the saved face");
+        var alsoResident = new HashSet<string>(StringComparer.Ordinal) { "cfxf_base", "cfxf_smile" };
+        check(!ExpressionRetime.PlaysFace(smile, "cfxf_smile", smilePap, alsoResident) && ExpressionRetime.PlaysFace(smile, "cfxf_smile", residentPap, alsoResident),
+            "retime: a face the folder always has loaded plays from face.pap, not from the pack");
+        var modPack = new Tmb().Head(150, "my_smiles", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_smile").Build();
+        check(!ExpressionRetime.PlaysFace(modPack, "cfxf_smile", smilePap, resident) &&
+              ExpressionRetime.PlaysFace(modPack, "cfxf_smile", "chara/human/c0801/animation/f0002/nonresident/my_smiles.pap", resident),
+            "retime: the file is the one the timeline's own pack names");
+        var straight = new Tmb().Head(150, null, 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_base").Build();
+        var unpacked = new Tmb().Head(150, null, 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000001, 1, "cfxf_smile").Build();
+        check(ExpressionRetime.PlaysFace(straight, "cfxf_base", residentPap, resident) && !ExpressionRetime.PlaysFace(straight, "cfxf_base", smilePap, resident) &&
+              !ExpressionRetime.PlaysFace(unpacked, "cfxf_smile", smilePap, resident),
+            "retime: an always-loaded face plays from face.pap, and a face in no pack from none");
+        var two = new Tmb().Head(150, "smile", 2).Actor(2, 3).Track(3, 4, 5).Face(4, 0, 150, 1, 1, "cfxf_smile").Face(5, 10, 150, 1, 1, "cfxf_b").Build();
+        check(!ExpressionRetime.PlaysFace(two, "cfxf_smile", smilePap, resident) && !ExpressionRetime.PlaysFace([1, 2, 3], "cfxf_smile", smilePap, resident) &&
+              !ExpressionRetime.PlaysFace(smile, "cfxf_smile", "chara/action/facial/pose/smile.tmb", resident) &&
+              !ExpressionRetime.PlaysFace(smile, "cfxf_smile", "chara/human/c0000/animation/f0002/nonresident/smile.pap", resident),
+            "retime: a timeline playing two faces or none it can read, and a path that is no face folder's, match nothing");
+        check(ExpressionRetime.FolderOf(smilePap) is { Race: 801, Face: "f0002" } && ExpressionRetime.FolderOf("chara/human/c0801/animation/a0001/bt_common/x.pap") == null,
+            "retime: a face file's race and face folder come from its path");
+
+        // The retime itself: the vanilla pose timing becomes the whole face over its length; the rest stays.
+        var retimed = TmbFile.Parse(TimelineConvert.RetimeFace(smile, "cfxf_smile", 168));
+        var face = retimed.Entries.Single(e => e.Text == "cfxf_smile");
+        var blink = retimed.Entries.Single(e => e.Text == "cfxb_blink1");
+        var gameBlink = TmbFile.Parse(smile).Entries.Single(e => e.Text == "cfxb_blink1");
+        check(face.Int32(12) == 168 && face.Single(24) == 0 && face.Single(28) == 168 && (face.Int32(20) & 1) == 1 && retimed.Length == 150 &&
+              retimed.FacePack == "smile" && blink.Int32(12) == gameBlink.Int32(12) && blink.Single(28) == gameBlink.Single(28),
+            "retime: /smile at 168 frames plays 0 to 168 over 168 with time control, its header and blink as they were");
+        var permanent = new Tmb().Head(150, "smile", 2).Actor(2, 3).Track(3, 4).Face(4, 0, -1, 0x08000001, 1, "cfxf_smile").Build();
+        var untimed = new Tmb().Head(150, "smile", 2).Actor(2, 3).Track(3, 4).Face(4, 0, 150, 0x08000000, 1, "cfxf_smile").Build();
+        check(ReferenceEquals(TimelineConvert.RetimeFace(permanent, "cfxf_smile", 168), permanent) &&
+              ReferenceEquals(TimelineConvert.RetimeFace(untimed, "cfxf_smile", 168), untimed),
+            "retime: a face held for good (-1) or without time control is left as it is");
+        // A kept face's loop (as Use for or a kept expression saves it) reads back as one face, but its plays are chained at the face's length.
+        var looping = ExpressionUse.Build(smile, "cfxf_smile", "smile", 168);
+        check(ExpressionRetime.PlaysFace(looping, "cfxf_smile", smilePap, resident) && !ReferenceEquals(TimelineConvert.RetimeFace(looping, "cfxf_smile", 200), looping) &&
+              ReferenceEquals(ExpressionRetime.Retime(looping, "cfxf_smile", 200), looping) &&
+              TmbFile.Parse(ExpressionRetime.Retime(smile, "cfxf_smile", 168)).Entries.Single(e => e.Text == "cfxf_smile") is var single &&
+              single.Int32(12) == 168 && single.Single(28) == 168,
+            "retime: a kept face's loop is left to Keep, which chains its plays; one play is retimed");
+
+        // Where each timeline goes: provenance first, then whether the retime changes it.
+        static ExpressionRetime.Route Route(InstantEdit.Models.AnimationDestination destination, string? mod, string? into, bool canReplace = true, bool changes = true,
+            bool mappedInMod = false, bool shared = false, bool outranked = false) =>
+            ExpressionRetime.RouteOf(destination, mod, into, changes, canReplace, mappedInMod, shared, outranked);
+        const InstantEdit.Models.AnimationDestination newMod = InstantEdit.Models.AnimationDestination.NewMod;
+        const InstantEdit.Models.AnimationDestination inPlace = InstantEdit.Models.AnimationDestination.InPlace;
+        const InstantEdit.Models.AnimationDestination newOption = InstantEdit.Models.AnimationDestination.NewOption;
+        const InstantEdit.Models.AnimationDestination library = InstantEdit.Models.AnimationDestination.Library;
+        check(Route(newMod, null, null) == ExpressionRetime.Route.Add && Route(inPlace, null, "Face Mod") == ExpressionRetime.Route.Add &&
+              Route(newOption, null, "Face Mod") == ExpressionRetime.Route.Add,
+            "retime: the game's own timeline is added beside the face, wherever it is saved");
+        check(Route(inPlace, "Face Mod", "face mod") == ExpressionRetime.Route.Replace && Route(newOption, "Face Mod", "Face Mod") == ExpressionRetime.Route.Add,
+            "retime: the saved mod's own timeline is written over in place, and added to a new option of that mod");
+        check(Route(inPlace, null, "Face Mod", mappedInMod: true) == ExpressionRetime.Route.Keep &&
+              Route(inPlace, "Face Mod", "Face Mod", canReplace: false) == ExpressionRetime.Route.Keep &&
+              Route(inPlace, "Face Mod", "Face Mod", shared: true) == ExpressionRetime.Route.Keep &&
+              Route(newOption, null, "Face Mod", outranked: true) == ExpressionRetime.Route.Keep && Route(newOption, "Face Mod", "Face Mod", outranked: true) == ExpressionRetime.Route.Keep,
+            "retime: the mod's options in the way keep its timeline: in place one the mod maps already, an off option's too, or a file of it other options " +
+            "share or that can't be written over; for New option one another option would play over");
+        check(Route(newMod, null, null, mappedInMod: true, shared: true, outranked: true) == ExpressionRetime.Route.Add &&
+              Route(inPlace, null, "Face Mod", outranked: true, shared: true) == ExpressionRetime.Route.Add &&
+              Route(inPlace, "Other Mod", "Face Mod", mappedInMod: true) == ExpressionRetime.Route.Skip &&
+              Route(inPlace, "Face Mod", "Face Mod", changes: false, shared: true) == ExpressionRetime.Route.None,
+            "retime: each check counts only where its save would trip on it, and provenance and an unchanged timeline come first");
+        check(Route(inPlace, "Other Mod", "Face Mod") == ExpressionRetime.Route.Skip && Route(newOption, "Other Mod", "Face Mod") == ExpressionRetime.Route.Skip &&
+              Route(newMod, "Face Mod", null) == ExpressionRetime.Route.Skip && Route(inPlace, "Other Mod", "Face Mod", changes: false) == ExpressionRetime.Route.Skip,
+            "retime: another mod's timeline is left as it is and named, even one the retime wouldn't change");
+        check(Route(newMod, null, null, changes: false) == ExpressionRetime.Route.None && Route(inPlace, "Face Mod", "Face Mod", changes: false) == ExpressionRetime.Route.None &&
+              Route(library, null, null) == ExpressionRetime.Route.None && Route(library, "Other Mod", null) == ExpressionRetime.Route.None,
+            "retime: a timeline the retime leaves as it is needs nothing, and a library save writes none");
+        var one = ExpressionRetime.Note(["Smile", "Smile"], []);
+        var several = ExpressionRetime.Note(["Smile", "Grin", "Smile"], []);
+        var both = ExpressionRetime.Note(["Smile"], ["Grin", "Grin"]);
+        check(ExpressionRetime.Note([], []) == "" && one.StartsWith(" Smile", StringComparison.Ordinal) && one == ExpressionRetime.Note(["Smile"], []) &&
+              several.StartsWith(' ') && several.Split("Smile").Length == 2 && several.Contains("Grin", StringComparison.Ordinal) &&
+              both.StartsWith(one, StringComparison.Ordinal) && both.Split("Grin").Length == 2 && both != ExpressionRetime.Note([], ["Smile", "Grin"]) &&
+              new[] { several, both, ExpressionRetime.UncheckedNote }.All(note => !note.Contains("..", StringComparison.Ordinal) && !note.Contains((char)0x2026)),
+            "retime: the message names each expression left to another mod, then each the mod keeps, once each, and says nothing when there is none");
+
+        var catalog = new AnimationCatalog([
+            new AnimationCatalog.Timeline(30, "facial/pose/smile", "Smile", 0, false, [30], []),
+            new AnimationCatalog.Timeline(31, "facial/pose/smile", "Grin", 0, false, [31], []),
+            new AnimationCatalog.Timeline(32, "emote/joy", "Joy", 0, false, [32], []),
+            new AnimationCatalog.Timeline(33, "facial/pose/angry", "Angry", 1, false, [33], []),
+            new AnimationCatalog.Timeline(34, "facial/pose/angry", "Angry", 0, false, [34], []),
+        ]);
+        check(catalog.Expressions.SequenceEqual([("facial/pose/smile", "Smile"), ("facial/pose/angry", "Angry")]),
+            "retime: the expressions read are the expression timelines, each key once");
     }
 
     /// <summary>

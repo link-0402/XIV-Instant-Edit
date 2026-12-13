@@ -270,7 +270,7 @@ internal sealed class ModelExportService
             warnings.AddRange(_est.TryUpdateEstEntries(
                 resolved.Target.Folder, resolved.Target.Directory, targetRelative, estEntries));
             warnings.AddRange(_race.TryEnsureRaceModelEqdp(
-                resolved.Target.Folder, sourceGamePath, targetRelative, racialScalingRace));
+                resolved.Target.Folder, sourceGamePath, targetRelative, racialScalingRace, sourceOptionTemplate));
 
             var reloadError = await _framework.RunOnFrameworkThread(
                 () => _activation.ReloadModOnFramework(resolved.Target.Directory)).ConfigureAwait(false);

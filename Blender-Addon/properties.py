@@ -1,6 +1,6 @@
 import bpy
 
-from bpy.props import BoolProperty, EnumProperty, PointerProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, PointerProperty, StringProperty
 from bpy.types import Object, PropertyGroup
 
 
@@ -122,6 +122,19 @@ class XIVIEExportSettings(PropertyGroup):
             "and don't already have one"
         ),
         default=False,
+    )  # type: ignore
+    hair_wind: BoolProperty(
+        name="Hair Wind",
+        description="Exported hair without a wind colour sways in the wind from root to tip",
+        default=False,
+    )  # type: ignore
+    hair_wind_strength: FloatProperty(
+        name="Wind Strength",
+        description="How strongly the hair ends sway",
+        default=0.25,
+        min=0.0,
+        max=1.0,
+        subtype="FACTOR",
     )  # type: ignore
     calculate_heels_offset: BoolProperty(
         name="Calculate Heels Offset",

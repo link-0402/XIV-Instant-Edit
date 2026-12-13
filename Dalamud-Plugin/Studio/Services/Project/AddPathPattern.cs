@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services.Check;
+using InstantEdit.Studio.Services.Resources;
 using InstantEdit.Studio.Services.Stash;
 
 namespace InstantEdit.Studio.Services.Project;
@@ -33,9 +35,14 @@ internal static class AddPathPattern
     private static readonly int Normal = ModCheck.RoleOf("x_n.tex"), Diffuse = ModCheck.RoleOf("x_d.tex"), Mask = ModCheck.RoleOf("x_m.tex");
 
     /// <summary>The game paths a group's options carry files at, the most used first.</summary>
-    public static List<PatternPath> Of(PenumbraModMeta meta, ModGroupView group)
-        => group.FileSets
-            .SelectMany(o => meta.FilesOf(o.Ref).Select(f => (Path: PathNormalizer.GamePath(f.GamePath), f.RelPath)).DistinctBy(f => f.Path))
+    public static List<PatternPath> Of(PenumbraModMeta meta, ModGroupView group) => Of(meta, group.FileSets.Select(o => o.Ref));
+
+    /// <summary>The game paths the whole mod carries files at, its default files and every option, the most used first.</summary>
+    public static List<PatternPath> OfMod(PenumbraModMeta meta) => Of(meta, meta.FileCarriers());
+
+    private static List<PatternPath> Of(PenumbraModMeta meta, IEnumerable<OptionRef> carriers)
+        => carriers
+            .SelectMany(o => meta.FilesOf(o).Select(f => (Path: PathNormalizer.GamePath(f.GamePath), f.RelPath)).DistinctBy(f => f.Path))
             .GroupBy(f => f.Path)
             .Select(g => new PatternPath(g.Key, g.Count(), g.Select(f => f.RelPath).ToList()))
             .OrderByDescending(p => p.Options)
@@ -94,6 +101,70 @@ internal static class AddPathPattern
                     if (picked[s] == twice)
                         picked[s] = -1;
         return picked;
+    }
+
+    /// <summary>
+    /// For new files the group's pattern left open, with <paramref name="guesses"/> their first guesses, the game path the
+    /// whole mod's paths (<paramref name="paths"/>, see <see cref="OfMod"/>) give each, else its guess: the one path named
+    /// as the file, or with a file of its name (with a guess: in the guess's set, and no texture); for a model or material named
+    /// for a race, the one path of its name with the race set aside, put in its own race; else the one path it fits, for
+    /// a model or material whose name holds no game id, or another file with no guess. With <paramref name="distinct"/>
+    /// (the files go into one option) a path two files would get goes to neither, nor does one in <paramref name="taken"/>
+    /// (what the pattern gave the option's other files).
+    /// </summary>
+    public static string[] FromMod(IReadOnlyList<string> sources, IReadOnlyList<string> guesses, IReadOnlyList<PatternPath> paths,
+        IReadOnlyCollection<string> taken, bool distinct)
+    {
+        var found = sources.Select((source, s) => ModPathFor(source, guesses[s], paths)).ToArray();
+        if (distinct)
+        {
+            var twice = found.OfType<string>().GroupBy(p => p).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
+            for (int s = 0; s < found.Length; s++)
+                if (found[s] is { } path && (twice.Contains(path) || taken.Contains(path)))
+                    found[s] = null;
+        }
+        return found.Select((path, s) => path ?? guesses[s]).ToArray();
+    }
+
+    private static string? ModPathFor(string source, string guess, IReadOnlyList<PatternPath> paths)
+    {
+        var fits = paths.Where(p => Fits(source, p)).ToList();
+        var stem = Stem(source);
+        // A mod file's own name places a file with no guess. With a guess it places a model or material in the guess's
+        // set only, and no texture: "mask.tex" may be another item's of the same set.
+        bool ownName = guess.Length == 0 || !IsTexture(source);
+        var set = guess.Length == 0 ? null : ResourceNaming.SetKey(PathNormalizer.GamePath(guess));
+        var named = fits.Where(p => Stem(p.GamePath) == stem
+                                    || ownName && (set == null || ResourceNaming.SetKey(p.GamePath) == set) && p.RelPaths.Any(r => Stem(r) == stem)).ToList();
+        if (named.Count == 1)
+            return named[0].GamePath;
+
+        var name = Path.GetFileName(source).ToLowerInvariant();
+        bool modelOrMaterial = Path.GetExtension(name) is ".mdl" or ".mtrl";
+        var race = modelOrMaterial ? MaterialNaming.RaceCodeIn(name) : string.Empty;
+        if (race.Length > 0)
+        {
+            var bare = MaterialNaming.WithRaceCode(name, "####");
+            var twins = fits.Select(p => p.GamePath)
+                            .Where(p => MaterialNaming.RaceCodeIn(Path.GetFileName(p)).Length > 0 && MaterialNaming.WithRaceCode(Path.GetFileName(p), "####") == bare)
+                            .Select(p => p.Replace($"c{MaterialNaming.RaceCodeIn(Path.GetFileName(p))}", $"c{race}", StringComparison.Ordinal))
+                            .Distinct()
+                            .ToList();
+            return twins.Count == 1 ? twins[0] : null;
+        }
+        // A model or material whose name holds a game id (w0101, b0001) says which game file it is: only its name places it.
+        bool open = modelOrMaterial ? !HasGameId(name) : guess.Length == 0;
+        return open && fits.Count == 1 ? fits[0].GamePath : null;
+    }
+
+    /// <summary>Whether a file name holds a game id: a letter followed by four digits ("c0101", "e0001", "w0101", "b0001").</summary>
+    private static bool HasGameId(string name)
+    {
+        for (int i = 0; i + 4 < name.Length; i++)
+            if (char.IsAsciiLetter(name[i]) && char.IsAsciiDigit(name[i + 1]) && char.IsAsciiDigit(name[i + 2])
+                && char.IsAsciiDigit(name[i + 3]) && char.IsAsciiDigit(name[i + 4]))
+                return true;
+        return false;
     }
 
     /// <summary>

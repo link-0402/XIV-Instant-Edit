@@ -42,24 +42,6 @@ internal sealed class BuildJob
 }
 
 /// <summary>
-/// The names of a build's variant files ("variants/…", "modelvariants/…"): one set for the whole
-/// build, so variants of different items whose source files share a name each keep their own file.
-/// </summary>
-internal sealed class VariantFileNames
-{
-    private readonly HashSet<string> _taken = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>A path in the mod, "folder/name.ext", that no other variant of this build has; "_2", "_3" and on are added when needed.</summary>
-    public string Claim(string folder, string name, string extension)
-    {
-        var rel = $"{folder}/{name}{extension}";
-        for (int n = 2; !_taken.Add(rel); n++)
-            rel = $"{folder}/{name}_{n}{extension}";
-        return rel;
-    }
-}
-
-/// <summary>
 /// Converts every configured local texture to .tex, writes one .mtrl per mesh slot, copies
 /// the race models, and writes one meta.json into a mod folder under Penumbra's mod
 /// directory for every item in the pack. Each file goes into the place it says — the default files,
@@ -89,6 +71,7 @@ internal sealed class ModBuilder
         _job = job;
         _req = job.Request;
         _textures = new TextureCache(_req.CacheDirectory);
+        _paths = new BuildPaths(_req.Groups);
     }
 
     public BuildReport Run(CancellationToken ct)
@@ -119,8 +102,6 @@ internal sealed class ModBuilder
             _total = EstimateSteps();
             Directory.CreateDirectory(modPath);
 
-            PlanFolders();
-
             // Shared across every item, not reset per item: a game path collision between two
             // different items should be unreachable in practice (paths derive from each item's
             // own model/slot id), but this is the safety net if it ever happens.
@@ -142,6 +123,16 @@ internal sealed class ModBuilder
                     carrier.Eqp.Add(item.EqpOverride);
                 if (item.EstOverrides != null)
                     carrier.Est.AddRange(item.EstOverrides);
+
+                // A place with metadata of its own for the item writes its rows there, over the item's. One the build has no
+                // part for writes nothing, rather than landing in the default files.
+                foreach (var placed in item.MetaInPlaces.Where(p => Known(p.Place) == p.Place && Known(p.Place) != Known(item.Option)))
+                {
+                    var own = Carrier(placed.Place);
+                    if (placed.Eqp != null)
+                        own.Eqp.Add(placed.Eqp);
+                    own.Est.AddRange(placed.Est);
+                }
             }
 
             // ── Meta ─────────────────────────────────────────────────────────
@@ -230,30 +221,11 @@ internal sealed class ModBuilder
     /// <summary>What each part of the mod carries, by place ("" for the default files).</summary>
     private readonly Dictionary<string, ModCarrier> _carriers = new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>The folder in the mod each option's files are written under, by place.</summary>
-    private readonly Dictionary<string, string> _folders = new(StringComparer.OrdinalIgnoreCase);
-
-    /// <summary>Every variant file of the build, across all items, so two never share one file.</summary>
-    private readonly VariantFileNames _variantFiles = new();
-
-    /// <summary>One folder per option, "Group/Option", made unique where two options would share one.</summary>
-    private void PlanFolders()
-    {
-        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var group in _req.Groups)
-        {
-            foreach (var option in group.Options)
-            {
-                var folder = $"{Services.Project.PathNormalizer.SafeSegment(group.Name)}/{Services.Project.PathNormalizer.SafeSegment(option.Name)}";
-                for (int n = 2; !taken.Add(folder); n++)
-                    folder = $"{Services.Project.PathNormalizer.SafeSegment(group.Name)}/{Services.Project.PathNormalizer.SafeSegment(option.Name)} ({n})";
-                _folders[PackPlace.Of(group.Id, option.Id)] = folder;
-            }
-        }
-    }
+    /// <summary>The folder of each option and the names of the variant files (see <see cref="BuildPaths"/>).</summary>
+    private readonly BuildPaths _paths;
 
     /// <summary>A place the build knows, or the default files.</summary>
-    private string Known(string? place) => !string.IsNullOrEmpty(place) && _folders.ContainsKey(place) ? place : PackPlace.Default;
+    private string Known(string? place) => _paths.Known(place);
 
     private ModCarrier Carrier(string? place)
     {
@@ -264,11 +236,12 @@ internal sealed class ModBuilder
     }
 
     /// <summary>Where a file of a place is written in the mod folder: a default file at its game path, an option's under the option's folder.</summary>
-    private string RelFor(string? place, string gamePath)
-    {
-        place = Known(place);
-        return place.Length == 0 ? gamePath : $"{_folders[place]}/{gamePath}";
-    }
+    private string RelFor(string? place, string gamePath) => _paths.RelFor(place, gamePath);
+
+    /// <summary>"Default files", or "Group › Option", for the report.</summary>
+    private string PlaceLabel(string place)
+        => _req.Groups.SelectMany(g => g.Options.Select(o => (g, o))).Where(x => PackPlace.Of(x.g.Id, x.o.Id) == place)
+               .Select(x => $"{x.g.Name} › {x.o.Name}").FirstOrDefault() ?? "Default files";
 
     /// <summary>Records a file the build wrote into a place.</summary>
     private void Place(string? place, string gamePath, string rel)
@@ -348,16 +321,9 @@ internal sealed class ModBuilder
             report.CurrentSubjectKey = first.Subject.Key;
             report.CurrentItemName   = first.Subject.DisplayName;
             var target = new Target(TargetKind.Item, first.Subject.Key);
-            // Variants written for this model point at v0001 or name an effect, which the group's entry has to say too.
-            bool forcesMaterial = items.Any(i => i.WritesImc);
-            // Only an item that writes its variants matters: the group would show them with its option off.
-            bool inOption = items.Any(i => i.WritesImc && Known(i.Option).Length != 0);
-            var name = $"{first.Subject.DisplayName} Parts";
-            for (int n = 2; names.Contains(name); n++)
-                name = $"{first.Subject.DisplayName} Parts ({n})";
-            var plan = PartToggleGroups.Plan(name, slot, setId, attributes,
-                (items.FirstOrDefault(i => i.WritesImc) ?? items.FirstOrDefault(i => i.ImcOverrides != null))?.ImcOverrides,
-                forcesMaterial, priority, inOption);
+            var plan = PartToggleGroups.ForModel(slot, setId, items, attributes, names, priority, i => Known(i.Option).Length != 0);
+            if (plan.LeftOut)
+                continue;   // the user's choice: nothing to report
 
             foreach (var tag in plan.OtherSlotTags)
                 report.Add(BuildOutcome.Skipped, BuildCategory.Meta, $"Part toggle {tag}", null,
@@ -367,9 +333,8 @@ internal sealed class ModBuilder
             if (plan.Group is not { } group)
                 continue;
 
-            names.Add(name);
             result.Add(group);
-            report.Add(BuildOutcome.Ok, BuildCategory.Meta, name, null,
+            report.Add(BuildOutcome.Ok, BuildCategory.Meta, group.Name, null,
                 $"IMC toggle group · parts {string.Join(", ", group.Options.Select(o => o.Name))}", target);
         }
         return result;
@@ -498,7 +463,6 @@ internal sealed class ModBuilder
                     continue;
                 }
 
-                var rel = RelFor(tex.Option, gamePath);
                 if (ReferenceEquals(tex, dyeableDiffuse))
                 {
                     Step(textureName);
@@ -506,43 +470,54 @@ internal sealed class ModBuilder
                     continue;
                 }
 
+                var used = WriteSlot(tex, textureName, gamePath, RelFor(tex.Option, gamePath), source);
+                if (used != null) replacements[tex.Type] = used;
+
+                // An option changing this texture gets its own file at the slot's game path, written the way the slot is from
+                // the change's file. The material stays one and points at the path either way. A change in a place the build
+                // has no part for, or where the slot itself goes, writes nothing; nor does one of a slot made from the dyeable
+                // diffuse, which ignores files, or of a slot of variants, whose files are its group's options' (the check warns about both).
+                bool madeFromDyeable = DyeableSetup.MakesIndex(dyeable?.Source, tex) || DyeableSetup.ShadesMask(dyeable?.Source, tex);
+                bool variants = tex.UseVariants && !tex.UseWhiteDummy && !madeFromDyeable;
+                foreach (var change in tex.Changes.Where(c => !madeFromDyeable && !variants && Known(c.Place) == c.Place && Known(c.Place) != Known(tex.Option)))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    WriteSlot(tex.WithChange(change), $"{textureName} ({PlaceLabel(change.Place)})", gamePath, RelFor(change.Place, gamePath), source);
+                }
+            }
+
+            replacementsByMaterial[mat] = replacements;
+
+            // One slot's file, written as its settings say; returns the game path the material points at, or null when it failed.
+            string? WriteSlot(TextureSlot tex, string textureName, string gamePath, string rel, Target source)
+            {
                 // A normal of a material made dyeable takes the diffuse's alpha in its blue, unless the diffuse is fully opaque.
                 string? opacity = null, opacityError = string.Empty;
                 if (dyeableDiffuse != null && DyeableSetup.TakesOpacity(mat, tex))
                     opacity = DyeableBuild.OpacityNormal(tex, dyeableDiffuse.SourcePath, _req.CacheDirectory, OpacityScale(mat), out opacityError);
 
-                string? used;
                 // Made from the dyeable diffuse, even on a slot of variants.
                 bool madeDyeable = DyeableSetup.MakesIndex(dyeable?.Source, tex) || DyeableSetup.ShadesMask(dyeable?.Source, tex);
                 if (madeDyeable)
                 {
                     Step(textureName);
-                    used = ProcessDyeableTexture(mat, tex, dyeable!, textureName, gamePath, rel, modPath, report, source);
+                    return ProcessDyeableTexture(mat, tex, dyeable!, textureName, gamePath, rel, modPath, report, source);
                 }
-                else if (opacity != null || opacityError.Length > 0)
+                if (opacity != null || opacityError.Length > 0)
                 {
                     Step(textureName);
-                    used = ProcessOpacityNormal(mat, tex, opacity, opacityError, dyeableDiffuse!.SourcePath, textureName, gamePath, rel, modPath, report, source);
+                    return ProcessOpacityNormal(mat, tex, opacity, opacityError, dyeableDiffuse!.SourcePath, textureName, gamePath, rel, modPath, report, source);
                 }
-                else if (tex.UseWhiteDummy)
+                if (tex.UseWhiteDummy)
                 {
                     Step(textureName);
-                    used = ProcessDummyTexture(tex, textureName, gamePath, rel, modPath, report, source);
+                    return ProcessDummyTexture(tex, textureName, gamePath, rel, modPath, report, source);
                 }
-                else if (tex.UseVariants)
-                {
-                    used = ProcessVariantFolder(mat, tex, textureName, gamePath, modPath, report, source, ct) ? gamePath : null;
-                }
-                else
-                {
-                    Step(textureName);
-                    used = ProcessSingleTexture(mat, tex, textureName, gamePath, rel, modPath, report, source);
-                }
-
-                if (used != null) replacements[tex.Type] = used;
+                if (tex.UseVariants)
+                    return ProcessVariantFolder(mat, tex, textureName, gamePath, modPath, report, source, ct) ? gamePath : null;
+                Step(textureName);
+                return ProcessSingleTexture(mat, tex, textureName, gamePath, rel, modPath, report, source);
             }
-
-            replacementsByMaterial[mat] = replacements;
         }
 
         // ── Pass 2: one .mtrl per mesh slot (and per race, for hair) ─────
@@ -722,7 +697,7 @@ internal sealed class ModBuilder
                 report.Add(BuildOutcome.Failed, BuildCategory.Effect, name, gamePath, "invalid game path: would write outside the mod folder", target);
                 continue;
             }
-            if (content == null && !File.Exists(source))
+            if (BuildPaths.Missing(source, content))
             {
                 report.Add(BuildOutcome.Failed, BuildCategory.Effect, name, gamePath,
                     string.IsNullOrWhiteSpace(source) ? "no file set" : $"file not found ({source})", target);
@@ -762,8 +737,15 @@ internal sealed class ModBuilder
             steps += item.ModelMaterialSlots.Count * item.MaterialRaces.Count;
             foreach (var model in item.Models)
                 steps += model.UseVariants && !model.UseDummy ? Math.Max(1, model.VariantPaths.Count) : 1;
-            foreach (var tex in item.Materials.SelectMany(m => m.Textures))
-                steps += tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared ? Math.Max(1, TextureSources.VariantImages(tex).Count) : 1;
+            foreach (var mat in item.Materials)
+                foreach (var tex in mat.Textures)
+                {
+                    steps += tex.UseVariants && !tex.UseWhiteDummy && !tex.IsShared ? Math.Max(1, TextureSources.VariantImages(tex).Count) : 1;
+                    // Each option's own file of it, where the build writes one: not for a slot of variants or one the dyeable diffuse makes.
+                    bool writesChanges = !tex.IsShared && !(tex.UseVariants && !tex.UseWhiteDummy)
+                                         && !DyeableSetup.MakesIndex(mat, tex) && !DyeableSetup.ShadesMask(mat, tex);
+                    steps += writesChanges ? tex.Changes.Count : 0;
+                }
         }
         return steps;
     }
@@ -790,7 +772,7 @@ internal sealed class ModBuilder
             return false;
         }
 
-        if (!File.Exists(model.SourcePath))
+        if (BuildPaths.Missing(model.SourcePath))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Model, label, gamePath, $"file not found ({model.SourcePath})", source);
             return false;
@@ -877,7 +859,7 @@ internal sealed class ModBuilder
             var fileName = Path.GetFileName(filePath);
             Step($"{label} ← {fileName}");
 
-            if (!File.Exists(filePath))
+            if (BuildPaths.Missing(filePath))
             {
                 report.Add(BuildOutcome.Failed, BuildCategory.Variant, $"{label} / {fileName}", gamePath, "file not found", source);
                 continue;
@@ -889,7 +871,7 @@ internal sealed class ModBuilder
             }
 
             var stem = MaterialNaming.SanitizeFileName(Path.GetFileNameWithoutExtension(filePath));
-            var variantRelPath = _variantFiles.Claim("modelvariants", $"{model.RaceGender.RaceCode}_{stem}", ".mdl");
+            var variantRelPath = _paths.VariantFiles.Claim("modelvariants", $"{model.RaceGender.RaceCode}_{stem}", ".mdl");
             var variantPath = Path.Combine(modPath, variantRelPath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(variantPath)!);
 
@@ -1083,14 +1065,14 @@ internal sealed class ModBuilder
     private string? ProcessSingleTexture(MaterialSetup mat, TextureSlot tex, string textureName, string gamePath, string rel, string modPath,
         BuildReport report, Target source)
     {
-        bool madeMask = tex.UseMadeMask && tex.Type == TextureType.Mask;   // its maps are checked as it is made
+        bool madeMask = BuildPaths.MadeMask(tex);   // its maps are checked as it is made
         if (!madeMask && string.IsNullOrWhiteSpace(tex.SourcePath))
         {
             report.Add(BuildOutcome.Skipped, BuildCategory.Texture, textureName, gamePath, "no local file set", source);
             return null;
         }
 
-        if (!madeMask && !File.Exists(tex.SourcePath))
+        if (BuildPaths.Missing(tex))
         {
             report.Add(BuildOutcome.Failed, BuildCategory.Texture, textureName, gamePath, $"file not found ({tex.SourcePath})", source);
             return null;
@@ -1415,7 +1397,7 @@ internal sealed class ModBuilder
     {
         var option = DummyTextureLibrary.Resolve(tex.Type, tex.DummyPreset);
         var compression = TextureCompressionInfo.ForPlaceholder(tex.Compression);
-        var dummyKey = TextureCache.KeyForGenerated(option, DummyTextureLibrary.Size, compression);
+        var dummyKey = BuildPaths.PlaceholderKey(tex);
         var texData = _textures.Get(dummyKey);
         string error = string.Empty;
         if (texData == null && TextureConverter.CreateDummy(option, compression, out texData, out error))
@@ -1474,7 +1456,7 @@ internal sealed class ModBuilder
             }
 
             var stem = MaterialNaming.SanitizeFileName(Path.GetFileNameWithoutExtension(imagePath));
-            var variantRelPath = _variantFiles.Claim("variants", $"{MaterialNaming.SanitizeFileName(textureName)}_{stem}", ".tex");
+            var variantRelPath = _paths.VariantFiles.Claim("variants", $"{MaterialNaming.SanitizeFileName(textureName)}_{stem}", ".tex");
             var variantPath = Path.Combine(modPath, variantRelPath.Replace('/', Path.DirectorySeparatorChar));
             Directory.CreateDirectory(Path.GetDirectoryName(variantPath)!);
             File.WriteAllBytes(variantPath, texData);

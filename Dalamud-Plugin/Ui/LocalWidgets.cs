@@ -20,6 +20,14 @@ internal static partial class LocalWidgets
     /// </summary>
     public static FileDialogManager Dialogs { get; } = new();
 
+    // Dalamud's manager keeps the open dialog in this field and sets it back to null once it closes (its Draw calls Reset);
+    // it has no public open state. Without the field (a later Dalamud) no dialog reads as open.
+    private static readonly System.Reflection.FieldInfo? OpenDialog =
+        typeof(FileDialogManager).GetField("dialog", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+
+    /// <summary>Whether a file dialog of <see cref="Dialogs"/> is open, in any window: what it picks arrives on a later frame.</summary>
+    public static bool DialogOpen => OpenDialog?.GetValue(Dialogs) != null;
+
     /// <summary>
     /// A path text field with a browse button. Typed edits return true immediately;
     /// a path chosen in the dialog arrives later through <paramref name="onPicked"/>,

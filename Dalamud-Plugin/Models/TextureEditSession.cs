@@ -103,6 +103,11 @@ public sealed record TextureEditSession
     public List<TextureVersion> Versions { get; set; } = [];
     /// <summary>The destination holds the file a reconnect took as it was, not a save of this session.</summary>
     public bool ExternalBaseline { get; set; }
+    /// <summary>
+    /// The session took one of the plugin's own writes as its last save while in conflict, and the check that ends the conflict
+    /// had to wait (for Penumbra, say). It is tried again later, after a restart too.
+    /// </summary>
+    public bool OwnWriteRebaseOwed { get; set; }
     /// <summary>The Single group holding this texture's variants, once the first variant is saved.</summary>
     public Guid? VariantGroupId { get; set; }
     /// <summary>The group's option that maps nothing, so the edited texture itself shows.</summary>
@@ -121,7 +126,8 @@ public sealed record TextureEditSession
 
 /// <summary>
 /// A TGA saved beside the working image under another name. It is committed to its own TEX in the
-/// mod and published as an option, named after the file, that maps the session's game path to it.
+/// mod and published as an option, named after the file, that maps the session's game path to it (in the group of the
+/// texture's own option: every game path that option maps).
 /// </summary>
 public sealed record TextureVariant
 {

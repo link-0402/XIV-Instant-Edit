@@ -162,6 +162,26 @@ internal sealed class NodeCanvas
     private string? _scrollTo;
     private bool _scrollKeep;
 
+    /// <summary>Where the zoom is kept, so every node view shares it.</summary>
+    private readonly StudioSettings _settings;
+
+    // The zoom as last drawn, the scroll and the canvas's place then, and whether the mouse was on it: Ctrl and
+    // the wheel zoom about the point under the mouse.
+    private float _drawnZoom = 1;
+    private Vector2 _scroll;
+    private Vector2 _canvasPos;
+    private bool _overCanvas;
+
+    /// <summary>Ctrl and the wheel changed the zoom; it is saved once Ctrl is let go.</summary>
+    private bool _zoomUnsaved;
+
+    // The width each node needs unzoomed (folded or not), for one scene at one font size.
+    private readonly Dictionary<(string Card, bool Folded), float> _needs = new();
+    private NodeScene? _needsScene;
+    private float _needsScale;
+
+    public NodeCanvas(StudioSettings settings) => _settings = settings;
+
     /// <summary>The filter and the "Whole chain" tick are set here; folds and copies through the methods below.</summary>
     public NodeViewState State { get; } = new();
 
@@ -256,13 +276,13 @@ internal sealed class NodeCanvas
         _stamp++;
     }
 
-    private Layout Arranged(NodeScene scene, NodeMetrics m)
+    private Layout Arranged(NodeScene scene, NodeMetrics m, float scale, float zoom)
     {
         if (_layout is { } kept && ReferenceEquals(kept.Scene, scene) && kept.Metrics == m && kept.Filter == State.Filter
             && kept.WholeChain == State.WholeChain && kept.Stamp == _stamp)
             return kept;
 
-        var arrangement = NodeLayout.Arrange(scene, State, m);
+        var arrangement = NodeLayout.Arrange(scene, State, m, wanted: card => Wanted(scene, card, scale, zoom));
         var columns = new List<List<(NodeCard Card, NodeRect Box)>>();
         bool anyUnfolded = false;
         // A column's nodes are placed top to bottom, so each list is already in that order.
@@ -299,6 +319,43 @@ internal sealed class NodeCanvas
         };
     }
 
+    /// <summary>
+    /// How wide a node has to be for its name and each shown row's label and note to show whole. Every part of it
+    /// follows the zoom, so it is measured once unzoomed per scene and font size: a splitter dragged arranges the
+    /// scene again on every frame.
+    /// </summary>
+    private float Wanted(NodeScene scene, NodeCard card, float scale, float zoom)
+    {
+        if (!ReferenceEquals(_needsScene, scene) || _needsScale != scale)
+        {
+            _needs.Clear();
+            _needsScene = scene;
+            _needsScale = scale;
+        }
+        bool folded = NodeLayout.IsFolded(scene, State, card);
+        if (!_needs.TryGetValue((card.Id, folded), out var need))
+            _needs[(card.Id, folded)] = need = Need(scene, card, folded, NodeMetrics.At(scale, 0));
+        return need * zoom;
+    }
+
+    /// <summary>What <see cref="Wanted"/> measures, in the font the canvas is drawn in before its zoom.</summary>
+    private static float Need(NodeScene scene, NodeCard card, bool folded, NodeMetrics m)
+    {
+        float pad = 6 * m.Row / 24;
+        float Text(string text) => ImGui.CalcTextSize(text).X;
+        // Room for an issue mark too: whether a node has one is only known while it is drawn.
+        float buttons = (scene.Children(card).Any() ? m.Button : 0) + (NodeHit.HasMenu(card) ? m.Button : 0) + 18 * m.Row / 24;
+        float width = m.Header + Text(card.Title) + pad + buttons;
+        if (card.UsedBy is { } usedBy)
+            foreach (var place in usedBy)
+                width = Math.Max(width, pad * 2 + Text(place.On == false ? place.Label + " · off" : place.Label));
+        if (!folded)
+            foreach (var socket in card.Sockets)
+                width = Math.Max(width, pad * 2 + Text(socket.Label) + (socket.Note.Length > 0 ? Text(socket.Note) + pad * 2 : 0)
+                    + (socket.Placeholder ? 0 : m.Dot));
+        return width;
+    }
+
     /// <summary>The nodes whose wires are lit: the chain of the node the mouse is on, else of the selected one.</summary>
     private HashSet<string> Lit(Layout layout, string? focus)
     {
@@ -320,16 +377,47 @@ internal sealed class NodeCanvas
     {
         var result = new NodeCanvasResult();
         var size = ImGui.GetContentRegionAvail();
+        var io = ImGui.GetIO();
+        int frame = ImGui.GetFrameCount();
+        var view = id + "|" + scene.Key;
+        bool drawnBefore = _drawnFrame >= frame - 1 && _drawnView == view;
+
+        // Ctrl and the wheel zoom about the mouse; the zoom is saved once Ctrl is let go. The room the view asks the
+        // window for and the node width from that room are worked out unzoomed, so the scene only gets larger.
+        Vector2? anchor = null;
+        if (drawnBefore && _overCanvas && io.KeyCtrl && io.MouseWheel != 0)
+        {
+            anchor = io.MousePos - _canvasPos;
+            _settings.NodeZoom = NodeFit.Zoomed(_settings.NodeZoom, io.MouseWheel);
+            _zoomUnsaved = true;
+        }
+        else if (_zoomUnsaved && !io.KeyCtrl)
+        {
+            _settings.Save();
+            _zoomUnsaved = false;
+        }
+        float zoom = NodeFit.ClampZoom(_settings.NodeZoom);
         float scale = Scale;
-        var m = NodeMetrics.At(scale, NodeFit.NodeWidth(size.X, ImGui.GetStyle().ScrollbarSize + 2, scale));
-        var layout = Arranged(scene, m);
+        var m = NodeMetrics.At(scale * zoom, NodeFit.NodeWidth(size.X, ImGui.GetStyle().ScrollbarSize + 2, scale) * zoom);
+        var layout = Arranged(scene, m, scale, zoom);
         var arrangement = layout.Arrangement;
+        // Inside the canvas, sizes follow the zoom as well.
+        float zoomed = m.Row / 24f;
+
+        // The point under the mouse (the view's top left corner for the Settings slider) stays where it was. Also set
+        // at a zoom limit, where the child would scroll instead; with the new content size, or the scroll stops at the old.
+        if (drawnBefore && (anchor != null || zoom != _drawnZoom))
+        {
+            ImGui.SetNextWindowContentSize(new Vector2(arrangement.Width, arrangement.Height));
+            ImGuiP.SetNextWindowScroll(NodeFit.ScrollAfterZoom(_scroll, anchor ?? Vector2.Zero, zoom / _drawnZoom));
+        }
 
         if (!ImGui.BeginChild(id, size, false, ImGuiWindowFlags.HorizontalScrollbar))
         {
             ImGui.EndChild();
             return result;
         }
+        ImGui.SetWindowFontScale(zoom);
 
         var origin = ImGui.GetCursorScreenPos();
         var draw = ImGui.GetWindowDrawList();
@@ -355,16 +443,13 @@ internal sealed class NodeCanvas
         }
 
         if (emptyText != null && arrangement.Order.Count == 0)
-            draw.AddText(origin + new Vector2(m.Left + 6 * scale, m.Top), ImGui.GetColorU32(Theme.Faint), emptyText);
+            draw.AddText(origin + new Vector2(m.Left + 6 * zoomed, m.Top), ImGui.GetColorU32(Theme.Faint), emptyText);
 
         var visibleMin = ImGui.GetWindowPos() - origin;
         var visibleMax = visibleMin + ImGui.GetWindowSize();
 
         // A wire lands only where the user sees it: on the canvas itself, inside what it shows (not under a scrollbar).
         // One held over a view the canvas stopped drawing, or let go anywhere else, is dropped, as is one Escape cancels.
-        int frame = ImGui.GetFrameCount();
-        var view = id + "|" + scene.Key;
-        bool drawnBefore = _drawnFrame >= frame - 1 && _drawnView == view;
         _drawnFrame = frame;
         _drawnView = view;
         if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
@@ -394,10 +479,12 @@ internal sealed class NodeCanvas
                 ImGui.SetScrollY(Math.Max(0, reveal.Y - m.CardGap));
             else if (reveal.Bottom > visibleMin.Y + height)
                 ImGui.SetScrollY(Math.Max(0, reveal.Bottom + m.CardGap - height));
-            if (reveal.X < visibleMin.X)
+            // A node wider than the view shows from its left edge, where its name starts.
+            float width = ImGui.GetWindowWidth() - (ImGui.GetScrollMaxY() > 0 ? ImGui.GetStyle().ScrollbarSize : 0);
+            if (reveal.X < visibleMin.X || reveal.W + m.Left * 2 > width)
                 ImGui.SetScrollX(Math.Max(0, reveal.X - m.Left));
-            else if (reveal.Right > visibleMax.X)
-                ImGui.SetScrollX(Math.Max(0, reveal.Right + m.Left - ImGui.GetWindowWidth()));
+            else if (reveal.Right > visibleMin.X + width)
+                ImGui.SetScrollX(Math.Max(0, reveal.Right + m.Left - width));
         }
         _scrollTo = null;
 
@@ -412,11 +499,11 @@ internal sealed class NodeCanvas
             if (lit.Contains(wire.From) && lit.Contains(wire.To))
                 (litWires ??= new List<NodeWire>()).Add(wire);
             else
-                DrawWire(draw, origin + wire.Start, origin + wire.End, ImGui.GetColorU32(wire.Missing ? Theme.Bad : Theme.TreeLine), 1.3f * scale, wire.Dashed, scale);
+                DrawWire(draw, origin + wire.Start, origin + wire.End, ImGui.GetColorU32(wire.Missing ? Theme.Bad : Theme.TreeLine), 1.3f * zoomed, wire.Dashed, zoomed);
         }
         if (litWires != null)
             foreach (var wire in litWires)
-                DrawWire(draw, origin + wire.Start, origin + wire.End, ImGui.GetColorU32(Theme.Accent), 2f * scale, wire.Dashed, scale);
+                DrawWire(draw, origin + wire.Start, origin + wire.End, ImGui.GetColorU32(Theme.Accent), 2f * zoomed, wire.Dashed, zoomed);
 
         var dragCard = _drag is { } held ? scene.Find(held.Card) : null;
         var dragSocket = dragCard != null && _drag!.Value.Socket < dragCard.Sockets.Count ? dragCard.Sockets[_drag.Value.Socket] : null;
@@ -452,7 +539,7 @@ internal sealed class NodeCanvas
             else
             {
                 var start = origin + new Vector2(from.Right, from.Y + m.Header + (NodeLayout.UsedByRows(heldCard) + drag.Socket + 0.5f) * m.Row);
-                DrawWire(draw, start, mouse, ImGui.GetColorU32(Theme.Accent), 2f * scale, dashed: true, scale);
+                DrawWire(draw, start, mouse, ImGui.GetColorU32(Theme.Accent), 2f * zoomed, dashed: true, zoomed);
                 var target = inView ? scene.Find(Hit().Card) : null;
                 bool fits = target != null && Fits(heldCard, heldSocket, target);
                 if (fits)
@@ -493,6 +580,10 @@ internal sealed class NodeCanvas
         if (ImGui.IsWindowFocused() && !ImGui.IsAnyItemActive())
             HandleKeys(scene, arrangement, selected, ref result);
 
+        _drawnZoom = zoom;
+        _scroll = new Vector2(ImGui.GetScrollX(), ImGui.GetScrollY());
+        _canvasPos = ImGui.GetWindowPos();
+        _overCanvas = overCanvas;
         ImGui.EndChild();
         return result;
     }

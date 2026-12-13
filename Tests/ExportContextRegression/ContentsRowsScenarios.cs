@@ -1,5 +1,7 @@
+using InstantEdit.Studio;
 using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
+using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Live;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Build;
@@ -33,6 +35,11 @@ internal static class ContentsRowsScenarios
         Scenarios.Run(() => HandoffNodeOwnOption(root));   // Review Focus 5
         Scenarios.Run(() => HandoffNodeNotInItem(root));
         Scenarios.Run(() => HandoffCombiningPlace(root));
+        Scenarios.Run(() => DraftPartsGroups(root));
+        Scenarios.Run(PartsGroupCacheRefresh);
+        Scenarios.Run(PartsSelectionFollows);
+        Scenarios.Run(() => LivePartsGroups(root));
+        Scenarios.Run(PartsModWindowRules);
     }
 
     /// <summary>A top in the option "Two" of the group "Colour", a sound and an icon of its own, an Imc and a Combining group.</summary>
@@ -230,5 +237,244 @@ internal static class ContentsRowsScenarios
         var node  = ItemFileNodes.Find(graph, read.RootsByItem[item.Key], model.SourcePath, own);
         Require(own is { IsDefault: false } && node?.Option == own,
             $"hand-offs: a Combining combination keeps its place, and the hand-off opens its file ({place}, {own?.Serialize()}, {node?.Option.Serialize()})");
+    }
+
+    // ── Parts groups ─────────────────────────────────────────────────────────
+
+    private static readonly Guid TopPartsId  = new("3f6b2c1e-8a47-4d95-b0e3-5c9d17a4e862");
+    private static readonly Guid CoatPartsId = new("a1d4e7f2-6c38-4b0a-9e51-2f7c8b3d6a94");
+    private static readonly Guid RingPartsId = new("c8e2a5b9-1f64-4d73-8a0c-9b6e3f1d2c57");
+
+    private static PartsGroupView PartsView(Guid id, string name, bool leftOut = false, PartsProblem problem = PartsProblem.None)
+        => new(id, EquipSlot.Body, 6000, [1u], "Top", name, name,
+            [new PartView('a', "atr_tv_a", "A", true), new PartView('c', "atr_tv_c", "Jacket", false)], leftOut, problem, [], []);
+
+    /// <summary>By option, after the draft's own groups: one group row per Parts group, with a row per part while the group is made.</summary>
+    private static void DraftPartsGroups(string root)
+    {
+        var item = Mod(root, "draft-parts").Read.Items.Single();
+        var a = new PackGroup { Name = "A", Options = { new PackOption { Name = "A1" } } };
+        var made = PartsView(TopPartsId, "Top Parts");
+        var leftOut = PartsView(CoatPartsId, "Coat Parts", leftOut: true);
+        var refused = PartsView(RingPartsId, "Ring Parts", problem: PartsProblem.InOption);
+        List<ContentsRow> Rows(bool byOption, string filter, ContentsFolding folding)
+            => ContentsRows.Draft([item], [a], _ => PackPlace.Default, byOption, filter, folding, [made, leftOut, refused]);
+
+        var rows = Rows(true, "", new ContentsFolding());
+        Require(Kinds(rows) == "Place0 Item1 Group0 Place1 Group0 Part1 Part1 Group0 Group0",
+            $"contents rows: the Parts groups follow the draft's groups, a made one with its parts ({Kinds(rows)})");
+        Require(ReferenceEquals(rows[4].Group?.Parts, made) && rows[4].Group is { Name: "Top Parts", Pack: null, Mod: null, WhyNoOption: not null }
+                && rows[5].Part == made.Parts[0] && rows[6].Part == made.Parts[1] && rows[5].Group == rows[4].Group,
+            "contents rows: a Parts group row carries its view and takes no option; its part rows carry their part and group");
+        Require(ReferenceEquals(rows[7].Group?.Parts, leftOut) && ReferenceEquals(rows[8].Group?.Parts, refused),
+            "contents rows: a group left out or not added is listed without its parts");
+
+        var folding = new ContentsFolding();
+        folding.Toggle(ContentsFolding.GroupKey(ContentsRows.PartsGroup(made)));
+        Require(Kinds(Rows(true, "", folding)) == "Place0 Item1 Group0 Place1 Group0 Group0 Group0", "contents rows: a folded Parts group hides its parts");
+        Require(Kinds(Rows(true, "top parts", folding)) == "Place0 Group0 Part1 Part1", "contents rows: a filter shows a folded Parts group's parts, as any group's");
+
+        Require(Kinds(Rows(false, "", new ContentsFolding())) == "Item0", "contents rows: item by item lists no Parts groups");
+
+        var jacket = Rows(true, "jacket", new ContentsFolding());
+        Require(Kinds(jacket) == "Place0 Group0 Part1" && jacket[2].Part?.Letter == 'c',
+            $"contents rows: a part's name in the filter keeps its group and that part ({Kinds(jacket)})");
+        var coat = Rows(true, "coat", new ContentsFolding());
+        Require(Kinds(coat) == "Place0 Group0" && ReferenceEquals(coat[1].Group?.Parts, leftOut), "contents rows: a group's name in the filter keeps it");
+    }
+
+    /// <summary>The views are made once per revision, and again when the part tags on disk change, read at most every few seconds.</summary>
+    private static void PartsGroupCacheRefresh()
+    {
+        var clock = TimeSpan.Zero;
+        var cache = new PartsGroupCache(() => clock);
+        int takes = 0, stamp = 1;
+        IReadOnlyList<PartsGroupView> Take()
+        {
+            takes++;
+            return [PartsView(TopPartsId, "Top Parts")];
+        }
+
+        cache.Get(1, Take, () => stamp);
+        cache.Get(1, Take, () => stamp);
+        Require(takes == 1 && cache.Views.Count == 1 && cache.Find(TopPartsId) != null && cache.Find(CoatPartsId) == null,
+            $"parts cache: made once per revision ({takes})");
+        cache.Get(2, Take, () => stamp);
+        Require(takes == 2, "parts cache: a new revision makes them again");
+
+        stamp = 2;
+        clock += TimeSpan.FromSeconds(1);
+        cache.Get(2, Take, () => stamp);
+        Require(takes == 2, "parts cache: the tags on disk are not read again within a few seconds");
+        clock += PartsGroupCache.RecheckEvery;
+        cache.Get(2, Take, () => stamp);
+        Require(takes == 3, "parts cache: a model re-exported with other tags makes them again");
+        clock += PartsGroupCache.RecheckEvery;
+        cache.Get(2, Take, () => stamp);
+        Require(takes == 3, "parts cache: tags still the same keep them");
+
+        IReadOnlyList<PartsGroupView> Fail()
+        {
+            takes++;
+            throw new InvalidOperationException("no game data");
+        }
+        cache.Get(3, Fail, () => stamp);
+        clock += PartsGroupCache.RecheckEvery;
+        cache.Get(3, Fail, () => stamp);
+        Require(takes == 4 && cache.Views.Count == 0 && cache.Failure is InvalidOperationException,
+            "parts cache: a failure lists none and isn't tried again until the next revision");
+        cache.Get(4, Take, () => stamp);
+        Require(takes == 5 && cache.Views.Count == 1 && cache.Failure == null, "parts cache: the next revision makes them again");
+    }
+
+    private static PortItem PartsItem(uint key, string name)
+    {
+        var item = new PortItem(new GearSubject(new GameDataService.GameItem { RowId = key, Name = name, ModelId = 6000, Slot = EquipSlot.Body }));
+        item.Models.Add(new RaceModelEntry { Race = PlayerRace.Midlander, Gender = PlayerGender.Male, SourcePath = $@"C:\made\up\{key}.mdl" });
+        return item;
+    }
+
+    /// <summary>An item's request as far as its Parts group goes, as <see cref="PortSession.ItemRequest"/> makes it.</summary>
+    private static ItemBuildRequest PartsRequest(PortItem item) => new()
+    {
+        Option             = item.Meta.Option ?? PackPlace.Default,
+        Subject            = item.Subject,
+        Models             = item.Models.Select(m => m.Clone()).ToList(),
+        Materials          = [],
+        ModelMaterialSlots = [],
+        NativeRaces        = [],
+        ImcOverrides       = [new ModImcOverride
+        {
+            Slot = EquipSlot.Body, SetId = 6000, Variant = 1, DecalId = 0, VfxId = 0, MaterialAnimationId = 0, AttributeMask = 0x3FF, SoundId = 0,
+        }],
+        PartAttributes     = ["atr_tv_a", "atr_tv_c"],
+        Parts              = item.Meta.Parts,
+    };
+
+    /// <summary>A Parts group or one of its parts stays selected while its view is there, also over an undo; once the view is gone nothing is.</summary>
+    private static void PartsSelectionFollows()
+    {
+        var store = new DraftStore(new StudioSettings(), () => { });
+        var top = PartsItem(1, "Top");
+        var dyed = PartsItem(7, "Dyed Top");
+        store.Add(top.Key);
+        store.Add(dyed.Key);
+        store.Save([top, dyed], string.Empty, string.Empty);
+        var session = new PortSession(null!, store) { PartsRequestForRegression = PartsRequest };
+        session.KeepUndo();
+        session.Items.Add(store.Restore(top.Subject, out _));
+        session.Items.Add(store.Restore(dyed.Subject, out _));
+        session.SettleUndo();
+
+        var view = session.PartsGroups().Single();
+        var group = Target.ForPackGroup(view.Id);
+        var part = group with { Index = 1 };
+        Require(view.Items.SequenceEqual([1u, 7u]) && PartsGroupViews.Made(view) && session.PartsItems(view).Count == 2 && session.FindPartsGroup(view.Id) == view,
+            "parts selection: the session lists the model's Parts group with both items");
+
+        session.Focus(part);
+        session.PartsGroups();
+        Require(session.Selection == part, $"parts selection: a part of a Parts group stays selected ({session.Selection})");
+
+        PartsGroupViews.SetLeftOut(session.PartsItems(view), view, true);
+        session.MarkDirty();
+        session.TickUndo(activeItem: 0);
+        Require(session.PartsGroups().Single().LeftOut && session.Selection == group,
+            $"parts selection: a part of a group left out falls back to its group ({session.Selection})");
+
+        session.Undo();
+        session.TickUndo(activeItem: 0);
+        Require(session.Selection == group, $"parts selection: an undo keeps the Parts group selected ({session.Selection})");
+        Require(session.PartsGroups().Single() is { LeftOut: false } && session.Selection == group,
+            "parts selection: and it stays once the views are made again");
+
+        var colour = session.AddGroup("Colour", multi: false);
+        session.Focus(Target.ForPackGroup(colour.Id));
+        session.PartsGroups();
+        Require(session.Selection == Target.ForPackGroup(colour.Id), "parts selection: a draft group's selection is left alone");
+
+        session.Focus(group);
+        session.RemoveItem(dyed.Key, tell: false);
+        Require(session.PartsGroups().Count == 1 && session.Selection == group, "parts selection: the group stays while an item of its model is left");
+        session.RemoveItem(top.Key, tell: false);
+        Require(session.PartsGroups().Count == 0 && session.Selection == null,
+            $"parts selection: once its view is gone nothing is selected, as for a removed group ({session.Selection})");
+    }
+
+    /// <summary>
+    /// An open mod by option: its Parts group made here is its own group row, with the parts in place of the note; a Parts
+    /// group it does not have yet follows the mod's groups, as in the build window; the mod's other Imc groups are as before.
+    /// </summary>
+    private static void LivePartsGroups(string root)
+    {
+        var made = PartToggleGroups.IdFor(EquipSlot.Body, 6000);
+        var mod = new ModItemReaderScenarios.TestMod(root, "live-parts");
+        mod.File(TopModel, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"]))
+           .File(TopMaterial, ModCheckFixtures.Mtrl([TopNormal]))
+           .File(TopNormal, ModCheckFixtures.Tex());
+        mod.ImcGroup("Top Bits", 6000, "Body", 1, 4)["Id"] = made.ToString();
+        mod.ImcGroup("Other parts", 7000, "Body", 1, 2);
+        var (read, graph, meta) = mod.Open();
+
+        var inMod = PartsView(made, "Top Bits");
+        var notYet = PartsView(CoatPartsId, "Coat Parts");
+        var leftOut = PartsView(RingPartsId, "Ring Parts", leftOut: true);
+        List<ContentsRow> Rows(string filter, ContentsFolding folding, IReadOnlyList<PartsGroupView>? parts)
+            => ContentsRows.Live(read.Items, read, reading: false, graph, meta, byOption: true, filter, folding, parts);
+
+        var rows = Rows("", new ContentsFolding(), [inMod, notYet, leftOut]);
+        Require(Kinds(rows) == "Place0 Item1 Group0 Part1 Part1 Group0 Note1 Group0 Part1 Part1 Group0",
+            $"contents rows: the mod's Parts group lists its parts, one not in the mod yet follows the mod's groups ({Kinds(rows)})");
+        Require(rows[2].Group is { Name: "Top Bits", Type: ModGroupType.Imc, Mod: not null } own && ReferenceEquals(own.Parts, inMod)
+                && string.Equals(own.Key, made.ToString(), StringComparison.OrdinalIgnoreCase) && rows[3].Part == inMod.Parts[0] && rows[3].Group == own,
+            "contents rows: the mod's Parts group row is the mod's group, with its view, and its part rows carry their part");
+        Require(rows[5].Group is { Name: "Other parts", Parts: null } && ReferenceEquals(rows[7].Group?.Parts, notYet) && rows[7].Group!.Mod == null
+                && ReferenceEquals(rows[10].Group?.Parts, leftOut),
+            "contents rows: the mod's other Imc group is listed as before, and the groups not in the mod carry their view alone");
+
+        var folding = new ContentsFolding();
+        folding.Toggle(ContentsFolding.GroupKey(rows[2].Group!));
+        Require(Kinds(Rows("", folding, [inMod, notYet, leftOut])) == "Place0 Item1 Group0 Group0 Note1 Group0 Part1 Part1 Group0",
+            "contents rows: a folded Parts group of the mod hides its parts");
+        Require(Kinds(Rows("jacket", new ContentsFolding(), [inMod, notYet, leftOut])) == "Group0 Part1 Group0 Part1",
+            $"contents rows: a part's name in the filter keeps its group and that part ({Kinds(Rows("jacket", new ContentsFolding(), [inMod, notYet, leftOut]))})");
+
+        var none = Rows("", new ContentsFolding(), null);
+        Require(Kinds(none) == "Place0 Item1 Group0 Note1 Group0 Note1" && none[2].Group?.Parts == null,
+            "contents rows: without views the mod's Parts group is listed as any Imc group");
+    }
+
+    /// <summary>
+    /// In a mod window: a gear model whose toggle group is the mod's own gets no Parts group, the other names the mod's
+    /// groups have are taken, and the views are made again when the mod changes. A group taken out of the mod leaves the
+    /// items of its model with it left out.
+    /// </summary>
+    private static void PartsModWindowRules()
+    {
+        var store = new DraftStore(new StudioSettings(), () => { });
+        var top = PartsItem(1, "Top");
+        var coat = new PortItem(new GearSubject(new GameDataService.GameItem { RowId = 8, Name = "Coat", ModelId = 6001, Slot = EquipSlot.Body }));
+        coat.Models.Add(new RaceModelEntry { Race = PlayerRace.Midlander, Gender = PlayerGender.Male, SourcePath = @"C:\made\up\8.mdl" });
+        int stamp = 1;
+        var session = new PortSession(null!, store)
+        {
+            PartsRequestForRegression = PartsRequest,
+            PartsRules = new PartsGroupRules(() => ["Top Parts"], _ => false, key => key == 8, () => stamp),
+        };
+        session.Items.Add(top);
+        session.Items.Add(coat);
+
+        var views = session.PartsGroups();
+        Require(views.Count == 1 && views[0] is { Name: "Top Parts (2)", DefaultName: "Top Parts (2)" } && views[0].Items.SequenceEqual([1u]),
+            $"parts rules: the model with a toggle group of the mod's own gets none, and the names the mod has are taken ({string.Join(", ", views.Select(v => v.Name))})");
+        session.PartsGroups();
+        stamp = 2;
+        Require(!ReferenceEquals(session.PartsGroups(), views), "parts rules: the views are made again when the mod changes");
+
+        Require(!session.LeaveOutParts([Guid.NewGuid().ToString()]) && top.Meta.Parts == null, "parts rules: another group taken out leaves nothing out");
+        top.Meta.Parts = new PartToggleSetup { Name = "Top Bits" };
+        Require(session.LeaveOutParts([PartToggleGroups.IdFor(EquipSlot.Body, 6000).ToString().ToUpperInvariant()])
+                && top.Meta.Parts is { LeftOut: true, Name: "", Parts.Count: 0 } && coat.Meta.Parts == null && session.PartsGroups()[0].LeftOut,
+            "parts rules: the Parts group taken out of the mod is left out for the items of its model, as a read of the mod says");
     }
 }

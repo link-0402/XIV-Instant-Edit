@@ -12,7 +12,7 @@ using static InstantEdit.TestSupport.Assertions;
 /// build window's options and groups as nodes, ids that survive an edit, and what each node's menu
 /// and chips offer against today's tiles.
 /// </summary>
-internal static class NodeSetupSceneScenarios
+internal static partial class NodeSetupSceneScenarios
 {
     private const uint TopKey = 1, GlovesKey = 2;
 
@@ -48,6 +48,7 @@ internal static class NodeSetupSceneScenarios
         EmptyPlacesSaySo(root);
         IdsSurviveAnEdit(root);
         MenusKeepWhatTheTilesOffer(root);
+        PasteOntoAModelWithoutMaterials(root);
         ChipsKeepTheTileBadges(root);
         EveryScenePlacesItsNodes(root);
         OptionsNameTheirItems(root);
@@ -56,6 +57,7 @@ internal static class NodeSetupSceneScenarios
         ScenesCompareBySignature(root);
         WiresSetTheSetUp(root);
         MeshMaterialsReset(root);
+        RunOptionView(root);
     }
 
     // ── Fixtures ─────────────────────────────────────────────────────────────
@@ -440,7 +442,7 @@ internal static class NodeSetupSceneScenarios
         var pack = Build(root);
         var empty = pack.Session.AddOption(pack.Extras, "Belt")!;
         var none = SetupSceneBuilder.ForPlace(PackPlace.Of(pack.Extras.Id, empty.Id), pack.Session, pack.Source);
-        Require(none.Cards.Count == 0 && none.Note == "Nothing here yet. Drop gear here, or use Goes into on an item.", "an empty option says what the tile says");
+        Require(none.Cards.Count == 0 && none.Note == SetupSceneBuilder.NothingChanged, "an empty option says nothing is changed in it");
         var spare = pack.Session.AddGroup("Spare", multi: false);
         Require(SetupSceneBuilder.ForGroup(spare, pack.Session, pack.Source).Note == "No options yet", "a group without options says so");
         pack.Session.AddOption(spare, "One");
@@ -484,8 +486,8 @@ internal static class NodeSetupSceneScenarios
         const SetupAction S = SetupAction.Separator;
 
         Require(Menu(Card(scene, "model0"), scene, session).SequenceEqual(
-                [SetupAction.CopyGamePath, S, SetupAction.Handoff, SetupAction.ChooseModelFile, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
-            "a race model: copy its path, hand off, choose a file, remove the race, fold");
+                [SetupAction.CopyGamePath, S, SetupAction.Handoff, SetupAction.ChooseModelFile, S, SetupAction.PasteMaterialOnto, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
+            "a race model: copy its path, hand off, choose a file, paste a material, remove the race, fold");
         Require(Menu(Card(scene, "model1"), scene, session).Last() == SetupAction.Unfold, "a folded race unfolds");
 
         var material = SetupActions.For(Card(scene, "mat0"), scene, session);
@@ -590,7 +592,7 @@ internal static class NodeSetupSceneScenarios
                 && !first[2].Enabled && first[3].Enabled, "an option of a group goes there and moves");
 
         Require(SetupActions.Without(SetupActions.For(Card(scene, "model0"), scene, session), e => e.Action == SetupAction.Handoff)
-                .Select(e => e.Action).SequenceEqual([SetupAction.CopyGamePath, S, SetupAction.ChooseModelFile, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
+                .Select(e => e.Action).SequenceEqual([SetupAction.CopyGamePath, S, SetupAction.ChooseModelFile, S, SetupAction.PasteMaterialOnto, S, SetupAction.RemoveRace, S, SetupAction.Fold]),
             "leaving out the hand-off leaves no stray line");
         Require(Enum.GetValues<SetupAction>().Where(a => a != S).All(a => SetupActions.Label(new SetupMenuItem(a)).Length > 0),
             "every entry has words");
@@ -598,6 +600,44 @@ internal static class NodeSetupSceneScenarios
             "no entry trails off");
         Require(SetupActions.Label(new SetupMenuItem(SetupAction.PasteMaterial), "top_a") == "Paste \"top_a\" below"
                 && SetupActions.Label(new SetupMenuItem(SetupAction.PasteMaterial)) == "Paste material", "paste says what it pastes, as the tile menu does");
+    }
+
+    private static void PasteOntoAModelWithoutMaterials(string root)
+    {
+        var pack = Build(root);
+        var session = pack.Session;
+        const SetupAction S = SetupAction.Separator;
+        var face = SetupSceneBuilder.ForItem(pack.Face, session, pack.Source);
+        Require(pack.Face.Materials.Count == 0 && face.Find("mat0") == null, "the face has a model and no material of its own");
+
+        var background = SetupActions.ForBackground(face, session);
+        Require(background.Select(e => e.Action).SequenceEqual([SetupAction.PasteMaterialOnto, S, SetupAction.AddMaterial]) && !background[0].Enabled,
+            "the empty canvas of a set-up pastes a material and adds one; paste waits for a copy");
+        Require(!SetupActions.For(Card(face, "model0"), face, session).Single(e => e.Action == SetupAction.PasteMaterialOnto).Enabled,
+            "so does the model's paste");
+
+        session.CopyMaterial(pack.Top, 0);
+        background = SetupActions.ForBackground(face, session);
+        Require(background[0].Enabled && SetupActions.Label(background[0], session.CopiedMaterial!.Name) == $"Paste \"{session.CopiedMaterial.Name}\"",
+            "after a copy the canvas pastes it, by name");
+        Require(SetupActions.For(Card(face, "model0"), face, session).Single(e => e.Action == SetupAction.PasteMaterialOnto).Enabled,
+            "and so does the model");
+
+        session.PasteMaterial(pack.Face, keepTexturePaths: false);
+        var after = SetupSceneBuilder.ForItem(pack.Face, session, pack.Source);
+        Require(pack.Face.Materials.Count == 1 && after.Find("mat0") != null, "the paste gives the face its first material");
+
+        var red = Place(pack.Colour, 1);
+        var option = new NodeScene { Kind = NodeSceneKind.Option, Key = SetupSceneBuilder.PlaceKey(red), Draft = true, Viewed = red };
+        var intoOption = SetupActions.ForBackground(option, session);
+        Require(intoOption.Single() is { Action: SetupAction.PasteMaterialIntoOption, Enabled: true }
+                && SetupActions.Label(intoOption[0], "top_a") == "Paste \"top_a\" here",
+            "an option's view pastes the copy as the option's own");
+        Require(SetupActions.ForBackground(SetupSceneBuilder.ForPlace(PackPlace.Default, session, pack.Source), session).Count == 0
+                && SetupActions.ForBackground(SetupSceneBuilder.ForGroup(pack.Colour, session, pack.Source), session).Count == 0,
+            "the default files and a group offer nothing there");
+        var inMod = new NodeScene { Kind = NodeSceneKind.Option, Key = SetupSceneBuilder.PlaceKey(red), Draft = false, Viewed = red };
+        Require(SetupActions.ForBackground(inMod, session).Count == 0, "an open mod's option view pastes files, not this");
     }
 
     private static List<NodeChip> Chips(NodeScene scene, string id, Pack pack, NodeViewState? state = null)

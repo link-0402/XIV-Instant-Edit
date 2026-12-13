@@ -222,7 +222,15 @@ internal static class ModelMaterialLinks
         }
         int position = seen.Count;
 
-        return position < written.Count ? position : Keep;
+        // The position counts the item's own materials only: an option's copy has the name of one before it and takes no mesh this way.
+        for (int i = 0, own = 0; i < written.Count; i++)
+        {
+            if (IndexOfName(written, written[i]) != i)
+                continue;
+            if (own++ == position)
+                return i;
+        }
+        return Keep;
     }
 
     /// <summary>

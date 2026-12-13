@@ -948,6 +948,24 @@ internal sealed class ModWriter
         return File.Exists(full) ? full : null;
     }
 
+    /// <summary>
+    /// The mod's own file at a game path in another place than <paramref name="option"/>: the one in <paramref name="copiedFrom"/>
+    /// (the option the copy was copied from) first, then the default files', then the options' in order. An option's own copy of a
+    /// material, written there for the first time or moved there, starts from it.
+    /// </summary>
+    private string? OwnFileElsewhere(PenumbraModMeta meta, OptionRef option, string gamePath, string? copiedFrom)
+    {
+        if (copiedFrom != null && OptionRef.Parse(copiedFrom) is var from && from != option && OwnFile(meta, from, gamePath) is { } copied)
+            return copied;
+        if (!option.IsDefault && OwnFile(meta, OptionRef.Default, gamePath) is { } inDefault)
+            return inDefault;
+        foreach (var other in meta.AllFiles().Where(f => !f.Option.IsDefault && f.Option != option && PathNormalizer.SameGamePath(f.GamePath, gamePath))
+                     .Select(f => f.Option).Distinct().ToList())
+            if (OwnFile(meta, other, gamePath) is { } found)
+                return found;
+        return null;
+    }
+
     /// <summary>The file the mod serves at a game path now, in an option or else its default files — whoever wrote it.</summary>
     private string? CurrentFile(PenumbraModMeta meta, OptionRef option, string gamePath)
     {
@@ -962,9 +980,10 @@ internal sealed class ModWriter
     /// <summary>
     /// What a material cloned here starts from: the mod's own material (when that is asked for), else
     /// the game's. Its own path is read from the mod's own file — never from what this plugin wrote
-    /// there, so edits do not pile up on each other; another path from whatever the mod serves there.
+    /// there, so edits do not pile up on each other; another path from whatever the mod serves there. With no own file in
+    /// <paramref name="option"/>, its own path is read from the mod's own file elsewhere, and Elsewhere says so.
     /// </summary>
-    private (MtrlInfo? Template, string From, string? Error) CloneTemplate(PenumbraModMeta meta, ResourceReplacement replacement, OptionRef option, string gamePath)
+    private (MtrlInfo? Template, string From, string? Error, bool Elsewhere) CloneTemplate(PenumbraModMeta meta, ResourceReplacement replacement, OptionRef option, string gamePath)
     {
         var path = PathNormalizer.GamePath(replacement.TemplateGamePath);
         bool own = PathNormalizer.SameGamePath(path, gamePath);
@@ -972,7 +991,9 @@ internal sealed class ModWriter
 
         byte[]? bytes = null;
         string from = string.Empty;
-        if (replacement.CloneModMaterial && (own ? OwnFile(meta, option, gamePath) : CurrentFile(meta, option, path)) is { } file)
+        var here = replacement.CloneModMaterial && own ? OwnFile(meta, option, gamePath) : null;
+        var elsewhere = replacement.CloneModMaterial && own && here == null ? OwnFileElsewhere(meta, option, gamePath, replacement.TemplateOption) : null;
+        if (replacement.CloneModMaterial && (own ? here ?? elsewhere : CurrentFile(meta, option, path)) is { } file)
         {
             bytes = File.ReadAllBytes(file);
             from = $"the mod's {name}";
@@ -984,14 +1005,14 @@ internal sealed class ModWriter
         }
 
         if (bytes == null)
-            return (null, from, own ? "neither the mod nor the game has a material at this path" : $"neither the mod nor the game has {path}");
+            return (null, from, own ? "neither the mod nor the game has a material at this path" : $"neither the mod nor the game has {path}", false);
         try
         {
-            return (MtrlReader.Read(bytes), from, null);
+            return (MtrlReader.Read(bytes), from, null, elsewhere != null);
         }
         catch (Exception ex)
         {
-            return (null, from, $"{from} could not be read ({ex.Message})");
+            return (null, from, $"{from} could not be read ({ex.Message})", false);
         }
     }
 
@@ -1012,10 +1033,11 @@ internal sealed class ModWriter
         bool isPreset = false;
         string from = string.Empty;
         string? templateError = null;
+        bool elsewhere = false;
         bool clones = replacement.CloneGameMaterial || replacement.CloneModMaterial;
         if (clones)
         {
-            (template, from, templateError) = CloneTemplate(meta, replacement, option, gamePath);
+            (template, from, templateError, elsewhere) = CloneTemplate(meta, replacement, option, gamePath);
         }
         else
         {
@@ -1095,8 +1117,9 @@ internal sealed class ModWriter
         }
 
         // Cloned from its own path with every texture kept as it was: nothing to write yet, and the
-        // mod keeps its own file (or the game's) until something is changed.
-        if (clones && !translucent && !backfaces && PathNormalizer.SameGamePath(replacement.TemplateGamePath, gamePath) && mat.Textures.All(t => t.IsShared)
+        // mod keeps its own file (or the game's) until something is changed. An option's own copy of the
+        // mod's file in another place is written: the option has no file of its own there yet.
+        if (clones && !elsewhere && !translucent && !backfaces && PathNormalizer.SameGamePath(replacement.TemplateGamePath, gamePath) && mat.Textures.All(t => t.IsShared)
             && SameTextures(template, textures))
         {
             _report.Add(WriteOutcome.Skipped, label, gamePath, "no changes from the original material yet", target);

@@ -360,6 +360,23 @@ internal static class ModMetadata
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or System.Text.Json.JsonException) { return false; }
     }
 
+    /// <summary>Whether a DefaultData, group, option or container of <paramref name="meta"/> maps <paramref name="gamePath"/> to a file, an off option's too.</summary>
+    internal static bool MapsGamePath(JsonObject meta, string gamePath) =>
+        AnimationMappingContainers(meta).Any(files => files.Any(pair => SameGamePath(pair.Key, gamePath)));
+
+    /// <summary>
+    /// Whether every DefaultData, group, option or container of <paramref name="meta"/> that maps <paramref name="gamePath"/> to
+    /// <paramref name="file"/> maps <paramref name="ownerGamePath"/> to <paramref name="ownerFile"/> too: the file goes only with that owner's
+    /// file, so writing it over changes nothing another option plays. False when none maps it there.
+    /// </summary>
+    internal static bool MappedOnlyBeside(JsonObject meta, string gamePath, string file, string ownerGamePath, string ownerFile)
+    {
+        static bool Maps(JsonObject files, string path, string to) => files.Any(pair => SameGamePath(pair.Key, path) &&
+            string.Equals(NormalizedModFile(JsonString(pair.Value)), NormalizedModFile(to), StringComparison.OrdinalIgnoreCase));
+        var holders = AnimationMappingContainers(meta).Where(files => Maps(files, gamePath, file)).ToList();
+        return holders.Count > 0 && holders.All(files => Maps(files, ownerGamePath, ownerFile));
+    }
+
     /// <summary>
     /// The mod's meta.json, read under the gate every writer of it takes, for several questions of one save
     /// (<see cref="OwnerContainersMap"/>); null when it can't be read. Reads a file: off the framework thread.

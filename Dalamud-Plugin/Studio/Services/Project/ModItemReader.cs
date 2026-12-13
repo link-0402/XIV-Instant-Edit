@@ -132,6 +132,24 @@ internal static class ModItemReader
         private readonly List<(OptionRef Option, JObject Body, ParsedManipulation Parsed)> _manipulations = new();
         private readonly Dictionary<uint, IReadOnlyList<(OptionRef Option, string Identity)>> _manipulationsByItem = new();
         private readonly HashSet<string> _effectFiles = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The nodes an item took (its models and materials, and the files of its options' texture changes).</summary>
+        private readonly HashSet<ResourceNode> _taken = new();
+
+        /// <summary>The files read as variants of a model or texture.</summary>
+        private readonly HashSet<ResourceNode> _variantNodes = new();
+
+        /// <summary>The files some item's slot reads as its own: never another slot's change.</summary>
+        private readonly HashSet<ResourceNode> _slotFiles = new();
+
+        /// <summary>The place and path of each file read as a slot's own or as a change, across every item: one slot has each.</summary>
+        private readonly HashSet<(OptionRef Place, string Path)> _claimed = new();
+
+        /// <summary>Each item's reading of its slots' changes, run once every item's own slots are known.</summary>
+        private readonly List<Action> _readChanges = new();
+
+        /// <summary>The options of the mod's Single and Multi groups: with the default files, the places the window has.</summary>
+        private readonly HashSet<OptionRef> _places = new();
         private ResourceGraph? _graph;
 
         public Reader(PenumbraModMeta meta, IReadOnlyList<AddedItem> added, IItemCatalog catalog)
@@ -140,6 +158,9 @@ internal static class ModItemReader
             _added = added;
             _catalog = catalog;
             _ids = new PackIds(meta.Groups);
+            foreach (var group in meta.Groups.Where(g => g.Type is ModGroupType.Single or ModGroupType.Multi))
+                foreach (var option in group.Options.Concat(group.FileSets))
+                    _places.Add(option.Ref);
             foreach (var item in added)
                 foreach (var path in item.Models)
                     if (ModelNaming.Parse(path) is { } info && SetSlot(info.Path, info) is { } key)
@@ -168,6 +189,10 @@ internal static class ModItemReader
                     DraftFor(subject);
 
             var items = _order.Select(Build).ToList();
+            foreach (var read in _readChanges)
+                read();
+            // An entry whose every file an item took (an option's texture read as a change) is the items' now.
+            _otherRoots.RemoveAll(id => graph.Roots.FirstOrDefault(r => r.Id == id) is { Nodes.Count: > 0 } root && root.Nodes.TrueForAll(_taken.Contains));
             var partToggles = new Dictionary<uint, string>();
             var kept = new List<ModGroupView>();
             foreach (var group in _meta.Groups)
@@ -180,6 +205,11 @@ internal static class ModItemReader
                 foreach (var key in toggled)
                     partToggles.TryAdd(key, group.Id);
             }
+            // The Parts group a build or a save made for an item (the mod's own toggle group says nothing of how one is set up).
+            foreach (var item in items)
+                if (item.Subject is GearSubject gear && partToggles.TryGetValue(item.Key, out var toggles) && Guid.TryParse(toggles, out var toggleId)
+                    && toggleId == PartToggleGroups.IdFor(gear.Item.Slot, gear.Item.ModelId))
+                    item.Meta.Parts = PartsSetup(toggles, PartToggleGroups.NamingName(items, item));
 
             var groups = _meta.Groups.Where(g => g.Type is ModGroupType.Single or ModGroupType.Multi).Select(g =>
             {
@@ -232,6 +262,7 @@ internal static class ModItemReader
                 draft.Model ??= info;
                 if (!draft.Roots.Contains(root.Id))
                     draft.Roots.Add(root.Id);
+                _taken.Add(node);
                 taken++;
             }
 
@@ -253,6 +284,7 @@ internal static class ModItemReader
                 draft.Model ??= info;
                 if (!draft.Roots.Contains(root.Id))
                     draft.Roots.Add(root.Id);
+                _taken.Add(node);
                 taken++;
             }
 
@@ -406,7 +438,7 @@ internal static class ModItemReader
                 return item;
             }
 
-            // One model in every option of a single-choice group is one entry with a variant per option.
+            // One model in every option of a single-choice group (and not in the default files) is one entry with a variant per option.
             var variants = new List<(ModGroupView Group, List<ResourceNode> Nodes)>();
             foreach (var samePath in draft.Models.Where(HasFile).GroupBy(n => n.GamePath, StringComparer.OrdinalIgnoreCase))
                 if (VariantsOf(samePath) is { } set)
@@ -420,6 +452,8 @@ internal static class ModItemReader
             item.Meta.Option = _ids.Place(itemPlace);
 
             var materials = new Materials(this, draft.Subject is FeatureSubject feature ? feature.Race.RaceCode : MaterialNaming.BaseRaceCode(PlayerGender.Male), itemPlace);
+            materials.Expect(draft.Models.SelectMany(n => n.Children).Select(c => c.Node)
+                .Where(n => n.Kind == ResourceKind.Material && HasFile(n)).Concat(draft.Materials));
             // One entry per variant set (a game path), not per group: a group may carry several races' models.
             var emitted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var node in draft.Models)
@@ -455,8 +489,15 @@ internal static class ModItemReader
                 materials.Add(material);
             foreach (var material in draft.GameMaterials)
                 materials.AddGame(material, draft.Textures);
-            item.Materials = materials.Setups;
-            ReadMeta(item, draft);
+            item.Materials = materials.Finish(item.Models);
+            // A race's model in another place is that place's own copy of the item's own one (the one with the item, else the first).
+            foreach (var race in item.Models.Where(m => !m.UseVariants).GroupBy(m => m.RaceGender))
+            {
+                var own = race.FirstOrDefault(m => m.Option == null) ?? race.First();
+                foreach (var copy in race.Where(m => m != own))
+                    copy.IsOptionCopy = true;
+            }
+            ReadMeta(item, draft, itemPlace);
             ReadEffect(item, draft, itemPlace);
             return item;
         }
@@ -497,13 +538,24 @@ internal static class ModItemReader
         }
 
         /// <summary>
-        /// The EQP, EST and EQDP entries the mod has for the item's set and slot, from any of its options;
-        /// each of those and of its IMC entries is one the item holds (<see cref="ModItems.ManipulationsByItem"/>).
+        /// The EQP, EST and EQDP entries the mod has for the item's set and slot; each of those and of its IMC
+        /// entries is one the item holds (<see cref="ModItems.ManipulationsByItem"/>). EQP and EST entries in the
+        /// item's place are its own, those of another place that place's (<see cref="ItemMeta.InPlaces"/>), and those of
+        /// the default files the item's own of a kind its place has none of; EQDP entries are read from any option.
         /// </summary>
-        private void ReadMeta(PortItem item, Draft draft)
+        private void ReadMeta(PortItem item, Draft draft, OptionRef itemPlace)
         {
             if (draft.Model is not { } model)
                 return;
+            // A place's own rows; one with no EQP entry of its own keeps the item's, as one made in the window does.
+            var ownEqp = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            PlaceMeta RowsIn(OptionRef option)
+            {
+                var place = _ids.Place(option);
+                if (item.Meta.In(place) is not { } rows)
+                    item.Meta.InPlaces.Add(rows = new PlaceMeta { Place = place });
+                return rows;
+            }
             var holds = new List<(OptionRef Option, string Identity)>();
             _manipulationsByItem[item.Key] = holds;
             bool gear = model.Kind is GameModelKind.Equipment or GameModelKind.Accessory;
@@ -530,21 +582,47 @@ internal static class ModItemReader
                     holds.Add((option, parsed.Identity));
                 switch (parsed.Type)
                 {
-                    case MetaType.Eqp when gear && onSet && item.Meta.EqpEntry == null
+                    case MetaType.Eqp when gear && onSet
                                         && SlotInfo.TryFromPenumbra(body.Value<string>("Slot"), out var slot) && slot == model.Slot
                                         && ulong.TryParse(body["Entry"]?.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var eqp):
-                        item.Meta.EqpEntry = eqp;
+                        if (option == itemPlace || !IsPlace(option))
+                            item.Meta.EqpEntry ??= eqp;
+                        else if (ownEqp.Add(_ids.Place(option)))
+                        {
+                            var rows = RowsIn(option);
+                            rows.EqpEntry = eqp;
+                            rows.OwnEqp = true;
+                        }
                         break;
                     case MetaType.Est when estSlot != null && onSet
                                         && string.Equals(body.Value<string>("Slot"), estSlot, StringComparison.OrdinalIgnoreCase)
                                         && RaceInfo.TryFromPenumbra(body.Value<string>("Race"), body.Value<string>("Gender"), out var race):
-                        item.Meta.EstByRace.TryAdd(race.ToString("D4", CultureInfo.InvariantCulture), (ushort)JsonNumbers.GetInt(body["Entry"], 0));
+                        (option == itemPlace || !IsPlace(option) ? item.Meta.EstByRace : RowsIn(option).EstByRace)
+                            .TryAdd(race.ToString("D4", CultureInfo.InvariantCulture), (ushort)JsonNumbers.GetInt(body["Entry"], 0));
                         break;
                     case MetaType.Eqdp when gear && parsed.Eqdp is { HasModel: false } eqdp && eqdp.SetId == model.PrimaryId && eqdp.Slot == model.Slot:
                         item.Meta.VanillaModelsOff.Add(eqdp.Race.ToString("D4", CultureInfo.InvariantCulture));
                         break;
                 }
             }
+            // An item in an option whose option has no rows of a kind takes the default files' rows of that kind as its own.
+            if (item.Meta.In(PackPlace.Default) is { } under)
+            {
+                if (item.Meta.EqpEntry == null && ownEqp.Remove(PackPlace.Default))
+                {
+                    item.Meta.EqpEntry = under.EqpEntry;
+                    (under.EqpEntry, under.OwnEqp) = (null, false);
+                }
+                if (item.Meta.EstByRace.Count == 0)
+                {
+                    foreach (var (race, id) in under.EstByRace)
+                        item.Meta.EstByRace[race] = id;
+                    under.EstByRace.Clear();
+                }
+                if (under.EstByRace.Count == 0 && !ownEqp.Contains(PackPlace.Default))
+                    item.Meta.InPlaces.Remove(under);
+            }
+            // A place with rows but no EQP of its own keeps none: the item's applies there underneath (PlaceMeta.OwnEqp).
             if (model.Kind == GameModelKind.Hair)
                 foreach (var file in _meta.AllFiles())
                     if (HairSkeletonPath.Match(file.GamePath) is { Success: true } match)
@@ -600,12 +678,38 @@ internal static class ModItemReader
             return _order.Where(d => d.Model is { } model && MetaManipulations.Targets(imc, model)).Select(d => d.Subject.Key).ToList();
         }
 
+        /// <summary>
+        /// How a Parts group made here is set up, as the item keeps it (normalised: null for the group as made by default): its
+        /// name, each option's name by the letter its attribute bit stands for, and the options not picked by default as off.
+        /// </summary>
+        private PartToggleSetup? PartsSetup(string groupId, string itemName)
+        {
+            if (_meta.CopyGroup(groupId) is not { } json || json["Options"] is not JArray options)
+                return null;
+            long defaults = json["DefaultSettings"] is JValue { Type: JTokenType.Integer } picked ? (long)picked : 0;
+            var setup = new PartToggleSetup { Name = (string?)json["Name"] ?? string.Empty };
+            for (int i = 0; i < options.Count; i++)
+            {
+                int mask = JsonNumbers.GetInt((options[i] as JObject)?["AttributeMask"], 0);
+                if (BitOperations.PopCount((uint)mask) != 1)
+                    continue;
+                var letter = ((char)('a' + BitOperations.TrailingZeroCount(mask))).ToString();
+                setup.Parts[letter] = new PartSetup { Name = (string?)options[i]["Name"] ?? string.Empty, Off = i >= 63 || (defaults & (1L << i)) == 0 };
+            }
+            return PartToggleSetup.Normalised(setup, PartToggleGroups.DefaultName(itemName));
+        }
+
         // ── Places and variants ──────────────────────────────────────────────
 
-        /// <summary>The nodes of one file that every option of a single-choice group carries, in option order.</summary>
+        /// <summary>
+        /// The nodes of one file that every option of a single-choice group carries, in option order. None when
+        /// the default files carry it too: each option's file is then its own copy, or a change.
+        /// </summary>
         private (ModGroupView Group, List<ResourceNode> Nodes)? VariantsOf(IEnumerable<ResourceNode> sameFile)
         {
             var nodes = sameFile.Where(HasFile).ToList();
+            if (nodes.Exists(n => n.Option.IsDefault))
+                return null;
             foreach (var group in _meta.Groups)
             {
                 if (group.Type != ModGroupType.Single || group.FileSets.Count < 2)
@@ -626,7 +730,10 @@ internal static class ModItemReader
         {
             // Each variant file's own option, for every set of the group (a group may carry several races' files).
             foreach (var node in nodes)
+            {
                 _variantOptions.TryAdd(SourceOf(node), node.Option);
+                _variantNodes.Add(node);
+            }
             if (!_keyedGroups.Add(group.Id))
                 return;
             var keys = PortSession.VariantKeys(nodes.Select(SourceOf).ToList());
@@ -658,6 +765,12 @@ internal static class ModItemReader
             int most = counts.Max(c => c.Count);
             return counts.Exists(c => c.Place.IsDefault && c.Count == most) ? OptionRef.Default : counts.First(c => c.Count == most).Place;
         }
+
+        /// <summary>
+        /// Whether an option is a place the window shows (the default files, or an option of a Single or Multi group): only
+        /// there can a file be an option's own copy or change; one of another group's (a Combining container) folds into the item's as before.
+        /// </summary>
+        private bool IsPlace(OptionRef option) => option.IsDefault || _places.Contains(option);
 
         /// <summary>A place as the builder saves it under what it belongs to: null when it is the same place.</summary>
         private string? Relative(OptionRef place, OptionRef parent) => place == parent ? null : _ids.Place(place);
@@ -694,14 +807,118 @@ internal static class ModItemReader
         };
 
         /// <summary>
-        /// An item's material set-ups, each race's copy of a material folded into one (named for
-        /// <c>raceCode</c>), with the slot each of its textures fills.
+        /// An item's material set-ups, each race's copy of a material in one place folded into one (named for
+        /// <c>raceCode</c>), with the slot each of its textures fills. A material of the same name in another
+        /// place is that place's own copy, after the item's own materials; one read from the same file as a
+        /// set-up's stays folded into it.
         /// </summary>
         private sealed class Materials(Reader reader, string raceCode, OptionRef itemPlace)
         {
-            private readonly Dictionary<string, int> _byName = new(StringComparer.OrdinalIgnoreCase);
+            /// <summary>Where a copy's index starts until <see cref="Finish"/> puts the copies after the item's own materials.</summary>
+            private const int CopyBase = 1 << 20;
 
+            private readonly Dictionary<(string Name, OptionRef Place), int> _byKey = new();
+            private readonly Dictionary<string, ResourceNode> _ownNode = new(StringComparer.OrdinalIgnoreCase);
+            private readonly List<MaterialSetup> _copies = new();
+            private readonly Dictionary<MaterialSetup, OptionRef> _placeOf = new(ReferenceEqualityComparer.Instance);
+            private readonly Dictionary<MaterialSetup, HashSet<string>> _files = new(ReferenceEqualityComparer.Instance);
+            private readonly Dictionary<TextureSlot, ResourceNode> _slotNodes = new(ReferenceEqualityComparer.Instance);
+
+            /// <summary>The item's own set-ups; with <see cref="Finish"/>, its copies after them.</summary>
             public List<MaterialSetup> Setups { get; } = new();
+
+            /// <summary>
+            /// The material files the item will read, so the own one of each name is known before any is read: the one
+            /// in the item's place, else the first in a place the window has, else the first.
+            /// </summary>
+            public void Expect(IEnumerable<ResourceNode> materials)
+            {
+                foreach (var material in materials)
+                {
+                    var name = NameOf(material);
+                    if (!_ownNode.TryGetValue(name, out var had)
+                        || had.Option != itemPlace && (material.Option == itemPlace || !reader.IsPlace(had.Option) && reader.IsPlace(material.Option)))
+                        _ownNode[name] = material;
+                }
+            }
+
+            /// <summary>
+            /// The set-ups, copies last with the models' links to them moved there, each copy's textures the original writes
+            /// shared, and the files other places have at an own slot's path read as that slot's changes.
+            /// </summary>
+            public List<MaterialSetup> Finish(List<RaceModelEntry> models)
+            {
+                int own = Setups.Count;
+                foreach (var copy in _copies)
+                {
+                    var place = _placeOf[copy];
+                    var originals = Setups.Where(s => string.Equals(s.Name, copy.Name, StringComparison.OrdinalIgnoreCase)).ToList();
+                    foreach (var slot in copy.Textures)
+                    {
+                        if (slot.IsShared || slot.UseVariants || string.IsNullOrWhiteSpace(slot.GamePath))
+                            continue;
+                        var path = PathNormalizer.GamePath(slot.GamePath);
+                        // A copy reads the original's texture from the default files; an original in an option has it written again in the copy's.
+                        bool elsewhere = _slotNodes.TryGetValue(slot, out var node) && node.Option != place;
+                        if (elsewhere || originals.Exists(o => _placeOf[o].IsDefault && o.Textures.Exists(t => !t.IsShared && !string.IsNullOrWhiteSpace(t.GamePath)
+                                                                                     && PathNormalizer.SameGamePath(t.GamePath, path))))
+                            Share(slot, path);
+                    }
+                }
+                Setups.AddRange(_copies);
+                if (_copies.Count > 0)
+                    ModelMaterialLinks.Remap(models, i => i >= CopyBase ? own + i - CopyBase : i);
+                reader._slotFiles.UnionWith(_slotNodes.Where(slot => !slot.Key.IsShared).Select(slot => slot.Value));   // a copy's shared slot leaves its file to the original's change
+                reader._readChanges.Add(() => ReadChanges(own));   // once every item's own files are known
+                return Setups;
+            }
+
+            /// <summary>A copy's slot made to read what is at <paramref name="path"/>, as a material pasted into an option reads its original's.</summary>
+            private static void Share(TextureSlot slot, string path)
+            {
+                slot.SharedGamePath = path;
+                slot.SharedFrom     = null;
+                slot.GamePath       = string.Empty;
+                slot.SourcePath     = string.Empty;
+                slot.Option         = null;
+                slot.UseWhiteDummy  = false;
+                slot.Changes.Clear();
+            }
+
+            /// <summary>
+            /// The file another place has at the path an own slot of the item's own materials writes: that slot's change there,
+            /// unless it is the slot's own file, any item's own file for a slot, a variant, or in a place the window doesn't have.
+            /// One path's files go to the first slot of any item that writes it. A placeholder takes none: its options' files
+            /// stay under Other files.
+            /// </summary>
+            private void ReadChanges(int own)
+            {
+                var claimed = reader._claimed;
+                for (int m = 0; m < own; m++)
+                {
+                    foreach (var slot in Setups[m].Textures)
+                    {
+                        if (slot.UseVariants || slot.UseWhiteDummy || slot.IsShared || string.IsNullOrWhiteSpace(slot.GamePath) || !_slotNodes.TryGetValue(slot, out var node))
+                            continue;
+                        var path = PathNormalizer.GamePath(slot.GamePath);
+                        if (!claimed.Add((node.Option, path)) || reader._graph is not { } graph)
+                            continue;
+                        foreach (var other in graph.FindAll(path))
+                        {
+                            if (!other.IsModContent || !HasFile(other) || other.Option == node.Option || !reader.IsPlace(other.Option) || reader._variantNodes.Contains(other)
+                                || reader._slotFiles.Contains(other)
+                                || string.Equals(other.DiskPath, node.DiskPath, StringComparison.OrdinalIgnoreCase) || !claimed.Add((other.Option, path)))
+                                continue;
+                            slot.Changes.Add(new TextureChange { Place = reader._ids.Place(other.Option), SourcePath = SourceOf(other) });
+                            reader._taken.Add(other);
+                        }
+                    }
+                }
+            }
+
+            private MaterialSetup At(int index) => index >= CopyBase ? _copies[index - CopyBase] : Setups[index];
+
+            private string NameOf(ResourceNode material) => MaterialNaming.WithRaceCode(Path.GetFileNameWithoutExtension(material.GamePath), raceCode);
 
             /// <summary>
             /// Which set-up each mesh uses: the one its material was folded into, or Keep for a material
@@ -740,9 +957,9 @@ internal static class ModItemReader
             {
                 var fileName = Path.GetFileNameWithoutExtension(material.GamePath);
                 var name = MaterialNaming.WithRaceCode(fileName, raceCode);
-                if (_byName.TryGetValue(name, out var index))
+                if (_byKey.TryGetValue((name, itemPlace), out var index))
                 {
-                    Setups[index].ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    At(index).ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
                     return;
                 }
                 var shaderType = material.ShaderPackage is { } shpk && ShaderInfo.FromShaderPack(shpk) is { } shader ? shader : ShaderType.Character;
@@ -759,7 +976,9 @@ internal static class ModItemReader
                         ? Slot(paths.Key, nodes, itemPlace)
                         : new TextureSlot { Type = paths.Key, Postfix = MaterialNaming.DefaultPostfix(paths.Key), SharedGamePath = path });
                 }
-                _byName[name] = Setups.Count;
+                _byKey[Key(name, itemPlace)] = Setups.Count;
+                _placeOf[setup] = itemPlace;
+                _files[setup] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 Setups.Add(setup);
             }
 
@@ -767,11 +986,26 @@ internal static class ModItemReader
             {
                 var fileName = Path.GetFileNameWithoutExtension(material.GamePath);
                 var name = MaterialNaming.WithRaceCode(fileName, raceCode);
-                if (_byName.TryGetValue(name, out var index))
+                if (_byKey.TryGetValue(Key(name, material.Option), out var index))
                 {
-                    Setups[index].ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    At(index).ModPaths.TryAdd(RaceCodeIn(fileName), material.GamePath);
+                    _files[At(index)].Add(material.DiskPath);
                     return index;
                 }
+                // A copy in another place: the own one of its name is read first, where it would be without copies.
+                if (_ownNode.TryGetValue(name, out var ownNode) && ownNode.Option != material.Option && !_byKey.ContainsKey(Key(name, ownNode.Option)))
+                    IndexOf(ownNode);
+                // The same file as a set-up of its name (an option pointing at the default files' .mtrl), or a place the
+                // window doesn't have, is that set-up (the item's own first).
+                var same = _byKey.Where(k => k.Key.Name == Key(name, material.Option).Name).Select(k => k.Value).Order().ToList();
+                int hit = same.FindIndex(at => _files[At(at)].Contains(material.DiskPath) || !reader.IsPlace(material.Option));
+                if (hit >= 0)
+                {
+                    _byKey[Key(name, material.Option)] = same[hit];
+                    return same[hit];
+                }
+                bool copy = same.Count > 0;
+
                 var shaderType = material.ShaderPackage is { } shpk && ShaderInfo.FromShaderPack(shpk) is { } shader ? shader : ShaderType.Character;
                 var setup = new MaterialSetup
                 {
@@ -780,6 +1014,8 @@ internal static class ModItemReader
                     ModShader  = shaderType,
                     FromMod    = material.GamePath,
                     Option     = reader.Relative(material.Option, itemPlace),
+                    IsOptionCopy = copy,
+                    CopiedFrom   = copy ? reader._ids.Place(material.Option) : null,   // its own file, read from there
                 };
                 // A material being made here is set up as it was made: its file is not read until it is written.
                 if (material.Replacement is { Removes: false, Authored: { } made })
@@ -793,10 +1029,24 @@ internal static class ModItemReader
                 }
                 setup.ModPaths[RaceCodeIn(fileName)] = material.GamePath;
                 setup.Textures.AddRange(Textures(material));
-                _byName[name] = Setups.Count;
-                Setups.Add(setup);
-                return Setups.Count - 1;
+                _placeOf[setup] = material.Option;
+                _files[setup] = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { material.DiskPath };
+                if (copy)
+                {
+                    _copies.Add(setup);
+                    index = CopyBase + _copies.Count - 1;
+                }
+                else
+                {
+                    Setups.Add(setup);
+                    index = Setups.Count - 1;
+                }
+                _byKey[Key(name, material.Option)] = index;
+                return index;
             }
+
+            /// <summary>A set-up's key: its name in any case, and the place it is read in.</summary>
+            private static (string Name, OptionRef Place) Key(string name, OptionRef place) => (name.ToLowerInvariant(), place);
 
             /// <summary>A slot per texture role the material uses, the first texture of each role; a texture in every option of a group is its variants.</summary>
             private IEnumerable<TextureSlot> Textures(ResourceNode material)
@@ -809,10 +1059,13 @@ internal static class ModItemReader
                     yield return Slot(nodes.Key, nodes.ToList(), material.Option);
             }
 
-            /// <summary>The slot of one role, read from the first of its textures; a texture in every option of a group is its variants.</summary>
+            /// <summary>
+            /// The slot of one role, read from the first of its textures (the one in the material's place, when there is one);
+            /// a texture in every option of a group is its variants.
+            /// </summary>
             private TextureSlot Slot(TextureType type, List<ResourceNode> nodes, OptionRef materialPlace)
             {
-                var first = nodes[0];
+                var first = nodes.Find(n => n.Option == materialPlace) ?? nodes[0];
                 var slot = new TextureSlot
                 {
                     Type     = type,
@@ -846,10 +1099,12 @@ internal static class ModItemReader
                         slot.Compression = compression;
                     slot.UseWhiteDummy = header is { Width: 16, Height: 16 };
                 }
+                if (!slot.UseVariants && HasFile(first))
+                    _slotNodes[slot] = first;
                 return slot;
             }
 
-            /// <summary>The slot a texture was made from, at the path, role and place the mod has it.</summary>
+            /// <summary>The slot a texture was made from, at the path, role and place the mod has it; other places' files are read after.</summary>
             private static TextureSlot MadeSlot(TextureSlot read, TextureSlot made)
             {
                 var slot = made.Clone();
@@ -860,6 +1115,7 @@ internal static class ModItemReader
                 slot.UseVariants    = false;
                 slot.VariantGroup   = null;
                 slot.VariantPaths   = new List<string>();
+                slot.Changes.Clear();
                 return slot;
             }
 

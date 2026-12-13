@@ -56,7 +56,7 @@ internal static class MaterialFit
     /// named as one, else the one <paramref name="hairAlphaFor"/> finds for the material's name (the diffuse's own alpha without one). A hair's mask the stash has
     /// nothing for is made at its diffuse's size (see <see cref="HairMask"/>). Gear and weapon materials with a diffuse are
     /// listed as candidates to be made dyeable from it, with the part masks the stash found for them (see <see cref="DyeableFit"/>);
-    /// none is made dyeable here.
+    /// none is made dyeable here. Gear materials start Translucent and showing their backfaces (see <see cref="MaterialSetup.NewGearDefaults"/>).
     /// </summary>
     public static MaterialFitResult Fit(IReadOnlyList<string> meshMaterials, Func<string, FoundTextures> texturesFor,
         PortSubject subject, RaceGender? namingRace, MaterialPreset? otherPreset, Func<string, string?>? hairAlphaFor = null)
@@ -75,6 +75,7 @@ internal static class MaterialFit
                 ? otherPreset
                 : Preset(found.ContainsKey(TexturePurpose.Diffuse) ? GearWithDiffusePreset : GearPreset);
             var material = MaterialSetup.FromPreset(preset, subject.DefaultMaterialName(i + 1, namingRace));
+            MaterialSetup.NewGearDefaults(material);
 
             // The preset's slots only: a hair has no use for the stash's diffuse, and its normal is made from that diffuse below.
             var slots = material.Textures.Select(t => t.Type).Where(t => material.ShaderType != ShaderType.Hair || t != TextureType.Normal).ToList();

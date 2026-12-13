@@ -18,10 +18,33 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.0.1";
+    public const string CurrentVersion = "3.0.2";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.0.2",
+            Highlight("Mod Browser: an option can have its own model, material, texture or skeleton entry. Select the option to see what it changes."),
+            Entry("Mod Browser: the build window has Undo and Redo (Ctrl+Z, Ctrl+Y), and its Files view shows every file Build will write."),
+            Entry("Mod Browser: Ctrl and the mouse wheel zoom the node views, and columns widen to fit long names."),
+            Entry("Mod windows: a group can be switched between single and multiple, and files added to an option get their game paths from the mod's other files."),
+            Entry("Mod Browser: the Parts group made from a model's part tags can be named, set up and left out."),
+            Entry("Mod Browser: gear materials set up from a model start translucent and show their backfaces."),
+            Entry("Mod Browser: Clean up moves what every option of a group shares into the default files, then keeps one copy of each file where Penumbra keeps it. Files another program has open stay where they are."),
+            Entry("Mod Browser: a gear model you change shows on your character right away, and placeholder textures no longer warn that they are skipped."),
+            Entry("Texture Editor: add overlays from image files, paint on them, and mirror them to the other side of your body or face."),
+            Entry("Textures you edit in your image editor stay connected when Instant Edit's own tools rewrite them."),
+            Entry("On Screen: hover the VRAM or triangle count to see what each item costs, largest first."),
+            Entry("Make face asymmetric: Automatically writes straight into your mods, with a save history row."),
+            Entry("Save history: undo also removes the files a save added to a mod."),
+            Entry("Animations: a moving face saved from Edit face plays whole on its emote, such as /smile."),
+            Entry("Animations: the Timeline's Slappy button pairs you and your partners in Slappy & Grabby."),
+            Entry("Physics: Fit to my body keeps its butt balls clear of where your skirt hangs, so skirts no longer crumple."),
+            Entry("Physics: re-saves into your own mod show up in the save history."),
+            Entry("Hair skeletons: a bun chain keeps buns and topknots upright while they wobble."),
+            Entry("Material editor: Sway goes up to 300 and Sway limit up to 10 cm."),
+            Entry("Blender add-on: Hair Wind, an export option that lets hanging hair sway in the wind, with a Wind Strength setting."),
+            Entry("Blender add-on: variants and sizes saved into a new Penumbra group swap only the model, so the mod's other options still change its materials and textures."),
+            Entry("Blender add-on: works with Blender 5.3 and later.")),
         Release("3.0.1",
             Highlight("Animations: three new bone layers."),
             Entry("A jiggle layer makes breasts, butt and belly bounce as the body moves.", 1),

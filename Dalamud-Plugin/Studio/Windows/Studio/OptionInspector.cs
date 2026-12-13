@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
@@ -6,6 +7,7 @@ using InstantEdit.Studio.Models;
 using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
+using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Studio;
@@ -157,9 +159,36 @@ internal sealed class OptionInspector
         }
     }
 
-    public void DrawGroup(ModGroupView group)
+    /// <summary>
+    /// A Parts group made from a model's part tags (see <see cref="PartsGroupView"/>) and the window's edits of it, by its id; null for
+    /// any other group. Set by the window.
+    /// </summary>
+    public Func<string, (PartsGroupView View, PartsGroupEdits Edits)?>? PartsOf { get; set; }
+
+    /// <summary>
+    /// A Parts group made from a model's part tags, in the mod or not yet: its panel, with the part at <paramref name="selectedPart"/>
+    /// highlighted (-1 for none). False, with nothing drawn, for any other group.
+    /// </summary>
+    public bool DrawParts(string groupId, int selectedPart)
+    {
+        if (PartsOf?.Invoke(groupId) is not { } parts)
+            return false;
+        using (LinkUi.Fonts.Title())
+            ImGui.TextUnformatted(parts.View.Name);
+        ImGui.TextColored(Theme.Muted, ResourceStyle.GroupTypeHelp(ModGroupType.Imc));
+        ImGui.Separator();
+        ImGui.Spacing();
+        PartsGroupPanel.DrawInspector(parts.View, selectedPart, parts.Edits);
+        return true;
+    }
+
+    /// <param name="selectedPart">For a Parts group, the part picked on the left; -1 for none.</param>
+    public void DrawGroup(ModGroupView group, int selectedPart = -1)
     {
         if (_session.Project is not { } project)
+            return;
+        // A Parts group is named and set up through its items, in its panel: a rename here would read as changed elsewhere.
+        if (DrawParts(group.Id, selectedPart))
             return;
         var meta = project.Meta;
         Sync(meta, $"grp:{group.Id}", group.Name, string.Empty);
@@ -183,7 +212,24 @@ internal sealed class OptionInspector
                 _session.RenameGroup(group.Id, _name);
         }
         Lu.Tooltip("Collections store selections by group name, so renaming may reset them.");
-        Lu.LabeledValue("Selection type", ResourceStyle.GroupTypeLabel(group.Type), ResourceStyle.GroupTypeHelp(group.Type));
+        if (group.Type is ModGroupType.Single or ModGroupType.Multi)
+        {
+            bool multi = group.Type == ModGroupType.Multi;
+            Lu.Label("Selection type", "Single: one option at a time. Multiple: any number, up to 32 options.");
+            if (ImGui.RadioButton("single##groupsingle", !multi) && multi)
+                _editor.SetGroupType(group.Id, ModGroupType.Single);
+            ImGui.SameLine();
+            var whyNot = meta.WhyNotMulti(group);
+            using (Lu.Disabled(whyNot != null))
+            {
+                if (ImGui.RadioButton("multiple##groupmulti", multi) && !multi)
+                    _editor.SetGroupType(group.Id, ModGroupType.Multi);
+            }
+            if (whyNot != null)
+                Lu.Tooltip(whyNot);
+        }
+        else
+            Lu.LabeledValue("Selection type", ResourceStyle.GroupTypeLabel(group.Type), ResourceStyle.GroupTypeHelp(group.Type));
 
         ImGui.Spacing();
         Lu.SectionHeader(group.Type == ModGroupType.Combining ? $"Combinations ({group.FileSets.Count})" : $"Options ({group.Options.Count})");

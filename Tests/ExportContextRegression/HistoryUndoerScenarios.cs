@@ -532,6 +532,49 @@ internal static class HistoryUndoerScenarios
         var unbacked = Entry(HistorySource.Heels, material with { BackupName = "" });
         Require(Refusal(() => undoer.CheckAsync(unbacked, null, false, CancellationToken.None)) == "No backup for ring.mtrl.",
             "history undoers: a preview-family file with no backup refuses");
+
+        // A file the save added (no before-hash, no backup) goes back through the added-file undo, after the restore of the others.
+        var calls = new List<string>();
+        string? restoreFails = null;
+        var adds = new PreviewUndoer(pairs => { calls.Add($"check {pairs.Count}"); return Task.CompletedTask; },
+            pairs =>
+            {
+                calls.Add($"restore {pairs.Count}");
+                return restoreFails is null ? NoWarnings : Task.FromException<IReadOnlyList<string>>(new IOException(restoreFails));
+            }, _ => "DD",
+            files => { calls.Add($"check added {files.Count} {files[0].RelativePath}"); return Task.CompletedTask; },
+            (files, at) =>
+            {
+                calls.Add($"undo added {files.Count} {at == T0}");
+                return Task.FromResult<IReadOnlyList<string>>(["ring_n.tex couldn't be deleted."]);
+            });
+        var addedFile = File("Ring Mod", "chara/ring_n.tex", "", "EE") with { BackupTargetId = "", BackupName = "" };
+        var mixed = Entry(HistorySource.FaceAsymmetry, material, addedFile);
+        adds.CheckAsync(mixed, null, false, CancellationToken.None).GetAwaiter().GetResult();
+        var addedWarnings = new List<string>();
+        adds.UndoAsync(mixed, null, false, CancellationToken.None, addedWarnings).GetAwaiter().GetResult();
+        Require(calls.SequenceEqual(["check 1", "check added 1 chara/ring_n.tex", "restore 1", "undo added 1 True"]) &&
+                addedWarnings.SequenceEqual(["ring_n.tex couldn't be deleted."]),
+            "history undoers: a preview row's files are all checked, then the others restored, then its added files taken back: " + string.Join(", ", calls));
+
+        calls.Clear();
+        restoreFails = "The backup is locked.";
+        Require(Refusal(() => adds.UndoAsync(mixed, null, false, CancellationToken.None)) == restoreFails && calls.SequenceEqual(["restore 1"]),
+            "history undoers: a restore that fails leaves the added files and their mappings alone: " + string.Join(", ", calls));
+        restoreFails = null;
+
+        calls.Clear();
+        var addsOnly = Entry(HistorySource.SkinSeam, addedFile);
+        adds.CheckAsync(addsOnly, null, false, CancellationToken.None).GetAwaiter().GetResult();
+        adds.UndoAsync(addsOnly, null, false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(calls.SequenceEqual(["check added 1 chara/ring_n.tex", "undo added 1 True"]),
+            "history undoers: a row that only added files takes them back, with no restore: " + string.Join(", ", calls));
+        Require(Refusal(() => undoer.CheckAsync(addsOnly, null, false, CancellationToken.None)) == "No backup for ring_n.tex.",
+            "history undoers: without the added-file undo an added file refuses");
+
+        calls.Clear();
+        adds.CheckAsync(Entry(HistorySource.Material, material with { BeforeHash = "" }), null, false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(calls.SequenceEqual(["check 1"]), "history undoers: a file with a backup is restored, whatever its before-hash");
     }
 
     private static void CheckImported()

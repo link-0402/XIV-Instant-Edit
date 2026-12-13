@@ -4,8 +4,11 @@ using InstantEdit.Studio.Services.Project;
 
 namespace InstantEdit.Studio.Windows.Studio;
 
-/// <summary>What the centre of an open mod's window shows: the entry picked on the left, the item picked there as its set-up, or every file of the mod.</summary>
-internal enum LiveCanvas { Root, ItemSetUp, Files }
+/// <summary>
+/// What the centre of an open mod's window shows: the entry picked on the left, the item picked there as its set-up, every
+/// file of the mod, or what the option picked there changes in the items.
+/// </summary>
+internal enum LiveCanvas { Root, ItemSetUp, Files, OptionSetUp }
 
 /// <summary>Which pick the window lets go of this frame.</summary>
 [Flags]
@@ -31,7 +34,14 @@ internal sealed class LiveFocus
     /// <summary>The node picked in the Files half. It is a pick of its own: the item or entry picked on the left stays.</summary>
     public string? File { get; set; }
 
-    public LiveCanvas Canvas => Files ? LiveCanvas.Files : Item == 0 ? LiveCanvas.Root : LiveCanvas.ItemSetUp;
+    /// <summary>Whether an option the items can be placed in is picked on the left: Set-up then shows what it changes in the items.</summary>
+    public bool OptionPicked { get; set; }
+
+    public LiveCanvas Canvas
+        => Files ? LiveCanvas.Files : Item != 0 ? LiveCanvas.ItemSetUp : OptionPicked ? LiveCanvas.OptionSetUp : LiveCanvas.Root;
+
+    /// <summary>The item set-up's pick, as <see cref="Track"/> takes it: none while the part picked is one seen from an option's view.</summary>
+    public static uint PickedItem(uint selected, string? selectedIn) => selectedIn != null ? 0 : selected;
 
     /// <summary>
     /// Called once per frame with the item and the entry picked (0 and null for none); says which of

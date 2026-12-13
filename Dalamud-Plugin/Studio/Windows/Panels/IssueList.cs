@@ -39,6 +39,15 @@ internal static class IssueList
             Lu.Icon(IconFor(issue.Severity), LocalWidgets.SeverityColor(issue.Severity));
             ImGui.SameLine();
 
+            // A problem with a clear remedy offers it before its text, so the row stays one click target.
+            if (issue.Fix is { } fix)
+            {
+                if (ImGui.SmallButton("Fix"))
+                    fix.Apply();
+                Lu.Tooltip(fix.Tip);
+                ImGui.SameLine();
+            }
+
             if (ImGui.Selectable($"{issue.Message}##issue", false, ImGuiSelectableFlags.None))
             {
                 focus(issue.Target);

@@ -132,6 +132,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         fileName = Path.GetFileName(openRequest.GamePath);
         objectIndex = actor.Entity is { } entity ? entity.ObjectIndex : -1;
         WindowName = $"Texture Editor: {fileName}{WindowId}";
+        textureIsNormal = OverlayLayer.IsNormalPath(openRequest.GamePath);
         LoadMaskSources(MaskInputsFor(row, actor));
         var opened = generation;
         opening = Task.Run(() =>
@@ -160,6 +161,11 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         fullBuffer = null;
         liveFailed = false;
         closeAfterSave = false;
+        overlayReading = null;
+        overlayPicked = null;
+        paintTarget = null;
+        textureIsNormal = false;
+        mirrorLayout = MirrorLayoutKind.Unknown;
         DropEdits();
         DropMasks();
         DropCanvas();
@@ -236,6 +242,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         }
         HandleShortcuts();
         PollFill();
+        PumpOverlays(doc);
         PumpLive(doc);
         PumpMasks(doc);
         var footer = ImGui.GetFrameHeightWithSpacing() + ImGui.GetStyle().ItemSpacing.Y * 2 + (message.Length > 0 ? ImGui.GetTextLineHeightWithSpacing() : 0);
@@ -296,7 +303,7 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - buttons));
         DrawUndoButtons();
         ImGui.SameLine(0, Theme.Gap);
-        var idle = saving == null && opening == null && filling == null && stroke == null;
+        var idle = saving == null && opening == null && filling == null && stroke == null && overlayReading == null;
         using (ImRaii.Disabled(!idle || !doc.Dirty))
         {
             if (ImGui.Button("Revert"))
@@ -332,7 +339,8 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
     /// </summary>
     private void Save()
     {
-        if (document is not { } doc || session is not { } id || request is not { } saveRequest || saving != null || filling != null || stroke != null)
+        if (document is not { } doc || session is not { } id || request is not { } saveRequest || saving != null || filling != null || stroke != null
+            || overlayReading != null)
             return;
         var snapshot = doc.Snapshot();
         var width = doc.Original.Width;
@@ -433,8 +441,8 @@ internal sealed partial class TextureEditorWindow : LinkUi.ToolWindow, IDisposab
             return;
         Lu.HintWrapped($"{fileName} has unsaved changes.");
         ImGui.Spacing();
-        // A fill still running would make Save do nothing.
-        using (ImRaii.Disabled(filling != null))
+        // A fill or an overlay read still running would make Save do nothing.
+        using (ImRaii.Disabled(filling != null || overlayReading != null))
             if (ImGui.Button("Save"))
             {
                 closeAfterSave = pendingOpen is null;

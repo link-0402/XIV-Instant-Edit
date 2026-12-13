@@ -120,6 +120,26 @@ internal sealed class FilePick
     /// <summary>An item's files, by the option carrying each and its game path.</summary>
     public static FilePick ForFiles(string key, IEnumerable<(OptionRef Option, string GamePath)> files) => new(key, true, files, []);
 
+    /// <summary>The files a build writes for an item of the pack.</summary>
+    public static FilePick ForBuildItem(uint item, IEnumerable<PlannedFile> plan)
+        => ForFiles("item:" + item, plan.Where(file => file.Item == item).Select(Of));
+
+    /// <summary>
+    /// The files a build writes into a place of the pack (<see cref="PackPlace"/>), its row lit on them. The
+    /// default files hold most of a pack, so they only highlight theirs.
+    /// </summary>
+    public static FilePick ForBuildPlace(string place, IEnumerable<PlannedFile> plan, Func<string, NodePlace> placeOf)
+        => new("opt:" + place, place.Length > 0, plan.Where(file => file.Place == place).Select(Of), [placeOf(place).Key]);
+
+    /// <summary>The files a build writes into the options of a group of the pack, their rows lit.</summary>
+    public static FilePick ForBuildGroup(Guid group, IEnumerable<PlannedFile> plan, Func<string, NodePlace> placeOf)
+    {
+        var files = plan.Where(file => PackPlace.TryParse(file.Place, out var of, out _) && of == group).ToList();
+        return new("grp:" + group, true, files.Select(Of), files.Select(file => placeOf(file.Place).Key).Distinct(StringComparer.Ordinal));
+    }
+
+    private static (OptionRef Option, string GamePath) Of(PlannedFile file) => (OptionRef.Parse(file.Place), file.GamePath);
+
     /// <summary>Every file of the mod listed under the entries by kind <paramref name="rootIds"/>; an entry that is gone lists none.</summary>
     public static FilePick ForRoots(string key, IEnumerable<string> rootIds, ResourceGraph graph)
     {
@@ -261,6 +281,102 @@ internal static class FileSceneBuilder
     /// names, each with the places using it. <paramref name="pick"/> marks the files of what is picked on the left.
     /// </summary>
     public static FilesScene ForMod(FileSceneSource source, FilePick? pick = null) => new FilesBuilder(source).Build(pick ?? FilePick.None);
+
+    /// <summary>The key of the build window's Files scene.</summary>
+    public const string BuildFilesKey = "build-files";
+
+    /// <summary>
+    /// Every file a build of the pack will write (<see cref="BuildFilePlan"/>), one node per place and game path,
+    /// with the place it goes into, wired as the items' set-ups link them: a model to the materials it loads and
+    /// to its item's effect, a material to its textures, an effect to the files it needs. Nothing here takes a
+    /// wire. A file the build skips is a missing node. <paramref name="pick"/> marks the files of what is picked on the left.
+    /// </summary>
+    public static NodeScene ForDraft(IReadOnlyList<PlannedFile> plan, Func<string, NodePlace> placeOf, FilePick? pick = null)
+    {
+        pick ??= FilePick.None;
+        var ids = plan.ToDictionary(file => file, IdOf, (IEqualityComparer<PlannedFile>)ReferenceEqualityComparer.Instance);
+        var atPath = plan.GroupBy(file => PathNormalizer.GamePath(file.GamePath), StringComparer.Ordinal)
+            .ToDictionary(same => same.Key, same => same.ToList(), StringComparer.Ordinal);
+        var byName = plan.Where(file => file.Part.Kind == TargetKind.Material)
+            .GroupBy(file => Path.GetFileName(file.GamePath).ToLowerInvariant(), StringComparer.Ordinal)
+            .ToDictionary(same => same.Key, same => same.ToList(), StringComparer.Ordinal);
+
+        // A link goes to the file in the linking file's place, else to the default files' (every option loads them), else to every option's.
+        List<string> Nearest(List<PlannedFile>? found, string place)
+        {
+            if (found == null || found.Count == 0)
+                return new List<string>();
+            var near = found.Where(f => f.Place == place).ToList();
+            if (near.Count == 0)
+                near = found.Where(f => f.Place.Length == 0).ToList();
+            return (near.Count > 0 ? near : found).Select(f => ids[f]).Distinct(StringComparer.Ordinal).ToList();
+        }
+
+        List<NodeSocket> SocketsOf(PlannedFile file)
+        {
+            var sockets = new List<NodeSocket>();
+            var recipe = file.Recipe;
+            switch (file.Part.Kind)
+            {
+                case TargetKind.Model:
+                    var names = recipe.Generated?.WrittenNames ?? new List<string>();
+                    for (int i = 0; i < names.Count; i++)
+                    {
+                        var name = Path.GetFileName(names[i].Replace('\\', '/')).ToLowerInvariant();
+                        sockets.Add(new NodeSocket { Label = $"{i + 1} {ShortMaterialName(name)}", To = Nearest(byName.GetValueOrDefault(name), file.Place) });
+                    }
+                    var effects = plan.Where(f => f.Item == file.Item && f.Part.Kind == TargetKind.Effect && f.GamePath.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (effects.Count > 0)
+                        sockets.Add(new NodeSocket { Label = "Effect", To = Nearest(effects, file.Place) });
+                    break;
+                case TargetKind.Material when recipe.Authored is { } material:
+                    foreach (var slot in material.Textures.Where(slot => slot.IsShared))
+                        sockets.Add(new NodeSocket { Label = slot.Type.ToString(), To = Nearest(atPath.GetValueOrDefault(PathNormalizer.GamePath(slot.SharedGamePath)), file.Place) });
+                    break;
+                case TargetKind.Effect when file.GamePath.EndsWith(".avfx", StringComparison.OrdinalIgnoreCase):
+                    foreach (var needed in plan.Where(f => f.Item == file.Item && f.Part.Kind == TargetKind.Effect && !ReferenceEquals(f, file)))
+                        sockets.Add(new NodeSocket { Label = Path.GetFileName(needed.GamePath), To = [ids[needed]] });
+                    break;
+            }
+            return sockets;
+        }
+
+        var sockets = plan.ToDictionary(file => file, SocketsOf, (IEqualityComparer<PlannedFile>)ReferenceEqualityComparer.Instance);
+        var pointed = sockets.Values.SelectMany(list => list).SelectMany(socket => socket.To).ToHashSet(StringComparer.Ordinal);
+        bool IsChain(PlannedFile file) => !pointed.Contains(ids[file]) && sockets[file].Any(socket => socket.To.Count > 0);
+        var firstChain = plan.FirstOrDefault(IsChain);
+        bool large = plan.Count > FoldAbove;
+
+        var places = new Dictionary<string, NodePlace>(StringComparer.Ordinal);
+        NodePlace Place(string place)
+        {
+            if (!places.TryGetValue(place, out var found))
+                places[place] = found = placeOf(place);
+            return found;
+        }
+
+        var scene = new NodeScene
+        {
+            Kind = NodeSceneKind.Files, Draft = true, Key = BuildFilesKey, Note = plan.Count == 0 ? "Nothing to build yet" : null,
+            MarksLead = pick.Leads, MarkedPlaces = pick.Places,
+        };
+        foreach (var file in plan)
+        {
+            var kind = KindOf(ResourceKinds.FromGamePath(file.GamePath), file.GamePath);
+            scene.Add(new NodeCard
+            {
+                Id = ids[file], Kind = kind, Column = ColumnOf(kind), Title = Path.GetFileName(file.GamePath), Sub = file.Sub,
+                Origin = file.Skip != null ? NodeOrigin.Missing : NodeOrigin.Here,
+                UsedBy = [Place(file.Place)], Marked = !pick.IsEmpty && pick.Has(OptionRef.Parse(file.Place), file.GamePath),
+                RefusesWire = true, Sockets = sockets[file], Tag = file,
+                FoldedByDefault = large && file != firstChain && IsChain(file),
+            }, top: !pointed.Contains(ids[file]));
+        }
+        return scene;
+    }
+
+    /// <summary>The id of a planned file's node: one per place and game path.</summary>
+    public static string IdOf(PlannedFile file) => $"build|{file.Place}|{PathNormalizer.GamePath(file.GamePath)}";
 
     /// <summary>A size in bytes as the views say it: "812 B", "1.5 KiB".</summary>
     public static string SizeText(long bytes) => bytes switch

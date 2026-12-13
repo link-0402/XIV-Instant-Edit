@@ -59,8 +59,11 @@ internal sealed record PhysicsFitItem(PhysicsFitTarget Target, string Name, int 
         PhysicsFitTarget.Points => Points is { } sizes && PointsNow is { } now && sizes.Zip(now).Any(pair => MathF.Abs(pair.First - pair.Second) >= 0.0005f) ||
                                    FittedAtPlace is { } moved && MathF.Abs(moved - Current) >= 0.0005f,
         _ => MathF.Abs(Fitted - Current) >= 0.0005f || FittedAtPlace is { } moved && MathF.Abs(moved - Current) >= 0.0005f ||
-             Shape is { Distance: >= 0.005f } || Shape is { NewOn: not null } && Current <= 0,
+             Shape is { Distance: >= 0.005f } || Shape is { NewOn: not null } && Current <= 0 || Removes,
     };
+
+    /// <summary> Takes out a ball the fit made for the skirt, which the skirt now hangs inside. </summary>
+    public bool Removes => Target == PhysicsFitTarget.Sphere && Shape is { NewOn: not null } && Fitted <= 0;
 
     /// <summary> What this item sets, given whether its chain's tip moves too. </summary>
     public float FittedWith(bool placeMoves) => placeMoves && FittedAtPlace is { } moved ? moved : Fitted;
@@ -85,7 +88,8 @@ internal sealed record PhysicsFitResult(IReadOnlyList<PhysicsFitItem> Items, IRe
 /// <item>A shape only the skirt bumps into, like a thigh, stays as the file has it: grown and moved to the body,
 /// the thighs made skirts snap while running (checked in game 2026-11-08).</item>
 /// <item>A skirt without a shape on the butt can get a ball on the hips for each butt cheek, sized like
-/// the thighs. Where the skirt starts, only Customize+ can move it, so the fit names the moves.</item>
+/// the thighs, kept 1 cm clear of where the skirt hangs: a skirt resting inside the ball is pushed out all the time
+/// (seen in game 2026-12-11). Where the skirt starts, only Customize+ can move it, so the fit names the moves.</item>
 /// <item>A body area's tip becomes as wide as the part around its chain, but reaches past the skin ahead
 /// of it only a little, so it fills a breast as presets do without swelling a broad butt. A tip that sits
 /// outside the skin keeps its size: the preset made it so on purpose.</item>
@@ -462,9 +466,10 @@ internal static class PhysicsFit
 
     /// <summary>
     /// A ball for each butt cheek that the skirt bumps into, on the hips (which physics doesn't move):
-    /// in the middle of the cheek's skin, as big as the cheek less the skirt points' size, as thighs are.
-    /// Added only when no other shape the skirt bumps into sits on the butt or hips, and unticked, since
-    /// it adds to the file; balls added before are measured again.
+    /// in the middle of the cheek's skin, as big as the cheek less the skirt points' size, as thighs are,
+    /// but kept 1 cm clear of where the skirt hangs (<see cref="SkirtRoom"/>). Added only when no other shape
+    /// the skirt bumps into sits on the butt or hips, and unticked, since it adds to the file; balls added
+    /// before are measured again. Without room for one, none is added, and one added before is taken out.
     /// </summary>
     private static void Butts(PhybFile file, PhysicsBody body, PhysicsSkeleton skeleton, IReadOnlyDictionary<string, PhysicsFrame> rest,
         Dictionary<string, ShapeUse> users, List<(int Simulator, int Chain)> skirt, List<PhysicsFitItem> items, List<string> notes)
@@ -496,20 +501,99 @@ internal static class PhysicsFit
                 continue;
             }
             var existing = file.Collision.Spheres.FirstOrDefault(sphere => sphere.Name.Text == name);
+            var offset = Local(hipsAtRest, middle.Centre);
+            var distance = existing is null ? 0 : Vector3.Distance(rest.TryGetValue(existing.Bone.Text, out var on) ? on.Place(existing.Offset) : middle.Centre, middle.Centre);
+            // A skirt resting inside the ball is pushed out all the time, so the ball stays clear of it, to the millimetre below
+            // (the thousandth of a millimetre on top is float noise).
+            var fitted = Clamp(middle.Radius - skirtSize);
+            var room = MathF.Floor(SkirtRoom(file, skirt, rest, middle.Centre) * 1000 + 1e-3f) / 1000;
+            var kept = room < fitted;
+            if (kept)
+                fitted = room;
+            if (fitted < Smallest)
+            {
+                if (existing is null)
+                    notes.Add($"{label} butt for skirt: your skirt hangs inside your butt there, so a ball would push it out.");
+                // Only while the skirt still bumps into it: a ball something else names stays once the skirt is off it.
+                else if (PhysicsCollisions.State(file, skirt, name) != PhysicsBumps.None)
+                    items.Add(new PhysicsFitItem(PhysicsFitTarget.Sphere, name, -1, -1, $"{label} butt cheek (skirt)",
+                        "Removes the ball the skirt bumps into on your butt cheek. Your skirt hangs inside it, so it pushed the skirt out all the time.",
+                        existing.Thickness, 0, Shape: new PhysicsShapeMove(offset, offset, distance, hips)));
+                continue;
+            }
             // Added to a copy, so the second ball counts the bit the first one takes.
             if (existing is null && !PhysicsCollisions.Add(planned ??= file.Clone(), skirt, name))
             {
                 notes.Add($"{label} butt for skirt: the skirt already collides with {PhysicsCollisions.MaxShapes} shapes.");
                 continue;
             }
-            var offset = Local(hipsAtRest, middle.Centre);
-            var distance = existing is null ? 0 : Vector3.Distance(rest.TryGetValue(existing.Bone.Text, out var on) ? on.Place(existing.Offset) : middle.Centre, middle.Centre);
             items.Add(new PhysicsFitItem(PhysicsFitTarget.Sphere, name, -1, -1, $"{label} butt cheek (skirt)",
                 $"{(existing is null ? "Adds a ball inside your butt cheek that the skirt bumps into" : "The ball the skirt bumps into on your butt cheek")}, so the " +
-                $"back of the skirt stays off your skin. Leaves {skirtSize * 100:0.#} cm for the skirt's own size.",
-                existing?.Thickness ?? 0, Clamp(middle.Radius - skirtSize), Shape: new PhysicsShapeMove(offset, offset, distance, hips),
+                $"back of the skirt stays off your skin. Leaves {skirtSize * 100:0.#} cm for the skirt's own size." +
+                (kept ? " Kept 1 cm off where your skirt hangs." : ""),
+                existing?.Thickness ?? 0, fitted, Shape: new PhysicsShapeMove(offset, offset, distance, hips),
                 Optional: existing is null));
         }
+    }
+
+    /// <summary>
+    /// How much room the skirt hanging at rest (<paramref name="rest"/>) leaves a ball at <paramref name="centre"/>, less
+    /// <see cref="PhysicsFitClearance.Margin"/>: the nearest a skirt point's surface comes, or for a chain that collides as
+    /// lines (<see cref="PhybChain.Type"/> 1) the line from the point before, as thick as the point; and the line of a
+    /// connector between two skirt chains, as thick as the connector. Infinity when none of the skirt can be placed.
+    /// </summary>
+    internal static float SkirtRoom(PhybFile file, IReadOnlyList<(int Simulator, int Chain)> skirt, IReadOnlyDictionary<string, PhysicsFrame> rest,
+        Vector3 centre)
+    {
+        var room = float.PositiveInfinity;
+        foreach (var (s, c) in skirt)
+        {
+            var chain = file.Simulators[s].Chains[c];
+            for (var n = 1; n < chain.Nodes.Count; n++)
+            {
+                if (RestPlace(chain, n, rest) is not { } at)
+                    continue;
+                // The root's own size never counts: a line starts from it as thick as the point it reaches.
+                var from = chain.Type == 1 ? RestPlace(chain, n - 1, rest) : null;
+                room = Math.Min(room, ToSegment(centre, from ?? at, at) - chain.Nodes[n].Radius);
+            }
+        }
+        foreach (var group in skirt.GroupBy(target => target.Simulator))
+        {
+            var simulator = file.Simulators[group.Key];
+            var chains = group.Select(target => target.Chain).ToHashSet();
+            foreach (var connector in simulator.Connectors)
+            {
+                if (!chains.Contains(connector.Chain1) || !chains.Contains(connector.Chain2))
+                    continue;
+                var (first, second) = (simulator.Chains[connector.Chain1], simulator.Chains[connector.Chain2]);
+                if (connector.Node1 < 0 || connector.Node1 >= first.Nodes.Count || connector.Node2 < 0 || connector.Node2 >= second.Nodes.Count ||
+                    RestPlace(first, connector.Node1, rest) is not { } a || RestPlace(second, connector.Node2, rest) is not { } b)
+                    continue;
+                room = Math.Min(room, ToSegment(centre, a, b) - connector.CollisionRadius);
+            }
+        }
+        return room - PhysicsFitClearance.Margin;
+    }
+
+    /// <summary>
+    /// Where a chain's point rests: on its bone, or for the tip without one at the chain's offset from the bone before it.
+    /// Null for a point that can't be placed (a bone the skeleton lacks, a second point without a bone), as for the fit's clearance.
+    /// </summary>
+    private static Vector3? RestPlace(PhybChain chain, int n, IReadOnlyDictionary<string, PhysicsFrame> rest)
+    {
+        var node = chain.Nodes[n];
+        if (!node.Bone.IsEmpty)
+            return rest.TryGetValue(node.Bone.Text, out var frame) ? frame.Position : null;
+        return n >= 1 && n == PhysicsKnobs.TipIndex(chain) && rest.TryGetValue(chain.Nodes[n - 1].Bone.Text, out var before) ? before.Place(chain.LastBoneOffset) : null;
+    }
+
+    /// <summary> How far a place is from the segment between two others; a segment of no length is its point. </summary>
+    private static float ToSegment(Vector3 point, Vector3 a, Vector3 b)
+    {
+        var axis = b - a;
+        var t = axis.LengthSquared() < 1e-12f ? 0 : Math.Clamp(Vector3.Dot(point - a, axis) / axis.LengthSquared(), 0, 1);
+        return Vector3.Distance(point, a + t * axis);
     }
 
     /// <summary> How far either side of a skirt bone's height the hips are measured. </summary>
@@ -640,6 +724,16 @@ internal static class PhysicsFit
                     }
                     break;
                 case PhysicsFitTarget.Sphere:
+                    if (item.Removes)
+                    {
+                        // The skirt stops bumping into it; the ball goes once nothing else names it.
+                        PhysicsCollisions.Remove(file, SkirtChains(file), item.Name);
+                        if (!file.Simulators.Any(simulator => simulator.Collisions.Concat(simulator.CollisionConnectors)
+                                .Concat(simulator.Chains.SelectMany(chain => chain.Collisions)).Any(reference => reference.Name.Text == item.Name) ||
+                                simulator.PostAlignments.Any(alignment => alignment.CollisionName.Text == item.Name)))
+                            file.Collision.Spheres.RemoveAll(shape => shape.Name.Text == item.Name);
+                        break;
+                    }
                     if (item.Shape is { NewOn: { } bone } && file.Collision.Spheres.All(shape => shape.Name.Text != item.Name))
                     {
                         // Without a bit left in the skirt, nothing would bump into the ball.

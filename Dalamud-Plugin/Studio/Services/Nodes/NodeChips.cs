@@ -9,7 +9,7 @@ namespace InstantEdit.Studio.Services.Nodes;
 internal enum NodeChipTone { Plain, Accent, Good, Warn, Bad, Faint, Text }
 
 /// <summary>What clicking a chip does.</summary>
-internal enum NodeChipAction { None, GoTo, ToggleCopies }
+internal enum NodeChipAction { None, GoTo, ToggleCopies, LetWin }
 
 /// <summary>
 /// One chip under a node's name. A place's chip has <see cref="Place"/> and a dot: on (true), off
@@ -82,7 +82,7 @@ internal static class NodeChips
 
         if (conflict != null)
             chips.Add(new NodeChip("changed elsewhere", NodeChipTone.Warn, $"{conflict}.\n\nUse the menu to overwrite or keep the external change."));
-        else if (node is { EditedElsewhere: true } && card.Origin != NodeOrigin.Elsewhere)
+        else if (node is { EditedElsewhere: true } && card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath))
             chips.Add(new NodeChip("edited elsewhere", NodeChipTone.Accent, EditedElsewhereHelp(node)));
 
         var sub = card.Sub.Length > 0 ? card.Sub : chips.Count == 0 ? KindLabel(card.Kind) : null;

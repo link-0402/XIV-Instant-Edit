@@ -39,11 +39,16 @@ internal sealed class OnScreenTab
     private List<ActorView> _actors = [];
 
     // The player's modded VRAM and triangles, measured on a worker once per snapshot. The last
-    // result stays up while the next is measured.
+    // result stays up while the next is measured. Each half's tooltip lists what every item costs.
+    private const string CostExplanation = "Video memory and full-detail triangle count for your character's modded textures and models, including hidden gear.";
+    private const string CostSeparator = " · ";
     private readonly ResourceCostCache _costCache = new();
     private IReadOnlyList<OnScreenObject>? _costSnapshot;
-    private Task<ResourceCostTotals>? _costTask;
-    private string _costText = string.Empty;
+    private Task<(ResourceCostTotals Totals, IReadOnlyList<ResourceCostShare> Shares)>? _costTask;
+    private string _costVram = string.Empty;
+    private string _costTris = string.Empty;
+    private (string Label, string Value)[] _costVramRows = [];
+    private (string Label, string Value)[] _costTrisRows = [];
     private int _costUnreadable;
 
     public OnScreenTab(Configuration config, Action saveConfig, OnScreenService onScreen, ResourceRows rows, ResourceHoverCards hoverCards,
@@ -120,32 +125,80 @@ internal sealed class OnScreenTab
         {
             _costSnapshot = items;
             var player = items.FirstOrDefault(item => item.ObjectIndex == 0);
-            _costTask = player is null ? null : Task.Run(() => ResourceCost.Measure(player.ResourceRoots, _costCache.Read));
+            _costTask = player is null ? null : Task.Run(() => ResourceCost.MeasureByItem(player.ResourceRoots, _costCache.Read));
             if (player is null)
-                _costText = string.Empty;
+                SetCost(default, []);
         }
         if (_costTask is { IsCompleted: true } done)
         {
             if (done.IsCompletedSuccessfully)
-            {
-                var totals = done.Result;
-                _costText = totals.Textures + totals.Models == 0 ? string.Empty
-                    : $"{TextureCompressionViews.Bytes(totals.Vram)} VRAM · {totals.Triangles:N0} tris";
-                _costUnreadable = totals.Unreadable;
-            }
+                SetCost(done.Result.Totals, done.Result.Shares);
             _costTask = null;
         }
-        if (_costText.Length == 0)
+        if (_costVram.Length == 0)
             return;
 
-        var width = ImGui.CalcTextSize(_costText).X;
+        var width = ImGui.CalcTextSize(_costVram).X + ImGui.CalcTextSize(CostSeparator).X + ImGui.CalcTextSize(_costTris).X;
         ImGui.SameLine(0, Theme.Scaled(16));
         ImGui.SameLine(Math.Max(ImGui.GetCursorPosX(), ImGui.GetContentRegionMax().X - width));
         ImGui.AlignTextToFramePadding();
-        ImGui.TextColored(Theme.Muted, _costText);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Video memory and full-detail triangle count for your character's modded textures and models, including hidden gear."
-                + (_costUnreadable == 0 ? string.Empty : _costUnreadable == 1 ? "\n1 file couldn't be read and isn't counted." : $"\n{_costUnreadable} files couldn't be read and aren't counted."));
+        ImGui.TextColored(Theme.Muted, _costVram);
+        DrawCostTip("##cost-vram", _costVramRows);
+        ImGui.SameLine(0, 0);
+        ImGui.TextColored(Theme.Muted, CostSeparator);
+        ImGui.SameLine(0, 0);
+        ImGui.TextColored(Theme.Muted, _costTris);
+        DrawCostTip("##cost-tris", _costTrisRows);
+    }
+
+    /// <summary> Formats a finished measurement once, so drawing doesn't sort or format every frame. </summary>
+    private void SetCost(ResourceCostTotals totals, IReadOnlyList<ResourceCostShare> shares)
+    {
+        var any = totals.Textures + totals.Models > 0;
+        _costVram = any ? $"{TextureCompressionViews.Bytes(totals.Vram)} VRAM" : string.Empty;
+        _costTris = any ? $"{totals.Triangles:N0} tris" : string.Empty;
+        _costVramRows = ResourceCost.Largest(shares, share => share.Vram).Select(share => (share.Label, TextureCompressionViews.Bytes(share.Vram))).ToArray();
+        _costTrisRows = ResourceCost.Largest(shares, share => share.Triangles).Select(share => (share.Label, share.Triangles.ToString("N0"))).ToArray();
+        _costUnreadable = totals.Unreadable;
+    }
+
+    /// <summary> The hovered half's tooltip: what the number means, then each item's part of it, largest first. </summary>
+    private void DrawCostTip(string id, (string Label, string Value)[] rows)
+    {
+        if (!ImGui.IsItemHovered())
+            return;
+        ImGui.BeginTooltip();
+        // The explanation wraps at the table's width, so the rows set how wide the tooltip is.
+        var padding = ImGui.GetStyle().CellPadding.X * 4;
+        var tableWidth = rows.Length == 0 ? 0 : rows.Max(row => ImGui.CalcTextSize(row.Label).X) + rows.Max(row => ImGui.CalcTextSize(row.Value).X) + padding;
+        var wrap = ImGui.GetCursorPosX() + Math.Max(tableWidth, Theme.Scaled(260));
+        ImGui.PushTextWrapPos(wrap);
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Muted))
+            ImGui.TextUnformatted(CostExplanation);
+        ImGui.PopTextWrapPos();
+        if (rows.Length > 0)
+            ImGui.Separator();
+        if (rows.Length > 0 && ImGui.BeginTable(id, 2, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.BordersInnerV))
+        {
+            foreach (var (label, value) in rows)
+            {
+                ImGui.TableNextRow();
+                ImGui.TableNextColumn();
+                ImGui.TextUnformatted(label);
+                ImGui.TableNextColumn();
+                ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(value).X));
+                ImGui.TextUnformatted(value);
+            }
+            ImGui.EndTable();
+        }
+        if (_costUnreadable > 0)
+        {
+            ImGui.Separator();
+            ImGui.PushTextWrapPos(wrap);
+            ImGui.TextUnformatted(_costUnreadable == 1 ? "1 file couldn't be read and isn't counted." : $"{_costUnreadable} files couldn't be read and aren't counted.");
+            ImGui.PopTextWrapPos();
+        }
+        ImGui.EndTooltip();
     }
 
     private void DrawResources(IReadOnlyList<ActorView> actors, string? emptyMessage = null)

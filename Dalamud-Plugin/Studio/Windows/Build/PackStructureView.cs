@@ -10,6 +10,7 @@ using InstantEdit.Studio.Models.Nodes;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Nodes;
 using InstantEdit.Studio.Windows.Nodes;
+using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Build;
@@ -49,16 +50,29 @@ internal sealed class PackStructureView
         _nodes   = nodes;
     }
 
-    /// <summary>Whether the selection is part of the structure (an option, the default files, or a group), which this view shows.</summary>
-    public bool Shows(Target? selection) => selection is { Kind: TargetKind.Option or TargetKind.Group };
+    /// <summary>Called once the New group dialog has made a group.</summary>
+    public Action? GroupMade;
+
+    /// <summary>
+    /// Whether the selection is part of the structure (an option, the default files, or a group), which this view shows, or a
+    /// part picked in an option's view (<see cref="PortSession.SelectIn"/>), which the view stays on.
+    /// </summary>
+    public bool Shows(Target? selection) => selection is { Kind: TargetKind.Option or TargetKind.Group } || PickedIn != null;
+
+    /// <summary>The option a part was picked in, while it still is: its view stays, and the item inspector shows the part.</summary>
+    public string? PickedIn => _session.SelectedIn is { } place && _session.Exists(place) ? place : null;
 
     /// <summary>Whether the centre draws nodes for the selection: the page then asks for the room of three columns.</summary>
-    public bool ShowsNodes => _session.Selection switch
+    public bool ShowsNodes => PickedIn is { } picked ? DrawsNodes(picked) : _session.Selection switch
     {
         { Kind: TargetKind.Group } g  => Guid.TryParse(g.Root, out var id) && _session.FindGroup(id) != null,
-        { Kind: TargetKind.Option } o => _session.Exists(o.Option) && _session.ContentsOf(o.Option).Count > 0,
+        { Kind: TargetKind.Option } o => _session.Exists(o.Option) && DrawsNodes(o.Option),
         _                             => false,
     };
+
+    /// <summary>Whether a place is drawn as nodes: what goes into it, or for an option also what it could change underneath.</summary>
+    private bool DrawsNodes(string place)
+        => _session.HasContents(place) || _session.Find(place) != null && _nodes.ForOption(place).Cards.Count > 0;
 
     // ─────────────────────────────────────────────────────────────────────────
     // Actions other views start
@@ -107,9 +121,8 @@ internal sealed class PackStructureView
     public void DropItemInto(PortSubject subject, string place)
     {
         var item = _session.AddItem(subject);
-        if (_session.PlaceOf(item) == place)
+        if (_session.PlaceOf(item) == place || !_session.SetPlace(item, place))
             return;
-        _session.SetPlace(item, place);
         _session.Notify($"{subject.DisplayName} goes into {_session.Label(place)}.", Severity.Info);
     }
 
@@ -124,8 +137,14 @@ internal sealed class PackStructureView
             case { Kind: TargetKind.Group } g when Guid.TryParse(g.Root, out var id) && _session.FindGroup(id) is { } group:
                 DrawGroupCanvas(group);
                 break;
+            case { Kind: TargetKind.Group } g when Guid.TryParse(g.Root, out var id) && _session.FindPartsGroup(id) is { } parts:
+                PartsGroupPanel.DrawCanvas(parts);
+                break;
             case { Kind: TargetKind.Option } o when _session.Exists(o.Option):
                 DrawOptionCanvas(o.Option);
+                break;
+            case not null when PickedIn is { } picked:
+                DrawOptionCanvas(picked);
                 break;
             default:
                 Lu.Hint("This entry is no longer in the mod.");
@@ -139,7 +158,8 @@ internal sealed class PackStructureView
         var found = _session.Find(place);
         var contents = _session.ContentsOf(place);
         int items = contents.Count(c => c.Kind == PlacedKind.Item);
-        var scene = _nodes.ForPlace(place);
+        // An option shows what it could change, its own and what applies underneath; the default files what goes into them.
+        var scene = found != null ? _nodes.ForOption(place) : _nodes.ForPlace(place);
 
         NodeHeader.Draw(_nodes.Canvas, scene, new NodeHeaderSpec(found?.Option.Name ?? "Default files")
         {
@@ -149,12 +169,11 @@ internal sealed class PackStructureView
             Actions  = found is { } f ? HeaderActions(SetupActions.ForScene(scene, _session, place: place), f.Group, f.Option) : null,
         });
 
-        if (contents.Count == 0)
+        // An option with nothing in it still shows what it could change: Whole chain shows what is underneath.
+        if (!_session.HasContents(place) && (found == null || scene.Cards.Count == 0))
         {
             ImGui.Spacing();
-            Lu.HintWrapped(found == null
-                ? "Nothing in the default files yet."
-                : "Nothing here yet. Drop gear here, or use Goes into on an item.");
+            Lu.HintWrapped(found == null ? "Nothing in the default files yet." : SetupSceneBuilder.NothingChanged);
             DrawEmptyHint(place);
             return;
         }
@@ -209,7 +228,7 @@ internal sealed class PackStructureView
             if (i > 0 && ImGui.GetItemRectMax().X + style.ItemSpacing.X + ImGui.CalcTextSize(option.Name).X + style.FramePadding.X * 2 <= right)
                 ImGui.SameLine();
 
-            bool empty = _session.ContentsOf(place).Count == 0;
+            bool empty = !_session.HasContents(place);
             ImGui.PushID(option.Id.ToString());
             if (empty)
                 ImGui.PushStyleColor(ImGuiCol.Text, Theme.Faint);
@@ -276,6 +295,9 @@ internal sealed class PackStructureView
         {
             case { Kind: TargetKind.Group } g when Guid.TryParse(g.Root, out var id) && _session.FindGroup(id) is { } group:
                 DrawGroupInspector(group);
+                break;
+            case { Kind: TargetKind.Group } g when Guid.TryParse(g.Root, out var id) && _session.FindPartsGroup(id) is { } parts:
+                PartsGroupPanel.DrawInspector(parts, g.Index, PartsGroupPanel.DraftEdits(_session, parts));
                 break;
             case { Kind: TargetKind.Option } o when _session.Find(o.Option) is { } found:
                 DrawOptionInspector(found.Group, found.Option);
@@ -497,6 +519,7 @@ internal sealed class PackStructureView
                 if ((Lu.PrimaryButton("Create group", FontAwesomeIcon.FolderPlus, width: Theme.S(140)) || enter) && problem == null)
                 {
                     var group = _session.AddGroup(trimmed, _newMulti);
+                    GroupMade?.Invoke();
                     _session.Focus(Target.ForPackGroup(group.Id));
                     ImGui.CloseCurrentPopup();
                 }

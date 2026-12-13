@@ -132,8 +132,9 @@ internal sealed class TextureRowRestore(HistoryLog log, Func<Guid, bool> isLive,
                 Append(row, before, hash, backupTarget, backupName);
                 return new TextureRestoreResult(null);
             }
-            // The file changed outside the session: asked first, and a yes puts the backup back as for a discarded session (the session
-            // conflicts on its next save). Its captured original lives only in the session, which must be reconnected first.
+            // The file changed outside the session: asked first, and a yes puts the backup back as for a discarded session. The row gets
+            // that save, so a session whose file only the plugin's own features changed takes the restored file as its last save; after
+            // any other change it conflicts on its next save. Its captured original lives only in the session, which must be reconnected first.
             if (name.Length == 0)
                 return new TextureRestoreResult(ReconnectFirst);
             if (!overwrite)

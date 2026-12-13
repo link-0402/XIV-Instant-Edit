@@ -124,8 +124,10 @@ internal static class NodeActions
 
         // The whole mod's view changes nothing: it says where a file is and leads to the places using it.
         // A file no option uses has no game path.
+        // A build window's file is not on disk yet: it says where it goes and leads to the item it is set up in.
+        var planned = card.Tag as PlannedFile;
         var copy = new List<NodeMenuItem>();
-        if (!files || node != null)
+        if (!files || node != null || planned != null)
             copy.Add(new(NodeAction.CopyGamePath));
         if (files && (node is { Origin: OriginKind.ModFile } || card.Tag is UnusedFile))
             copy.Add(new(NodeAction.ShowInExplorer));
@@ -152,7 +154,9 @@ internal static class NodeActions
 
         if (files)
         {
-            if (card.UsedBy is { } usedBy)
+            if (planned != null)
+                sections.Add([new(NodeAction.GoTo, BuildFilePlan.ItemPlace(planned))]);
+            else if (card.UsedBy is { } usedBy)
                 sections.Add(usedBy.Select(place => new NodeMenuItem(NodeAction.GoTo, place)).ToList());
             // A file no option uses goes through the check's own fix for it.
             if (card.Tag is UnusedFile)

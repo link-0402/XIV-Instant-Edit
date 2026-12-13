@@ -36,6 +36,9 @@ internal abstract class TextureAdjustment
     public abstract TextureAdjustment Clone();
 
     internal abstract void Apply(ref TexturePixel pixel);
+
+    /// <summary> The texel at (<paramref name="x"/>, <paramref name="y"/>) of a composed image <paramref name="width"/> × <paramref name="height"/>. </summary>
+    internal virtual void Apply(ref TexturePixel pixel, int x, int y, int width, int height) => Apply(ref pixel);
 }
 
 /// <summary> An adjustment that maps each targeted channel on its own. </summary>
@@ -180,8 +183,9 @@ internal static class TextureCompose
         {
             var src = source.Pixels;
             var dst = output.Pixels;
-            for (int i = (y * source.Width + rect.X) * 4, end = i + rect.Width * 4; i < end; i += 4)
-                Write(Run(src, i, stack), dst, i);
+            var i = (y * source.Width + rect.X) * 4;
+            for (var x = rect.X; x < rect.Right; x++, i += 4)
+                Write(Run(src, i, stack, x, y, source.Width, source.Height), dst, i);
         });
     }
 
@@ -201,8 +205,9 @@ internal static class TextureCompose
             var src = source.Pixels;
             var dst = crop.Pixels;
             var o = ((y - cropRect.Y) * crop.Width + rect.X - cropRect.X) * 4;
-            for (int i = (y * source.Width + rect.X) * 4, end = i + rect.Width * 4; i < end; i += 4, o += 4)
-                Write(Run(src, i, stack), dst, o);
+            var i = (y * source.Width + rect.X) * 4;
+            for (var x = rect.X; x < rect.Right; x++, i += 4, o += 4)
+                Write(Run(src, i, stack, x, y, source.Width, source.Height), dst, o);
         });
     }
 
@@ -215,12 +220,15 @@ internal static class TextureCompose
 
     public static (byte R, byte G, byte B, byte A) ComposePixel(RgbaImage source, IReadOnlyList<TextureAdjustment> stack, int x, int y)
     {
-        var pixel = Run(source.Pixels, (y * source.Width + x) * 4, stack);
+        var pixel = Run(source.Pixels, (y * source.Width + x) * 4, stack, x, y, source.Width, source.Height);
         return (ToByte(pixel.R), ToByte(pixel.G), ToByte(pixel.B), ToByte(pixel.A));
     }
 
-    /// <summary> A box-filtered copy that fits <paramref name="maxEdge"/> on its long edge; the source itself when it already fits. </summary>
-    public static RgbaImage Downscale(RgbaImage source, int maxEdge)
+    /// <summary>
+    /// A box-filtered copy that fits <paramref name="maxEdge"/> on its long edge; the source itself when it already fits.
+    /// <paramref name="premultiplied"/> weighs each texel's colour by its alpha, so clear texels don't darken their neighbours.
+    /// </summary>
+    public static RgbaImage Downscale(RgbaImage source, int maxEdge, bool premultiplied = false)
     {
         var longEdge = Math.Max(source.Width, source.Height);
         if (longEdge <= maxEdge)
@@ -228,15 +236,15 @@ internal static class TextureCompose
         var width = Math.Max(1, (int)Math.Round((double)source.Width * maxEdge / longEdge));
         var height = Math.Max(1, (int)Math.Round((double)source.Height * maxEdge / longEdge));
         var output = new RgbaImage(width, height);
-        DownscaleBlocks(source, output, new PixelRect(0, 0, width, height));
+        DownscaleBlocks(source, output, new PixelRect(0, 0, width, height), premultiplied);
         return output;
     }
 
     /// <summary>
     /// Refreshes the texels of a <see cref="Downscale"/> output whose blocks meet <paramref name="sourceRect"/>, the same
-    /// as a full downscale would. The output rect it refreshed.
+    /// as a full downscale would (with the same <paramref name="premultiplied"/>). The output rect it refreshed.
     /// </summary>
-    public static PixelRect DownscaleRectInto(RgbaImage source, RgbaImage output, PixelRect sourceRect)
+    public static PixelRect DownscaleRectInto(RgbaImage source, RgbaImage output, PixelRect sourceRect, bool premultiplied = false)
     {
         var rect = sourceRect.Intersect(new PixelRect(0, 0, source.Width, source.Height));
         if (rect.IsEmpty)
@@ -248,12 +256,12 @@ internal static class TextureCompose
                 (int)(((long)rect.Right * output.Width + source.Width - 1) / source.Width) + 1,
                 (int)(((long)rect.Bottom * output.Height + source.Height - 1) / source.Height) + 1)
             .Intersect(new PixelRect(0, 0, output.Width, output.Height));
-        DownscaleBlocks(source, output, target);
+        DownscaleBlocks(source, output, target, premultiplied);
         return target;
     }
 
     /// <summary> Box-filters the source block of each output texel in <paramref name="rect"/>. </summary>
-    private static void DownscaleBlocks(RgbaImage source, RgbaImage output, PixelRect rect)
+    private static void DownscaleBlocks(RgbaImage source, RgbaImage output, PixelRect rect, bool premultiplied)
     {
         var (width, height) = (output.Width, output.Height);
         Parallel.For(rect.Y, rect.Bottom, dy =>
@@ -269,22 +277,27 @@ internal static class TextureCompose
                 for (var x = x0; x < x1; x++)
                 {
                     var i = (y * source.Width + x) * 4;
-                    r += source.Pixels[i];
-                    g += source.Pixels[i + 1];
-                    b += source.Pixels[i + 2];
+                    // Premultiplied, colour counts as much as its alpha.
+                    var weight = premultiplied ? source.Pixels[i + 3] : 1;
+                    r += source.Pixels[i] * weight;
+                    g += source.Pixels[i + 1] * weight;
+                    b += source.Pixels[i + 2] * weight;
                     a += source.Pixels[i + 3];
                 }
                 long count = (y1 - y0) * (x1 - x0);
+                // A block that is clear throughout keeps no colour.
+                var colourCount = premultiplied ? Math.Max(a, 1) : count;
                 var o = (dy * width + dx) * 4;
-                output.Pixels[o] = (byte)((r + count / 2) / count);
-                output.Pixels[o + 1] = (byte)((g + count / 2) / count);
-                output.Pixels[o + 2] = (byte)((b + count / 2) / count);
+                output.Pixels[o] = (byte)((r + colourCount / 2) / colourCount);
+                output.Pixels[o + 1] = (byte)((g + colourCount / 2) / colourCount);
+                output.Pixels[o + 2] = (byte)((b + colourCount / 2) / colourCount);
                 output.Pixels[o + 3] = (byte)((a + count / 2) / count);
             }
         });
     }
 
-    private static TexturePixel Run(byte[] pixels, int index, IReadOnlyList<TextureAdjustment> stack)
+    /// <summary> The stack over the texel at <paramref name="index"/>, which is (<paramref name="x"/>, <paramref name="y"/>) of an image <paramref name="width"/> × <paramref name="height"/>. </summary>
+    private static TexturePixel Run(byte[] pixels, int index, IReadOnlyList<TextureAdjustment> stack, int x, int y, int width, int height)
     {
         var pixel = new TexturePixel
         {
@@ -295,7 +308,7 @@ internal static class TextureCompose
         };
         for (var i = 0; i < stack.Count; i++)
             if (stack[i].Enabled)
-                stack[i].Apply(ref pixel);
+                stack[i].Apply(ref pixel, x, y, width, height);
         return pixel;
     }
 

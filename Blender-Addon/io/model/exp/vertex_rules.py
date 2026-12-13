@@ -15,6 +15,7 @@ from numpy.typing    import NDArray
 
 from .accessors      import get_xiv_uv_layers
 from ..com.helpers   import ZERO_FLOW_COLOUR, zero_flow_colours
+from ....properties  import get_settings
 
 
 WHITE_BYTES  = (255, 255, 255, 255)
@@ -28,6 +29,9 @@ EMPTY_UV2    = (-1.0, 2.0)
 # Flow colour along +V (the binormal), vanilla hair's direction (round trip on c0101h0191, 2026-11-09).
 HAIR_FLOW_COLOUR = (0.5, 1.0)
 _FACE_NAME   = re.compile(r"mt_c\d{4}f\d{4}_", re.IGNORECASE)
+# Hair bones: vanilla j_kami_ and j_ex_hNNNN_, and a custom rig's j_ex_hair_NN_ (as instant_edit/hair_rig.py's
+# _VANILLA_HAIR_BONE and _BONE_NAME; repeated here because the exporter doesn't import the instant_edit package).
+_HAIR_BONE   = re.compile(r"j_kami_|j_ex_h[0-9]{4}_|j_ex_hair_[0-9]{2}_")
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,7 @@ class ShaderInfo:
 class Needs:
     uv2: bool = False
     flow: bool = False
+    wind: bool = False
 
 
 def object_shader(obj: Object) -> ShaderInfo:
@@ -80,7 +85,38 @@ def plan(obj: Object) -> Needs:
     info = object_shader(obj)
     hair = info.package == "hair.shpk" and info.confirmed and not info.is_face
     return Needs(uv2=_copies_uv2(info) and len(get_xiv_uv_layers(obj)) < 2,
-                 flow=hair and obj.get("xiv_flow", True) is not False and not _usable_flow(obj))
+                 flow=hair and obj.get("xiv_flow", True) is not False and not _usable_flow(obj),
+                 wind=hair and get_settings().hair_wind
+                 and not any(layer.name.lower() == "vc1" for layer in obj.data.color_attributes))
+
+
+def has_hair_groups(obj: Object) -> bool:
+    return any(_HAIR_BONE.match(group.name) for group in obj.vertex_groups)
+
+
+def _wind_ramp(obj: Object, loop_vertices: NDArray) -> NDArray | None:
+    """Vanilla-style wind colour per corner: R = strength x the vertex's share of hair bone weight, so the
+    sway (R squared) builds up toward the ends. Vanilla hair is 0 on most vertices with a mean R of 1-47 and
+    255 at most; a full 255 on all hanging hair swayed far too much in game (2026-12-11). None when no vertex
+    has hair bone weight."""
+    hair_groups = {group.index for group in obj.vertex_groups if _HAIR_BONE.match(group.name)}
+    if not hair_groups:
+        return None
+    hair = np.zeros(len(obj.data.vertices), np.float64)
+    total = np.zeros(len(obj.data.vertices), np.float64)
+    for vertex in obj.data.vertices:
+        for element in vertex.groups:
+            total[vertex.index] += element.weight
+            if element.group in hair_groups:
+                hair[vertex.index] += element.weight
+    if not np.any(hair > 0.0):
+        return None
+    share = np.divide(hair, total, out=np.zeros_like(hair), where=total > 0.0)
+    ramp = np.zeros((len(share), 4), np.uint8)
+    strength = float(np.clip(get_settings().hair_wind_strength, 0.0, 1.0))
+    ramp[:, 0] = np.round(255.0 * strength * np.clip(share, 0.0, 1.0))
+    ramp[:, 3] = 255
+    return ramp[loop_vertices]
 
 
 def loose_parts(obj: Object, loop_vertices: NDArray) -> NDArray:
@@ -196,6 +232,17 @@ def apply(obj: Object, loop_vertices: NDArray, uvs: list[NDArray], colours: list
         repaired += _repair(values, parts, fills, default, loop_vertices, nearest)
     if repaired:
         lines.append(f"Repaired joined vertex colours on {repaired} part{'s' if repaired > 1 else ''}.")
+    # After the join repair, so the ramp is never taken for fill. A second colour layer under another name
+    # (vc2) already exports as vc1, so it stays.
+    if needs.wind and len(colours) < 2:
+        ramp = _wind_ramp(obj, loop_vertices)
+        if ramp is None:
+            lines.append("No hair bone weights: hair wind skipped.")
+        else:
+            if not colours:
+                colours = [np.full((len(loop_vertices), 4), 255, np.uint8)]
+            colours.append(ramp)
+            lines.append("Added hair wind.")
 
     if flow is not None and "xiv_flow" in obj.data.color_attributes and obj.get("xiv_flow", True):
         flow = flow.copy()

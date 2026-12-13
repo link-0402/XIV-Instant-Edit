@@ -74,6 +74,9 @@ def decl_from_blend_mesh(submeshes: list[Object], export_flow=False) -> VertexDe
 
         col_count = max(col_count, len([layer for layer in obj.data.color_attributes 
                                         if layer.name.lower().startswith(XIV_COL)]))
+        # Hair Wind writes a generated vc1; hair with no hair bone groups gets none.
+        if vertex_rules.plan(obj).wind and vertex_rules.has_hair_groups(obj):
+            col_count = 2
         
         uv_count = max(uv_count, len(get_xiv_uv_layers(obj)), 2 if vertex_rules.plan(obj).uv2 else 1)
 

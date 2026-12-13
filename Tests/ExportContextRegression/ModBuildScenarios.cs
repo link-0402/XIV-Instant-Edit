@@ -44,6 +44,7 @@ internal static class ModBuildScenarios
         FolderNamesWindowsCanStore();               // writers-7
         VanillaModelsCanBeSwitchedOff();
         PartTagsMakeAnImcGroup(root);
+        PartSetupShapesTheGroup();
         MaterialsAreFittedToTheModel(root);
         OtherSubjectsFitWithTheirPreset(root);
         HairAlphaGoesIntoTheMadeNormal(root);
@@ -842,8 +843,8 @@ internal static class ModBuildScenarios
                         && mask.OcclusionSourcePath == p1Ao,
                     $"maps in folders of their own: P1's mask is made from its roughness, metallic and occlusion, {place} ({Slot(first, TextureType.Mask).SourcePath})");
                 var second = fit.Materials[1];
-                Require(Slot(second, TextureType.Normal) is { UseAlphaOverlay: true } secondNormal && secondNormal.AlphaSourcePath == p2Opacity && !second.Translucent,
-                    $"maps in folders of their own: P2 takes its own opacity, not P1's, and a solid one leaves it opaque, {place} ({Slot(second, TextureType.Normal).AlphaSourcePath})");
+                Require(Slot(second, TextureType.Normal) is { UseAlphaOverlay: true } secondNormal && secondNormal.AlphaSourcePath == p2Opacity && second.Translucent,
+                    $"maps in folders of their own: P2 takes its own opacity, not P1's, and stays Translucent as gear starts, {place} ({Slot(second, TextureType.Normal).AlphaSourcePath})");
                 Require(Slot(fit.Materials[2], TextureType.Normal) is { UseAlphaOverlay: false },
                     $"maps in folders of their own: P3 has no opacity map, and its alpha diffuse isn't one, {place} ({Slot(fit.Materials[2], TextureType.Normal).AlphaSourcePath})");
             }
@@ -1233,6 +1234,84 @@ internal static class ModBuildScenarios
             "its entry points at v0001 and leaves the mask to the options");
         Require((int?)written["Options"]?[1]?["AttributeMask"] == 4 && written["Options"]?[1]?["Files"] == null,
             "its options carry masks and no files");
+    }
+
+    /// <summary>
+    /// The user's set-up of a Parts group: its name and each part's, which parts start on, or no group at all. Kept
+    /// normalised, so the default set-up is none; the group's name is the set-up's or the item's, made unique.
+    /// </summary>
+    private static void PartSetupShapesTheGroup()
+    {
+        var variants = new List<ModImcOverride> { Variant(EquipSlot.Body, 1), Variant(EquipSlot.Body, 2) };
+        string[] tags = ["atr_tv_c", "atr_tv_a", "atr_nv_b"];
+        var setup = new PartToggleSetup
+        {
+            Name  = "Layers",
+            Parts = { ["a"] = new PartSetup { Name = " Jacket " }, ["c"] = new PartSetup { Off = true } },
+        };
+        var plan = PartToggleGroups.Plan("Layers", EquipSlot.Body, 6000, tags, variants, true, 1, setup: setup);
+        Require(plan.Group is { Name: "Layers", DefaultSettings: 1 } group && group.Options.Select(o => (o.Name, o.AttributeMask)).SequenceEqual([("Jacket", (ushort)1), ("C", (ushort)4)]),
+            $"part set-up: the parts' names reach the options, and with c off only the first option starts on ({plan.Group?.DefaultSettings})");
+        Require(plan is { Kind: PartsProblem.None, LeftOut: false, Name: "Layers" } && plan.Tags.SequenceEqual(['a', 'c']) && plan.OtherSlotTags.SequenceEqual(["atr_nv_b"]),
+            "part set-up: the plan lists the slot's letters and the other slot's tags");
+        var allOn = PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, tags, variants, true, 1);
+        Require(allOn.Group is { DefaultSettings: 3 } && allOn.Group.Options.Select(o => o.Name).SequenceEqual(["A", "C"]) && allOn.Group.Id == plan.Group?.Id,
+            "part set-up: without one the parts are their letters, all on, under the same id");
+
+        var leftOut = PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, tags, variants, true, 1, inOption: true, setup: new PartToggleSetup { LeftOut = true });
+        Require(leftOut is { Group: null, Problem: null, Kind: PartsProblem.None, LeftOut: true } && leftOut.Tags.SequenceEqual(['a', 'c']),
+            "part set-up: a group left out is not made, and that is no problem, also where it could not be made");
+        Require(PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, ["atr_top"], variants, true, 1, setup: new PartToggleSetup { LeftOut = true }) is { LeftOut: false, Tags.Count: 0 },
+            "part set-up: a model without the slot's tags has no group to leave out");
+
+        var mixed = new List<ModImcOverride> { Variant(EquipSlot.Body, 1), Variant(EquipSlot.Body, 2, vfx: 3) };
+        Require(PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, tags, null, false, 1) is { Kind: PartsProblem.NoImc, Problem: not null }
+                && PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, tags, variants, true, 1, inOption: true) is { Kind: PartsProblem.InOption, Problem: not null }
+                && PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, tags, mixed, true, 1) is { Kind: PartsProblem.VariantsDiffer, Problem: not null }
+                && PartToggleGroups.Plan("Top Parts", EquipSlot.Body, 6000, ["atr_top"], variants, true, 1) is { Kind: PartsProblem.None, Problem: null },
+            "part set-up: each problem has its kind beside the report's sentence");
+
+        // The name: the set-up's, else the item's, made unique against the other groups.
+        var taken = new HashSet<string>(["layers", "Top Parts"], StringComparer.OrdinalIgnoreCase);
+        Require(PartToggleGroups.GroupName(setup, "Top", taken) == "Layers (2)" && PartToggleGroups.GroupName(null, "Top", taken) == "Top Parts (2)"
+                && PartToggleGroups.GroupName(new PartToggleSetup { Name = " Coat " }, "Top", taken) == "Coat",
+            "part set-up: a name another group has gets a number, whether it is the set-up's or the default");
+
+        // Normalised: defaults collapse, and what means the same reads the same.
+        var defaults = new PartToggleSetup { Name = " Top Parts ", Parts = { ["a"] = new PartSetup { Name = "A" }, ["b"] = new PartSetup { Name = " " } } };
+        Require(PartToggleSetup.Normalised(defaults, "Top Parts") == null && PartToggleSetup.Normalised(null, "Top Parts") == null,
+            "part set-up: the default name, parts named after their letters and all on is no set-up");
+        Require(PartToggleSetup.Normalised(new PartToggleSetup { LeftOut = true, Name = "Top Parts" }, "Top Parts") is { LeftOut: true, Name: "", Parts.Count: 0 },
+            "part set-up: a group left out stays a set-up");
+        var one = new PartToggleSetup { Name = "Layers ", Parts = { ["c"] = new PartSetup { Off = true }, ["a"] = new PartSetup { Name = "Jacket" }, ["b"] = new PartSetup() } };
+        var other = new PartToggleSetup { Name = " Layers", Parts = { ["a"] = new PartSetup { Name = " Jacket" }, ["c"] = new PartSetup { Name = "C", Off = true } } };
+        string Json(PartToggleSetup? s) => Newtonsoft.Json.JsonConvert.SerializeObject(s);
+        Require(Json(PartToggleSetup.Normalised(one, "Top Parts")) == Json(PartToggleSetup.Normalised(other, "Top Parts"))
+                && PartToggleSetup.Normalised(one, "Top Parts")!.Parts.Keys.SequenceEqual(["a", "c"]),
+            $"part set-up: two set-ups that mean the same read the same ({Json(PartToggleSetup.Normalised(one, "Top Parts"))})");
+
+        // Over a model's items, as a build makes it.
+        ItemBuildRequest Item(uint key, string name, PartToggleSetup? parts = null, bool materials = false, string place = PackPlace.Default) => new()
+        {
+            Option             = place,
+            Subject            = new GearSubject(new GameDataService.GameItem { RowId = key, Name = name, ModelId = 6000, Slot = EquipSlot.Body }),
+            Models             = [],
+            Materials          = materials ? [new MaterialSetup { Name = "mt_c0101e6000_top_a" }] : [],
+            ModelMaterialSlots = [],
+            NativeRaces        = [],
+            ImcOverrides       = variants,
+            Parts              = parts,
+        };
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var shared = PartToggleGroups.ForModel(EquipSlot.Body, 6000, [Item(1, "Top"), Item(7, "Dyed Top", setup)], tags, names, 2, _ => false);
+        Require(shared.Group is { Name: "Layers", Priority: 2, DefaultSettings: 1, Imc.OnlyAttributes: true } && names.Contains("Layers"),
+            "part set-up: two items of one model share the first set-up either has, and the name made is taken");
+        Require(PartToggleGroups.ForModel(EquipSlot.Body, 6000, [Item(1, "Top")], tags, names, 2, _ => false).Group?.Name == "Top Parts",
+            "part set-up: without a set-up the group is the first item's");
+        var none = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var refused = PartToggleGroups.ForModel(EquipSlot.Body, 6000, [Item(1, "Top"), Item(7, "Dyed Top", materials: true, place: "g/o")], tags, none, 2, i => i.Option != PackPlace.Default);
+        Require(refused is { Group: null, Kind: PartsProblem.InOption, Name: "Top Parts" } && none.Count == 0,
+            "part set-up: an item with materials in an option holds the group back, and no name is taken");
     }
 
     /// <summary>

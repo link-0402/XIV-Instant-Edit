@@ -478,33 +478,15 @@ internal static class FaceAsymmetryPlanner
     }
 
     /// <summary>
-    /// What applying leaves alone in one source mod, from its mappings: other options or the default
-    /// data mapping a drawn game path to another file ("Face Mod: options A, B use other face files and
-    /// won't get the new layout."), also a file it maps to several game paths; and a drawn file the mod also maps to other game paths.
+    /// What writing the face leaves for the user to know in one source mod, from its mappings: a drawn file
+    /// the mod also maps to other game paths ("Face Mod: c0801f0002_fac.mdl is also used for other faces.").
     /// </summary>
     /// <param name="drawn">The face model's and its widened textures' game paths, each with the mod-relative file the face draws
-    /// from this mod, or null when it comes from elsewhere (then every file the mod maps there is another one).</param>
+    /// from this mod, or null when it comes from elsewhere.</param>
     public static IReadOnlyList<string> OptionWarnings(string modName, IReadOnlyList<(string GamePath, string? RelativePath)> drawn,
         ModMetadata.ModMappings mappings)
     {
         var lines = new List<string>();
-        SortedSet<string> OthersAt(IEnumerable<(string GamePath, string? RelativePath)> paths)
-        {
-            var found = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (gamePath, relativePath) in paths)
-            {
-                var own = ModMetadata.ModPathKeys(relativePath ?? "").ToHashSet(StringComparer.OrdinalIgnoreCase);
-                foreach (var (file, mapped) in mappings.AllGamePaths)
-                    if (!own.Contains(file) && mapped.Any(path => SameGamePath(path, gamePath)) && mappings.OptionLabels.TryGetValue(file, out var labels))
-                        found.UnionWith(labels.Split(" | "));
-            }
-            return found;
-        }
-        var options = OthersAt(drawn);
-        if (options.Count > 0)
-            lines.Add(options.Count == 1
-                ? $"{modName}: option {options.Min} uses other face files and won't get the new layout."
-                : $"{modName}: options {string.Join(", ", options)} use other face files and won't get the new layout.");
         foreach (var relativePath in drawn.Select(d => d.RelativePath).OfType<string>()
                      .DistinctBy(ModMetadata.NormalizeCanonicalGamePath, StringComparer.OrdinalIgnoreCase))
             if (ModMetadata.ModPathKeys(relativePath).Any(key => mappings.GamePaths.TryGetValue(key, out var mapped) && mapped is null))
@@ -524,9 +506,6 @@ internal static class FaceAsymmetryPlanner
         }
         return null;
     }
-
-    private static bool SameGamePath(string a, string b)
-        => string.Equals(PathRules.NormalizeGamePath(a), PathRules.NormalizeGamePath(b), StringComparison.OrdinalIgnoreCase);
 
     private static FaceCheck Refuse(string reason) => new(FaceCheckKind.Unsupported, reason, null);
 

@@ -48,7 +48,7 @@ internal sealed partial class ResourceTreeView
     private readonly HandoffActions _handoffs;
     private readonly PasteActions _paste;
     private readonly MoveActions _move;
-    private readonly NodeCanvas _canvas = new();
+    private readonly NodeCanvas _canvas;
 
     /// <summary>What the centre shows: an entry (by kind, or one option's), or every option of a group.</summary>
     private sealed record Scope(string Id, ResourceRoot? Root, ModGroupView? Group, OptionRef? Option);
@@ -101,6 +101,7 @@ internal sealed partial class ResourceTreeView
         _handoffs = handoffs;
         _paste    = paste;
         _move     = move;
+        _canvas = new NodeCanvas(_host.Configuration);
         _canvas.Wiring  = true;
         _canvas.CanWire = FileWires.CanWire;
         _canvas.WhyNot  = FileWires.WhyNot;

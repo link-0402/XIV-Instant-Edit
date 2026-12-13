@@ -234,6 +234,7 @@ try
     Scenarios.Run(() => ModPasteScenarios.Run(testRoot));
     Scenarios.Run(() => OptionMoveScenarios.Run(testRoot));
     Scenarios.Run(OptionMoveScenarios.RunReorderAndMerge);
+    Scenarios.Run(OptionMoveScenarios.RunModWindow);
     Scenarios.Run(MoveInputsScenarios.Run);
     Scenarios.Run(ModFileReplaceScenarios.Run);
     Scenarios.Run(() => MaterialVariantScenarios.Run(testRoot));
@@ -245,6 +246,7 @@ try
     Scenarios.Run(() => ModCleanUpScenarios.RunTextures(testRoot));
     Scenarios.Run(() => ModCleanUpScenarios.RunLocations(testRoot));
     Scenarios.Run(() => ModCleanUpScenarios.RunDuplicates(testRoot));
+    Scenarios.Run(() => ModCleanUpScenarios.RunShared(testRoot));
     Scenarios.Run(() => LibraryFilterScenarios.Run(testRoot));
     Scenarios.Run(() => ModLibraryScenarios.Run(testRoot));
     Scenarios.Run(FreeSetScenarios.Run);
@@ -252,6 +254,7 @@ try
     Scenarios.Run(() => ModBuildScenarios.Run(testRoot));
     Scenarios.Run(BuildHandoffScenarios.Run);
     Scenarios.Run(PackStoreScenarios.Run);
+    Scenarios.Run(DraftUndoScenarios.Run);
     Scenarios.Run(() => BuildToolScenarios.Run(testRoot));
     Scenarios.Run(() => AlphaNormalScenarios.Run(testRoot));
     Scenarios.Run(() => DiffuseNormalScenarios.Run(testRoot));
@@ -298,6 +301,8 @@ try
     Scenarios.Run(NodeSceneScenarios.Run);
     Scenarios.Run(() => NodeFileSceneScenarios.Run(testRoot));
     Scenarios.Run(() => NodeSetupSceneScenarios.Run(testRoot));
+    Scenarios.Run(PlacePrecedenceScenarios.Run);
+    Scenarios.Run(OptionChangeScenarios.Run);
     Scenarios.Run(LiveCompileScenarios.Run);
     Scenarios.Run(() => SetupEffectScenarios.Run(testRoot));
     Scenarios.Run(CollectionActivationScenarios.Run);
@@ -313,6 +318,8 @@ try
     Scenarios.Run(UiViewModelScenarios.RunClipMeasure);
     Scenarios.Run(UiViewModelScenarios.RunHistory);
     Scenarios.Run(UiViewModelScenarios.RunPhysicsNavigation);
+    Scenarios.Run(UiViewModelScenarios.RunSlappyPairs);
+    Scenarios.Run(PartsGroupScenarios.Run);
     Scenarios.Run(ResourceUiNamesScenarios.Run);
     Scenarios.Run(AnimationRowScenarios.Run);
     Scenarios.Run(() => PainterScenarios.Run(testRoot));

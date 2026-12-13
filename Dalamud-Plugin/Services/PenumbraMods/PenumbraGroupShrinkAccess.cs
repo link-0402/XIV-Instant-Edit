@@ -31,6 +31,10 @@ internal sealed class PenumbraGroupShrinkAccess(
     public IReadOnlyDictionary<string, string[]>? LoadedGroups(string modDirectory)
         => getAvailableModSettings.Invoke(modDirectory)?.ToDictionary(pair => pair.Key, pair => pair.Value.Item1);
 
+    public IReadOnlySet<string> SingleGroups(string modDirectory)
+        => getAvailableModSettings.Invoke(modDirectory)?.Where(pair => pair.Value.Item2 == GroupType.Single).Select(pair => pair.Key).ToHashSet()
+           ?? new HashSet<string>();
+
     public IEnumerable<Guid> Collections()
         => getCollections.Invoke().Keys;
 

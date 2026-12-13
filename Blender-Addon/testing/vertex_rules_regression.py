@@ -3,6 +3,7 @@
 import importlib
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import bpy
@@ -29,14 +30,15 @@ def module(name: str):
     return importlib.import_module(f"{PACKAGE}.{name}")
 
 
-def rig(name: str = "Rig"):
+def rig(name: str = "Rig", bones=("j_kosi",)):
     data = bpy.data.armatures.new(name)
     obj = bpy.data.objects.new(name, data)
     bpy.context.scene.collection.objects.link(obj)
     bpy.context.view_layer.objects.active = obj
     bpy.ops.object.mode_set(mode="EDIT")
-    bone = data.edit_bones.new("j_kosi")
-    bone.tail = (0.0, 0.0, 1.0)
+    for bone_name in bones:
+        bone = data.edit_bones.new(bone_name)
+        bone.tail = (0.0, 0.0, 1.0)
     bpy.ops.object.mode_set(mode="OBJECT")
     return obj
 
@@ -491,7 +493,143 @@ def check_flow_timing() -> None:
                 f"the rules add under 1 s to a {len(grid.data.loops):,}-corner hair export ({ruled:.2f} s vs {plain:.2f} s)")
 
 
-CHECKS = (check_flow_generated, check_flow_zero_replaced, check_flow_authored, check_flow_name_fallback,
+WIND_BONES = ("j_kosi", "j_kao", "j_kami_a", "j_ex_hair_01_a")
+# Per vertex of the quad (0: x, y = 0; 1: x + 1, 0; 2: x + 1, 1; 3: x, 1): scalp, hanging, half and half, custom rig.
+WIND_WEIGHTS = {"j_kao": (1.0, 0.0, 0.5, 0.0), "j_kami_a": (0.0, 1.0, 0.5, 0.0), "j_ex_hair_01_a": (0.0, 0.0, 0.0, 1.0)}
+HALF_WIND = int(np.round(255 * 0.5))
+
+
+@contextmanager
+def wind_setting(on: bool = True, strength: float = 1.0):
+    settings = bpy.context.scene.xiv_ie_settings
+    previous = settings.hair_wind, settings.hair_wind_strength
+    settings.hair_wind, settings.hair_wind_strength = on, strength
+    try:
+        yield
+    finally:
+        settings.hair_wind, settings.hair_wind_strength = previous
+
+
+def weighted(obj, weights=None):
+    """Swap the quad's j_kosi weight for per-vertex ``weights`` (group name to four weights)."""
+    obj.vertex_groups.remove(obj.vertex_groups["j_kosi"])
+    for name, values in (weights or WIND_WEIGHTS).items():
+        group = obj.vertex_groups.new(name=name)
+        for index, value in enumerate(values):
+            if value:
+                group.add([index], value, "REPLACE")
+    return obj
+
+
+def wind_hair(name: str, armature, x: float = 0.0, weights=None, **kwargs):
+    return weighted(hair(name, armature, x, **kwargs), weights)
+
+
+def colour_count(model, mesh_index: int = 0) -> int:
+    return usages(model, mesh_index).count("COLOUR")
+
+
+def wind_by_vertex(fields, x: float = 0.0) -> list[int]:
+    """colour1 R of each quad vertex in WIND_WEIGHTS order, found by position (x along X, y by distance off the X axis)."""
+    position = fields["position"]
+    across = np.linalg.norm(position[:, 1:3], axis=1)
+    result = []
+    for dx, dy in ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)):
+        match = np.flatnonzero((np.abs(position[:, 0] - (x + dx)) < 1e-4) & (np.abs(across - dy) < 1e-4))
+        result.append(sorted({int(value) for value in fields["colour1"][match, 0]}))
+    return result
+
+
+def check_wind_off() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting(False):
+        a = wind_hair("0.0 Hair", rig(bones=WIND_BONES))
+        colour_layer(a, "vc0", (1.0, 1.0, 1.0, 1.0))
+        model, _meshes, notes = export([a], folder, "wind_off")
+        require(colour_count(model) == 1 and not any("hair wind" in line for line in notes),
+                f"with Hair Wind off, a hair without vc1 exports one colour as before ({usages(model)}, {notes})")
+
+
+def check_wind_ramp() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder:
+        a = wind_hair("0.0 Hair", rig(bones=WIND_BONES))
+        colour_layer(a, "vc0", (1.0, 1.0, 1.0, 193 / 255))
+        with wind_setting(False):
+            _plain, plain_meshes, _notes = export([a], folder, "wind_plain")
+        with wind_setting(True):
+            model, meshes, notes = export([a], folder, "wind_ramp")
+        fields = meshes[0]
+        rgb = fields["colour1"] if "colour1" in fields else np.zeros((0, 4))
+        require(colour_count(model) == 2 and "Added hair wind." in notes,
+                f"with Hair Wind on, a hair without vc1 gains a second colour ({usages(model)}, {notes})")
+        require(wind_by_vertex(fields) == [[0], [255], [HALF_WIND], [255]],
+                f"wind R follows the share of hair bone weight: j_kao 0, j_kami 255, half {HALF_WIND}, j_ex_hair 255 "
+                f"({wind_by_vertex(fields)})")
+        require(near(rgb[:, 1:3], 0, 0) and near(rgb[:, 3], 255, 0), f"wind G and B are 0 and A 255 ({rgb[:4]})")
+        require(len(fields["position"]) == len(plain_meshes[0]["position"]) and near(fields["colour0"], (255, 255, 255, 193), 0),
+                f"the ramp adds no vertices and leaves vc0 alone ({len(fields['position'])} vs "
+                f"{len(plain_meshes[0]['position'])})")
+
+
+def check_wind_without_vc0() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting():
+        model, meshes, _notes = export([wind_hair("0.0 Hair", rig(bones=WIND_BONES))], folder, "wind_no_vc0")
+        require(colour_count(model) == 2 and near(meshes[0]["colour0"], (255,) * 4, 0)
+                and wind_by_vertex(meshes[0]) == [[0], [255], [HALF_WIND], [255]],
+                f"a hair without any colour layer keeps a white vc0 and gets the ramp as vc1 ({meshes[0]['colour0'][:1]})")
+
+
+def check_wind_strength() -> None:
+    default = bpy.context.scene.xiv_ie_settings.bl_rna.properties["hair_wind_strength"].default
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting(strength=default):
+        _model, meshes, _notes = export([wind_hair("0.0 Hair", rig(bones=WIND_BONES))], folder, "wind_strength")
+        full, half = int(np.round(255 * default)), int(np.round(255 * default * 0.5))
+        require(default == 0.25 and wind_by_vertex(meshes[0]) == [[0], [full], [half], [full]],
+                f"Wind Strength scales R: default {default} gives hair-bone vertices {full}, half {half} "
+                f"({wind_by_vertex(meshes[0])})")
+
+
+def check_wind_left_alone() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting():
+        armature = rig(bones=WIND_BONES)
+        authored = wind_hair("0.0 Hair", armature)
+        colour_layer(authored, "vc0", (1.0, 1.0, 1.0, 1.0))
+        colour_layer(authored, "VC1", (0.05, 0.0, 0.0, 1.0))
+        _model, meshes, notes = export([authored], folder, "wind_authored")
+        require(near(meshes[0]["colour1"], (13, 0, 0, 255), 0) and not any("hair wind" in line for line in notes),
+                f"a hair's authored vc1 stays as it is ({meshes[0]['colour1'][:1]}, {notes})")
+
+        face = wind_hair("0.0 Brows", armature, game_path="chara/human/c0101/obj/face/f0001/material/mt_c0101f0001_fac_b.mtrl")
+        model, _meshes, _notes = export([face], folder, "wind_face")
+        require(colour_count(model) == 1, f"a face hair.shpk object gets no wind ({usages(model)})")
+
+        gear = weighted(quad("0.0 Gear", armature))
+        shader(gear, "character.shpk")
+        model, _meshes, _notes = export([gear], folder, "wind_gear")
+        require(colour_count(model) == 1, f"a character.shpk object gets no wind ({usages(model)})")
+
+        scalp = wind_hair("0.0 Scalp", armature, weights={"j_kao": (1.0, 1.0, 1.0, 1.0)})
+        model, _meshes, notes = export([scalp], folder, "wind_scalp")
+        require(colour_count(model) == 1 and "No hair bone weights: hair wind skipped." in notes,
+                f"a hair with no hair bone weights gets no wind and the report says so ({usages(model)}, {notes})")
+
+
+def check_wind_mixed_parts() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting():
+        armature = rig(bones=WIND_BONES)
+        a = hair("0.0 Hair", armature)
+        colour_layer(a, "vc0", (1.0, 1.0, 1.0, 1.0))
+        colour_layer(a, "vc1", (0.05, 0.0, 0.0, 1.0))
+        b = wind_hair("0.1 Hair", armature, 3.0)
+        model, meshes, _notes = export([a, b], folder, "wind_mixed")
+        side = far_side(meshes[0])
+        require(len(model.meshes) >= 1 and near(meshes[0]["colour1"][~side], (13, 0, 0, 255), 0)
+                and wind_by_vertex(meshes[0], 3.0) == [[0], [255], [HALF_WIND], [255]],
+                f"in one mesh, the authored part keeps its vc1 and the part without one gets the ramp "
+                f"({meshes[0]['colour1'][~side][:1]}, {wind_by_vertex(meshes[0], 3.0)})")
+
+
+CHECKS = (check_wind_off, check_wind_ramp, check_wind_without_vc0, check_wind_strength, check_wind_left_alone, check_wind_mixed_parts,
+          check_flow_generated, check_flow_zero_replaced, check_flow_authored, check_flow_name_fallback,
           check_flow_switched_off, check_flow_mixed_parts, check_flow_half_precision, check_flow_timing,
           check_iris_missing, check_iris_white, check_iris_authored, check_iris_joined_eye, check_iris_name_fallback,
           check_vc0_fill, check_vc1_fill, check_flow_fill, check_fill_object, check_point_domain, check_authored_parts_untouched,

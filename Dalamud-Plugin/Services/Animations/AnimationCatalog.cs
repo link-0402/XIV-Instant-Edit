@@ -134,6 +134,17 @@ internal sealed class AnimationCatalog
     /// </summary>
     public Timeline? FindAny(ushort id) => timelines.GetValueOrDefault(id) ?? others.GetValueOrDefault(id);
 
+    // Built on first use, published whole (an array reference); two threads building it at once build the same list.
+    private (string Key, string Name)[]? expressions;
+
+    /// <summary>
+    /// Every expression timeline the game has (facial/pose/x), each key once with its name: an emote's that plays it when there is one,
+    /// else the one its key gives.
+    /// </summary>
+    public IReadOnlyList<(string Key, string Name)> Expressions => expressions ??= timelines.Values.OrderBy(timeline => timeline.Id)
+        .Concat(others.Values.OrderBy(timeline => timeline.Id)).Where(timeline => timeline.IsExpression)
+        .DistinctBy(timeline => timeline.Key, StringComparer.Ordinal).Select(timeline => (timeline.Key, timeline.Name)).ToArray();
+
     // Built on first use; two threads building it at once build the same index.
     private Dictionary<string, Timeline>? startKeys;
 

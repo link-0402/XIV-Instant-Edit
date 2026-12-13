@@ -549,6 +549,24 @@ internal static class UiViewModelScenarios
                 && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Item,
             "live focus: on Files too, and Files stays");
 
+        // An option picked on the left: Set-up shows what it changes in the items, Files every file of the mod as for any pick.
+        const string optionRoot = "option:colour/red";
+        var option = new InstantEdit.Studio.Windows.Studio.LiveFocus();
+        option.Track(0, optionRoot, read);
+        option.OptionPicked = true;
+        Require(option.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.OptionSetUp, "live focus: an option opens on what it changes in the items");
+        option.Files = true;
+        Require(option.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.Files, "live focus: its Files half shows every file of the mod");
+        option.Files = false;
+        cleared = option.Track(InstantEdit.Studio.Windows.Studio.LiveFocus.PickedItem(top.Key, "colour/red"), optionRoot, read);
+        Require(option.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.OptionSetUp && option.Item == 0
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.None,
+            "live focus: a part picked in the option's view keeps the option picked and its view on");
+        cleared = option.Track(InstantEdit.Studio.Windows.Studio.LiveFocus.PickedItem(top.Key, null), optionRoot, read);
+        Require(option.Canvas == InstantEdit.Studio.Windows.Studio.LiveCanvas.ItemSetUp && option.Item == top.Key
+                && cleared == InstantEdit.Studio.Windows.Studio.LiveClear.Root,
+            "live focus: the item picked itself shows its set-up and lets go of the option");
+
         bool before = InstantEdit.Studio.Windows.UI.ReadOnlyUi.Active;
         bool inner, afterInner;
         using (InstantEdit.Studio.Windows.UI.ReadOnlyUi.Begin())
@@ -919,6 +937,12 @@ internal static class UiViewModelScenarios
         Require(TextureEditorStatus.FillTolerance(0) == 0 && TextureEditorStatus.FillTolerance(100) == 255 && TextureEditorStatus.FillTolerance(50) == 128
                 && TextureEditorStatus.FillTolerance(150) == 255,
             "texture_editor_fill_tolerance: 0 to 100 maps onto 0 to 255");
+        Require(TextureEditorStatus.PaintTargets(["Ring Mod.png", "Tattoo.png", "ring mod.png"]).SequenceEqual(["Texture", "Ring Mod.png", "Tattoo.png", "ring mod.png (2)"])
+                && TextureEditorStatus.PaintTargets([]).SequenceEqual(["Texture"]),
+            "texture_editor_paint_targets: Paint on lists the texture, then each overlay by name, a repeated name numbered");
+        Require(TextureEditorStatus.CanPaint(false, false, false, false, targetOff: false) && !TextureEditorStatus.CanPaint(false, false, false, false, targetOff: true)
+                && TextureEditorStatus.ReadingOverlay("Tattoo.png").Contains("Tattoo.png"),
+            "texture_editor_overlay_off: painting stops while the overlay it paints on is turned off");
     }
 
     public static void RunHistory()
@@ -1131,5 +1155,155 @@ internal static class UiViewModelScenarios
         var sizeRange = InstantEdit.Services.Physics.PhysicsNavigation.KnobRange(file, mirroredTargets, InstantEdit.Services.Physics.PhysicsKnob.Size);
         Require(weightRange.Varies && MathF.Abs(weightRange.Min - 0.1f) < 1e-5f && MathF.Abs(weightRange.Max - 0.25f) < 1e-5f && !sizeRange.Varies,
             "physics nav: knob range flags differing chains and stays quiet when values match");
+    }
+
+    /// <summary>Slappy &amp; Grabby as the Slappy popup sees it: its availability, DPS, its pairs and what it took.</summary>
+    private sealed class FakeSlappy : ISlappy
+    {
+        public SlappyAvailability Availability { get; set; } = SlappyAvailability.Ready;
+        public bool Enabled { get; set; } = true;
+        public bool DpsOn { get; set; } = true;
+        public List<SlappyPair> Current { get; } = [];
+        public bool Refuse { get; set; }
+        public int TurnedOn { get; private set; }
+
+        public void TurnOn()
+        {
+            TurnedOn++;
+            DpsOn = true;
+        }
+
+        public IReadOnlyList<SlappyPair> Pairs() => [.. Current];
+
+        public bool Add(SlappyPair pair)
+        {
+            if (Refuse)
+                return false;
+            Current.RemoveAll(each => each.Giver == pair.Giver);
+            Current.Add(pair);
+            return true;
+        }
+
+        public bool Remove(SlappyPair pair) => Current.Remove(pair);
+
+        public void Clear() => Current.Clear();
+    }
+
+    /// <summary>The Timeline's Slappy button and popup: hidden, greyed, outside GPose, DPS off, the Add rules and the pair rows.</summary>
+    public static void RunSlappyPairs()
+    {
+        var slappy = new FakeSlappy();
+        var gpose = true;
+        IReadOnlyList<SlappyActor> offered = [new SlappyActor(201, "You", true), new SlappyActor(202, "Partner One")];
+        var pairs = new SlappyPairs(slappy, () => gpose, () => offered, index => index == 240 ? "Brio Actor" : null);
+
+        // Not installed: no button; installed without the pair calls: a greyed button with a tooltip.
+        slappy.Availability = SlappyAvailability.NotInstalled;
+        Require(!pairs.Button().Shown && pairs.Popup().Stage == SlappyStage.Hidden, "slappy: not installed draws no button");
+        slappy.Availability = SlappyAvailability.NoIpc;
+        var greyed = pairs.Button();
+        Require(greyed.Shown && !greyed.Enabled && greyed.Tooltip.Length > 0 && pairs.Popup().Stage == SlappyStage.Greyed,
+            "slappy: without the pair calls the button is greyed with a tooltip");
+        slappy.Availability = SlappyAvailability.Ready;
+        Require(pairs.Button() is { Shown: true, Enabled: true }, "slappy: ready opens the popup");
+
+        // Outside GPose: only the note; Slappy's pairs aren't read.
+        gpose = false;
+        slappy.Current.Add(new SlappyPair(202, 201, 2));
+        var outside = pairs.Popup();
+        Require(outside.Stage == SlappyStage.OutsideGPose && outside.Rows.Count == 0 && outside.Actors.Count == 0,
+            "slappy: outside GPose the popup shows only its note");
+        gpose = true;
+
+        // Slappy's own switch off: only the off note, with neither Turn it on nor the form.
+        slappy.Enabled = false;
+        slappy.DpsOn = false;
+        var disabled = pairs.Popup();
+        Require(disabled.Stage == SlappyStage.Off && disabled.Rows.Count == 0 && disabled.Actors.Count == 0 && !disabled.DpsOff,
+            "slappy: with Slappy off the popup shows only its note");
+        slappy.Enabled = true;
+        slappy.DpsOn = true;
+        slappy.Current.Clear();
+
+        // DPS off: flagged with Turn it on; the form stays.
+        slappy.DpsOn = false;
+        var off = pairs.Popup();
+        Require(off.Stage == SlappyStage.Form && off.DpsOff && off.Actors.Count == 2, "slappy: DPS off is flagged above the form");
+        pairs.TurnOn();
+        Require(slappy.TurnedOn == 1 && !pairs.Popup().DpsOff, "slappy: Turn it on turns DPS on");
+
+        // Add needs both picked; an actor pairs with itself only by a hand.
+        var none = pairs.Popup();
+        Require(none.Giver == null && none.Receiver == null && none.AddBlocked != null, "slappy: Add waits for a giver and a receiver");
+        pairs.PickGiver(202);
+        Require(pairs.Popup().AddBlocked != null, "slappy: Add waits for the receiver too");
+        pairs.PickReceiver(202);
+        pairs.PickSpot(2);
+        Require(pairs.Popup().AddBlocked != null, "slappy: the same actor can't pair by its mouth");
+        pairs.PickSpot(3);
+        Require(pairs.Popup().AddBlocked == null, "slappy: the same actor pairs by its left hand");
+        pairs.PickSpot(4);
+        Require(pairs.Popup().AddBlocked == null, "slappy: the same actor pairs by its right hand");
+        pairs.PickReceiver(201);
+        pairs.PickSpot(0);
+        var ready = pairs.Popup();
+        Require(ready.AddBlocked == null && ready.Giver?.Index == 202 && ready.Receiver?.Index == 201, "slappy: two actors pair by any spot");
+        pairs.Add(ready);
+        Require(slappy.Current.SequenceEqual([new SlappyPair(202, 201, 0)]), "slappy: Add hands Slappy the picked pair");
+
+        // A pick that leaves the offered actors drops.
+        offered = [new SlappyActor(201, "You", true)];
+        var dropped = pairs.Popup();
+        Require(dropped.Giver == null && dropped.AddBlocked != null, "slappy: a despawned giver is no longer picked");
+        offered = [new SlappyActor(201, "You", true), new SlappyActor(202, "Partner Two")];
+        Require(pairs.Popup().Giver == null, "slappy: another actor in the dropped giver's slot isn't picked");
+        offered = [new SlappyActor(201, "You", true), new SlappyActor(202, "Partner One")];
+        pairs.PickGiver(202);
+
+        // A refusal shows; the next pick forgets it.
+        slappy.Refuse = true;
+        pairs.Add(pairs.Popup());
+        Require(pairs.Popup().Refused != null, "slappy: a pair Slappy refused is noted");
+        pairs.PickSpot(1);
+        Require(pairs.Popup().Refused == null, "slappy: a new pick forgets the refusal");
+        slappy.Refuse = false;
+
+        // Sixteen pairs: only an add that replaces one of the giver's pairs fits (Slappy's DpsPoseAdd).
+        var you = new SlappyActor(201, "You", true);
+        var full = Enumerable.Range(0, SlappyPairs.MaxPairs).Select(i => new SlappyPair(210 + i, 201, 0)).ToList();
+        Require(SlappyPairs.AddBlocked(new SlappyActor(202, "Partner One"), you, 0, full) != null,
+            "slappy: a seventeenth giver is refused");
+        Require(SlappyPairs.AddBlocked(new SlappyActor(210, "Partner Two"), you, 0, full) == null &&
+                SlappyPairs.AddBlocked(new SlappyActor(210, "Partner Two"), you, 3, full) == null,
+            "slappy: a giver with a pair moves it when Slappy is full");
+        var leftHand = Enumerable.Range(1, SlappyPairs.MaxPairs - 1).Select(i => new SlappyPair(210 + i, 201, 0))
+            .Append(new SlappyPair(210, 201, 3)).ToList();
+        var two = new SlappyActor(210, "Partner Two");
+        Require(SlappyPairs.AddBlocked(two, you, 4, leftHand) != null,
+            "slappy: the other hand on the same receiver keeps the left hand's pair, so it doesn't fit when Slappy is full");
+        Require(SlappyPairs.AddBlocked(two, you, 3, leftHand) == null, "slappy: the same hand again replaces its pair when Slappy is full");
+        Require(SlappyPairs.AddBlocked(two, new SlappyActor(202, "Partner One"), 4, leftHand) == null &&
+                SlappyPairs.AddBlocked(two, you, 2, leftHand) == null,
+            "slappy: a hand on another receiver or a non-hand spot replaces the giver's hand pair when Slappy is full");
+
+        // Rows: names from the offered actors, else the game object's, else the index; You's spot reads as yours.
+        slappy.Current.Clear();
+        slappy.Current.AddRange([new SlappyPair(202, 201, 2), new SlappyPair(201, 202, 3), new SlappyPair(240, 240, 4), new SlappyPair(250, 202, 9)]);
+        var rows = pairs.Popup().Rows;
+        Require(rows.Count == 4, "slappy: one row per Slappy pair");
+        Require(rows[0].Giver == "Partner One" && !rows[0].Target.StartsWith("You", StringComparison.Ordinal),
+            "slappy: a pair onto You names your spot");
+        Require(rows[1].Giver == "You" && rows[1].Target.StartsWith("Partner One", StringComparison.Ordinal),
+            "slappy: a pair onto a partner names the partner's spot");
+        Require(rows[2].Giver == "Brio Actor" && rows[2].Target.StartsWith("Brio Actor", StringComparison.Ordinal),
+            "slappy: an actor not on offer takes the game object's name");
+        Require(rows[3].Giver.Contains("250", StringComparison.Ordinal) && rows[3].Target.Length > 0,
+            "slappy: an actor with no name shows its index, and an unknown spot doesn't throw");
+
+        // The row's remove and Clear all go to Slappy.
+        pairs.Remove(rows[0].Pair);
+        Require(slappy.Current.Count == 3 && !slappy.Current.Contains(rows[0].Pair), "slappy: a row's remove takes that pair out");
+        pairs.Clear();
+        Require(slappy.Current.Count == 0 && pairs.Popup().Rows.Count == 0, "slappy: Clear all empties Slappy's pairs");
     }
 }

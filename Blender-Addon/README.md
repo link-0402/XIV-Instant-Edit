@@ -9,7 +9,7 @@ plugin, the add-on still imports and exports MDL, FBX and glTF files.
 
 ## Requirements
 
-- Blender 4.5 or newer, below 5.3. Blender 4.5 LTS and 5.2 LTS are tested.
+- Blender 4.5 or newer. Blender 4.5 LTS and 5.2 LTS are tested.
 - To edit models from the game: the XIV Instant Edit Dalamud plugin, and Penumbra 1.7.1 or newer.
   Simple Export / Import works without them.
 

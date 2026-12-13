@@ -98,8 +98,18 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
 
     public StageId ActiveStage { get; private set; }
 
-    /// <summary>The tree node the inspector shows.</summary>
-    public Target? Selection { get; set; }
+    /// <summary>The tree node the inspector shows. Setting it forgets the option's view it was picked in (<see cref="SelectIn"/>).</summary>
+    public Target? Selection
+    {
+        get => _selection;
+        set
+        {
+            _selection  = value;
+            _selectedIn = null;
+        }
+    }
+
+    private Target? _selection;
 
     private Target? _reveal;
 
@@ -128,6 +138,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
 
         // Links saved per material slot of the file: every mesh takes what its slot had.
         draft.MigrateLinks(ReadMeshSlots);
+        // Options' copies saved before they were marked.
+        draft.MarkOptionCopies();
 
         var folded = new List<string>();
         bool pruned = false;
@@ -171,6 +183,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (unreadable > 0)
             Notify($"Could not read the emote list, so {unreadable} animation item(s) were skipped. They will return next time the plugin loads.", Severity.Warning);
         Revision++;
+        SettleUndo();   // a load is no step
         return true;
     }
 
@@ -184,9 +197,18 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (!mod.Refresh())
             return Loaded;
 
+        // A part picked by its position in an item the read replaces: what it was, with its places as they are now.
+        var picked = Selection is { Kind: TargetKind.Model or TargetKind.Material or TargetKind.Texture } part && FindItem(part.Item) is { } shown
+            ? (Item: shown, Part: PickedPart(shown, part, _readdressed ?? (place => place)))
+            : default;
+        _readdressed = null;
         var merged = mod.Merge(Items);
         Items.Clear();
         Items.AddRange(merged);
+        // The read may have that position for another part: the item is picked instead.
+        if (picked.Item != null && FindItem(picked.Item.Key) is { } read && read != picked.Item
+            && PickedPart(read, Selection!.Value, place => place) != picked.Part)
+            ItemReindexed(read);
         // A name or description typed here and not saved yet stays.
         if (!_dirty)
         {
@@ -308,6 +330,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         if (Selection is { } sel && sel.Item == key)
             Selection = null;
         Revision++;
+        _undo?.Edited();
         if (tell)
             Notify($"Removed {item.Subject.DisplayName} from the modpack. Its setup will be restored if you add it again.", Severity.Info);
     }
@@ -333,24 +356,31 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         DyeableBuild.Clear();
         draft.Reset(keys);   // also forgets the last build's report: the new modpack has not been built
         Revision++;
+        _undo?.Edited();   // a step like any other: Undo brings the modpack back
         Notify($"Started a new mod. {count} item(s) removed from the modpack.", Severity.Info);
     }
 
     /// <summary>
     /// A single-race feature always has exactly one model entry, for its own race; the tree
-    /// shows it as a fixed row instead of offering races to add.
+    /// shows it as a fixed row instead of offering races to add. An option's own copy of it stays.
     /// </summary>
-    private static void EnsureFixedModel(PortItem item)
+    internal void EnsureFixedModel(PortItem item)
     {
-        // A weapon has one model for everyone: always exactly one row, kept under a placeholder race.
+        // A weapon has one model for everyone, kept under a placeholder race: one row in each place it goes
+        // into, the item's own and each option's copy.
         if (!item.Subject.HasRaces)
         {
             var only = GameDataService.WeaponRace;
-            var keep = item.Models.FirstOrDefault() ?? new RaceModelEntry();
-            keep.Race = only.Race;
-            keep.Gender = only.Gender;
+            var kept = item.Models.GroupBy(m => PlaceOf(item, m)).Select(g => g.First()).ToList();
+            if (kept.Count == 0)
+                kept.Add(new RaceModelEntry());
+            foreach (var keep in kept)
+            {
+                keep.Race = only.Race;
+                keep.Gender = only.Gender;
+            }
             item.Models.Clear();
-            item.Models.Add(keep);
+            item.Models.AddRange(kept);
             return;
         }
 
@@ -389,7 +419,11 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// for this id. Null when neither exists (the hair has no extra bones).
     /// </summary>
     public ushort? EffectiveHairSkeleton(PortItem item, RaceGender race)
-        => EffectiveHairSkeleton(item, race, _host.GameData);
+        => EffectiveHairSkeleton(item, race, null, PlaceOf(item), _host.GameData.VanillaHairSkeleton, _host.GameData.HasHairSkeleton);
+
+    /// <summary>The skeleton this race's hair loads in <paramref name="place"/>: the place's own entry first (see <see cref="ItemMeta.InPlaces"/>), then the item's.</summary>
+    public ushort? EffectiveHairSkeleton(PortItem item, RaceGender race, string place)
+        => EffectiveHairSkeleton(item, race, place == PlaceOf(item) ? null : place, PlaceOf(item), _host.GameData.VanillaHairSkeleton, _host.GameData.HasHairSkeleton);
 
     /// <summary>
     /// The skeleton this race's hair loads: what the user set, else the game's own entry for that
@@ -398,22 +432,72 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// nothing sensible to write, which is when the fallback skeleton does not exist for the race.
     /// </summary>
     public static ushort? EffectiveHairSkeleton(PortItem item, RaceGender race, GameDataService gameData)
+        => EffectiveHairSkeleton(item, race, null, item.Meta.Option ?? PackPlace.Default, gameData.VanillaHairSkeleton, gameData.HasHairSkeleton);
+
+    /// <summary>
+    /// As above, in <paramref name="place"/> (null: the item's own place, <paramref name="itemPlace"/>): what that place set
+    /// for the race, else what the item set, else what the default files set for an item in an option, else the game's
+    /// entries, read through <paramref name="vanillaSkeleton"/> and <paramref name="hasSkeleton"/>.
+    /// </summary>
+    internal static ushort? EffectiveHairSkeleton(PortItem item, RaceGender race, string? place, string itemPlace,
+        Func<RaceGender, ushort, ushort?> vanillaSkeleton, Func<RaceGender, ushort, bool> hasSkeleton)
     {
         if (item.Subject is not FeatureSubject { Kind: SubjectKind.Hair } hair)
             return null;
 
+        if (place != null && item.Meta.In(place) is { } own && own.EstByRace.TryGetValue(race.RaceCode, out var ownSet))
+            return ownSet == 0 ? null : ownSet;
+
         if (item.Meta.EstByRace.TryGetValue(race.RaceCode, out var set))
             return set == 0 ? null : set;
 
-        if (gameData.VanillaHairSkeleton(race, hair.Id) is { } vanilla and not 0)
+        if (itemPlace.Length > 0 && item.Meta.In(PackPlace.Default) is { } under && under.EstByRace.TryGetValue(race.RaceCode, out var underSet))
+            return underSet == 0 ? null : underSet;
+
+        if (vanillaSkeleton(race, hair.Id) is { } vanilla and not 0)
             return vanilla;
 
         if (race != hair.Race
-            && gameData.VanillaHairSkeleton(hair.Race, hair.Id) is { } baseline and not 0
-            && gameData.HasHairSkeleton(race, baseline))
+            && vanillaSkeleton(hair.Race, hair.Id) is { } baseline and not 0
+            && hasSkeleton(race, baseline))
             return baseline;
 
         return null;
+    }
+
+    /// <summary>The places with metadata of their own for <paramref name="item"/> that a build writes: ones still there, other than the item's own.</summary>
+    internal IEnumerable<PlaceMeta> MetaPlacesOf(PortItem item)
+        => item.Meta.InPlaces.Where(p => Exists(p.Place) && Valid(p.Place) != PlaceOf(item));
+
+    /// <summary>
+    /// What each of <paramref name="places"/> writes for <paramref name="source"/> itself: a hair's skeleton entry for each
+    /// of <paramref name="races"/> the place sets (through <paramref name="skeleton"/>, by race and place; a 0 as it is), and for gear
+    /// (<paramref name="vanillaEqp"/> not null) its own EQP entry (<see cref="PlaceMeta.OwnEqp"/>), also where it is the item's:
+    /// another place's could win over it otherwise. A place that writes nothing is left out.
+    /// </summary>
+    internal static List<PlaceMetaBuild> MetaInPlaces(PortItem source, IEnumerable<PlaceMeta> places, IReadOnlyCollection<RaceGender> races,
+        Func<RaceGender, string, ushort?> skeleton, ulong? vanillaEqp)
+    {
+        var result = new List<PlaceMetaBuild>();
+        foreach (var rows in places)
+        {
+            // A place's own entry always goes in, the game's own when it sets none: the item's is written underneath. A place
+            // with no entry of its own writes none, so the item's applies there.
+            ModEqpOverride? eqp = null;
+            if (rows.OwnEqp && source.Subject is GearSubject gear && vanillaEqp is { } vanilla)
+                eqp = new ModEqpOverride { Slot = gear.Item.Slot, SetId = gear.Item.ModelId, Entry = rows.EqpToBuild(vanilla, source.ReplacesFiles) ?? vanilla };
+
+            var est = new List<ModEstOverride>();
+            if (source.Subject is FeatureSubject { Kind: SubjectKind.Hair } hair)
+                foreach (var race in races.Where(r => rows.EstByRace.ContainsKey(r.RaceCode)))
+                    // A place's 0 is written too: Penumbra applies it over the rows underneath, and it takes the skeleton away while the place is on.
+                    if ((rows.EstByRace[race.RaceCode] == 0 ? (ushort)0 : skeleton(race, rows.Place)) is { } id)
+                        est.Add(new ModEstOverride { RaceGender = race, SetId = hair.Id, SkeletonId = id });
+
+            if (eqp != null || est.Count > 0)
+                result.Add(new PlaceMetaBuild(rows.Place, eqp, est));
+        }
+        return result;
     }
 
     /// <summary>
@@ -422,20 +506,23 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// so the generated model already fits the skeleton the mod asks the game to load.
     /// </summary>
     public (string GamePath, ushort? FromHairId) DummyBase(PortItem item, RaceGender race)
+        => DummyBase(item, race, ItemRequestData.From(_host.GameData, _host.ModelFiles));
+
+    private (string GamePath, ushort? FromHairId) DummyBase(PortItem item, RaceGender race, ItemRequestData gameData)
     {
         var own = item.Subject.ModelGamePath(race);
         if (item.Subject is not FeatureSubject { Kind: SubjectKind.Hair } hair)
             return (own, null);
 
-        if (EffectiveHairSkeleton(item, race) is not { } skeleton)
+        if (EffectiveHairSkeleton(item, race, null, PlaceOf(item), gameData.VanillaHairSkeleton, gameData.HasHairSkeleton) is not { } skeleton)
             return (own, null);
 
-        var source = _host.GameData.HairUsingSkeleton(race, skeleton);
+        var source = gameData.HairUsingSkeleton(race, skeleton);
         if (source == null || source == hair.Id)
             return (own, null);
 
         var path = FeatureNaming.ModelGamePath(SubjectKind.Hair, race.RaceCode, source.Value);
-        return _host.GameData.Exists(path) ? (path, source) : (own, null);
+        return gameData.Exists(path) ? (path, source) : (own, null);
     }
 
     /// <summary>Switches a race's own vanilla model of this gear on or off (see <see cref="VanillaModels"/>).</summary>
@@ -465,7 +552,10 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         }
 
         foreach (var material in layout)
+        {
             ApplyTextureDefaults(material);
+            MaterialSetup.NewGearDefaults(material);
+        }
         item.Materials.Clear();
         item.Materials.AddRange(layout);
         ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Reset);
@@ -640,7 +730,13 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         item.Materials.AddRange(fit.Materials);
         ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Reset);
         if (MaterialFitJobs.TakesSelection(request, Selection))
+        {
+            // Picked in an option's view, the fitted material is picked there too.
+            var pickedIn = SelectedIn;
             Focus(new Target(TargetKind.Material, item.Key, 0));
+            if (pickedIn != null && Exists(pickedIn))
+                SelectIn(Selection!.Value, pickedIn);
+        }
         MarkDirty();
         Notify(MaterialFitJobs.Message(fit, request.ModelPath, dyeable), Severity.Info);
     }
@@ -769,11 +865,14 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         MarkDirty();
     }
 
+    /// <summary>Removes a race's model. The race the port was opened for, and a subject's one model, stay; an option's own copy can always go.</summary>
     public void RemoveModel(PortItem item, int index)
     {
-        if (index < 0 || index >= item.Models.Count || !item.Subject.MultiRace) return;
-        if (IsBaseRace(item, item.Models[index].RaceGender)) return;   // the race the port was opened for
+        if (index < 0 || index >= item.Models.Count) return;
+        var model = item.Models[index];
+        if (!IsCopy(item, model) && (!item.Subject.MultiRace || IsBaseRace(item, model.RaceGender))) return;
         item.Models.RemoveAt(index);
+        PromoteLoneCopies(item);
         Selection = new Target(TargetKind.Item, item.Key);
         MarkDirty();
     }
@@ -833,9 +932,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// <summary>Copies text to the clipboard through ImGui, which owns it while the game runs.</summary>
     private static void ImGuiSetClipboard(string text) => Dalamud.Bindings.ImGui.ImGui.SetClipboardText(text);
 
-    /// <summary>Keeps the model list ordered by race code (0101, 0201, 0301, …) rather than insertion order.</summary>
-    private static void SortModels(PortItem item)
-        => item.Models.Sort((a, b) => string.CompareOrdinal(a.RaceGender.RaceCode, b.RaceGender.RaceCode));
+    /// <summary>
+    /// Keeps the model list ordered by race code (0101, 0201, 0301, …) rather than insertion order, each race's model
+    /// in the item's place before the copies options have of it, and otherwise as it was (OrderBy keeps the order of
+    /// equals, unlike List.Sort): node ids, folds and the selection follow a model's index.
+    /// </summary>
+    internal void SortModels(PortItem item)
+    {
+        var itemPlace = PlaceOf(item);
+        var sorted = item.Models
+            .OrderBy(m => m.RaceGender.RaceCode, StringComparer.Ordinal)
+            .ThenBy(m => PlaceOf(item, m) == itemPlace ? 0 : 1)
+            .ToList();
+        item.Models.Clear();
+        item.Models.AddRange(sorted);
+    }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Materials
@@ -955,7 +1066,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             return;
         }
         var item = FindItem(_copiedItem)!;
-        var copy = MaterialCopy.IntoPlace(CopiedMaterial!, CopiedFrom!, place);
+        // The original's textures are read only from the default files; ones in an option are written again in this one.
+        var copy = CopyInto(item, CopiedMaterial!, item.Materials.Find(m => m.Id == CopiedMaterial!.Id), place);
         // At the end: a material put in between would move the meshes that follow the order.
         item.Materials.Add(copy);
         Focus(new Target(TargetKind.Material, item.Key, item.Materials.Count - 1));
@@ -1020,12 +1132,54 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public void RemoveMaterial(PortItem item, int index)
     {
         if (index < 0 || index >= item.Materials.Count) return;
-        item.Materials.RemoveAt(index);
-        ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Removed(index));
+        var removed = item.Materials[index];
+        TakeOutMaterial(item, index);
+        PromoteLoneCopies(item, removed);
         Selection = item.Materials.Count > 0
             ? new Target(TargetKind.Material, item.Key, Math.Min(index, item.Materials.Count - 1))
             : new Target(TargetKind.Item, item.Key);
         MarkDirty();
+    }
+
+    /// <summary>Takes a material out, with the meshes set to the ones after it following them.</summary>
+    private static void TakeOutMaterial(PortItem item, int index)
+    {
+        item.Materials.RemoveAt(index);
+        ModelMaterialLinks.Remap(item.Models, ModelMaterialLinks.Removed(index));
+    }
+
+    /// <summary>
+    /// Of the options' copies of a race model or material the item no longer has an original of, the first in list order
+    /// becomes the original in its option (nothing is underneath it any more); the others stay copies of it, as the reader
+    /// reads them. With the original <paramref name="removed"/>, its copies' slots that read what it wrote write their own
+    /// textures again, from the files they kept: nothing writes that path any more.
+    /// </summary>
+    internal static void PromoteLoneCopies(PortItem item, MaterialSetup? removed = null)
+    {
+        if (removed != null)
+            WriteWhatTheyRead(item, removed);
+        foreach (var race in item.Models.Where(m => m.IsOptionCopy).Select(m => m.RaceGender).Distinct().ToList())
+            if (!item.Models.Exists(o => !o.IsOptionCopy && o.RaceGender == race))
+                item.Models.First(m => m.IsOptionCopy && m.RaceGender == race).IsOptionCopy = false;
+        foreach (var name in item.Materials.Where(m => m.IsOptionCopy).Select(m => m.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToList())
+            if (!item.Materials.Exists(o => !o.IsOptionCopy && string.Equals(o.Name, name, StringComparison.OrdinalIgnoreCase)))
+                item.Materials.First(m => m.IsOptionCopy && string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)).IsOptionCopy = false;
+    }
+
+    /// <summary>
+    /// With the original <paramref name="removed"/> taken out, the slots of its copies that read what it wrote write their own
+    /// textures again, from the files they kept. A copy removed changes nothing.
+    /// </summary>
+    internal static void WriteWhatTheyRead(PortItem item, MaterialSetup removed)
+    {
+        if (removed.IsOptionCopy)
+            return;
+        foreach (var copy in item.Materials.Where(m => m.IsOptionCopy && string.Equals(m.Name, removed.Name, StringComparison.OrdinalIgnoreCase)))
+            foreach (var slot in copy.Textures.Where(t => t.SharedFrom == removed.Id))
+            {
+                slot.SharedFrom     = null;
+                slot.SharedGamePath = string.Empty;
+            }
     }
 
     /// <summary>Moves a material one place up or down — its position is the mesh slot it fills.</summary>
@@ -1142,10 +1296,11 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     public BuildRequest CreateBuildRequest(string modRoot)
     {
         EnsureLoaded();
+        _undo?.FollowedUp();   // what starting a build changes (the mod id made) is no step
         SyncVariantGroups();
         // A file that came back since loading has its old per-slot links converted before they are built.
         if (ConvertPendingLinks(Items.SelectMany(item => item.Models)))
-            MarkDirty();
+            MarkFollowUp();
 
         var items = new List<ItemBuildRequest>();
         foreach (var source in Items)
@@ -1182,8 +1337,11 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     /// Live saving compiles the same request (see <see cref="Services.Live.LiveCompiler"/>).
     /// </summary>
     public ItemBuildRequest? ItemRequest(PortItem source)
+        => ItemRequest(source, ItemRequestData.From(_host.GameData, _host.ModelFiles));
+
+    /// <summary>As above, with the game data read through <paramref name="gameData"/> (a stand-in offline).</summary>
+    internal ItemBuildRequest? ItemRequest(PortItem source, ItemRequestData gameData)
     {
-        var gameData = _host.GameData;
         var subject   = source.Subject;
         if (source.Animation is { } animation)
         {
@@ -1209,7 +1367,12 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         {
             materials[m].Option = PlaceOf(source, source.Materials[m]);
             for (int t = 0; t < materials[m].Textures.Count; t++)
-                materials[m].Textures[t].Option = PlaceOf(source, source.Materials[m], source.Materials[m].Textures[t]);
+            {
+                var slot = materials[m].Textures[t];
+                slot.Option = PlaceOf(source, source.Materials[m], source.Materials[m].Textures[t]);
+                // A change in an option no longer there, or where the slot itself goes, writes nothing.
+                slot.Changes.RemoveAll(c => !Exists(c.Place) || Valid(c.Place) == slot.Option);
+            }
         }
 
         // Mesh parts set to another item's material get a copy of it written for this item, in
@@ -1258,7 +1421,14 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         // from them. The build only writes them as overrides when it writes materials.
         List<ModImcOverride>? imc = null;
         if (subject is GearSubject gear)
+        {
             imc = gameData.GetImcOverridesForcingV1(gear.Item.Slot, gear.Item.ModelId);
+            // In an open mod, rows written for materials keep the mod's own decal, animation, part mask and sound, as an
+            // effect window saved them; the effect number stays the game's, so taking an effect out takes it out.
+            if (imc != null && materials.Count > 0 && EffectRows != null && SetupEffectPlan.TargetOf(subject) is { } imcTarget
+                && RowsOf(source, imcTarget) is { } placeRows)
+                imc = SetupEffectPlan.KeepPlace(imc, placeRows);
+        }
         else if (subject is WeaponSubject weapon && materials.Count > 0)
             imc = gameData.GetWeaponImcOverridesForcingV1(weapon.Model);
         else if (subject is CreatureSubject creature && materials.Count > 0)
@@ -1270,7 +1440,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         ItemEffectBuild? effect = null;
         if (source.Meta.Effect is { } setup && subject is GearSubject effectGear && EffectNumber(source) is { } number)
             (effect, imc) = SetupEffectPlan.Build(setup, number, effectGear.Item.Slot, materials.Count > 0, imc,
-                ForMod ? null : gameData.VanillaFiles.TryReadBytes);
+                ForMod ? null : gameData.ReadVanilla);
 
         // Metadata the user set on this item, as manipulations. Both are overrides of what
         // the game ships, so only what differs is carried into the build. The Show-all a new
@@ -1289,7 +1459,7 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         {
             foreach (var race in models.Select(m => m.RaceGender).Distinct())
             {
-                if (EffectiveHairSkeleton(source, race) is not { } skeleton)
+                if (EffectiveHairSkeleton(source, race, null, PlaceOf(source), gameData.VanillaHairSkeleton, gameData.HasHairSkeleton) is not { } skeleton)
                     continue;
                 (est ??= new List<ModEstOverride>()).Add(new ModEstOverride
                 {
@@ -1300,13 +1470,18 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             }
         }
 
+        // An option (or the default files) with metadata of its own for this item writes its rows there, over the item's.
+        var metaInPlaces = MetaInPlaces(source, MetaPlacesOf(source), models.Select(m => m.RaceGender).Distinct().ToList(),
+            (race, place) => EffectiveHairSkeleton(source, race, place == PlaceOf(source) ? null : place, PlaceOf(source), gameData.VanillaHairSkeleton, gameData.HasHairSkeleton),
+            subject is GearSubject placedGear && source.Meta.InPlaces.Count > 0 ? gameData.VanillaEqp(placedGear.Item.ModelId) : null);
+
         // The part tags of the item's model files, for its part toggle group, as a build reads them.
         var partAttributes = new HashSet<string>(StringComparer.Ordinal);
         if (subject is GearSubject)
             foreach (var model in models.Where(m => !m.UseDummy))
                 foreach (var path in model.UseVariants ? model.VariantPaths : [model.SourcePath])
                     if (!string.IsNullOrWhiteSpace(path))
-                        partAttributes.UnionWith(_host.ModelFiles.Read(path).Attributes);
+                        partAttributes.UnionWith(gameData.PartAttributes(path));
 
         // A race set to "dummy" builds its model from the game's own, so the vanilla model is
         // read here, on the render thread.
@@ -1314,8 +1489,8 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
         var dummyBasePaths = new Dictionary<string, string>();
         foreach (var model in models.Where(m => m.UseDummy))
         {
-            var basePath = DummyBase(source, model.RaceGender).GamePath;
-            var vanilla = gameData.GetVanillaModel(basePath, out _);
+            var basePath = DummyBase(source, model.RaceGender, gameData).GamePath;
+            var vanilla = gameData.VanillaModel(basePath);
             if (vanilla == null)
                 continue;
             dummyBases[model.RaceGender.RaceCode] = vanilla;
@@ -1364,7 +1539,10 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
             Effect             = effect,
             EqpOverride        = eqp,
             EstOverrides       = est,
+            MetaInPlaces       = metaInPlaces,
             PartAttributes     = partAttributes,
+            Parts              = PartsSetup(source)?.Clone(),
+            PartsItemName      = PartsNamedAfter(source),
             DummyBases         = dummyBases,
             DummyBasePaths     = dummyBasePaths,
         };
@@ -1381,8 +1559,21 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     // Persistence
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Records that the document changed.</summary>
+    /// <summary>Records that the document changed: the user's edit, one Undo step in the draft.</summary>
     public void MarkDirty()
+    {
+        Touch();
+        _undo?.Edited();
+    }
+
+    /// <summary>Records a change the plugin made on its own (a group for new variant files): saved like an edit, but no Undo step of its own.</summary>
+    private void MarkFollowUp()
+    {
+        Touch();
+        _undo?.FollowedUp();
+    }
+
+    private void Touch()
     {
         FollowPastedTextures();
         Revision++;
@@ -1407,7 +1598,124 @@ internal sealed partial class PortSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>After a clean build: the modpack's next build makes a mod with an id of its own.</summary>
-    public void ForgetModId() => Draft.ForgetModId();
+    public void ForgetModId()
+    {
+        Draft.ForgetModId();
+        _undo?.FollowedUp();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Undo (the draft only)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private DraftUndo? _undo;
+
+    /// <summary>The subject of every item seen in the draft, by key: an undone remove or Start over reads its items again from these.</summary>
+    private readonly Dictionary<uint, PortSubject> _subjects = new();
+
+    /// <summary>Gives the draft's session Undo and Redo, kept while the plugin runs. Only the build window's modpack has them.</summary>
+    public void KeepUndo() => _undo ??= new DraftUndo();
+
+    public bool CanUndo => _undo?.CanUndo == true;
+    public bool CanRedo => _undo?.CanRedo == true;
+
+    /// <summary>The draft as it is now is where Undo starts, with no step (after a load).</summary>
+    internal void SettleUndo() => _undo?.Settle(CaptureDraft());
+
+    /// <summary>Called once per frame with the id of the item ImGui holds (0 for none): closes an open step once it is let go or another is held.</summary>
+    public void TickUndo(uint activeItem) => _undo?.Tick(activeItem, CaptureDraft);
+
+    /// <summary>Puts the draft back as it was before the last step. False when there is none.</summary>
+    public bool Undo() => _undo?.Undo(CaptureDraft) is { } earlier && RestoreDraft(earlier);
+
+    /// <summary>Puts back the last step undone. False when there is none.</summary>
+    public bool Redo() => _undo?.Redo(CaptureDraft) is { } later && RestoreDraft(later);
+
+    /// <summary>The draft as a save would leave it. A group the edit's variant files need is made first, so it is part of the step.</summary>
+    private string CaptureDraft()
+    {
+        SyncVariantGroups();
+        foreach (var item in Items)
+            _subjects[item.Key] = item.Subject;
+        return Draft.Snapshot(Items, ModName, ModDescription);
+    }
+
+    /// <summary>
+    /// Puts the draft back as <paramref name="state"/> has it: into the settings, and every item read from them again
+    /// as a load reads them. The selection stays while what it points at is still there. Saved once; no step.
+    /// </summary>
+    private bool RestoreDraft(string state)
+    {
+        var draft = Draft;
+        foreach (var item in Items)
+            _subjects[item.Key] = item.Subject;
+        // A selected material (or one of its textures) is found again by its id: a move undone puts it elsewhere.
+        var selectedMaterial = CurrentMaterial?.Id;
+        var pickedIn = SelectedIn;
+        var pickedFrom = PickedFrom;
+        draft.Apply(state);
+
+        Items.Clear();
+        foreach (var key in draft.Keys)
+        {
+            var subject = _subjects.GetValueOrDefault(key) ?? PortSubject.FromKey(key, _host.GameData);
+            if (subject != null)
+                Items.Add(LoadItem(subject, out _));
+        }
+        ModName        = draft.ModName;
+        ModDescription = draft.ModDescription;
+        _dirty = false;
+        _reveal = null;
+        PendingDyeableFit = null;
+        RefreshVariantFiles();
+        var wasSelected = Selection;
+        Selection = wasSelected is { } selected ? StillThere(selected, selectedMaterial) : null;
+        // A part picked in an option's view stays picked there while it is still there; else the option itself is.
+        if (pickedIn != null && Exists(pickedIn))
+        {
+            if (Selection is { } still && still.Kind == wasSelected?.Kind)
+                SelectIn(still, pickedIn, pickedFrom);
+            else
+                Selection = Target.ForPackOption(pickedIn);
+        }
+        Revision++;
+        draft.SaveSettings();
+        return true;
+    }
+
+    /// <summary>
+    /// <paramref name="target"/> while it is still there; else its item's row, or nothing once the item is gone too. A material or
+    /// texture target follows <paramref name="material"/> (the id of the material it was on) to wherever that material is now.
+    /// </summary>
+    private Target? StillThere(Target target, Guid? material)
+    {
+        switch (target.Kind)
+        {
+            // A Parts group's view is made again for the restored draft (see PartsGroups), which then drops it if it went.
+            case TargetKind.Group:  return Guid.TryParse(target.Root, out var group) && (FindGroup(group) != null || IsPartsGroup(group)) ? target : null;
+            case TargetKind.Option: return Exists(target.Option) ? target : null;
+        }
+        if (target.Item == 0)
+            return target;   // the build
+        if (FindItem(target.Item) is not { } item)
+            return null;
+        if (target.Kind is TargetKind.Material or TargetKind.Texture && material is { } id)
+        {
+            int at = item.Materials.FindIndex(m => m.Id == id);
+            if (at < 0)
+                return new Target(TargetKind.Item, item.Key);
+            target = target with { Index = at };
+        }
+        bool there = target.Kind switch
+        {
+            TargetKind.Model    => target.Index >= 0 && target.Index < item.Models.Count,
+            TargetKind.Material => target.Index >= 0 && target.Index < item.Materials.Count,
+            TargetKind.Texture  => target.Index >= 0 && target.Index < item.Materials.Count
+                                   && target.SubIndex >= 0 && target.SubIndex < item.Materials[target.Index].Textures.Count,
+            _                   => true,
+        };
+        return there ? target : new Target(TargetKind.Item, item.Key);
+    }
 
     /// <summary>Auto-generated mod name used until the user overrides it, based on what's in the modpack.</summary>
     public string DefaultModName() => Items.Count switch

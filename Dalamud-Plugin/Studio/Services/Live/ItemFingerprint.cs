@@ -63,11 +63,20 @@ internal static class ItemFingerprint
                 link[nameof(SharedMaterialLink.Material)] = materialRef(id) ?? text;
 
         // Sets and maps in a fixed order: an edit adds to them in its own order.
+        foreach (var changes in json.SelectTokens("Materials[*].Textures[*].Changes").OfType<JArray>().ToList())
+            changes.Replace(new JArray(changes.Children<JObject>().OrderBy(c => c[nameof(TextureChange.Place)]?.ToString(), StringComparer.Ordinal)));
         var meta = (JObject)json["Meta"]!;
         if (meta[nameof(ItemMeta.VanillaModelsOff)] is JArray off)
             meta[nameof(ItemMeta.VanillaModelsOff)] = new JArray(off.Select(t => t.ToString()).Order(StringComparer.Ordinal));
         if (meta[nameof(ItemMeta.EstByRace)] is JObject est)
             meta[nameof(ItemMeta.EstByRace)] = new JObject(est.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
+        if (meta[nameof(ItemMeta.InPlaces)] is JArray places)
+        {
+            foreach (var rows in places.Children<JObject>())
+                if (rows[nameof(PlaceMeta.EstByRace)] is JObject placeEst)
+                    rows[nameof(PlaceMeta.EstByRace)] = new JObject(placeEst.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
+            places.Replace(new JArray(places.Children<JObject>().OrderBy(p => p[nameof(PlaceMeta.Place)]?.ToString(), StringComparer.Ordinal)));
+        }
         if (meta[nameof(ItemMeta.Effect)] is JObject effect && effect[nameof(ItemEffectSetup.Files)] is JObject effectFiles)
             effect[nameof(ItemEffectSetup.Files)] = new JObject(effectFiles.Properties().OrderBy(p => p.Name, StringComparer.Ordinal));
 

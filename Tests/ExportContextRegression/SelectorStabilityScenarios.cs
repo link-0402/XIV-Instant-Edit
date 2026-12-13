@@ -11,6 +11,7 @@ internal static class SelectorStabilityScenarios
         const string clonedGamePath = "chara/equipment/e0001/model/c0101e0001_top.mdl";
         var sourceOption = new JsonObject
         {
+            ["Id"] = Guid.NewGuid().ToString("D"),
             ["Name"] = "Original",
             ["Files"] = new JsonObject
             {
@@ -22,15 +23,59 @@ internal static class SelectorStabilityScenarios
             ["Manipulations"] = new JsonArray(new JsonObject { ["Type"] = "Eqp", ["Entry"] = 1 }),
         };
         var originalOptionJson = sourceOption.ToJsonString();
-        var clonedOption = ModOptionGroups.BuildVariantOptionForRegression(
+        // A variant in a new group: the source option stays on in its own group and keeps serving its other files,
+        // so a copy of them would hide what that group's other options change (a texture swap, say).
+        var newGroupOption = ModOptionGroups.BuildVariantOptionForRegression(
             sourceOption, clonedGamePath, "Files/models/variant.mdl");
-        Require(clonedOption["Files"]?[clonedGamePath]?.GetValue<string>() == "Files/models/variant.mdl" &&
-                clonedOption["Files"]?["chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl"] is not null &&
-                clonedOption["Files"]?["chara/equipment/e0001/texture/top_d.tex"] is not null &&
-                clonedOption["FileSwaps"] is JsonObject && clonedOption["Manipulations"] is JsonArray,
-            "variant options clone materials, textures, file swaps, and manipulations while replacing only the model");
+        Require(newGroupOption["Files"] is JsonObject { Count: 1 } &&
+                newGroupOption["Files"]?[clonedGamePath]?.GetValue<string>() == "Files/models/variant.mdl" &&
+                newGroupOption["FileSwaps"] is null && newGroupOption["Manipulations"] is null,
+            "a variant in a new group maps only its model");
         Require(sourceOption.ToJsonString() == originalOptionJson,
             "variant creation leaves the source option unchanged");
+
+        // A variant in the source option's own group replaces it when picked, so it carries what the source served.
+        var sourceGroup = new JsonObject
+        {
+            ["Type"] = "Single",
+            ["Id"] = Guid.NewGuid(),
+            ["Name"] = "Looks",
+            ["Priority"] = 0,
+            ["DefaultSettings"] = 0,
+            ["Options"] = new JsonArray(sourceOption.DeepClone()),
+        };
+        var sameGroup = ModOptionGroups.BuildVariantGroup(sourceGroup, "test", clonedGamePath,
+            "Files/models/variant.mdl", "Variant", "Looks", 0, sourceOption);
+        var sameGroupOption = ModOptionGroups.FindOption(sameGroup["Options"]!.AsArray(), "Variant");
+        Require(sameGroupOption?["Files"]?[clonedGamePath]?.GetValue<string>() == "Files/models/variant.mdl" &&
+                sameGroupOption["Files"]?["chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl"] is not null &&
+                sameGroupOption["Files"]?["chara/equipment/e0001/texture/top_d.tex"] is not null &&
+                sameGroupOption["FileSwaps"] is JsonObject && sameGroupOption["Manipulations"] is JsonArray,
+            "a variant in the source option's own group carries its materials, textures, file swaps and manipulations");
+
+        // A variant in another existing group that replaces the model maps only its model, like a new group.
+        var otherGroup = new JsonObject
+        {
+            ["Type"] = "Single",
+            ["Id"] = Guid.NewGuid(),
+            ["Name"] = "Model swap",
+            ["Priority"] = 1,
+            ["DefaultSettings"] = 0,
+            ["Options"] = new JsonArray(
+                new JsonObject { ["Id"] = Guid.NewGuid(), ["Name"] = "None" },
+                new JsonObject
+                {
+                    ["Id"] = Guid.NewGuid(),
+                    ["Name"] = "Earlier",
+                    ["Files"] = new JsonObject { [clonedGamePath] = "Files/models/earlier.mdl" },
+                }),
+        };
+        var otherGroupBuilt = ModOptionGroups.BuildVariantGroup(otherGroup, "test", clonedGamePath,
+            "Files/models/variant.mdl", "Variant", "Model swap", 1, sourceOption);
+        Require(ModOptionGroups.FindOption(otherGroupBuilt["Options"]!.AsArray(), "Variant") is { } otherOption &&
+                otherOption["Files"] is JsonObject { Count: 1 } &&
+                otherOption["FileSwaps"] is null && otherOption["Manipulations"] is null,
+            "a variant in another group maps only its model");
 
         var selectorRoot = Path.Combine(testRoot, "StableSelectors");
         Directory.CreateDirectory(selectorRoot);

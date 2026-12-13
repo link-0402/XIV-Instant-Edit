@@ -268,6 +268,9 @@ internal static class HairSkeletonScenarios
         Require(HairSkeletonRequest.Validate(partial) is null, "Hair rig: a bone in no chain passes");
         partial.Bones![1].Model = Model(PositionA, RotationB);
         Require(HairSkeletonRequest.Validate(partial) is null, "Hair rig: a bone in no chain may sit on its parent");
+        var bun = Rig();
+        bun.Chains![0].Kind = "bun";
+        Require(HairSkeletonRequest.Validate(bun) is null, "Hair rig: a two-bone bun chain passes");
 
         var keptSkeleton = Rig();
         keptSkeleton.KeepSkeleton = true;
@@ -1375,6 +1378,17 @@ internal static class HairSkeletonScenarios
             "Hair physics kinds: a back chain exported as a ponytail gets the ponytail preset, without a note");
         Require(mod.Store.Load() is [{ ChainKinds: { } now }] && now["j_ex_hair_01_a"] == "ponytail",
             "Hair physics kinds: the record keeps the new kind");
+
+        rig.Chains[0].Kind = "bun";
+        var bun = PrepareAndApply(mod, Sources(7), rig);
+        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0] is { Group: 23 } simulator && simulator.Chains[0].Dampening == 0.15f &&
+                !bun.Notes.Any(note => note.Contains("Kept", StringComparison.Ordinal)) &&
+                mod.Store.Load() is [{ ChainKinds: { } buns }] && buns["j_ex_hair_01_a"] == "bun",
+            "Hair physics kinds: a ponytail exported as a bun gets the bun preset, and the record says bun");
+        TuneDampening(mod, Phyb(801, id), 0.3f);
+        PrepareAndApply(mod, Sources(7), rig);
+        Require(ReadPhyb(mod, Phyb(801, id)).Simulators[0].Chains[0].Dampening == 0.3f,
+            "Hair physics kinds: a bun exported as a bun again keeps its tuning");
     }
 
     private static HairSkeletonRequest KeptPhysicsRig()

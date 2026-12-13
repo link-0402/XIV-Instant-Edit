@@ -505,6 +505,12 @@ internal sealed class ModEditor : IDisposable
     /// <summary>Moves a group one place up or down among the mod's groups; see <see cref="MoveOption"/>.</summary>
     public void MoveGroup(string groupId, int delta) => Reorder(() => Session.MoveGroup(groupId, delta));
 
+    /// <summary>Lets an option's files apply over another's (see <see cref="ModSession.LetWin"/>); see <see cref="MoveOption"/>.</summary>
+    public void LetWin(OptionRef mine, OptionRef over) => Reorder(() => Session.LetWin(mine, over));
+
+    /// <summary>Makes a Single group Multi or the other way round (see <see cref="ModSession.SetGroupType"/>); the picks in Penumbra stay on the same options.</summary>
+    public void SetGroupType(string groupId, ModGroupType type) => Reorder(() => Session.SetGroupType(groupId, type));
+
     private void Reorder(Func<bool> move)
     {
         if (!CanMove(out var reason))

@@ -168,8 +168,8 @@ public sealed class Configuration : IPluginConfiguration
     public bool AutoFixHeels { get; set; }
 
     /// <summary>
-    /// Quick Actions' face asymmetry: build the asymmetric face preview for every new face the local
-    /// player draws, and build it again when that face's mods change, without pressing Make asymmetric.
+    /// Quick Actions' face asymmetry: write the asymmetric face straight into the mods (no preview) for every
+    /// new face the local player draws, without pressing Make asymmetric.
     /// </summary>
     public bool AutoFaceAsymmetry { get; set; }
 

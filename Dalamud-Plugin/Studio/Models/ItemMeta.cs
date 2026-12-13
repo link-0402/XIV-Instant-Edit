@@ -38,8 +38,7 @@ public class ItemMeta
     /// The EQP entry a build writes over <paramref name="vanilla"/>: null when it matches the game's, and the starting
     /// Show-all only for an item with work (<paramref name="hasWork"/>).
     /// </summary>
-    public ulong? EqpToBuild(ulong vanilla, bool hasWork)
-        => EqpEntry is { } entry && entry != vanilla && (hasWork || !EqpIsDefault) ? entry : null;
+    public ulong? EqpToBuild(ulong vanilla, bool hasWork) => EqpToBuild(EqpEntry, EqpIsDefault, vanilla, hasWork);
 
     /// <summary>
     /// Extra skeleton ids for hair, by race code ("0101"). A race listed here gets an Est
@@ -73,16 +72,73 @@ public class ItemMeta
     /// <summary>The effect the set-up gives a gear item, written with its IMC rows; null for the game's own.</summary>
     public ItemEffectSetup? Effect { get; set; }
 
-    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0 && Effect == null;
+    /// <summary>How the Parts group a build makes for a gear item's model is set up; null for the group as made by default.</summary>
+    public PartToggleSetup? Parts { get; set; }
+
+    /// <summary>
+    /// The EQP and EST rows an option (or the default files, for an item in an option) sets for this item itself, in
+    /// place of <see cref="EqpEntry"/> and <see cref="EstByRace"/>: one per place, written into that place.
+    /// </summary>
+    public List<PlaceMeta> InPlaces { get; set; } = new();
+
+    /// <summary>The rows <paramref name="place"/> sets itself, or null when it has none.</summary>
+    public PlaceMeta? In(string? place) => InPlaces.Find(p => string.Equals(p.Place, place ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+
+    public bool IsEmpty => EqpEntry == null && EstByRace.Count == 0 && string.IsNullOrEmpty(Option) && VanillaModelsOff.Count == 0 && Effect == null
+                           && Parts == null && InPlaces.Count == 0;
 
     public ItemMeta Clone() => new()
     {
         Effect           = Effect?.Clone(),
+        Parts            = Parts?.Clone(),
         EqpEntry         = EqpEntry,
         EqpIsDefault     = EqpIsDefault,
         EstByRace        = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
         Option           = Option,
         VanillaModelsOff = new HashSet<string>(VanillaModelsOff),
         ModHairSkeletons = new HashSet<(string Race, ushort Id)>(ModHairSkeletons),
+        InPlaces         = InPlaces.Select(p => p.Clone()).ToList(),
+    };
+
+    /// <summary>The EQP entry a build writes from <paramref name="entry"/> over <paramref name="vanilla"/> (see <see cref="ItemMeta.EqpToBuild"/>).</summary>
+    internal static ulong? EqpToBuild(ulong? entry, bool isDefault, ulong vanilla, bool hasWork)
+        => entry is { } set && set != vanilla && (hasWork || !isDefault) ? set : null;
+}
+
+/// <summary>
+/// The metadata one place of the mod sets for an item itself (see <see cref="ItemMeta.InPlaces"/>): the same fields as the
+/// item's own, read first there. A race missing from <see cref="EstByRace"/> takes the item's row.
+/// </summary>
+[Serializable]
+public class PlaceMeta
+{
+    /// <summary>The place (see <see cref="PackPlace"/>): an option, or the default files for an item in an option.</summary>
+    public string Place { get; set; } = string.Empty;
+
+    /// <summary>The EQP entry this place writes, as <see cref="ItemMeta.EqpEntry"/>; only with <see cref="OwnEqp"/>.</summary>
+    public ulong? EqpEntry { get; set; }
+
+    /// <summary>As <see cref="ItemMeta.EqpIsDefault"/>.</summary>
+    public bool EqpIsDefault { get; set; }
+
+    /// <summary>
+    /// Whether the place has an EQP entry of its own (read from its row, or made by "Change in this option"): only then is
+    /// <see cref="EqpEntry"/> written there. Otherwise the item's applies underneath.
+    /// </summary>
+    public bool OwnEqp { get; set; }
+
+    /// <summary>Skeleton ids for hair by race code, as <see cref="ItemMeta.EstByRace"/>.</summary>
+    public Dictionary<string, ushort> EstByRace { get; set; } = new();
+
+    /// <summary>The EQP entry this place builds over <paramref name="vanilla"/>, as <see cref="ItemMeta.EqpToBuild(ulong, bool)"/>.</summary>
+    public ulong? EqpToBuild(ulong vanilla, bool hasWork) => ItemMeta.EqpToBuild(EqpEntry, EqpIsDefault, vanilla, hasWork);
+
+    public PlaceMeta Clone() => new()
+    {
+        Place        = Place,
+        EqpEntry     = EqpEntry,
+        EqpIsDefault = EqpIsDefault,
+        OwnEqp       = OwnEqp,
+        EstByRace    = EstByRace.ToDictionary(kv => kv.Key, kv => kv.Value),
     };
 }

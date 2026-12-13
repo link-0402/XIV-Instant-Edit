@@ -92,6 +92,14 @@ internal static class SetupSceneBuilder
 
     private const string VariantMark = "|v|";
 
+    /// <summary>An option's own copy of a part that has no entry of its own (a slot's file, the item's metadata): the part's id and the place.</summary>
+    public static string ChangeId(string partId, string place) => partId + ChangeMark + place;
+
+    private const string ChangeMark = "|in|";
+
+    /// <summary>What an option's view says while the option changes nothing of what it shows.</summary>
+    public const string NothingChanged = "Nothing changed in this option. Tick Whole chain to see what is underneath.";
+
     /// <summary>How a group's options are picked, as the build window says it.</summary>
     public static string KindLabel(PackGroup group) => group.Multi ? "pick any" : "pick one";
 
@@ -157,11 +165,88 @@ internal static class SetupSceneBuilder
         if (SetupActions.ForSocket(card, socket, scene, session).Count > 0 && SlotOf(card, socket) is { } slot)
             return slot;
         if (card.Tag is SetupPart { Kind: SetupPartKind.KeptMaterial }
-            && scene.Cards.FirstOrDefault(model => model.Origin != NodeOrigin.Elsewhere && model.Tag is Target { Kind: TargetKind.Model } own && own.Item == item.Key
+            && scene.Cards.FirstOrDefault(model => model.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath) && model.Tag is Target { Kind: TargetKind.Model } own && own.Item == item.Key
                                                    && model.Targets.Contains(card.Id))?.Tag is Target keeps)
             return keeps;
         return card.Origin != NodeOrigin.Elsewhere && card.Tag is Target own && own.Item == item.Key ? own : new Target(TargetKind.Item, item.Key);
     }
+
+    /// <summary>
+    /// What a click on a node of an option's view (<see cref="ForOptionView"/>) selects: the node's part (on a slot's row
+    /// without a node of its own, that slot) with the place viewed, so the inspector edits the option's own part and draws
+    /// one from underneath read only (<see cref="PortSession.SelectIn"/>). Null for a node of no item's part, and for a whole
+    /// item's node (an animation's, one with nothing set up): the option stays selected, as in the default files.
+    /// </summary>
+    public static (Target Target, string Place, string? From)? PickIn(NodeScene scene, NodeCard card, int socket, PortSession session)
+    {
+        if (scene.Viewed is not { } viewed || card.Origin == NodeOrigin.Elsewhere || card.Tag is not Target { Kind: not TargetKind.Item } target || session.FindItem(target.Item) == null)
+            return null;
+        if ((SetupActions.ForSocket(card, socket, scene, session).Count > 0 ? SlotOf(card, socket) : null) is { } slot)
+            return (slot, viewed, null);
+        // A node from underneath says where it comes from: another option's own file for a slot, or its own metadata rows.
+        string? from = card.From?.Key is { } key && key.StartsWith(OptionPrefix, StringComparison.Ordinal) ? key[OptionPrefix.Length..] : null;
+        return (target, viewed, from);
+    }
+
+    /// <summary>
+    /// The options that have their own copy of the part <paramref name="target"/> names, or their own file for it: a model
+    /// of its race, a material of its name, the slot's file, the item's metadata. The default files are not among them, but for
+    /// the rows of an item in an option.
+    /// </summary>
+    public static List<string> ChangedIn(PortSession session, PortItem item, Target target)
+    {
+        IEnumerable<string> places = target.Kind switch
+        {
+            TargetKind.Model when target.Index >= 0 && target.Index < item.Models.Count
+                => item.Models.Where(m => m.RaceGender == item.Models[target.Index].RaceGender && session.IsCopy(item, m)).Select(m => session.PlaceOf(item, m)),
+            TargetKind.Material when target.Index >= 0 && target.Index < item.Materials.Count
+                => item.Materials.Where(m => string.Equals(m.Name, item.Materials[target.Index].Name, StringComparison.OrdinalIgnoreCase) && session.IsCopy(item, m))
+                    .Select(m => session.PlaceOf(item, m)),
+            TargetKind.Texture when target.Index >= 0 && target.Index < item.Materials.Count
+                                    && target.SubIndex >= 0 && target.SubIndex < item.Materials[target.Index].Textures.Count
+                => item.Materials[target.Index].Textures[target.SubIndex].Changes.Where(change => session.Exists(change.Place)).Select(change => change.Place),
+            TargetKind.Meta => session.MetaPlacesOf(item).Select(rows => rows.Place),
+            _ => [],
+        };
+        return places.Where(place => place.Length > 0 || target.Kind == TargetKind.Meta).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>
+    /// A texture slot as <see cref="KeyOf"/> names it: its material's name and its type, and only for a second slot of
+    /// the same type in that material, which one of them it is.
+    /// </summary>
+    private static string TextureKey(MaterialSetup material, int slot)
+    {
+        var type = material.Textures[slot].Type;
+        int earlier = material.Textures.Take(slot).Count(other => other.Type == type);
+        return $"tex|{material.Name.ToLowerInvariant()}|{type}" + (earlier > 0 ? "|" + earlier : string.Empty);
+    }
+
+    /// <summary>The options other than <paramref name="place"/> that change a node's part, as nodes name them; empty for a node of no item's part.</summary>
+    private static List<NodePlace> ChangedBy(PortSession session, PortItem item, object? tag, string? place)
+        => tag is Target target
+            ? ChangedIn(session, item, target).Where(other => !string.Equals(other, place, StringComparison.OrdinalIgnoreCase)).Select(other => PlaceOf(session, other)).ToList()
+            : [];
+
+    /// <summary>
+    /// Which part of an item a node of a scene of several items is, among the copies places have of it: a race's model, a
+    /// material by name, a texture slot by its material's name and its type (<see cref="TextureKey"/>), the item's metadata, its effect, the item itself. Null for
+    /// what Build writes nowhere (a kept file, another item's part).
+    /// </summary>
+    private static string? KeyOf(PortItem item, Part part) => part.Place == null ? null : part.Tag switch
+    {
+        Target { Kind: TargetKind.Model } t when t.Index >= 0 && t.Index < item.Models.Count
+            => "model|" + item.Models[t.Index].RaceGender.RaceCode,
+        Target { Kind: TargetKind.Material } t when t.Index >= 0 && t.Index < item.Materials.Count
+            => "mat|" + item.Materials[t.Index].Name.ToLowerInvariant(),
+        Target { Kind: TargetKind.Texture } t when t.Index >= 0 && t.Index < item.Materials.Count
+                                                   && t.SubIndex >= 0 && t.SubIndex < item.Materials[t.Index].Textures.Count
+            => TextureKey(item.Materials[t.Index], t.SubIndex),
+        Target { Kind: TargetKind.Meta } => "meta",
+        Target { Kind: TargetKind.Effect } or SetupPart { Kind: SetupPartKind.Effect } => "effect",
+        Target { Kind: TargetKind.Item } => "item",
+        _ => null,
+    };
 
     /// <summary>
     /// The file a node of one variant stands for (a slot of variants in an option or a group has one node
@@ -198,13 +283,17 @@ internal static class SetupSceneBuilder
         static string Place(NodePlace? place) => place == null ? string.Empty : $"{place.Key}{sep}{place.Label}{sep}{place.Short}{sep}{place.On}";
 
         var text = new StringBuilder();
-        text.AppendJoin(sep, scene.Kind, scene.Key, scene.Draft, scene.Note).Append('\n').AppendJoin(sep, scene.Tops).Append('\n');
+        text.AppendJoin(sep, scene.Kind, scene.Key, scene.Draft, scene.Note, scene.Viewed).Append('\n').AppendJoin(sep, scene.Tops).Append('\n');
         foreach (var card in scene.Cards)
         {
             text.AppendJoin(sep, card.Id, card.Kind, card.Column, card.Title, card.Sub, card.Origin, Place(card.From), card.CopiesKey, card.Wins,
-                card.FoldedByDefault, card.RefusesWire, card.Tag);
+                card.FoldedByDefault, card.RefusesWire, card.Tag, Place(card.OnlyIn));
+            if (card.OutrankedBy is { } outranked)
+                text.Append('\u001c').Append(outranked.Group).Append(sep).Append(Place(outranked.Winner)).Append(sep).AppendJoin(sep, outranked.With.Select(with => Place(with)));
             foreach (var place in card.Places)
                 text.Append('\u001e').Append(Place(place));
+            foreach (var place in card.ChangedBy)
+                text.Append('\u001b').Append(Place(place));
             foreach (var socket in card.Sockets)
                 text.Append('\u001d').AppendJoin(sep, socket.Label, socket.Note, socket.NoteIsProblem, socket.Placeholder, socket.Takes, socket.Slot)
                     .Append(sep).AppendJoin(',', socket.To);
@@ -222,10 +311,25 @@ internal static class SetupSceneBuilder
         var pointed = chain.Parts.SelectMany(part => part.Sockets.SelectMany(socket => socket.To)).ToHashSet(StringComparer.Ordinal);
         var scene = new NodeScene { Kind = NodeSceneKind.Item, Key = ItemKey(item.Key), Draft = !session.ForMod };
         foreach (var part in chain.Parts)
-            scene.Add(Card(part, part.Id, id => id, part.Origin, part.From, [], null, false, part.Folded, null),
+        {
+            var own = part.Tag is Target target ? OwnPlace(session, item, target) : null;
+            scene.Add(Card(part, part.Id, id => id, part.Origin, part.From, [], null, false, part.Folded, null,
+                    changedBy: part.Origin == NodeOrigin.Here ? ChangedBy(session, item, part.Tag, own) : null),
                 top: part.Kind == NodeKind.Model || !pointed.Contains(part.Id));
+        }
         return scene;
     }
+
+    /// <summary>The place a part of an item goes into.</summary>
+    private static string OwnPlace(PortSession session, PortItem item, Target target) => target.Kind switch
+    {
+        TargetKind.Model when target.Index >= 0 && target.Index < item.Models.Count => session.PlaceOf(item, item.Models[target.Index]),
+        TargetKind.Material when target.Index >= 0 && target.Index < item.Materials.Count => session.PlaceOf(item, item.Materials[target.Index]),
+        TargetKind.Texture when target.Index >= 0 && target.Index < item.Materials.Count
+                                && target.SubIndex >= 0 && target.SubIndex < item.Materials[target.Index].Textures.Count
+            => session.PlaceOf(item, item.Materials[target.Index], item.Materials[target.Index].Textures[target.SubIndex]),
+        _ => session.PlaceOf(item),
+    };
 
     /// <summary>
     /// What Build puts into one place (an option, or the default files with <see cref="PackPlace.Default"/>):
@@ -234,13 +338,124 @@ internal static class SetupSceneBuilder
     /// </summary>
     public static NodeScene ForPlace(string place, PortSession session, SetupSource source)
         => Pack(session, source, NodeSceneKind.Option, PlaceKey(place), new HashSet<string>(StringComparer.Ordinal) { place },
-            string.IsNullOrEmpty(place) ? "Nothing in the default files yet." : "Nothing here yet. Drop gear here, or use Goes into on an item.");
+            string.IsNullOrEmpty(place) ? "Nothing in the default files yet." : NothingChanged);
 
     /// <summary>What Build puts into a group's options, each node naming the option it goes into.</summary>
     public static NodeScene ForGroup(PackGroup group, PortSession session, SetupSource source)
         => Pack(session, source, NodeSceneKind.Group, GroupKey(group.Id),
             group.Options.Select(option => PackPlace.Of(group.Id, option.Id)).ToHashSet(StringComparer.Ordinal),
             group.Options.Count == 0 ? "No options yet" : "Nothing added yet");
+
+    /// <summary>
+    /// What an option could change, as Penumbra applies it while the option is on: every item with a part in a place that
+    /// can be on with it (<see cref="PlacePrecedence.Together"/>), each part once. Per part (a race's model, a material, a
+    /// texture slot, the item's metadata; see <see cref="KeyOf"/>), of the copies the places on with the option have:
+    /// the option's own, as its own node, with "Only in" when others have the part too and the group that wins over it
+    /// (<see cref="NodeCard.OutrankedBy"/>); else the copy that applies with <paramref name="picks"/> on (the viewed option
+    /// on, its pick-one siblings off), the top one when none is on, as <see cref="NodeOrigin.Beneath"/> with the others as
+    /// hidden copies and the options that change it (<see cref="NodeCard.ChangedBy"/>). The parts of pick-one siblings never show.
+    /// </summary>
+    /// <param name="picks">The places on: <see cref="PlacePrecedence.DraftPicks"/> in the build window, the collection's settings in a mod.</param>
+    public static NodeScene ForOptionView(string place, PortSession session, SetupSource source, PlacePrecedence precedence, IEnumerable<string> picks)
+    {
+        var on = precedence.SeenFrom(place, picks);
+        var cards = new List<(NodeCard Card, bool Top)>();
+        var stubs = new List<NodeCard>();
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        int chains = 0;
+        bool own = false;
+        bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+        foreach (var item in session.Items)
+        {
+            var chain = new Chain(item, session, source, split: true);
+            var byId = chain.Parts.ToDictionary(part => part.Id, StringComparer.Ordinal);
+            var keys = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var part in chain.Parts)
+                if (KeyOf(item, part) is { } key)
+                    keys[part.Id] = key;
+                else if (Same(part.Place, place))
+                    keys[part.Id] = "own|" + part.Id;   // no copies elsewhere (an item with nothing set up, an animation, its effect): the option's own
+            var together = chain.Parts.Where(part => keys.ContainsKey(part.Id) && precedence.Together(part.Place!, place)).ToList();
+            if (together.Count == 0)
+                continue;
+            chains++;
+
+            // Per part: the node shown for it, and how each copy of it is drawn.
+            var shown = new Dictionary<string, string>(StringComparer.Ordinal);
+            var plan = new Dictionary<string, (NodeOrigin Origin, NodePlace? From, string? Copies, bool Wins, NodePlace? OnlyIn, NodeOutranked? Outranked, List<NodePlace>? ChangedBy)>(StringComparer.Ordinal);
+            foreach (var same in together.GroupBy(part => keys[part.Id], StringComparer.Ordinal))
+            {
+                var candidates = same.ToList();
+                var mine = candidates.FirstOrDefault(part => Same(part.Place, place));
+                if (mine != null)
+                {
+                    own = true;
+                    shown[same.Key] = mine.Id;
+                    var others = candidates.Where(part => !Same(part.Place, place)).Select(part => part.Place!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                    var over = others.Where(other => precedence.Outranks(other, place)).ToList();
+                    NodeOutranked? outranked = null;
+                    if (over.Count > 0)
+                    {
+                        var winner = precedence.Ranked(over)[0];
+                        var group = precedence.GroupOf(winner);
+                        outranked = new NodeOutranked(group?.Name ?? string.Empty,
+                            over.Where(other => precedence.GroupOf(other) == group).Select(other => PlaceOf(session, other)).ToList(), PlaceOf(session, winner));
+                    }
+                    plan[mine.Id] = (mine.Origin, null, null, false, others.Count > 0 ? PlaceOf(session, place) : null, outranked, null);
+                    continue;
+                }
+
+                // Nothing of its own: the copy that applies with the picks, else the top one.
+                var live = candidates.Where(part => on.Contains(part.Place!)).Select(part => part.Place!).ToList();
+                var top = precedence.Ranked(live.Count > 0 ? live : candidates.Select(part => part.Place!))[0];
+                var applies = candidates.First(part => Same(part.Place, top));
+                shown[same.Key] = applies.Id;
+                string? copies = candidates.Count > 1 ? InPack(item.Key, "under|" + same.Key) : null;
+                var changedBy = candidates.Where(part => part != applies && part.Place!.Length > 0).Select(part => part.Place!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Select(other => PlaceOf(session, other)).ToList();
+                foreach (var candidate in candidates)
+                    plan[candidate.Id] = (candidate.Origin is NodeOrigin.Here or NodeOrigin.Empty ? NodeOrigin.Beneath : candidate.Origin,
+                        PlaceOf(session, candidate.Place!) with { On = on.Contains(candidate.Place!) }, copies, candidate == applies, null, null,
+                        candidate == applies ? changedBy : null);
+            }
+
+            // A socket points at the node shown for the part it names; what Build writes nowhere comes along where a shown node points at it.
+            string Shown(string id) => keys.TryGetValue(id, out var key) && shown.TryGetValue(key, out var to) ? to : id;
+            var included = new HashSet<string>(plan.Keys, StringComparer.Ordinal);
+            var queue = new Queue<string>(plan.Keys);
+            while (queue.Count > 0)
+                foreach (var to in byId[queue.Dequeue()].Sockets.SelectMany(socket => socket.To).Select(Shown))
+                    if (byId.TryGetValue(to, out var next) && !keys.ContainsKey(to) && included.Add(to))
+                        queue.Enqueue(to);
+
+            string Map(string id) => byId.TryGetValue(id, out var part) && part.Foreign ? id : InPack(item.Key, id);
+            var inScene = included.Select(Map).ToHashSet(StringComparer.Ordinal);
+            var pointed = included.SelectMany(id => byId[id].Sockets.SelectMany(socket => socket.To)).Select(Shown).Where(included.Contains).ToHashSet(StringComparer.Ordinal);
+            foreach (var part in chain.Parts.Where(part => included.Contains(part.Id)))
+            {
+                bool top = !pointed.Contains(part.Id);
+                bool folded = part.Folded || chains > 1 && top;
+                var card = plan.TryGetValue(part.Id, out var how)
+                    ? Card(part, Map(part.Id), id => Map(Shown(id)), how.Origin, how.From, [], how.Copies, how.Wins, folded, null, inScene.Contains,
+                        how.OnlyIn, how.Outranked, how.ChangedBy)
+                    : Card(part, Map(part.Id), id => Map(Shown(id)), part.Origin, part.From, [], null, false, folded, null, inScene.Contains);
+                if (part.Foreign)
+                    stubs.Add(card);
+                else if (ids.Add(card.Id))
+                    cards.Add((card, top));
+            }
+        }
+
+        foreach (var stub in stubs)
+            if (ids.Add(stub.Id))
+                cards.Add((stub, false));
+
+        var scene = new NodeScene { Kind = NodeSceneKind.Option, Key = PlaceKey(place), Draft = !session.ForMod, Note = own ? null : NothingChanged, Viewed = place };
+        foreach (var (card, top) in cards)
+            scene.Add(card, top);
+        return scene;
+    }
 
     private static NodeScene Pack(PortSession session, SetupSource source, NodeSceneKind kind, string key, HashSet<string> scope, string emptyNote)
     {
@@ -312,7 +527,8 @@ internal static class SetupSceneBuilder
                 }
 
                 bool top = !(parents.GetValueOrDefault(part.Id) ?? []).Any(included.Contains);
-                var card = Card(part, Map(part.Id), Map, origin, from, places, copies, wins, part.Folded || chains > 1 && top, included);
+                var card = Card(part, Map(part.Id), Map, origin, from, places, copies, wins, part.Folded || chains > 1 && top, included,
+                    changedBy: here ? ChangedBy(session, item, part.Tag, part.Place) : null);
                 if (part.Foreign)
                     stubs.Add(card);
                 else if (ids.Add(card.Id))
@@ -331,18 +547,21 @@ internal static class SetupSceneBuilder
         return scene;
     }
 
+    /// <param name="keep">For a scene that maps several parts to one node: whether a node a socket points at, mapped, is in the scene.</param>
     private static NodeCard Card(Part part, string id, Func<string, string> map, NodeOrigin origin, NodePlace? from, List<NodePlace> places,
-        string? copies, bool wins, bool folded, HashSet<string>? included)
+        string? copies, bool wins, bool folded, HashSet<string>? included, Func<string, bool>? keep = null, NodePlace? onlyIn = null,
+        NodeOutranked? outranked = null, List<NodePlace>? changedBy = null)
         => new()
         {
             Id = id, Kind = part.Kind, Column = part.Column ?? FileSceneBuilder.ColumnOf(part.Kind), Title = part.Title, Sub = part.Sub,
             Origin = origin, From = from, Places = places, CopiesKey = copies, Wins = wins, FoldedByDefault = folded, Tag = part.Tag,
-            RefusesWire = part.RefusesWire,
+            RefusesWire = part.RefusesWire, OnlyIn = onlyIn, OutrankedBy = outranked, ChangedBy = changedBy ?? [],
             Sockets = part.Sockets.Select(socket => new NodeSocket
             {
                 Label = socket.Label, Note = socket.Note, NoteIsProblem = socket.NoteIsProblem, Takes = socket.Takes, Placeholder = socket.Placeholder,
                 Slot = socket.Slot,
-                To = socket.To.Where(to => included == null || included.Contains(to)).Select(map).Distinct(StringComparer.Ordinal).ToList(),
+                To = socket.To.Where(to => included == null || included.Contains(to)).Select(map).Where(to => keep == null || keep(to))
+                    .Distinct(StringComparer.Ordinal).ToList(),
             }).ToList(),
         };
 
@@ -396,8 +615,8 @@ internal static class SetupSceneBuilder
         /// <summary>A texture nothing in the pack writes: a wire cannot be dropped on it.</summary>
         public bool RefusesWire { get; init; }
 
-        /// <summary>The slot a file of variants belongs to: the files of one slot are copies of one another.</summary>
-        public string? Copies { get; init; }
+        /// <summary>The slot a file of variants belongs to: the files of one slot are copies of one another. Also a slot's file and an option's own files for it.</summary>
+        public string? Copies { get; set; }
 
         public List<NodeSocket> Sockets { get; } = new();
     }
@@ -447,6 +666,21 @@ internal static class SetupSceneBuilder
                     Tag = new Target(TargetKind.Meta, item.Key), Place = split ? session.PlaceOf(item) : null,
                 }
                 : null;
+            // Among several items, each option's own metadata for the item is a node of its own, a copy of the item's.
+            var metas = new List<Part>();
+            if (meta != null)
+            {
+                metas.Add(meta);
+                if (split)
+                    foreach (var rows in session.MetaPlacesOf(item))   // the default files' own rows of an item in an option too
+                        metas.Add(new Part
+                        {
+                            Id = ChangeId(MetadataId, rows.Place), Kind = NodeKind.Metadata, Title = meta.Title, Sub = meta.Sub, Tag = meta.Tag,
+                            Place = rows.Place, Copies = MetadataId,
+                        });
+                if (metas.Count > 1)
+                    meta.Copies = MetadataId;
+            }
             // The effect set up here; else what the mod or the game has for the item; else, for gear in its own set-up, the node that adds one.
             bool takesEffect = SetupEffectPlan.TargetOf(subject) != null;
             Part? effect = item.Meta.Effect is { } setup && takesEffect
@@ -465,7 +699,7 @@ internal static class SetupSceneBuilder
 
             var models = new List<Part>();
             for (int i = 0; i < item.Models.Count; i++)
-                models.AddRange(ModelParts(i, effect, meta));
+                models.AddRange(ModelParts(i, effect, metas));
 
             Parts.AddRange(models);
             if (!split && subject.MultiRace)
@@ -473,8 +707,7 @@ internal static class SetupSceneBuilder
             Parts.AddRange(materials);
             Parts.AddRange(_textures);
             Parts.AddRange(_others);
-            if (meta != null)
-                Parts.Add(meta);
+            Parts.AddRange(metas);
             if (effect != null)
                 Parts.Add(effect);
             if (!split)
@@ -514,7 +747,11 @@ internal static class SetupSceneBuilder
                 var material = item.Materials[m];
                 for (int t = 0; t < material.Textures.Count; t++)
                     if (!material.Textures[t].IsShared)
+                    {
                         _slots[(m, t)] = OwnTexture(m, t);
+                        if (_split)
+                            AddChanges(m, t);
+                    }
             }
 
             // A slot that reads another slot's file points at that slot; one reading what nothing writes is a node of its own.
@@ -603,6 +840,34 @@ internal static class SetupSceneBuilder
             return [id];
         }
 
+        /// <summary>
+        /// An option's own files for a slot (<see cref="TextureSlot.Changes"/>), in a scene of several items: a node each in
+        /// its option, a copy of the slot's own node, which its material's socket points at too.
+        /// </summary>
+        private void AddChanges(int m, int t)
+        {
+            var material = _item.Materials[m];
+            var slot = material.Textures[t];
+            var target = new Target(TargetKind.Texture, _item.Key, m, t);
+            var id = IdOf(target);
+            var own = _session.PlaceOf(_item, material, slot);
+            var changes = slot.Changes.Where(change => _session.Exists(change.Place) && change.Place.Length > 0
+                                                       && !string.Equals(change.Place, own, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (changes.Count == 0 || _slots[(m, t)] is not [var single] || single != id)
+                return;
+            _textures.First(part => part.Id == id).Copies = id;
+            foreach (var change in changes)
+            {
+                var changed = ChangeId(id, change.Place);
+                _textures.Add(new Part
+                {
+                    Id = changed, Kind = NodeKind.Texture, Title = Path.GetFileName(change.SourcePath), Tag = target, Place = change.Place, Copies = id,
+                    RefusesWire = true,   // its file is set from the node's menu or a drop, not by a wire
+                });
+                _slots[(m, t)].Add(changed);
+            }
+        }
+
         /// <summary>What a texture node is called and says under its name: the file, the files of its variants, a placeholder, or nothing yet.</summary>
         private (string Title, string Sub, NodeOrigin Origin) Face(MaterialSetup material, TextureSlot slot, PortSubject subject)
         {
@@ -654,7 +919,7 @@ internal static class SetupSceneBuilder
         // ── Models ─────────────────────────────────────────────────────
 
         /// <summary>A race model's node, or in a scene of several items one per file of its variants that has an option.</summary>
-        private IEnumerable<Part> ModelParts(int index, Part? effect, Part? meta)
+        private IEnumerable<Part> ModelParts(int index, Part? effect, List<Part> meta)
         {
             var item = _item;
             var model = item.Models[index];
@@ -711,12 +976,12 @@ internal static class SetupSceneBuilder
             return [single];
         }
 
-        private static void Extras(Part model, Part? effect, Part? meta)
+        private static void Extras(Part model, Part? effect, List<Part> meta)
         {
             if (effect != null)
                 model.Sockets.Add(new NodeSocket { Label = "Effect", To = [effect.Id] });
-            if (meta != null)
-                model.Sockets.Add(new NodeSocket { Label = "Metadata", To = [meta.Id] });
+            if (meta.Count > 0)
+                model.Sockets.Add(new NodeSocket { Label = "Metadata", To = meta.Select(part => part.Id).ToList() });
         }
 
         /// <summary>What a race model's tile says under its name, and whether it has anything to build from.</summary>

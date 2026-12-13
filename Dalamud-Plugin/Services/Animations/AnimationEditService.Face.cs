@@ -1,6 +1,7 @@
 using System.Collections.Immutable;
 using InstantEdit.Models;
 using InstantEdit.Services.Animations.Timeline;
+using InstantEdit.Services.PenumbraMods;
 
 namespace InstantEdit.Services.Animations;
 
@@ -215,6 +216,159 @@ internal sealed partial class AnimationEditService
         var timeline = TimelineConvert.Apply(tmb, document with { Length = document.SourceLength }, frames,
             face.LengthChanged ? new HashSet<string>(StringComparer.Ordinal) { motion } : null);
         return face.LengthChanged ? TimelineConvert.RetimeFace(timeline, motion, face.Frames) : timeline;
+    }
+
+    /// <summary>
+    /// The expressions' own timelines a save of a face opened on its own (<paramref name="source"/>) and made to move (<paramref name="face"/>)
+    /// writes beside it (<see cref="ExpressionRetime"/>): of every expression whose timeline, as the collection gives it, plays this face from
+    /// this file, the game's are added and the saved mod's own written over in place, each retimed to play the face whole; another mod's, and
+    /// those the saved mod's options are in the way of (<see cref="ExpressionRetime.RouteOf"/>), are left as they are, by name.
+    /// <paramref name="option"/> is a New option save's. Which expressions play the face is read in one Penumbra call and from the files; only
+    /// those are read again as the save reads files. One that can't be read is left out; none fails the save. Ends on the thread it began on.
+    /// </summary>
+    private async Task<RetimedExpressions> RetimedExpressionsAsync(AnimationTimelineSource source, TimelineFace face, AnimationDestination destination,
+        AnimationOptionTarget? option, CancellationToken token)
+    {
+        // The save goes on where it was, as the steps after this one expect (see AddedFilesAsync).
+        var onFramework = framework.IsInFrameworkUpdateThread;
+        var retimed = await RetimeExpressionsAsync(source, face, destination, option, token);
+        if (onFramework)
+            await framework.RunOnFrameworkThread(() => { });
+        return retimed;
+    }
+
+    private async Task<RetimedExpressions> RetimeExpressionsAsync(AnimationTimelineSource source, TimelineFace face, AnimationDestination destination,
+        AnimationOptionTarget? option, CancellationToken token)
+    {
+        var collection = source.Capture.CollectionId;
+        var facePath = source.Resource.GamePath;
+        var motion = source.Clip.Name;
+        if (ExpressionRetime.FolderOf(facePath) is not { } folder)
+            return RetimedExpressions.None;
+        var expressions = catalog.Expressions.Where(expression => AnimationDependencies.SafeGamePath(ExpressionUse.GamePath(expression.Key))).ToList();
+        IReadOnlySet<string> resident;
+        Dictionary<string, string> resolved;
+        try
+        {
+            // The motions the face folder always has loaded: the saved file's own when it is that file.
+            resident = ExpressionUse.SourcePack(facePath) == null
+                ? new AnimationPap(source.Pap).Entries.Select(e => e.Name).Where(n => n.Length > 0).ToHashSet(StringComparer.Ordinal)
+                : await ResidentMotionsAsync(collection, ExpressionUse.ResidentPath(folder.Race, folder.Face), token);
+            resolved = await animationMods.ResolveAnimationPathsAsync(collection, expressions.Select(expression => ExpressionUse.GamePath(expression.Key)));
+        }
+        catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+        {
+            log.Warning(e, $"Could not find the expressions that play {motion}; their timelines are left as they are.");
+            return RetimedExpressions.None with { Note = ExpressionRetime.UncheckedNote };
+        }
+        var playing = new List<(string Key, string Name)>();
+        foreach (var expression in expressions)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = ExpressionUse.GamePath(expression.Key);
+            if (!resolved.TryGetValue(path, out var file))
+                continue;
+            try
+            {
+                if (ExpressionRetime.PlaysFace(await resources.ReadFileAsync(path, file, token), motion, facePath, resident))
+                    playing.Add(expression);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                log.Debug(e, $"Could not read {path} to see whether it plays {motion}.");
+            }
+        }
+        var destinationMod = destination switch
+        {
+            AnimationDestination.InPlace => source.Resource.ModDirectory,
+            AnimationDestination.NewOption => option?.ModDirectory,
+            _ => null,
+        };
+        // The mod saved into as it maps things now (in place the face's own, for New option the option's), read once; null when it can't be
+        // read, which keeps its timelines as they are.
+        string? modRoot = null;
+        System.Text.Json.Nodes.JsonObject? meta = null;
+        if (playing.Count > 0 && destination is AnimationDestination.InPlace or AnimationDestination.NewOption)
+            try
+            {
+                modRoot = destination == AnimationDestination.InPlace ? source.Resource.ModRoot
+                    : option == null ? null : Path.GetFullPath(Path.Combine(await animationMods.AnimationModRootAsync(), option.ModDirectory));
+                if (modRoot != null)
+                    meta = await Task.Run(() => ModMetadata.ReadV4ModMetadata(modRoot), token);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                log.Warning(e, $"Could not read the mod {destinationMod} for the expressions that play {motion}.");
+            }
+        var added = ImmutableDictionary.CreateBuilder<string, byte[]>(StringComparer.Ordinal);
+        var replaced = ImmutableArray.CreateBuilder<(AnimationResource Resource, byte[] Before, byte[] After)>();
+        var (otherMod, kept) = (new List<string>(), new List<string>());
+        foreach (var (key, name) in playing)
+        {
+            var path = ExpressionUse.GamePath(key);
+            try
+            {
+                // Read again as the save reads files: a Save every actor batch reads the file from before its earlier saves.
+                var (resource, bytes) = await resources.ReadAsync(collection, path, token);
+                if (!ExpressionRetime.PlaysFace(bytes, motion, facePath, resident))
+                    continue;
+                var after = ExpressionRetime.Retime(bytes, motion, face.Frames);
+                var route = ExpressionRetime.RouteOf(destination, resource.ModDirectory, destinationMod, !ReferenceEquals(after, bytes),
+                    AnimationResources.CanReplace(resource),
+                    mappedInMod: destination == AnimationDestination.InPlace && resource.ModDirectory == null &&
+                                 (meta == null || modRoot == null || ModMetadata.MapsGamePath(meta, path) ||
+                                  File.Exists(Path.Combine(modRoot, AnimationCommitService.AddedFolder + path))),
+                    sharedWithOtherFaces: destination == AnimationDestination.InPlace && resource.ModDirectory != null &&
+                                          (meta == null || resource.RelativePath == null || source.Resource.RelativePath == null ||
+                                           !ModMetadata.MappedOnlyBeside(meta, path, resource.RelativePath, facePath, source.Resource.RelativePath)),
+                    outranked: destination == AnimationDestination.NewOption && await OutrankedAsync(path));
+                switch (route)
+                {
+                    case ExpressionRetime.Route.Add: added[resource.GamePath] = after; break;
+                    case ExpressionRetime.Route.Replace: replaced.Add((resource, bytes, after)); break;
+                    case ExpressionRetime.Route.Skip: otherMod.Add(name); break;
+                    case ExpressionRetime.Route.Keep: kept.Add(name); break;
+                }
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                log.Warning(e, $"Could not retime {path} for {motion}; it is left as it is.");
+                kept.Add(name);
+            }
+        }
+        log.Information($"Moving face {motion} ({face.Frames} frames): {playing.Count} expressions play it; added {added.Count}, written over {replaced.Count}, " +
+                        $"left to other mods {otherMod.Count}, left as the mod maps them {kept.Count}.");
+        return new RetimedExpressions(added.ToImmutable(), replaced.ToImmutable(), ExpressionRetime.Note(otherMod, kept));
+
+        // New option: whether another option of the mod would play over the new one at the timeline's path once the save turned it on, as
+        // activation decides it in the actor's collection. Unknown counts as yes: the save's activation check would fail.
+        async Task<bool> OutrankedAsync(string path)
+        {
+            if (meta == null || option == null)
+                return true;
+            var paths = new HashSet<string>(StringComparer.Ordinal) { PathRules.NormalizeGamePath(path).ToLowerInvariant() };
+            try
+            {
+                var (turnsOn, raises, picks) = await animationMods.OptionChangeAsync(collection, option.ModDirectory, option.Group, paths);
+                return AnimationOptionMeta.Outranked(meta, new AnimationOptionMeta.ExistingOption(option.Group, option.Option, option.Single), picks,
+                    !turnsOn && !raises, paths);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                log.Warning(e, $"Could not tell whether the new option plays {path}.");
+                return true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// What a moving face's save writes for the expressions that play it (<see cref="RetimedExpressionsAsync"/>): timelines added beside the
+    /// face, by game path; the saved mod's own written over, each with its bytes before and after; and the message's note on those left as they are.
+    /// </summary>
+    private sealed record RetimedExpressions(ImmutableDictionary<string, byte[]> Added,
+        ImmutableArray<(AnimationResource Resource, byte[] Before, byte[] After)> Replaced, string Note)
+    {
+        public static readonly RetimedExpressions None = new(ImmutableDictionary<string, byte[]>.Empty, [], "");
     }
 
     /// <summary>

@@ -89,8 +89,8 @@ internal static class SetupEffectPlan
 
     /// <summary>
     /// What an item's effect writes: its file, and the item's IMC rows with the number in them. With materials
-    /// the rows are <paramref name="forced"/> (every variant of the game pointed at v0001) with the number merged
-    /// in; without, the rows the place has, each variant keeping its own material folder, as the effect window
+    /// the rows are <paramref name="forced"/> (every variant of the game pointed at v0001) with the number and the
+    /// place's other fields merged in (<see cref="KeepPlace"/>); without, the rows the place has, each variant keeping its own material folder, as the effect window
     /// writes them. The default row (variant 0) is the place's with the number. A number the mod's rows name
     /// already leaves every row's own number as it is, since its variants may show different effects. An effect
     /// that can't be written comes back with its problem and <paramref name="forced"/> as it was.
@@ -138,20 +138,7 @@ internal static class SetupEffectPlan
 
         List<ModImcOverride> variants;
         if (materials && forced is { Count: > 0 })
-            variants = forced.Select(row => new ModImcOverride
-            {
-                Object              = row.Object,
-                Slot                = row.Slot,
-                SetId               = row.SetId,
-                SecondaryId         = row.SecondaryId,
-                Variant             = row.Variant,
-                MaterialId          = row.MaterialId,
-                DecalId             = row.DecalId,
-                VfxId               = Vfx(place.TryGetValue(row.Variant, out var own) ? own.VfxId : row.VfxId),
-                MaterialAnimationId = row.MaterialAnimationId,
-                AttributeMask       = row.AttributeMask,
-                SoundId             = row.SoundId,
-            }).ToList();
+            variants = KeepPlace(forced, rows, Vfx);
         else
             variants = rows.Rows.Where(row => row.Variant != 0)
                 .Select(row => Row(row.Variant, row.Entry, materials ? (byte)1 : row.Entry.MaterialId)).ToList();
@@ -168,6 +155,37 @@ internal static class SetupEffectPlan
             Label      = effect.DisplayName,
         };
         return (built, variants);
+    }
+
+    /// <summary>
+    /// <paramref name="forced"/> (every variant of the game pointed at v0001) with the rest of each variant's row as
+    /// <paramref name="rows"/> (the item's place) has it: an open mod's own decal, animation, part mask and sound stay,
+    /// and only the material folder is the forced one. The effect number is the forced row's, or with
+    /// <paramref name="vfx"/> what it makes of the place's. A variant the place has no row for stays as forced.
+    /// </summary>
+    public static List<ModImcOverride> KeepPlace(IEnumerable<ModImcOverride> forced, ItemEffectRows rows, Func<byte, byte>? vfx = null)
+    {
+        var place = new Dictionary<byte, ImcEntry>();
+        foreach (var row in rows.Rows)
+            place[row.Variant] = row.Entry;
+        return forced.Select(row =>
+        {
+            bool own = place.TryGetValue(row.Variant, out var entry);
+            return new ModImcOverride
+            {
+                Object              = row.Object,
+                Slot                = row.Slot,
+                SetId               = row.SetId,
+                SecondaryId         = row.SecondaryId,
+                Variant             = row.Variant,
+                MaterialId          = row.MaterialId,
+                DecalId             = own ? entry.DecalId : row.DecalId,
+                VfxId               = vfx != null ? vfx(own ? entry.VfxId : row.VfxId) : row.VfxId,
+                MaterialAnimationId = own ? entry.MaterialAnimationId : row.MaterialAnimationId,
+                AttributeMask       = own ? entry.AttributeMask : row.AttributeMask,
+                SoundId             = own ? entry.SoundId : row.SoundId,
+            };
+        }).ToList();
     }
 
     /// <summary>

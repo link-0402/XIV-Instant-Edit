@@ -238,6 +238,8 @@ def check_hair_rig(context):
     require(game.hair_rig == rig and skeleton.parse_skeleton(game.to_payload()).hair_rig == rig
             and skeleton.parse_skeleton(payload(bones)).hair_rig is None,
             "a skeleton carries the hair rig of its custom hair skeleton, and none without one")
+    bun = {**rig, "chains": [{**rig["chains"][0], "kind": "bun"}]}
+    require(skeleton.parse_skeleton(payload(bones, hairRig=bun)).hair_rig == bun, "a hair rig's bun chain stays a bun")
     rejects(skeleton.parse_skeleton, payload(bones, hairRig={**rig, "race": "Miqote"}), "invalid_skeleton",
             "a hair rig for no race is refused")
     rejects(skeleton.parse_skeleton,

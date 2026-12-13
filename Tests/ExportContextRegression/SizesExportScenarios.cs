@@ -81,10 +81,11 @@ internal static class SizesExportScenarios
                 plan.Files.Select(file => file.RelativePath).SequenceEqual(
                     ["Files/c0101e0001_top Large.mdl", "Files/c0101e0001_top Medium Rue.mdl", "Files/c0101e0001_top Rue-Buff.mdl"]),
             "sizes: each size's file sits next to the model, named after the game file and the size");
+        // The option the model was imported from stays on in its own group, so a copy of its other files would hide
+        // what that group's other options change.
         var large = group["Options"]![0]!;
-        Require(large["Files"]!["chara/equipment/e0001/material/v0001/mt_c0101e0001_top_a.mtrl"]!.GetValue<string>() ==
-                "Files/top_a.mtrl" && large["FileSwaps"]!["a"]!.GetValue<string>() == "b",
-            "sizes: new options keep the rest of the option the model was imported from");
+        Require(large["Files"] is JsonObject { Count: 1 } && large["FileSwaps"] is null,
+            "sizes: new options in a new group map only their model");
 
         // Exporting again, a size more: the same files, a new one for the new size.
         meta = Plan(root, ["Small", "Large", "Medium Rue", "Rue/Buff"], "size", "Large", out plan);

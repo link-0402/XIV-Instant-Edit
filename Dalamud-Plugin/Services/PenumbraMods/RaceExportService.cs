@@ -591,12 +591,14 @@ internal sealed class RaceExportService
     /// <summary>
     /// After racially scaled meshes went into <paramref name="modelRelativePath"/> at a race's own gear or
     /// accessory path (<c>c0801e6000_top.mdl</c> for 801), make sure the race loads that file: every
-    /// container mapping it there whose EQDP entry (its own, else the default data's, else the game's,
-    /// <paramref name="gameEqdpBits"/>) has the model flag off gets an entry with it on. Returns whether the
-    /// metadata changed; other models, races and mods that already have the flag are left alone.
+    /// container mapping it there whose EQDP entry (its own, else the one beneath it) has the model flag off gets an
+    /// entry with it on. Beneath a container lies the entry of <paramref name="sourceOption"/>, the option the model
+    /// was imported from, when the container is in another group (that option stays on beside it), else the default
+    /// data's, else the game's, <paramref name="gameEqdpBits"/>. Returns whether the metadata changed; other models,
+    /// races and mods that already have the flag are left alone.
     /// </summary>
     internal static bool EnsureRaceModelEqdpMeta(JsonObject meta, string gamePath, string modelRelativePath, int race,
-        int? gameEqdpBits)
+        int? gameEqdpBits, JsonObject? sourceOption = null)
     {
         if (PlayerRaceCode($"c{race:D4}") is null ||
             ParseAttributeModelIdentity(NormalizeGamePath(gamePath)) is not { ObjectType: "Equipment" or "Accessory" } identity ||
@@ -604,6 +606,13 @@ internal sealed class RaceExportService
             !TryNormalizeRelativeModPath(modelRelativePath.TrimStart('/', '\\'), out var model))
             return false;
         var defaultBits = meta["DefaultData"] is JsonObject defaultData ? ContainerEqdpBits(defaultData, identity, race) : null;
+        var sourceBits = sourceOption is null ? null : ContainerEqdpBits(sourceOption, identity, race);
+        var sourceGroup = ReadGuid(sourceOption?["Id"]) is { } sourceId
+            ? (meta["Groups"] as JsonArray ?? []).OfType<JsonObject>().FirstOrDefault(group =>
+                (group["Options"] as JsonArray ?? []).OfType<JsonObject>().Any(option => ReadGuid(option["Id"]) == sourceId))
+            : null;
+        // Container keys name their group as ":<group id>:" (EstContainers).
+        var sourceGroupKey = ReadGuid(sourceGroup?["Id"]) is { } sourceGroupId ? $":{sourceGroupId:D}:" : null;
         var changed = false;
         foreach (var container in EstContainers(meta))
         {
@@ -611,10 +620,13 @@ internal sealed class RaceExportService
                     TryNormalizeRelativeModPath(JsonString(pair.Value)?.TrimStart('/', '\\'), out var file) &&
                     string.Equals(file, model, StringComparison.OrdinalIgnoreCase)))
                 continue;
-            var bits = ContainerEqdpBits(container.Data, identity, race) ?? defaultBits ?? gameEqdpBits;
+            // In the source option's own group only one option is on at a time, so its entry isn't beneath its siblings.
+            var beneath = (sourceGroupKey is not null && !container.Key.Contains(sourceGroupKey, StringComparison.Ordinal)
+                ? sourceBits : null) ?? defaultBits ?? gameEqdpBits;
+            var bits = ContainerEqdpBits(container.Data, identity, race) ?? beneath;
             if (bits is { } known && (known & 2) != 0)
                 continue;
-            SetEqdpModel(container.Data, identity, race, defaultBits ?? gameEqdpBits);
+            SetEqdpModel(container.Data, identity, race, beneath);
             changed = true;
         }
         if (changed)
@@ -626,7 +638,8 @@ internal sealed class RaceExportService
     /// <see cref="EnsureRaceModelEqdpMeta"/> on a mod's meta.json, for exports of meshes scaled for
     /// <paramref name="race"/>. Returns the warnings.
     /// </summary>
-    internal List<string> TryEnsureRaceModelEqdp(string modFolder, string gamePath, string modelRelativePath, int? race)
+    internal List<string> TryEnsureRaceModelEqdp(string modFolder, string gamePath, string modelRelativePath, int? race,
+        JsonObject? sourceOption = null)
     {
         if (race is not { } code)
             return [];
@@ -637,7 +650,7 @@ internal sealed class RaceExportService
             lock (Studio.Services.Project.ModFiles.Gate)
             {
                 var meta = LoadV4ModMetadata(modFolder);
-                if (EnsureRaceModelEqdpMeta(meta, gamePath, modelRelativePath, code, bits))
+                if (EnsureRaceModelEqdpMeta(meta, gamePath, modelRelativePath, code, bits, sourceOption))
                     WriteJsonAtomic(Path.Combine(modFolder, "meta.json"), meta);
             }
             return [];

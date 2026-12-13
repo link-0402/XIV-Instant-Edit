@@ -8,7 +8,7 @@ namespace InstantEdit.Services.Physics;
 /// surface and that of every shape it stays out of (Inside shapes are skipped), so two breasts fitted to a Customize+ body
 /// don't push each other apart all the time. When a pair is closer, the rows give way: the shape's size first, then the
 /// point's, never below <see cref="PhysicsFit.Smallest"/>, and a value no chosen row sets is never touched.
-/// Only body areas count: skirt points sit on the shapes by design (the skirt fit leaves room for their size), and hair
+/// Only body areas count: the skirt's butt balls keep their own room from where the skirt hangs (<see cref="PhysicsFit.SkirtRoom"/>), and hair
 /// rests on shoulders. A ball on the point's own part counts too: kept on its bone, it would push its own tip all the time.
 /// Geometry only, so ticking a row runs it again at once.
 /// </summary>
@@ -70,7 +70,8 @@ internal static class PhysicsFitClearance
                         var name = reference.Name.Text;
                         if (Shape(applied.Collision, name, rest) is not { } shape)
                             continue;
-                        var shapeRow = Row(held, picked, item => item.Target is PhysicsFitTarget.Capsule or PhysicsFitTarget.Sphere && item.Name == name);
+                        // A row taking a ball out stays one: lowering it would make it a size again.
+                        var shapeRow = Row(held, picked, item => item.Target is PhysicsFitTarget.Capsule or PhysicsFitTarget.Sphere && item.Name == name && !item.Removes);
                         var shapeSize = shapeRow is { } r && shapes.TryGetValue(r, out var lowered) ? lowered : shape.Radius;
                         var pointSize = PointSize(chain, n, tip, sizeRow, held, scales, points);
                         var deficit = Margin - (Vector3.Distance(at, shape.Nearest(at)) - pointSize - shapeSize);

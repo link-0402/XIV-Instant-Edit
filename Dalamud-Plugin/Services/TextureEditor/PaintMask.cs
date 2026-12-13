@@ -70,11 +70,16 @@ internal static class PaintMaskSource
     /// </summary>
     public static IReadOnlyList<(Vector2[] Uvs, int[] Indices)> MeshesFor(ModelMesh model, string modelGamePath,
         IReadOnlyCollection<string> loadedMaterials, string materialGamePath, IReadOnlyList<uint>? attributeMasks)
+        => PositionedMeshesFor(model, modelGamePath, loadedMaterials, materialGamePath, attributeMasks).Select(mesh => (mesh.Uvs, mesh.Indices)).ToList();
+
+    /// <summary> The meshes <see cref="MeshesFor"/> finds, with their vertex positions: what <see cref="MirrorLayout.Detect"/> reads. </summary>
+    public static IReadOnlyList<(Vector3[] Positions, Vector2[] Uvs, int[] Indices)> PositionedMeshesFor(ModelMesh model, string modelGamePath,
+        IReadOnlyCollection<string> loadedMaterials, string materialGamePath, IReadOnlyList<uint>? attributeMasks)
     {
         var resources = loadedMaterials.Select(PainterVisibility.NormalizePath).Distinct()
             .ToDictionary(path => path, path => new List<string> { path }, StringComparer.OrdinalIgnoreCase);
         var wanted = PainterVisibility.NormalizePath(materialGamePath);
-        var result = new List<(Vector2[] Uvs, int[] Indices)>();
+        var result = new List<(Vector3[] Positions, Vector2[] Uvs, int[] Indices)>();
         foreach (var part in model.Meshes)
         {
             if (part.MaterialIndex < 0 || part.MaterialIndex >= model.Materials.Count)
@@ -84,7 +89,7 @@ internal static class PaintMaskSource
                 continue;
             var indices = part.Submeshes.Where(submesh => PainterVisibility.Draws(attributeMasks, submesh)).SelectMany(submesh => submesh.Indices).ToArray();
             if (indices.Length > 0)
-                result.Add((part.Uvs, indices));
+                result.Add((part.Positions, part.Uvs, indices));
         }
         return result;
     }

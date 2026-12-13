@@ -61,6 +61,429 @@ internal static class TextureEditorScenarios
         UvLinesSharedEdgeOnce();
         UvLinesSize();
         UvLinesDrawEdges();
+        OverlayBlends();
+        OverlayMirrorModes();
+        OverlayNormalMirrorRed();
+        OverlaySharedMirrorOff();
+        OverlayPreviewUsesPreviewLayer();
+        OverlayClonesShareLayer();
+        LayerBrushNoFringe();
+        LayerEraserLowersAlpha();
+        LayerFillOver();
+        LayerPick();
+        LayerUndoRedo();
+        OverlayStretchPremultiplied();
+        OverlayFaceSideFit();
+        OverlayAuRaFaceFit();
+        OverlayAuRaUnknownStretches();
+        LayerBrushIgnoresColourAlpha();
+        LayerFillClearMatches();
+        LayerPreviewNoFringe();
+        HistoryCapCountsLayers();
+        TargetFollowsSwapUndo();
+        MirrorLayoutShared();
+        MirrorLayoutFlip();
+        MirrorLayoutWrapped();
+        MirrorLayoutUnknown();
+    }
+
+    // ---- Overlays ----
+
+    /// <summary> An overlay card on <paramref name="layer"/>, which is the texture's size. </summary>
+    private static OverlayAdjustment Overlay(RgbaImage layer, OverlayBlend blend = OverlayBlend.Normal, float opacity = 1,
+        ChannelMask paints = ChannelMask.Rgb, OverlayMirror mirror = OverlayMirror.Off)
+        => new(new OverlayLayer("Ring Mod overlay.png", layer)) { Blend = blend, Opacity = opacity, Paints = paints, Mirror = mirror };
+
+    private static RgbaImage Filled(int width, int height, (byte R, byte G, byte B, byte A) colour)
+    {
+        var image = new RgbaImage(width, height);
+        for (var i = 0; i < image.Pixels.Length; i += 4)
+            (image.Pixels[i], image.Pixels[i + 1], image.Pixels[i + 2], image.Pixels[i + 3]) = colour;
+        return image;
+    }
+
+    private static void Set(RgbaImage image, int x, int y, (byte R, byte G, byte B, byte A) colour)
+    {
+        var p = (y * image.Width + x) * 4;
+        (image.Pixels[p], image.Pixels[p + 1], image.Pixels[p + 2], image.Pixels[p + 3]) = colour;
+    }
+
+    private static bool Near((byte R, byte G, byte B, byte A) actual, (int R, int G, int B, int A) expected)
+        => Math.Abs(actual.R - expected.R) <= 1 && Math.Abs(actual.G - expected.G) <= 1 && Math.Abs(actual.B - expected.B) <= 1
+           && Math.Abs(actual.A - expected.A) <= 1;
+
+    private static void OverlayBlends()
+    {
+        var texture = Filled(4, 2, (128, 64, 255, 200));
+        var layer = new RgbaImage(4, 2);
+        Set(layer, 0, 0, (255, 0, 128, 255));
+        (byte, byte, byte, byte) At0(OverlayAdjustment card) => TextureCompose.ComposePixel(texture, [card], 0, 0);
+        Require(Near(At0(Overlay(layer)), (255, 0, 128, 200)) && Near(At0(Overlay(layer, opacity: .5f)), (192, 32, 192, 200))
+                && TextureCompose.ComposePixel(texture, [Overlay(layer)], 1, 0) == (128, 64, 255, 200),
+            "overlay_normal_opacity: Normal lays the overlay's colour over by its alpha times the opacity; clear texels change nothing");
+        Require(Near(At0(Overlay(layer, OverlayBlend.Multiply)), (128, 0, 128, 200)) && Near(At0(Overlay(layer, OverlayBlend.Screen)), (255, 64, 255, 200)),
+            "overlay_multiply_screen: Multiply darkens by the overlay, Screen lightens by it");
+        Require(Near(At0(Overlay(layer, paints: ChannelMask.R)), (255, 64, 255, 200)) && Near(At0(Overlay(layer, paints: ChannelMask.All)), (255, 0, 128, 255)),
+            "overlay_channels: only the channels Paints names change, and alpha takes the overlay's alpha");
+    }
+
+    /// <summary> 8 x 1, black: the layer is opaque red at x 1 and half-clear green at x 6, which mirror each other. </summary>
+    private static (RgbaImage Texture, RgbaImage Layer) MirrorPair()
+    {
+        var layer = new RgbaImage(8, 1);
+        Set(layer, 1, 0, (255, 0, 0, 255));
+        Set(layer, 6, 0, (0, 255, 0, 128));
+        return (Filled(8, 1, (0, 0, 0, 255)), layer);
+    }
+
+    private static void OverlayMirrorModes()
+    {
+        var (texture, layer) = MirrorPair();
+        (byte, byte, byte, byte) At(OverlayMirror mirror, int x) => TextureCompose.ComposePixel(texture, [Overlay(layer, mirror: mirror)], x, 0);
+        Require(Near(At(OverlayMirror.Off, 1), (255, 0, 0, 255)) && Near(At(OverlayMirror.Off, 6), (0, 128, 0, 255)),
+            "overlay_mirror_off: without the mirror each texel shows where it was placed");
+        Require(Near(At(OverlayMirror.Other, 1), (0, 128, 0, 255)) && Near(At(OverlayMirror.Other, 6), (255, 0, 0, 255)),
+            "overlay_mirror_other: Other side shows the overlay flipped across U 0.5 only");
+        Require(Near(At(OverlayMirror.Both, 1), (255, 0, 0, 255)) && Near(At(OverlayMirror.Both, 6), (255, 0, 0, 255))
+                && Near(At(OverlayMirror.Both, 3), (0, 0, 0, 255)),
+            "overlay_mirror_both: Both sides shows whichever of a texel and its mirror has the larger alpha");
+    }
+
+    private static void OverlayNormalMirrorRed()
+    {
+        var texture = Filled(8, 1, (0, 0, 0, 255));
+        var layer = new RgbaImage(8, 1);
+        Set(layer, 1, 0, (200, 100, 50, 255));
+        var card = Overlay(layer, mirror: OverlayMirror.Both);
+        card.NormalMap = true;
+        Require(Near(TextureCompose.ComposePixel(texture, [card], 1, 0), (200, 100, 50, 255)) && Near(TextureCompose.ComposePixel(texture, [card], 6, 0), (55, 100, 50, 255)),
+            "overlay_normal_mirror_red: on a normal map the mirrored copy's red is turned, the placed one's kept");
+    }
+
+    private static void OverlaySharedMirrorOff()
+    {
+        var (texture, layer) = MirrorPair();
+        var card = Overlay(layer, mirror: OverlayMirror.Both);
+        card.MirrorShared = true;
+        Require(Near(TextureCompose.ComposePixel(texture, [card], 6, 0), (0, 128, 0, 255)) && card.Mirror == OverlayMirror.Both,
+            "overlay_shared_mirror_off: on a texture both sides share, a card's mirror is kept but composes as off");
+    }
+
+    private static void OverlayPreviewUsesPreviewLayer()
+    {
+        var document = new TextureEditorDocument(Filled(2048, 8, (1, 2, 3, 4)));
+        var full = RandomImage(2048, 8);
+        for (var i = 3; i < full.Pixels.Length; i += 4)
+            full.Pixels[i] = 255;
+        var card = Overlay(full, paints: ChannelMask.All);
+        var preview = TextureCompose.Compose(document.BasePreview, [card]);
+        var output = new RgbaImage(2048, 8);
+        document.ComposeFullInto([card], output);
+        var crop = new RgbaImage(16, 4);
+        var cropRect = new PixelRect(1000, 2, 16, 4);
+        TextureCompose.ComposeCropInto(document.Base, [card], crop, cropRect, cropRect);
+        var cropMatches = true;
+        for (var y = 0; y < 4; y++)
+        for (var x = 0; x < 16; x++)
+            for (var c = 0; c < 4; c++)
+                cropMatches &= At(crop, x, y, c) == At(full, x + 1000, y + 2, c);
+        Require(preview.Width == 1024 && preview.Pixels.SequenceEqual(card.Layer.Preview.Pixels) && !card.Layer.Preview.Pixels.SequenceEqual(Nearest(full, 1024, 4).Pixels)
+                && output.Pixels.SequenceEqual(full.Pixels) && cropMatches,
+            "overlay_preview_layer: the preview composes with the overlay's own downscaled layer, full size and the zoomed crop with its full layer");
+    }
+
+    private static RgbaImage Nearest(RgbaImage source, int width, int height)
+    {
+        var image = new RgbaImage(width, height);
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+            for (var c = 0; c < 4; c++)
+                image.Pixels[(y * width + x) * 4 + c] = At(source, x * source.Width / width, y * source.Height / height, c);
+        return image;
+    }
+
+    private static void OverlayClonesShareLayer()
+    {
+        var document = new TextureEditorDocument(RandomImage(8, 8));
+        var card = Overlay(new RgbaImage(8, 8));
+        document.Stack.Add(card);
+        var copy = (OverlayAdjustment)document.Snapshot()[0];
+        Require(!ReferenceEquals(copy, card) && ReferenceEquals(copy.Layer, card.Layer) && ReferenceEquals(card.Layer.Preview, card.Layer.Full),
+            "overlay_clones_share_layer: copies of an overlay card share its layer; a small layer is its own preview");
+    }
+
+    private static void LayerBrushNoFringe()
+    {
+        var layer = new RgbaImage(32, 32);
+        // Locked channels don't matter on a layer: the colour covers every channel.
+        var soft = new BrushSettings { Size = 16, Hardness = 0, Opacity = .5f, Colour = (255, 0, 0, 255), Channels = ChannelMask.G };
+        PaintStroke.OnLayer(layer, soft, PaintTool.Brush).MoveTo(16, 16);
+        var clean = true;
+        var painted = 0;
+        for (var i = 0; i < layer.Pixels.Length; i += 4)
+            if (layer.Pixels[i + 3] > 0)
+            {
+                painted++;
+                clean &= layer.Pixels[i] == 255 && layer.Pixels[i + 1] == 0 && layer.Pixels[i + 2] == 0;
+            }
+        var hard = new RgbaImage(32, 32);
+        PaintStroke.OnLayer(hard, new BrushSettings { Size = 10, Hardness = 1, Opacity = .5f, Colour = (255, 0, 0, 255) }, PaintTool.Brush).MoveTo(16, 16);
+        Require(painted > 0 && clean && At(hard, 16, 16, 0) == 255 && At(hard, 16, 16, 3) is 127 or 128,
+            "layer_brush_no_fringe: a brush over a clear layer texel gives the brush colour with alpha = strength, soft edges included");
+    }
+
+    private static void LayerEraserLowersAlpha()
+    {
+        var layer = Filled(32, 32, (10, 200, 30, 200));
+        PaintStroke.OnLayer(layer, new BrushSettings { Size = 10, Hardness = 1, Opacity = .5f }, PaintTool.Eraser).MoveTo(16, 16);
+        Require(At(layer, 16, 16, 3) == 100 && At(layer, 16, 16, 0) == 10 && At(layer, 16, 16, 1) == 200 && At(layer, 2, 2, 3) == 200,
+            "layer_eraser_lowers_alpha: the eraser lowers a layer texel's alpha by its strength and keeps its colour");
+    }
+
+    private static void LayerFillOver()
+    {
+        var layer = new RgbaImage(4, 4);
+        var mask = new byte[16];
+        Array.Fill(mask, (byte)255);
+        mask[5] = 128;
+        var settings = new BrushSettings { Colour = (0, 255, 0, 255), Channels = ChannelMask.R };
+        var edit = FloodFill.Run(layer, 0, 0, settings, 0, contiguous: true, mask, over: true);
+        Require(At(layer, 0, 0, 1) == 255 && At(layer, 0, 0, 3) == 255 && At(layer, 1, 1, 1) == 255 && At(layer, 1, 1, 3) == 128
+                && edit.Dirty == new PixelRect(0, 0, 4, 4),
+            "layer_fill_over: a fill on a layer lays its colour over every channel, the mask weight giving its alpha");
+    }
+
+    private static void LayerPick()
+    {
+        var full = new RgbaImage(2, 1);
+        Set(full, 1, 0, (10, 20, 30, 40));
+        var layer = new OverlayLayer("Ring Mod overlay.png", full);
+        Require(layer.Pick(0, 0) is null && layer.Pick(1, 0) == (10, 20, 30, 255),
+            "layer_pick: the picker takes a layer texel as opaque where it isn't clear, and nothing where it is");
+    }
+
+    private static void LayerUndoRedo()
+    {
+        var document = new TextureEditorDocument(RandomImage(2048, 64));
+        var layer = new OverlayLayer("Ring Mod overlay.png", new RgbaImage(2048, 64));
+        document.Stack.Add(new OverlayAdjustment(layer));
+        var history = new EditHistory();
+        var stroke = PaintStroke.OnLayer(layer.Full, new BrushSettings { Size = 20, Hardness = 1, Colour = (255, 0, 0, 255) }, PaintTool.Brush);
+        stroke.MoveTo(500, 30);
+        stroke.MoveTo(560, 30);
+        var dirty = stroke.TakeDirty();
+        layer.RefreshPreview(dirty);
+        history.RecordPaint(layer.Full, stroke.Before, dirty, layer);
+        var after = (byte[])layer.Full.Pixels.Clone();
+        var revision = document.Revision;
+        var undone = history.Undo(document);
+        var cleared = layer.Full.Pixels.All(b => b == 0) && layer.Preview.Pixels.All(b => b == 0);
+        var redone = history.Redo(document);
+        Require(undone is { Stack: true } && cleared && document.Painted is null && document.Revision != revision && redone is { Stack: true }
+                && layer.Full.Pixels.SequenceEqual(after)
+                && layer.Preview.Pixels.SequenceEqual(TextureCompose.Downscale(layer.Full, TextureEditorDocument.PreviewEdge, premultiplied: true).Pixels),
+            "layer_undo_redo: undo and redo of a layer stroke write the layer and its preview back, not the texture");
+    }
+
+    private static void OverlayStretchPremultiplied()
+    {
+        var image = new RgbaImage(2, 1);
+        Set(image, 0, 0, (255, 0, 0, 255));
+        Set(image, 1, 0, (0, 0, 255, 0));
+        var placed = OverlayLayer.Place("Ring Mod overlay.png", image, 8, 2, FaceSideFit.None).Full;
+        var clean = true;
+        int shown = 0, clear = 0;
+        for (var i = 0; i < placed.Pixels.Length; i += 4)
+        {
+            if (placed.Pixels[i + 3] == 0)
+            {
+                clear++;
+                continue;
+            }
+            shown++;
+            clean &= placed.Pixels[i + 2] == 0 && placed.Pixels[i] >= 250;
+        }
+        Require(placed is { Width: 8, Height: 2 } && shown > 0 && clear > 0 && clean,
+            "overlay_stretch_premultiplied: an overlay is stretched to the texture with no colour bleeding from its clear texels");
+    }
+
+    private static void OverlayFaceSideFit()
+    {
+        const string face = "chara/human/c0201/obj/face/f0001/texture/c0201f0001_fac_n.tex";
+        var fits = OverlayLayer.FaceFit(face, MirrorLayoutKind.Flip, 512, 1024, 2048, 2048) == FaceSideFit.Whole
+                   && OverlayLayer.FaceFit(face, MirrorLayoutKind.Unknown, 101, 200, 100, 100) == FaceSideFit.Whole
+                   && OverlayLayer.FaceFit(face, MirrorLayoutKind.Shared, 512, 1024, 2048, 2048) == FaceSideFit.None
+                   && OverlayLayer.FaceFit(face, MirrorLayoutKind.Flip, 1024, 1024, 2048, 2048) == FaceSideFit.None
+                   && OverlayLayer.FaceFit(face, MirrorLayoutKind.Flip, 110, 200, 100, 100) == FaceSideFit.None
+                   && OverlayLayer.FaceFit("chara/human/c0201/obj/body/b0001/texture/c0201b0001_b_d.tex", MirrorLayoutKind.Flip, 512, 1024, 2048, 2048)
+                   == FaceSideFit.None;
+        var placed = OverlayLayer.Place("Ring Mod overlay.png", Filled(4, 8, (90, 80, 70, 255)), 16, 16, FaceSideFit.Whole);
+        var left = true;
+        var right = true;
+        for (var y = 0; y < 16; y++)
+        for (var x = 0; x < 16; x++)
+            if (x < 8)
+                left &= At(placed.Full, x, y, 3) == 0;
+            else
+                right &= At(placed.Full, x, y, 3) == 255 && At(placed.Full, x, y, 0) == 90;
+        Require(fits && placed.FaceSide && left && right,
+            "overlay_face_side_fit: a half-wide overlay on a split face fills its right half and leaves the left clear");
+    }
+
+    private static void OverlayAuRaFaceFit()
+    {
+        const string face = "chara/human/c1401/obj/face/f0101/texture/c1401f0101_fac_d.tex";
+        var fits = OverlayLayer.FaceFit(face, MirrorLayoutKind.Flip, 1024, 1024, 1024, 1024) == FaceSideFit.LeftHalf
+                   && OverlayLayer.FaceFit(face, MirrorLayoutKind.Flip, 512, 1024, 1024, 1024) == FaceSideFit.Whole
+                   && OverlayLayer.FaceFit("chara/human/c0201/obj/face/f0001/texture/c0201f0001_fac_d.tex", MirrorLayoutKind.Flip, 1024, 1024, 1024, 1024)
+                   == FaceSideFit.None;
+        // A vanilla-layout overlay: red face in its left half, blue in its unused right half.
+        var image = new RgbaImage(8, 8);
+        for (var y = 0; y < 8; y++)
+        for (var x = 0; x < 8; x++)
+            Set(image, x, y, x < 4 ? ((byte)200, (byte)0, (byte)0, (byte)255) : ((byte)0, (byte)0, (byte)200, (byte)255));
+        var placed = OverlayLayer.Place("Ring Mod overlay.png", image, 16, 16, FaceSideFit.LeftHalf);
+        var left = true;
+        var right = true;
+        for (var y = 0; y < 16; y++)
+        for (var x = 0; x < 16; x++)
+            if (x < 8)
+                left &= At(placed.Full, x, y, 3) == 0;
+            else
+                right &= At(placed.Full, x, y, 3) == 255 && At(placed.Full, x, y, 0) == 200 && At(placed.Full, x, y, 2) == 0;
+        Require(fits && placed.FaceSide && left && right,
+            "overlay_aura_face_fit: on a split Au Ra female face, a same-shape overlay's left half fills the right half and the left stays clear");
+    }
+
+    private static void OverlayAuRaUnknownStretches()
+    {
+        const string face = "chara/human/c1401/obj/face/f0101/texture/c1401f0101_fac_d.tex";
+        Require(OverlayLayer.FaceFit(face, MirrorLayoutKind.Unknown, 1024, 1024, 1024, 1024) == FaceSideFit.None
+                && OverlayLayer.FaceFit(face, MirrorLayoutKind.Shared, 1024, 1024, 1024, 1024) == FaceSideFit.None,
+            "overlay_aura_unknown_stretches: on an Au Ra female face not known to be split, a same-shape overlay covers the texture");
+    }
+
+    private static void LayerBrushIgnoresColourAlpha()
+    {
+        var layer = new RgbaImage(32, 32);
+        PaintStroke.OnLayer(layer, new BrushSettings { Size = 10, Hardness = 1, Opacity = .5f, Colour = (0, 0, 255, 0) }, PaintTool.Brush).MoveTo(16, 16);
+        var fill = new RgbaImage(2, 1);
+        FloodFill.Run(fill, 0, 0, new BrushSettings { Colour = (0, 255, 0, 0) }, 0, contiguous: true, over: true);
+        Require(At(layer, 16, 16, 2) == 255 && At(layer, 16, 16, 3) is 127 or 128 && At(fill, 1, 0, 1) == 255 && At(fill, 1, 0, 3) == 255,
+            "layer_brush_ignores_colour_alpha: on a layer the brush's opacity is the strength, whatever the colour's alpha");
+    }
+
+    private static void LayerFillClearMatches()
+    {
+        // Clear texels that kept different colours (an erased patch) fill together; the opaque one stops the fill.
+        var layer = new RgbaImage(4, 1);
+        Set(layer, 1, 0, (90, 10, 10, 0));
+        Set(layer, 2, 0, (10, 90, 200, 0));
+        Set(layer, 3, 0, (0, 0, 0, 255));
+        FloodFill.Run(layer, 0, 0, new BrushSettings { Colour = (0, 255, 0, 255) }, 0, contiguous: true, over: true);
+        Require(At(layer, 1, 0, 1) == 255 && At(layer, 2, 0, 3) == 255 && At(layer, 3, 0, 1) == 0,
+            "layer_fill_clear_matches: a fill on a layer treats every clear texel alike, whatever colour it kept");
+    }
+
+    private static void LayerPreviewNoFringe()
+    {
+        // 2048 wide: the preview halves it, so each preview texel averages a white texel and three clear black ones.
+        var full = new RgbaImage(2048, 2);
+        Set(full, 0, 0, (255, 255, 255, 255));
+        var layer = new OverlayLayer("Ring Mod overlay.png", full);
+        var first = At(layer.Preview, 0, 0, 0) == 255 && At(layer.Preview, 0, 0, 3) == 64;
+        Set(full, 10, 1, (255, 255, 255, 255));
+        layer.RefreshPreview(new PixelRect(10, 1, 1, 1));
+        Require(first && At(layer.Preview, 5, 0, 0) == 255 && At(layer.Preview, 5, 0, 3) == 64,
+            "layer_preview_no_fringe: a white texel next to clear ones stays white in the layer's preview, refreshed or not");
+    }
+
+    private static void HistoryCapCountsLayers()
+    {
+        // Each overlay layer is 64 x 64: 16384 bytes, its own preview. The cap holds one added layer, not two.
+        var document = new TextureEditorDocument(RandomImage(64, 64));
+        var history = new EditHistory(cap: 20000);
+        for (var i = 0; i < 2; i++)
+        {
+            var before = document.Snapshot();
+            document.Stack.Add(new OverlayAdjustment(new OverlayLayer("Ring Mod overlay.png", new RgbaImage(64, 64))));
+            history.RecordStack(before, document.Snapshot());
+        }
+        var bytes = history.Bytes;
+        var newest = history.Undo(document) != null && document.Stack.Count == 1;
+        Require(bytes is > 16384 and < 20000 && newest && history.Undo(document) == null,
+            "history_cap_counts_layers: a step that adds an overlay counts its layer's images, so the cap drops older ones");
+    }
+
+    private static void TargetFollowsSwapUndo()
+    {
+        var document = new TextureEditorDocument(RandomImage(8, 8));
+        var first = new OverlayLayer("Ring Mod overlay.png", new RgbaImage(8, 8));
+        var second = new OverlayLayer("Ring Mod overlay 2.png", new RgbaImage(8, 8));
+        document.Stack.Add(new InvertAdjustment { Target = ChannelTarget.R });
+        document.Stack.Add(new OverlayAdjustment(first));
+        var history = new EditHistory();
+        var before = document.Snapshot();
+        ((OverlayAdjustment)document.Stack[1]).Layer = second;
+        history.RecordStack(before, document.Snapshot());
+        OverlayLayer? Step(bool undo, OverlayLayer target)
+        {
+            var layers = document.Stack.OfType<OverlayAdjustment>().Select(card => card.Layer).ToList();
+            var index = document.Stack.FindIndex(card => card is OverlayAdjustment overlay && overlay.Layer == target);
+            if (undo) history.Undo(document); else history.Redo(document);
+            return OverlayLayer.FollowSwap(document.Stack, target, index, layers);
+        }
+        var undone = Step(undo: true, second);
+        var redone = Step(undo: false, first);
+        // A card that's gone with nothing swapped in at its place falls back to the texture.
+        var removed = OverlayLayer.FollowSwap([new InvertAdjustment()], second, 1, [second]);
+        var kept = OverlayLayer.FollowSwap(document.Stack, second, 1, [second]);
+        Require(undone == first && redone == second && removed is null && kept == second,
+            "target_follows_swap_undo: undoing and redoing Load another file keeps painting on that card");
+    }
+
+    /// <summary> Mirrored vertex pairs (+X and -X), each pair's UVs given by <paramref name="uvs"/>. </summary>
+    private static (System.Numerics.Vector3[] Positions, System.Numerics.Vector2[] Uvs, int[] Indices) MirrorMesh(int pairs,
+        Func<int, (System.Numerics.Vector2 Right, System.Numerics.Vector2 Left)> uvs)
+    {
+        var positions = new System.Numerics.Vector3[pairs * 2];
+        var coords = new System.Numerics.Vector2[pairs * 2];
+        for (var i = 0; i < pairs; i++)
+        {
+            var at = new System.Numerics.Vector3(0.01f + 0.003f * (i % 10), 0.5f + 0.004f * (i / 10), 0.1f);
+            positions[i * 2] = at;
+            // Off by less than the 0.2 mm reach, as a real model's mirror is.
+            positions[i * 2 + 1] = at with { X = -at.X + 0.00005f };
+            (coords[i * 2], coords[i * 2 + 1]) = uvs(i);
+        }
+        return (positions, coords, Enumerable.Range(0, pairs * 2).ToArray());
+    }
+
+    private static System.Numerics.Vector2 Uv(int i) => new(0.55f + 0.01f * (i % 10), 0.2f + 0.01f * (i / 10));
+
+    private static void MirrorLayoutShared()
+        => Require(MirrorLayout.Detect([MirrorMesh(40, i => (Uv(i), Uv(i)))]) == MirrorLayoutKind.Shared,
+            "mirror_layout_shared: both sides on the same texels are Shared");
+
+    private static void MirrorLayoutFlip()
+        => Require(MirrorLayout.Detect([MirrorMesh(40, i => (Uv(i), Uv(i) with { X = 1 - Uv(i).X }))]) == MirrorLayoutKind.Flip,
+            "mirror_layout_flip: sides flipped across U 0.5 are Flip");
+
+    private static void MirrorLayoutWrapped()
+        => Require(MirrorLayout.Detect([MirrorMesh(40, i => (Uv(i) with { X = Uv(i).X + 1 }, Uv(i) with { X = 2 - Uv(i).X }))]) == MirrorLayoutKind.Flip
+                && MirrorLayout.Detect([MirrorMesh(40, i => (Uv(i) with { X = Uv(i).X + 1 }, Uv(i)))]) == MirrorLayoutKind.Shared,
+            "mirror_layout_wrapped: UVs past 1 (U 1 to 2) are wrapped before they're compared");
+
+    private static void MirrorLayoutUnknown()
+    {
+        var random = new Random(77);
+        var asymmetric = MirrorMesh(40, _ => (new((float)random.NextDouble(), (float)random.NextDouble()), new((float)random.NextDouble(), (float)random.NextDouble())));
+        var unmatched = MirrorMesh(40, i => (Uv(i), Uv(i)));
+        for (var i = 1; i < unmatched.Positions.Length; i += 2)
+            unmatched.Positions[i].Z += 0.01f;
+        Require(MirrorLayout.Detect([asymmetric]) == MirrorLayoutKind.Unknown && MirrorLayout.Detect([unmatched]) == MirrorLayoutKind.Unknown
+                && MirrorLayout.Detect([MirrorMesh(MirrorLayout.MinPairs - 1, i => (Uv(i), Uv(i)))]) == MirrorLayoutKind.Unknown && MirrorLayout.Detect([]) == MirrorLayoutKind.Unknown,
+            "mirror_layout_unknown: sides that disagree, vertices without a mirror, too few pairs and no meshes are Unknown");
     }
 
     // ---- UV lines (part 2a) ----

@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 
 namespace InstantEdit.Studio.Models.Nodes;
 
@@ -45,6 +46,21 @@ internal static class NodeFit
         float room = (centre - chrome - m.Left * 2 - m.ColumnGap * 2) / 3;
         return Math.Clamp(room, NodeMetrics.MinNodeWidth * scale, NodeMetrics.MaxNodeWidth * scale);
     }
+
+    /// <summary>The smallest and the largest a node view zooms.</summary>
+    public const float MinZoom = 0.5f, MaxZoom = 2f;
+
+    /// <summary>The zoom kept in the settings as a node view uses it: between the limits, and 100% when it is broken.</summary>
+    public static float ClampZoom(float zoom) => float.IsFinite(zoom) && zoom > 0 ? Math.Clamp(zoom, MinZoom, MaxZoom) : 1;
+
+    /// <summary>The zoom after the wheel turned <paramref name="notches"/> with Ctrl held: a tenth more or less per notch.</summary>
+    public static float Zoomed(float zoom, float notches) => ClampZoom(ClampZoom(zoom) * MathF.Pow(1.1f, notches));
+
+    /// <summary>
+    /// The scroll after every size of the scene was multiplied by <paramref name="ratio"/>, so the point at
+    /// <paramref name="anchor"/> (from the canvas's top left corner) stays where it was.
+    /// </summary>
+    public static Vector2 ScrollAfterZoom(Vector2 scroll, Vector2 anchor, float ratio) => Vector2.Max(Vector2.Zero, (scroll + anchor) * ratio - anchor);
 
     /// <summary>
     /// The inspector width to save after the right splitter was held: the width it was dragged to, or

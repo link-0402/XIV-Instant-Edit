@@ -77,6 +77,18 @@ internal static class GroupMerge
             : null;
     }
 
+    /// <summary>The options of <paramref name="fromId"/> a merge into <paramref name="intoId"/> joins to the option of their name there, as the mod is now; the others come along whole.</summary>
+    public static Dictionary<OptionRef, OptionRef> Joins(PenumbraModMeta meta, string fromId, string intoId)
+    {
+        var joins = new Dictionary<OptionRef, OptionRef>();
+        if (meta.FindGroupView(fromId) is not { } from || meta.FindGroupView(intoId) is not { } into)
+            return joins;
+        foreach (var option in from.Options)
+            if (into.Options.FirstOrDefault(o => Same(o.Name, option.Name)) is { } match)
+                joins.TryAdd(option.Ref, match.Ref);
+        return joins;
+    }
+
     /// <summary>
     /// Works out a merge, one option at a time on a copy of <paramref name="meta"/>, so each step sees the
     /// mod as the steps before leave it: an option whose name the target group has joins that option (see

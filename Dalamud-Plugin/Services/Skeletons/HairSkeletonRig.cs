@@ -62,7 +62,7 @@ internal static partial class HairSkeletonRigs
     /// <summary>
     /// The rig of a custom hair skeleton for <paramref name="race"/>: every chain of its physics file over the
     /// skeleton's rig bones, with the kind the last export recorded for its first bone (<paramref name="kinds"/>),
-    /// else the kind its simulator's group stands for (back for the group back hair and ponytails share), and its
+    /// else the kind its simulator's group stands for (back for the group back hair, ponytails and buns share), and its
     /// tip where the chain's last bone offset puts it. A chain over other bones is left out with a warning.
     /// </summary>
     public static HairSkeletonRig Read(ModelSkeleton skeleton, string race, PhybFile physics,

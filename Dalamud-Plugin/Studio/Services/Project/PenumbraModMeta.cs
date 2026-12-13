@@ -625,7 +625,8 @@ internal sealed class PenumbraModMeta
     /// <summary>
     /// Adds a group, or replaces the one with the same id. Fields a user may have changed in
     /// Penumbra's own editor — description, priority, page, which option is the default — are kept
-    /// from the group being replaced.
+    /// from the group being replaced. An Imc group's default picks are kept by option id, so each stays
+    /// with its part when options come or go; an option it did not have takes <paramref name="group"/>'s.
     /// </summary>
     public void UpsertGroup(JObject group)
     {
@@ -643,12 +644,40 @@ internal sealed class PenumbraModMeta
         }
         else
         {
+            var defaults = DefaultsById(existing, group);
             foreach (var keep in new[] { "Description", "Priority", "Page", "DefaultSettings" })
                 if (existing[keep] != null)
                     group[keep] = existing[keep]!.DeepClone();
+            if (defaults is { } carried)
+                group["DefaultSettings"] = carried;
             existing.Replace(group);
         }
         Touch();
+    }
+
+    /// <summary>
+    /// The default picks of an Imc group written over <paramref name="existing"/>: each option's bit from the option of the same id
+    /// there, else from <paramref name="group"/>. Null for any other group, or where either has no picks or an option no id.
+    /// </summary>
+    private static long? DefaultsById(JObject existing, JObject group)
+    {
+        if ((string?)group["Type"] != "Imc" || existing["DefaultSettings"] is not JValue { Type: JTokenType.Integer } had
+            || group["DefaultSettings"] is not JValue { Type: JTokenType.Integer } wanted
+            || existing["Options"] is not JArray before || group["Options"] is not JArray after
+            || before.Concat(after).Any(o => o is not JObject { } option || (string?)option["Id"] is not { Length: > 0 }))
+            return null;
+
+        long old = (long)had, made = (long)wanted, settings = 0;
+        var oldIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < before.Count; i++)
+            oldIndex.TryAdd((string)before[i]["Id"]!, i);
+        for (int i = 0; i < after.Count && i < 63; i++)
+        {
+            bool on = oldIndex.TryGetValue((string)after[i]["Id"]!, out var was) ? was < 63 && (old & (1L << was)) != 0 : (made & (1L << i)) != 0;
+            if (on)
+                settings |= 1L << i;
+        }
+        return settings;
     }
 
     public bool RemoveGroup(string id)
@@ -755,6 +784,65 @@ internal sealed class PenumbraModMeta
         return true;
     }
 
+    /// <summary>
+    /// Why a group can't be multi-select, or null when it can: the plugin keeps its options as variants of one file
+    /// (it finds such groups as single-select only), or it has more options than a multi-select group can.
+    /// </summary>
+    public string? WhyNotMulti(ModGroupView group)
+    {
+        if ((string?)FindGroupObject(group.Id)?["Description"] is { } description
+            && description.StartsWith(global::InstantEdit.Services.PenumbraMods.ModOptionGroups.VariantGroupDescriptionPrefix, StringComparison.Ordinal))
+            return "Its options are variants of one file.";
+        return group.Options.Count > MaxOptions(ModGroupType.Multi)
+            ? $"A multi-select group can have at most {MaxOptions(ModGroupType.Multi)} options. This one has {group.Options.Count}."
+            : null;
+    }
+
+    /// <summary>
+    /// Makes a Single group Multi or the other way round, keeping the default pick Penumbra shows: a Single group's
+    /// option index (the first option without one, the last for one past the options) becomes that option's bit; a
+    /// Multi group's lowest picked bit becomes its index (the first option when that bit is past the options).
+    /// False with nothing changed for a group of another kind, one of that type already, or one <see cref="WhyNotMulti"/> keeps single.
+    /// </summary>
+    public bool SetGroupType(string groupId, ModGroupType type)
+    {
+        if (type is not (ModGroupType.Single or ModGroupType.Multi) || FindGroupObject(groupId) is not { } group
+            || FindGroupView(groupId) is not { Type: ModGroupType.Single or ModGroupType.Multi } view || view.Type == type
+            || type == ModGroupType.Multi && WhyNotMulti(view) != null)
+            return false;
+        SetOrInsert(group, "Type", type == ModGroupType.Single ? "Single" : "Multi", "Id", "Name");
+        if (group["DefaultSettings"] is JValue { Type: JTokenType.Integer } value)
+        {
+            long settings = (long)value;
+            int lowest = settings == 0 ? 0 : System.Numerics.BitOperations.TrailingZeroCount((ulong)settings);
+            group["DefaultSettings"] = type == ModGroupType.Multi
+                ? view.Options.Count == 0 ? 0 : 1L << (int)Math.Clamp(settings, 0, view.Options.Count - 1)
+                : lowest < view.Options.Count ? lowest : 0;
+        }
+        else if (type == ModGroupType.Multi && group["DefaultSettings"] == null && view.Options.Count > 0)
+            SetOrInsert(group, "DefaultSettings", 1L, "Options");
+        Touch();
+        return true;
+    }
+
+    /// <summary>
+    /// Whether the option at <paramref name="index"/> of a Multi or Imc group is picked by default: sets or clears its bit of the
+    /// group's default picks. False with nothing changed for another kind of group, an option it lacks, or a bit already so.
+    /// </summary>
+    public bool SetOptionDefault(string groupId, int index, bool on)
+    {
+        if (FindGroupObject(groupId) is not { } group || FindGroupView(groupId) is not { Type: ModGroupType.Multi or ModGroupType.Imc } view
+            || index < 0 || index >= view.Options.Count || index >= 63)
+            return false;
+        long settings = group["DefaultSettings"] is JValue { Type: JTokenType.Integer } value ? (long)value : 0;
+        long now = on ? settings | (1L << index) : settings & ~(1L << index);
+        if (now == settings && group["DefaultSettings"] != null)
+            return false;
+        SetOrInsert(group, "DefaultSettings", now, "Options");
+        Touch();
+        return true;
+    }
+
     public bool RenameOption(OptionRef option, string name)
     {
         if (option.IsDefault || option.Option.StartsWith("c#", StringComparison.Ordinal)
@@ -778,6 +866,35 @@ internal sealed class PenumbraModMeta
             return false;
         if (description.Length == 0 && carrier["Description"] != null) carrier.Remove("Description");
         else SetOrInsert(carrier, "Description", description, "Priority", "Files", "FileSwaps", "Manipulations");
+        Touch();
+        return true;
+    }
+
+    /// <summary>A group's priority as meta.json has it; 0 when it has none.</summary>
+    public int GroupPriority(string groupId) => Check.JsonNumbers.GetInt(FindGroupObject(groupId)?["Priority"], 0);
+
+    /// <summary>An option's priority as meta.json has it (Penumbra reads it in a Multi group); 0 when it has none.</summary>
+    public int OptionPriority(OptionRef option)
+        => option.IsDefault || option.Option.StartsWith("c#", StringComparison.Ordinal) ? 0
+         : Check.JsonNumbers.GetInt(Carrier(option, create: false)?["Priority"], 0);
+
+    /// <summary>Sets a group's priority. False with nothing changed when it has that one already or isn't there.</summary>
+    public bool SetGroupPriority(string groupId, int priority)
+    {
+        if (FindGroupObject(groupId) is not { } group || GroupPriority(groupId) == priority)
+            return false;
+        SetOrInsert(group, "Priority", priority, "DefaultSettings", "Options");
+        Touch();
+        return true;
+    }
+
+    /// <summary>Sets an option's priority. False with nothing changed when it has that one already or isn't there.</summary>
+    public bool SetOptionPriority(OptionRef option, int priority)
+    {
+        if (option.IsDefault || option.Option.StartsWith("c#", StringComparison.Ordinal) || Carrier(option, create: false) is not { } carrier
+            || OptionPriority(option) == priority)
+            return false;
+        SetOrInsert(carrier, "Priority", priority, "Files", "FileSwaps", "Manipulations");
         Touch();
         return true;
     }

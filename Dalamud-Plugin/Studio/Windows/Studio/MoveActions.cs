@@ -41,6 +41,12 @@ internal sealed class MoveActions
 
     private static MoveSource Source(ModEntry entry) => new(entry.Option, entry.GamePath);
 
+    /// <summary>
+    /// Why options joining others (old address to the one joined) would bring an item's part the window holds together with
+    /// its own copy in one option (see <c>PortSession.WhyNotMove</c>), or null; null when the window has no items.
+    /// </summary>
+    public Func<IReadOnlyDictionary<OptionRef, OptionRef>, string?>? HeldClash { get; set; }
+
     /// <summary>Why <paramref name="entry"/> can't be dropped on <paramref name="drop"/>, or null. Asked every frame a drag hovers, so it plans nothing.</summary>
     public string? Reject(ModEntry entry, MoveDrop drop)
     {
@@ -50,11 +56,22 @@ internal sealed class MoveActions
         if (!_editor.CanMove(out var reason))
             return reason;
         if (entry.Group is { } group)
-            return _session.Project is { } open ? GroupMerge.WhyNot(open.Meta, group, drop) : "The mod is closed.";
+        {
+            if (_session.Project is not { } open)
+                return "The mod is closed.";
+            return GroupMerge.WhyNot(open.Meta, group, drop)
+                ?? (drop.GroupId is { } into ? HeldClash?.Invoke(GroupMerge.Joins(open.Meta, group, into)) : null);
+        }
         // A file move is worked out from the tree: never from one built before the mod's last change.
         if (!_editor.Graphs.IsCurrent(_session))
             return "Wait until the mod's files are read.";
-        return _session.Project is { } project ? OptionMove.WhyNot(project.Meta, Source(entry), drop) : "The mod is closed.";
+        if (_session.Project is not { } project)
+            return "The mod is closed.";
+        var source = Source(entry);
+        return OptionMove.WhyNot(project.Meta, source, drop)
+            ?? (entry.GamePath == null && OptionMove.Resolve(project.Meta, source, drop) is { } target
+                ? HeldClash?.Invoke(new Dictionary<OptionRef, OptionRef> { [source.Option] = target })
+                : null);
     }
 
     /// <summary>

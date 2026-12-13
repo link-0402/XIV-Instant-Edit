@@ -23,18 +23,23 @@ internal sealed record PhysicsLoadedFile(string GamePath, string ResolvedPath, s
 /// <summary> The mod a drawn hair model comes from: its folder, its name and the model's file on disk. </summary>
 internal sealed record PhysicsHairMod(string Directory, string Name, string Model);
 
-/// <summary> A mod the physics builder saved: its folder in Penumbra and its identifier. </summary>
+/// <summary>
+/// A mod the physics builder saved: its folder in Penumbra, its identifier, and the highest file number a save wrote into it, which
+/// the next save numbers after even once that file is deleted (the game keeps a path's file once loaded). 0 for mods saved before it was kept.
+/// </summary>
 public sealed class PhysicsSavedMod
 {
     public string Directory { get; set; } = "";
     public Guid Identifier { get; set; }
+    public int LastNumber { get; set; }
 }
 
 /// <summary>
 /// A finished save: the mod it went into, anything to report, your other builder mods it turned off and the
-/// character as read just before saving.
+/// character as read just before saving. <paramref name="Edit"/> is what the save history row of a re-save into your own mod takes back.
 /// </summary>
-internal sealed record PhysicsSaveResult(string Directory, IReadOnlyList<string> Warnings, IReadOnlyList<string> TurnedOff, PhysicsTarget? Target = null);
+internal sealed record PhysicsSaveResult(string Directory, IReadOnlyList<string> Warnings, IReadOnlyList<string> TurnedOff, PhysicsTarget? Target = null,
+    PhysicsOwnerEdit? Edit = null);
 
 /// <summary>
 /// The character the builder works for, and the files its collection loads for it: <paramref name="Files"/> are its
@@ -87,6 +92,7 @@ internal sealed class PhysicsBuilderService : IDisposable
     private readonly IPluginLog log;
     private readonly Configuration config;
     private readonly Action saveConfig;
+    private readonly Func<string> cacheRoot;
 
     public PhysicsBuilderService(IDalamudPluginInterface pi, PenumbraIpc penumbra, PhysicsModService physicsMods, PreviewModWriter previewMods,
         IDataManager data, IFramework framework, IObjectTable objects, IClientState clientState, ModelSkeletonResolver skeletons,
@@ -105,6 +111,7 @@ internal sealed class PhysicsBuilderService : IDisposable
         this.log = log;
         this.config = config;
         this.saveConfig = saveConfig;
+        this.cacheRoot = cacheRoot;
         Preview = new PhysicsPreviewService(penumbra, previewMods, framework, log, configDirectory, cacheRoot);
         if (config.PhysicsModDirectory.Length > 0 && config.PhysicsModIdentifier != Guid.Empty)
         {
@@ -119,7 +126,7 @@ internal sealed class PhysicsBuilderService : IDisposable
 
     public PhysicsPreviewService Preview { get; }
 
-    /// <summary> The save history a save into another mod adds its row to; none without it. </summary>
+    /// <summary> The save history a save into another mod, or a re-save into your own, adds its row to; none without it. </summary>
     public Services.History.HistoryLog? History { get; set; }
 
     /// <summary>Reads a GPose actor's skin openings from its drawn body, for the Timeline's penetration layers.</summary>
@@ -449,6 +456,8 @@ internal sealed class PhysicsBuilderService : IDisposable
     /// Turns your other builder mods for the same game path off in your collection, since they replace
     /// the same file at the same priority, ends the preview and redraws your character. Reads your
     /// character again first, and writes nothing when it no longer loads the document's file.
+    /// A save into your mod that replaced its file adds a save history row (<see cref="PhysicsModService.ResaveEdit"/>) whose undo
+    /// brings that version back from the copy kept in the cache; your other mods it turned off stay off. A new mod gets no row.
     /// </summary>
     public async Task<PhysicsSaveResult> SaveAsync(PhysicsTarget target, PhysicsDocument document, byte[] bytes, string name, CancellationToken token)
     {
@@ -465,14 +474,20 @@ internal sealed class PhysicsBuilderService : IDisposable
         if (IsMine(name) && HeldSlotIn(await framework.RunOnFrameworkThread(penumbra.GetModDirectory).ConfigureAwait(false), name, gamePath) is { } held)
             throw new InvalidDataException($"{name} already contains your {PhysicsSlots.Label(held).ToLowerInvariant()} physics. Choose another name.");
         var known = config.PhysicsMods.FirstOrDefault(mod => string.Equals(mod.Directory, name, StringComparison.OrdinalIgnoreCase));
+        // Numbers climb past the highest this mod ever used, also when that file has since been deleted.
         var saved = await physicsMods.SavePhysicsModAsync(known?.Directory, known?.Identifier ?? Guid.Empty, name, ModDescription,
-            gamePath, bytes, target.Character.ObjectIndex, token).ConfigureAwait(false);
+            gamePath, bytes, target.Character.ObjectIndex, token, KeepReplaced, known?.LastNumber ?? 0).ConfigureAwait(false);
+        // The files are written: the row goes in before anything later can fail.
+        var edit = PhysicsModService.ResaveEdit(saved, gamePath);
+        if (edit != null)
+            await AddHistoryAsync(edit, saved.Directory).ConfigureAwait(false);
+        var number = PhysicsModService.FileNumber(ModFileKind.Physics, saved.RelativePath);
         var others = await framework.RunOnFrameworkThread(() =>
         {
             var mods = config.PhysicsMods.Where(mod => !string.Equals(mod.Directory, saved.Directory, StringComparison.OrdinalIgnoreCase) &&
                                                        mod.Identifier != saved.Identifier).ToList();
             var rest = mods.Select(mod => mod.Directory).ToList();
-            mods.Add(new PhysicsSavedMod { Directory = saved.Directory, Identifier = saved.Identifier });
+            mods.Add(new PhysicsSavedMod { Directory = saved.Directory, Identifier = saved.Identifier, LastNumber = number });
             config.PhysicsMods = mods;
             saveConfig();
             return rest;
@@ -497,7 +512,47 @@ internal sealed class PhysicsBuilderService : IDisposable
         if (await penumbra.RedrawObjectAsync(target.Character.ObjectIndex).ConfigureAwait(false) is { } redraw)
             warnings.Add(redraw);
         log.Information($"Saved {slot} physics for {gamePath} into {saved.Directory} ({saved.RelativePath}).");
-        return new PhysicsSaveResult(saved.Directory, warnings, turnedOff, target);
+        return new PhysicsSaveResult(saved.Directory, warnings, turnedOff, target, edit);
+    }
+
+    /// <summary>
+    /// Copies the file a save into your own mod replaces into the cache's backup folder by its content (<see cref="Studio.Services.Backups.ModBackupStore.StoreCopy"/>),
+    /// so the save's history row can bring it back. Null when it can't: the save goes ahead without a row.
+    /// </summary>
+    private ModFileBackup? KeepReplaced(string path)
+    {
+        try
+        {
+            if (Studio.Services.Backups.BackupFolder.TryResolve(cacheRoot, out var problem) is not { } root)
+            {
+                log.Warning($"The physics save gets no history row: {problem}");
+                return null;
+            }
+            var hash = Studio.Services.Backups.ModBackupStore.StoreCopy(root, File.ReadAllBytes(path));
+            return new ModFileBackup(hash, Path.Combine(root, Studio.Services.Backups.ModBackupStore.FolderName, hash));
+        }
+        catch (Exception e)
+        {
+            log.Warning(e, "Could not keep a copy of {Path}, so the physics save gets no history row.", path);
+            return null;
+        }
+    }
+
+    /// <summary> The cache's backup folder as it is now, where a re-save's copy is looked for first; null when the cache can't be used. </summary>
+    private string? CurrentBackupFolder()
+    {
+        try
+        {
+            return Studio.Services.Backups.BackupFolder.TryResolve(cacheRoot, out _) is { } root
+                ? Path.Combine(root, Studio.Services.Backups.ModBackupStore.FolderName)
+                : null;
+        }
+        catch (Exception e)
+        {
+            // The copy's recorded path is looked at still.
+            log.Debug(e, "The cache folder can't be used to find the physics backup.");
+            return null;
+        }
     }
 
     /// <summary>
@@ -705,15 +760,15 @@ internal sealed class PhysicsBuilderService : IDisposable
     }
 
     /// <summary>
-    /// The save history's undo of an into-mod save: as the window's Undo, redrawing your character (object 0, which Penumbra turns into the
-    /// posed copy in GPose). The history marks its row itself. Returns the warnings.
+    /// The save history's undo of an into-mod save, or of a re-save into your own mod: as the window's Undo, redrawing your character
+    /// (object 0, which Penumbra turns into the posed copy in GPose). The history marks its row itself. Returns the warnings.
     /// </summary>
     public Task<IReadOnlyList<string>> UndoOwnerFromHistoryAsync(PhysicsOwnerEdit edit) => UndoOwnerAsync(0, edit);
 
     /// <summary> Why <see cref="UndoOwnerFromHistoryAsync"/> would refuse now, or null. Writes nothing. </summary>
     public Task<string?> UndoOwnerRefusalAsync(PhysicsOwnerEdit edit) => physicsMods.UndoOwnerRefusalAsync(edit);
 
-    /// <summary> Adds a save into another mod to the save history, once its files are written. A history fault never fails the save. </summary>
+    /// <summary> Adds a save into another mod, or a re-save into your own, to the save history once its files are written. A history fault never fails the save. </summary>
     private async Task AddHistoryAsync(PhysicsOwnerEdit edit, string modName)
     {
         if (History is not { } history)
@@ -758,7 +813,9 @@ internal sealed class PhysicsBuilderService : IDisposable
         }
         try
         {
-            warnings.AddRange(await physicsMods.UndoOwnerAsync(edit).ConfigureAwait(false));
+            // The preview's stop may end on the game thread; making sure of the cache folder touches the disk.
+            await FrameworkThread.LeaveFrameworkThread();
+            warnings.AddRange(await physicsMods.UndoOwnerAsync(edit, edit.OldHash is null ? null : CurrentBackupFolder()).ConfigureAwait(false));
         }
         catch when (previewed)
         {
@@ -1117,7 +1174,7 @@ internal sealed class PhysicsBuilderService : IDisposable
         {
             // A save in the meantime may have replaced the list; only mods still in it move.
             var mods = config.PhysicsMods.Select(mod => moved.FirstOrDefault(pair => ReferenceEquals(pair.Mod, mod)) is { Mod: not null } pair
-                ? new PhysicsSavedMod { Directory = pair.Folder, Identifier = mod.Identifier }
+                ? new PhysicsSavedMod { Directory = pair.Folder, Identifier = mod.Identifier, LastNumber = mod.LastNumber }
                 : mod).ToList();
             config.PhysicsMods = mods;
             saveConfig();

@@ -93,7 +93,7 @@ internal sealed record PreviewMod : IPreviewModRecord
     public required DateTimeOffset Created { get; init; }
     public required List<PreviewModFile> Files { get; init; }
     public List<string> Changes { get; init; } = [];
-    /// <summary> What applying leaves alone, found when the preview was made (other options of a source mod); shown before applying. </summary>
+    /// <summary> What applying leaves for the user to know, found when the preview was made (a source file other faces also use); shown before applying. </summary>
     public List<string> Warnings { get; init; } = [];
     /// <summary> The hash of the files the preview was made from, for a tool that keys its automatic runs by it; empty when it doesn't. </summary>
     public string SourceHash { get; init; } = string.Empty;

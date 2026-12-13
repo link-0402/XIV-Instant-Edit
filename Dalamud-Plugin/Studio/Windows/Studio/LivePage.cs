@@ -55,7 +55,16 @@ internal sealed class LivePage : IScreenPage
     private readonly PortSession _pack;
     private readonly PortEditor _packEditor;
     private readonly LiveFocus _focus = new();
+    private readonly SetupNodes _nodes;
     private readonly ItemSetupView _setup;
+
+    // The mod's order and the collection's picks an option's view is seen with, read again when meta.json or the picks change.
+    private PlacePrecedence? _order;
+    private HashSet<string> _picks = new();
+    private PenumbraModMeta? _orderMeta;
+    private int _orderRevision = -1;
+    private int _picksRevision = -1;
+    private int _orderStamp;
     private readonly ModelInspector _itemInspector;
     private readonly AnimationSetupView _animation;
 
@@ -85,19 +94,26 @@ internal sealed class LivePage : IScreenPage
         _pack  = new PortSession(host, _store);
         _store.Requests = _pack.ItemRequest;
         _store.Issues   = () => _pack.Issues;
+        _store.Items    = () => _pack.Items;
+        _store.Reindexed = _pack.ItemReindexed;
+        _store.Readdressed = _pack.FollowPlaces;
+        _pack.PartsRules = _store.PartsRules();
+        // A Parts group taken out of the mod here stays out: its items leave it out, or their next save makes it again.
+        _session.GroupsRemoved += ids => _pack.LeaveOutParts(ids);
         _pack.MaterialCopied = CopyMaterialFile;
         _pack.EffectRows      = SetupEffectRows;
         _pack.EffectProblem   = SetupEffectProblem;
         _pack.EffectRowsStamp = () => _session.Project?.Meta.Revision ?? 0;
         var packTextures = new TextureSlotEditor(_pack, thumbnails);
         _packEditor    = new PortEditor(host, _pack);
-        var nodes = new SetupNodes(host, _pack, thumbnails, packTextures, _packEditor, new SetupModLinks
+        var nodes = _nodes = new SetupNodes(host, _pack, thumbnails, packTextures, _packEditor, new SetupModLinks
         {
             Handoff       = ItemHandoff,
             EffectHandoff = ItemEffectHandoff,
             EffectOf      = ItemEffect,
             Has           = ModHasFile,
             GoToPlace     = GoToOption,
+            LetWin        = LetWin,
         });
         _setup         = new ItemSetupView(host, _pack, _packEditor, nodes);
         _itemInspector = new ModelInspector(host, _pack, packTextures, _packEditor);
@@ -107,7 +123,7 @@ internal sealed class LivePage : IScreenPage
         _actions   = new ResourceActions(host, _session);
         _handoffs  = new HandoffActions(editor, $"mod:{windowId}");
         _paste     = new PasteActions(editor, _session);
-        _move      = new MoveActions(editor, _session);
+        _move      = new MoveActions(editor, _session) { HeldClash = HeldClash };
         var contents = new LiveContentsActions(editor, _session, _pack, _store, _actions, _paste, _move, thumbnails, PickItem);
         _contents  = new PackContents(contents);
         _tree      = new ResourceTreeView(editor, _session, thumbnails, textures, _actions, _handoffs, _paste, _move);
@@ -116,7 +132,101 @@ internal sealed class LivePage : IScreenPage
         _status    = new SyncStatus(host, _session, _sync, () => _store.NotSaved.Count);
         _check     = new CheckView(host, editor, _session);
         _resources = new ResourceInspector(editor, _session, thumbnails, _actions, textures, _handoffs) { LivesIn = _tree.DrawLivesIn, Merged = _tree.MergedOf };
-        _options   = new OptionInspector(editor, _session, _actions);
+        _options   = new OptionInspector(editor, _session, _actions) { PartsOf = PartsOf };
+        // A write in flight holds what this window made of the mod's groups: a Parts group removed meanwhile could come back.
+        _actions.RemoveGroupBlock = id => _store.IsMadeHereParts(id) && editor.Sync.WritingOpenMod ? Services.Check.RepairApplier.BusyReason : null;
+        // A Parts group is listed by option only: opening one from a model turns the list to options.
+        _itemInspector.OpenParts = view =>
+        {
+            if (!contents.ByOption)
+                contents.ByOption = true;
+            _session.FocusGroup(view.Id.ToString("D"));
+        };
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Parts groups
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>The Parts group picked on the left (a group's entry with no option), in the mod or not yet; null for anything else.</summary>
+    private PartsGroupView? PickedParts()
+        => _session.Selection is { IsResourceRoot: true, Option.Length: 0 } picked && Models.Resources.ResourceGraph.GroupOf(picked.Root) is { } groupId
+           && Guid.TryParse(groupId, out var id) ? _pack.FindPartsGroup(id) : null;
+
+    /// <summary>A Parts group by its id, with this window's edits of it; null for any other group.</summary>
+    private (PartsGroupView View, PartsGroupEdits Edits)? PartsOf(string groupId)
+        => Guid.TryParse(groupId, out var id) && _pack.FindPartsGroup(id) is { } view ? (view, LiveEdits(view)) : null;
+
+    /// <summary>
+    /// The mod window's edits of a Parts group: names and parts go into its items' set-ups, which the next save writes. For a
+    /// group the mod has, unticking asks to remove it (see <see cref="ModSession.RemoveGroup"/>), and a part's default is also
+    /// set in meta.json at once, since a save keeps the mod's defaults. Never renamed in meta.json here.
+    /// </summary>
+    private PartsGroupEdits LiveEdits(PartsGroupView view)
+    {
+        var items = _pack.PartsItems(view);
+        var groupId = view.Id.ToString("D");
+        bool Marked(bool done)
+        {
+            if (done)
+                _pack.MarkDirty();
+            return done;
+        }
+        return new PartsGroupEdits(
+            added =>
+            {
+                if (!added && InMod(view))
+                {
+                    _actions.AskRemoveGroup(groupId);
+                    return;
+                }
+                PartsGroupViews.SetLeftOut(items, view, !added);
+                _pack.MarkDirty();
+            },
+            name => Marked(PartsGroupViews.SetName(items, view, name, _store.PartsTakenNames(), _pack.PartsGroups())),
+            (letter, name) => Marked(PartsGroupViews.SetPartName(items, view, letter, name)),
+            (letter, on) =>
+            {
+                if (InMod(view) && OptionIndex(groupId, letter) is >= 0 and var index)
+                    _session.SetOptionDefault(groupId, index, on);
+                PartsGroupViews.SetPartOn(items, view, letter, on);
+                _pack.MarkDirty();
+            },
+            text => _session.Notify(text, Severity.Warning),
+            () => MoveToDefault(view),
+            InMod(view));
+    }
+
+    /// <summary>Whether the mod has the Parts group: one that can't be made then stays as it was last written.</summary>
+    private bool InMod(PartsGroupView view) => _session.Project?.Meta.FindGroupView(view.Id.ToString("D")) != null;
+
+    /// <summary>The position in the mod's group of the option for the part tagged with <paramref name="letter"/>; -1 when it has none.</summary>
+    private int OptionIndex(string groupId, char letter)
+    {
+        if (_session.Project?.Meta.CopyGroup(groupId)?["Options"] is not Newtonsoft.Json.Linq.JArray options)
+            return -1;
+        for (int i = 0; i < options.Count; i++)
+            if (Services.Check.JsonNumbers.GetInt(options[i]["AttributeMask"], 0) == 1 << (letter - 'a'))
+                return i;
+        return -1;
+    }
+
+    /// <summary>Moves the items holding a Parts group back to the default files, as dropping each on them does; one that can't go there says why.</summary>
+    private void MoveToDefault(PartsGroupView view)
+    {
+        foreach (var item in view.ItemsInOption.Select(_pack.FindItem).OfType<PortItem>().ToList())
+        {
+            if (_pack.PlaceOf(item) == PackPlace.Default)
+                continue;
+            if (_pack.WhyNotPlace(item, PackPlace.Default) is { } why)
+            {
+                _session.Notify(why, Severity.Warning);
+                continue;
+            }
+            _pack.SetPlace(item, PackPlace.Default);
+            _session.PlaceAddedItem(item.Key, OptionRef.Default);
+            _session.Notify($"{item.Subject.DisplayName} goes into {_pack.Label(PackPlace.Default)}.", Severity.Info);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -146,11 +256,43 @@ internal sealed class LivePage : IScreenPage
     private void TrackItems()
     {
         _pack.EnsureLoaded();
-        var clear = _focus.Track(_pack.Selection?.Item ?? 0, PickedEntry(_session.Selection), _store.Read);
+        // A part picked in an option's view is seen from the option: the option stays picked on the left.
+        var clear = _focus.Track(LiveFocus.PickedItem(_pack.Selection?.Item ?? 0, _pack.SelectedIn), PickedEntry(_session.Selection), _store.Read);
         if (clear.HasFlag(LiveClear.Item))
             _pack.Selection = null;
         if (clear.HasFlag(LiveClear.Root))
             _session.Selection = null;
+        _focus.OptionPicked = PickedOption() != null;
+    }
+
+    /// <summary>The place of the option picked on the left (or one of its files), while the items can go there; null for anything else and the default files.</summary>
+    private string? PickedOption()
+    {
+        if (_session.Selection is not { Kind: TargetKind.Resource } picked
+            || Models.Resources.ResourceGraph.OptionOf(picked.Root) is not { IsDefault: false } option)
+            return null;
+        var place = _store.Read.Ids.Place(option);
+        return _pack.Find(place) != null ? place : null;
+    }
+
+    /// <summary>
+    /// The mod's order and the collection's picks (the mod's defaults where those aren't known) an option's view is seen with,
+    /// and a stamp that changes with them.
+    /// </summary>
+    private (PlacePrecedence Order, HashSet<string> Picks, int Stamp) ModOrder(ModProject project)
+    {
+        var meta = project.Meta;
+        var settings = _editor.Settings;
+        if (_order == null || !ReferenceEquals(_orderMeta, meta) || _orderRevision != meta.Revision || _picksRevision != settings.Revision)
+        {
+            _order = PlacePrecedence.ForMod(meta, project.FolderPath);
+            _picks = PlacePrecedence.ModPicks(meta, settings.Picked);
+            _orderMeta = meta;
+            _orderRevision = meta.Revision;
+            _picksRevision = settings.Revision;
+            _orderStamp++;
+        }
+        return (_order, _picks, _orderStamp);
     }
 
     /// <summary>What is picked in the mod, as one key: an entry's id, or the mod itself.</summary>
@@ -317,22 +459,42 @@ internal sealed class LivePage : IScreenPage
         return _modPaths.Contains(PathNormalizer.GamePath(gamePath));
     }
 
+    /// <summary>"Let win" in an option's view: the mod's own order and priorities change, so it is saved into meta.json.</summary>
+    private void LetWin(string place, string over)
+    {
+        var ids = _store.Read.Ids;
+        if (ids.OptionOf(place) is { } mine && ids.OptionOf(over) is { } winner)
+            _editor.LetWin(mine, winner);
+        else
+            _session.Notify("That option is no longer in the mod.", Severity.Warning);
+    }
+
     /// <summary>
-    /// Opens an option's files from an item's set-up: the place a node's chip or menu names, with the node's
-    /// file picked and in view where the option carries it.
+    /// Why options joining others would put two of an item's parts in one option, for the items shown as the user has them:
+    /// those are not read back from the mod after the move (see <see cref="ModStore.Holds"/>).
     /// </summary>
-    private void GoToOption(string place, string? gamePath)
+    private string? HeldClash(IReadOnlyDictionary<OptionRef, OptionRef> joins)
+    {
+        var ids = _store.Read.Ids;
+        var places = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (from, into) in joins)
+            places[ids.Place(from)] = ids.Place(into);
+        return places.Count > 0 ? _pack.WhyNotMove(places, _store.Holds) : null;
+    }
+
+    /// <summary>
+    /// Opens the place a node's chip or menu names: an option in its view of what it changes in the items (the node's
+    /// part is brought into view there), the default files as their files.
+    /// </summary>
+    private void GoToOption(string place)
     {
         if (_store.Read.Ids.OptionOf(place) is not { } option || _session.Project is not { } project || !project.Meta.OptionExists(option))
         {
             _session.Notify("That option is no longer in the mod.", Severity.Warning);
             return;
         }
-        var target = FileSceneIndex.TargetFor(project.Meta, option, gamePath);
-        if (target.IsResourceRoot)
-            _session.FocusOption(option);
-        else
-            _session.Focus(target);
+        _focus.Files = false;
+        _session.FocusOption(option);
     }
 
     public void DrawPopups()
@@ -519,17 +681,25 @@ internal sealed class LivePage : IScreenPage
 
     /// <summary>Whether the Set-up view draws nodes: an entry's files or the whole mod's, or an item's set-up (an animation has a set-up of its own).</summary>
     private bool ShowsNodes
-        => _focus.Canvas != LiveCanvas.ItemSetUp || _pack.FindItem(_focus.Item) is not { } item ? _tree.ShowsNodes
+        => _focus.Canvas == LiveCanvas.OptionSetUp ? _optionShowsNodes
+         : _focus.Canvas != LiveCanvas.ItemSetUp || _pack.FindItem(_focus.Item) is not { } item ? _tree.ShowsNodes && (_focus.Canvas != LiveCanvas.Root || PickedParts() == null)
          : item.Animation == null && _setup.ShowsNodes;
 
-    /// <summary>The Set-up view: the picked entry's nodes or the picked item's set-up, or every file of the mod.</summary>
+    // Whether the last option view drawn had nodes.
+    private bool _optionShowsNodes;
+
+    /// <summary>The Set-up view: the picked entry's nodes, the picked item's set-up or what the picked option changes, or every file of the mod.</summary>
     private void DrawSetUp()
     {
         _tree.Filter = _contents.Filter;
         DrawFilesSwitch();
         if (_focus.Canvas == LiveCanvas.Files)
             _tree.DrawFiles(_focus, PickedItemFiles());
-        else if (_focus.Canvas == LiveCanvas.Root || _pack.FindItem(_focus.Item) is not { } item)
+        else if (_focus.Canvas == LiveCanvas.Root && PickedParts() is { } parts)
+            PartsGroupPanel.DrawCanvas(parts, InMod(parts));
+        else if (_focus.Canvas == LiveCanvas.OptionSetUp && PickedOption() is { } place)
+            DrawOptionSetUp(place);
+        else if (_focus.Canvas is LiveCanvas.Root or LiveCanvas.OptionSetUp || _pack.FindItem(_focus.Item) is not { } item)
             _tree.Draw();
         else if (item.Animation != null)
             _animation.Draw(item);
@@ -537,31 +707,37 @@ internal sealed class LivePage : IScreenPage
             _setup.Draw();
     }
 
+    /// <summary>
+    /// An option picked on the left: what it changes in the items, seen with the mod's own order and the collection's picks. A part
+    /// picked here is picked as the option sees it (the item inspector shows it), and what is changed here saves into the mod.
+    /// </summary>
+    private void DrawOptionSetUp(string place)
+    {
+        if (_session.Project is not { } project || _pack.Find(place) is not { } found)
+            return;
+        var (order, picks, stamp) = ModOrder(project);
+        var scene = _nodes.ForOption(place, order, picks, stamp);
+        _optionShowsNodes = scene.Cards.Count > 0;
+        if (NodeHeader.Draw(_nodes.Canvas, scene, new NodeHeaderSpec(found.Option.Name)
+            {
+                Detail   = $"{found.Group.Name} · {SetupSceneBuilder.KindLabel(found.Group)}",
+                Selected = _pack.SelectedIn == null,
+            }))
+            _pack.Selection = Target.ForPackOption(place);
+        if (scene.Cards.Count == 0)
+        {
+            ImGui.Spacing();
+            Lu.HintWrapped(SetupSceneBuilder.NothingChanged);
+            return;
+        }
+        _nodes.Draw(scene, null);
+    }
+
     /// <summary>Two halves over the centre: what is picked on the left, or every file of the mod with the pick's files marked.</summary>
     private void DrawFilesSwitch()
     {
-        float spacing = ImGui.GetStyle().ItemSpacing.X * 0.5f;
-        float w = (ImGui.GetContentRegionAvail().X - spacing) * 0.5f;
-        ImGui.PushStyleVar(ImGuiStyleVar.ItemSpacing, new Vector2(spacing, ImGui.GetStyle().ItemSpacing.Y));
-        if (Half(FontAwesomeIcon.Sitemap, "Set-up", !_focus.Files, w, "View what is picked on the left."))
-            _focus.Files = false;
-        ImGui.SameLine();
-        if (Half(FontAwesomeIcon.FolderOpen, "Files", _focus.Files, w, "View every file in the mod."))
-            _focus.Files = true;
-        ImGui.PopStyleVar();
-        ImGui.Spacing();
-
-        static bool Half(FontAwesomeIcon icon, string label, bool active, float width, string help)
-        {
-            ImGui.PushStyleColor(ImGuiCol.Button,        active ? Theme.Accent with { W = 0.35f } : Theme.Band);
-            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, Theme.Accent with { W = active ? 0.45f : 0.2f });
-            ImGui.PushStyleColor(ImGuiCol.ButtonActive,  Theme.Accent with { W = 0.55f });
-            ImGui.PushStyleColor(ImGuiCol.Text,          active ? new Vector4(1, 1, 1, 1) : Theme.Muted);
-            bool clicked = Dalamud.Interface.Components.ImGuiComponents.IconButtonWithText(icon, $"{label}##itemview", new Vector2(width, 0));
-            ImGui.PopStyleColor(4);
-            Lu.Tooltip(help);
-            return clicked && !active;
-        }
+        if (FilesSwitch.Draw(_focus.Files, "View what is picked on the left.", "View every file in the mod.") is { } files)
+            _focus.Files = files;
     }
 
     public void DrawInspector()
@@ -574,6 +750,9 @@ internal sealed class LivePage : IScreenPage
             _tree.DrawFilesInspector(_focus);
         else if (_session.ActiveView == StudioView.Resources && _focus.Canvas == LiveCanvas.ItemSetUp && _pack.FindItem(_focus.Item) is { } item)
             DrawItemInspector(item);
+        else if (_session.ActiveView == StudioView.Resources && _focus.Canvas == LiveCanvas.OptionSetUp && _pack.SelectedIn is { } place
+                 && place == PickedOption())
+            _itemInspector.Draw();   // a part picked in the option's view, as the option sees it
         else if (_session.ActiveView == StudioView.Overview || _session.Selection is { Kind: TargetKind.Project })
             _overview.DrawInspector();
         else
@@ -597,8 +776,8 @@ internal sealed class LivePage : IScreenPage
                 if (!string.IsNullOrEmpty(picked.Option))
                     _options.DrawOption(OptionRef.Parse(picked.Option));
                 else if (_session.Project?.Meta.FindGroupView(groupId) is { } group)
-                    _options.DrawGroup(group);
-                else
+                    _options.DrawGroup(group, picked.Index);
+                else if (!_options.DrawParts(groupId, picked.Index))   // a Parts group the mod doesn't have yet
                     Lu.Hint("This group is no longer in the mod.");
                 break;
 

@@ -216,6 +216,12 @@ public class ResourceReplacement
     public string TemplatePath { get; set; } = string.Empty;
 
     /// <summary>
+    /// For an option's copy of a material cloned from its own path: the option (as <see cref="Option"/> is written) whose own
+    /// file it was copied from, read while its own option has none yet. Null when not known.
+    /// </summary>
+    public string? TemplateOption { get; set; }
+
+    /// <summary>
     /// For a model: the material each of its meshes is pointed at instead (as a model names one,
     /// "/mt_c0201e6114_top_a.mtrl"), by mesh — or by material slot, for set-ups saved before
     /// <see cref="MaterialNamesPerMesh"/>; an empty entry keeps the mesh's own. Applied to

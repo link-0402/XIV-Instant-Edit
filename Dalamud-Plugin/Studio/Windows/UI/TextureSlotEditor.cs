@@ -47,6 +47,9 @@ internal sealed class TextureSlotEditor
     // Find masks under way, for the slot it was asked on, with whether the session still holds that slot.
     private (TextureSlot Slot, Task<IReadOnlyList<string>> Work, Func<TextureSlot, bool> Holds)? _findingMasks;
 
+    /// <summary>Whether Find masks is still looking: the masks it finds go to the slot it was asked on.</summary>
+    public bool FindingMasks => _findingMasks is { Work.IsCompleted: false };
+
     public TextureSlotEditor(ISetUpSession session, TextureThumbnailCache thumbnails)
     {
         _session    = session;

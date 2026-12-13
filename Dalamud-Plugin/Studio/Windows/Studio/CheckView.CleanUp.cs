@@ -31,7 +31,7 @@ internal sealed partial class CheckView
     internal TextureCandidate? SelectedTexture { get; private set; }
 
     // Why the last scan of each list failed, shown instead of an empty list.
-    private string? _texturesError, _locationsError, _duplicatesError;
+    private string? _texturesError, _locationsError, _duplicatesError, _sharedError;
     private int _listsMadeAt;
 
     /// <summary>Lists made before an operation finished (a restore, another clean-up) are out of date: they are dropped.</summary>
@@ -41,9 +41,10 @@ internal sealed partial class CheckView
             return;
         _listsMadeAt = Check.OperationsDone;
         _textures = null;
+        _shared = null;
         _locations = null;
         _duplicates = null;
-        _texturesError = _locationsError = _duplicatesError = null;
+        _texturesError = _sharedError = _locationsError = _duplicatesError = null;
         SelectedTexture = null;
     }
 
@@ -55,6 +56,8 @@ internal sealed partial class CheckView
         if (ImGui.BeginTabItem("Clean up###cleanup"))
         {
             DrawTextures();
+            ImGui.Spacing();
+            DrawShared();
             ImGui.Spacing();
             DrawLocations();
             ImGui.Spacing();
@@ -155,6 +158,185 @@ internal sealed partial class CheckView
             return (true, message + ".");
         }, checkAfter: true);
     }
+
+    // ── Shared entries ───────────────────────────────────────────────────────
+
+    private Task<SharedPlan>? _sharedScan;
+    private SharedPlan? _shared;
+
+    private void DrawShared()
+    {
+        if (_sharedScan is { IsCompleted: true } scan)
+        {
+            _sharedScan = null;
+            _shared = scan.IsCompletedSuccessfully ? scan.Result : null;
+            _sharedError = ScanError(scan);
+        }
+        if (!ImGui.CollapsingHeader("Shared entries###shared"))
+            return;
+        Lu.HintWrapped("Moves what every option of a group shares into the default files, then puts the files where Penumbra keeps them. Backs up everything it changes.");
+        using (Lu.Disabled(_sharedScan != null || Check.Busy || _session.Project == null))
+        {
+            if (Lu.IconTextButton(FontAwesomeIcon.Search, _shared == null ? "Find shared entries" : "Look again##shared", "Show what would move without changing anything."))
+                StartSharedScan();
+        }
+        if (_sharedScan != null)
+        {
+            ImGui.SameLine();
+            Lu.Hint("Comparing files");
+        }
+        if (_sharedError is { } sharedError)
+            ImGui.TextColored(Theme.Bad, sharedError);
+        if (_shared is not { } plan)
+            return;
+        if (plan.Empty)
+        {
+            Lu.Hint("No option shares an entry with every other option.");
+            return;
+        }
+
+        var edits = plan.Edits;
+        var counts = new List<string>();
+        if (edits.Hoists.Count > 0)
+            counts.Add($"{Plural(edits.Hoists.Count, "entry", "entries")} to move to the default files");
+        if (edits.Removals.Count > 0)
+            counts.Add($"{Plural(edits.Removals.Count, "repeated copy", "repeated copies")} to remove");
+        if (plan.FilesToMove > 0)
+            counts.Add($"{Plural(plan.FilesToMove, "file", "files")} to move");
+        if (plan.Merges > 0)
+            counts.Add($"{Plural(plan.Merges, "duplicate file", "duplicate files")} to merge");
+        if (plan.Unused > 0)
+            counts.Add($"{Plural(plan.Unused, "unused file", "unused files")} to remove");
+        ImGui.TextWrapped(string.Join(", ", counts) + ".");
+
+        if (edits.Hoists.Count > 0)
+        {
+            ImGui.TextUnformatted("To the default files");
+            foreach (var hoist in edits.Hoists.Take(8))
+            {
+                ImGui.TextUnformatted(hoist.Label);
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Faint, hoist.KeepOwn == 0 ? $"{hoist.Group}: {hoist.Shared} of {hoist.Options} options"
+                    : $"{hoist.Group}: {hoist.Shared} of {hoist.Options}, {(hoist.KeepOwn == 1 ? "1 keeps its own" : $"{hoist.KeepOwn} keep their own")}");
+            }
+            if (edits.Hoists.Count > 8)
+                Lu.Hint($"and {edits.Hoists.Count - 8} more");
+        }
+        if (edits.Removals.Count > 0)
+        {
+            ImGui.TextUnformatted("Repeated copies");
+            foreach (var removal in edits.Removals.Take(8))
+            {
+                ImGui.TextUnformatted(removal.Label);
+                ImGui.SameLine();
+                ImGui.TextColored(Theme.Faint, $"{removal.Group} / {removal.Option}");
+            }
+            if (edits.Removals.Count > 8)
+                Lu.Hint($"and {edits.Removals.Count - 8} more");
+        }
+        var files = plan.Files.Moves.Select(m => (m.FromRel, m.ToRel)).Distinct().ToList();
+        if (files.Count > 0)
+        {
+            ImGui.TextUnformatted("Files");
+            foreach (var (from, to) in files.Take(8))
+                ImGui.TextColored(Theme.Faint, $"{from}  to  {to}");
+            if (files.Count > 8)
+                Lu.Hint($"and {files.Count - 8} more");
+        }
+        if (plan.FilesStaying > 0)
+            Lu.Hint(plan.FilesStaying == 1 ? "1 file stays where it is: another file has its place." : $"{plan.FilesStaying} files stay where they are: other files have their places.");
+        if (edits.Stay > 0)
+            Lu.Hint(edits.Stay == 1 ? "1 entry stays: it changes what applies beneath." : $"{edits.Stay} entries stay: they change what applies beneath.");
+
+        var why = Check.Busy ? "Wait until the current change finishes."
+            : _editor.Sync.Busy ? Services.Check.RepairApplier.BusyReason
+            : _editor.IsReplacing ? Services.Project.ModEditor.ReplacingReason
+            : _editor.IsMoving ? Services.Project.ModEditor.MovingReason
+            : !_host.PenumbraIpc.IsAvailable ? "Penumbra is not available."
+            : null;
+        using (Lu.Disabled(why != null))
+        {
+            var filesOnly = edits.Empty;
+            bool moveClicked = Lu.PrimaryButton(filesOnly ? "Move files" : "Move to default", FontAwesomeIcon.ArrowDown, width: Theme.S(200));
+            Lu.Tooltip(why ?? (filesOnly ? "Puts the files where Penumbra keeps them and merges duplicates." : "Penumbra shows the same for every pick of options."));
+            if (moveClicked)
+                StartShared(plan);
+        }
+    }
+
+    private void StartSharedScan()
+    {
+        if (_session.Project is not { } project)
+            return;
+        var meta = project.Meta.Clone();
+        var folder = project.FolderPath;
+        var sidecar = SidecarGuard.Capture(project);
+        _sharedError = null;
+        _sharedScan = Task.Run(() =>
+        {
+            var (guard, ledger) = sidecar.Read();
+            return SharedEntries.Scan(meta, folder, ledger, guard, System.Threading.CancellationToken.None);
+        });
+    }
+
+    private void StartShared(SharedPlan plan)
+    {
+        if (_session.Project is not { } project)
+            return;
+        _editor.Flush();
+        var host = _host;
+        _shared = null;
+        Check.StartOperation("Moving shared entries", async token =>
+        {
+            if (BackupFolder.TryResolve(() => host.CacheRoot, out var problem) is not { } cacheRoot)
+                return (false, problem);
+            var result = await SharedEntries.ApplyAsync(project, plan, host.Backups, cacheRoot, host.Reloader, host.Configuration, token, OnFramework,
+                log: message => StudioServices.Log.Warning(message)).ConfigureAwait(false);
+            return result.Problem is { } failed ? (false, failed) : (true, SharedMessage(result));
+        }, checkAfter: true);
+    }
+
+    /// <summary>"Moved 3 entries to the default files and removed 1 repeated copy; 2 files moved, 1 duplicate merged (4 KiB freed)." with what stayed.</summary>
+    private static string SharedMessage(SharedResult result)
+    {
+        var message = string.Empty;
+        if (result.Hoisted > 0)
+            message = $"Moved {Plural(result.Hoisted, "entry", "entries")} to the default files";
+        if (result.Removed > 0)
+            message += (message.Length > 0 ? " and removed " : "Removed ") + Plural(result.Removed, "repeated copy", "repeated copies");
+        var files = new List<string>();
+        if (result.FilesMoved > 0)
+            files.Add($"{Plural(result.FilesMoved, "file", "files")} moved");
+        if (result.Merged > 0)
+            files.Add($"{Plural(result.Merged, "duplicate", "duplicates")} merged");
+        if (result.Unused > 0)
+            files.Add($"{Plural(result.Unused, "unused file", "unused files")} removed");
+        if (files.Count > 0)
+        {
+            var list = string.Join(", ", files);
+            message += message.Length > 0 ? "; " + list : char.ToUpperInvariant(list[0]) + list[1..];
+        }
+        if (message.Length == 0)
+            message = "No file moved";
+        if (result.Freed > 0)
+            message += $" ({Size(result.Freed)} freed)";
+        if (result.Pending > 0)
+            message += $"; {result.Pending} locked file{(result.Pending == 1 ? " is" : "s are")} removed later";
+        message += ".";
+        if (result.Locked > 0)
+        {
+            var holder = result.Holder ?? "another program";
+            message += result.Locked == 1
+                ? $" 1 file stays where it is: {holder} has it open. Run it again later."
+                : $" {result.Locked} files stay where they are: {holder} has the first one open. Run it again later.";
+        }
+        if (result.Blocked > 0)
+            message += result.Blocked == 1 ? " 1 file stays where it is: another file has its place."
+                : $" {result.Blocked} files stay where they are: other files have their places.";
+        return message;
+    }
+
+    private static string Plural(int count, string one, string many) => count == 1 ? $"1 {one}" : $"{count} {many}";
 
     // ── File locations ───────────────────────────────────────────────────────
 

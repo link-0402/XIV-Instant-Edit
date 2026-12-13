@@ -58,17 +58,138 @@ internal sealed partial class PortSession
     public string PlaceOf(PortItem item, MaterialSetup material, TextureSlot texture)
         => texture.Option != null ? Valid(texture.Option) : PlaceOf(item, material);
 
-    /// <summary>Puts an item into a place (its files follow unless put elsewhere).</summary>
-    public void SetPlace(PortItem item, string place)
+    /// <summary>Whether a model is an option's own copy of a race the item has (made by "Change in this option", or read as one).</summary>
+    public bool IsCopy(PortItem item, RaceModelEntry model) => model.IsOptionCopy;
+
+    /// <summary>
+    /// Puts an item into a place (its files follow unless put elsewhere). False, with the reason in the status,
+    /// when that would bring it together with its own copy (see <see cref="WhyNotPlace(PortItem, string)"/>).
+    /// </summary>
+    public bool SetPlace(PortItem item, string place)
     {
+        if (Refused(WhyNotPlace(item, place)))
+            return false;
         item.Meta.Option = string.IsNullOrEmpty(place) ? null : place;
+        MarkDirty();
+        return true;
+    }
+
+    /// <summary>
+    /// Puts a model, material or texture into a place, or (null) lets it go with what it belongs to. A model or
+    /// material refused by <c>WhyNotPlace</c> stays where it is, with the reason in the status.
+    /// </summary>
+    public void SetPlace(RaceModelEntry model, string? place)
+    {
+        if (Refused(WhyNotPlace(model, place)))
+            return;
+        model.Option = place;
         MarkDirty();
     }
 
-    /// <summary>Puts a model, material or texture into a place, or (null) lets it go with what it belongs to.</summary>
-    public void SetPlace(RaceModelEntry model, string? place)    { model.Option = place; MarkDirty(); }
-    public void SetPlace(MaterialSetup material, string? place)  { material.Option = place; MarkDirty(); }
-    public void SetPlace(TextureSlot texture, string? place)     { texture.Option = place; MarkDirty(); }
+    public void SetPlace(MaterialSetup material, string? place)
+    {
+        if (Refused(WhyNotPlace(material, place)))
+            return;
+        material.Option = place;
+        MarkDirty();
+    }
+
+    public void SetPlace(TextureSlot texture, string? place)
+    {
+        if (Refused(WhyNotPlace(texture, place)))
+            return;
+        texture.Option = place;
+        MarkDirty();
+    }
+
+    // ── Two of one kind in one place ─────────────────────────────────────────
+
+    /// <summary>Why the item can't go into <paramref name="place"/>: a model, material or texture going with it would meet its own copy there. Null when it can.</summary>
+    public string? WhyNotPlace(PortItem item, string place)
+        => Clash(item, (owner, set) => ReferenceEquals(owner, item) ? place : set);
+
+    /// <summary>Why a model can't go into <paramref name="place"/> (null: with its item): its race's other model is there. Null when it can.</summary>
+    public string? WhyNotPlace(RaceModelEntry model, string? place)
+        => Items.Find(i => i.Models.Contains(model)) is { } item
+            ? Clash(item, (owner, set) => ReferenceEquals(owner, model) ? place : set)
+            : null;
+
+    /// <summary>Why a material can't go into <paramref name="place"/> (null: with its item): another material of its name, or a change of one of its textures, is there. Null when it can.</summary>
+    public string? WhyNotPlace(MaterialSetup material, string? place)
+        => Items.Find(i => i.Materials.Contains(material)) is { } item
+            ? Clash(item, (owner, set) => ReferenceEquals(owner, material) ? place : set)
+            : null;
+
+    /// <summary>Why a texture can't go into <paramref name="place"/> (null: with its material): it has its own change there. Null when it can.</summary>
+    public string? WhyNotPlace(TextureSlot texture, string? place)
+        => Items.Find(i => i.Materials.Exists(m => m.Textures.Contains(texture))) is { } item
+            ? Clash(item, (owner, set) => ReferenceEquals(owner, texture) ? place : set)
+            : null;
+
+    /// <summary>A model, material, texture, texture change or set of metadata rows of an item as the check below sees it: what one place may hold once, how the sentence names it, and its place.</summary>
+    private readonly record struct PlacedPart(string Key, string Label, string Place);
+
+    /// <summary>
+    /// Where each part of <paramref name="item"/> goes when <paramref name="set"/> gives the place each owner (the item, a
+    /// model, material, texture, texture change or a place's own metadata) is set to, given the place it is set to now (null: with what it belongs
+    /// to). The same parts in the same order whatever <paramref name="set"/> says. A model or texture of variants fills its
+    /// group's options instead of its place and a shared texture writes nothing, so they are left out.
+    /// </summary>
+    private List<PlacedPart> PartsOf(PortItem item, Func<object, string?, string?> set)
+    {
+        var parts = new List<PlacedPart>();
+        var itemPlace = set(item, item.Meta.Option);
+        foreach (var model in item.Models.Where(m => !m.UseVariants || m.UseDummy))
+            parts.Add(new($"model {model.RaceGender.RaceCode}", item.Subject.HasRaces ? $"{model.RaceGender.DisplayName} models" : "models",
+                Valid(set(model, model.Option) ?? itemPlace)));
+        for (int m = 0; m < item.Materials.Count; m++)
+        {
+            var material = item.Materials[m];
+            var materialPlace = set(material, material.Option) ?? itemPlace;
+            parts.Add(new($"material {material.Name.ToLowerInvariant()}", $"{material.Name} materials", Valid(materialPlace)));
+            for (int t = 0; t < material.Textures.Count; t++)
+            {
+                var tex = material.Textures[t];
+                var key = $"texture {m} {t}";
+                var label = $"{material.Name} · {TextureTypeInfo.DisplayName(tex.Type)} textures";
+                if (!(tex.UseVariants && !tex.UseWhiteDummy) && !tex.IsShared)
+                    parts.Add(new(key, label, Valid(set(tex, tex.Option) ?? materialPlace)));
+                foreach (var change in tex.Changes)
+                    parts.Add(new(key, label, Valid(set(change, change.Place))));
+            }
+        }
+        // The item's metadata where it goes, and the rows a place sets itself: one set per place.
+        var metaLabel = item.Subject.Kind == SubjectKind.Hair ? "skeleton entries" : "metadata entries";
+        parts.Add(new("meta", metaLabel, Valid(itemPlace)));
+        foreach (var rows in item.Meta.InPlaces)
+            parts.Add(new("meta", metaLabel, Valid(set(rows, rows.Place))));
+        return parts;
+    }
+
+    /// <summary>
+    /// "This would put two … in …" when setting the places <paramref name="set"/> gives (see <see cref="PartsOf"/>) brings two
+    /// models of one race, two materials of one name, two files of one texture (its own and an option's change, or two
+    /// changes) or two sets of metadata rows of <paramref name="item"/> together in one place; null when it doesn't. Two already together don't count:
+    /// removing an option before this check existed could leave them so.
+    /// </summary>
+    private string? Clash(PortItem item, Func<object, string?, string?> set)
+    {
+        var now = PartsOf(item, (_, place) => place);
+        var after = PartsOf(item, set);
+        foreach (var same in Enumerable.Range(0, now.Count).GroupBy(i => (after[i].Key, after[i].Place)))
+            if (same.Select(i => now[i].Place).Distinct().Count() > 1)
+                return $"This would put two {after[same.First()].Label} in {Label(same.Key.Place)}.";
+        return null;
+    }
+
+    /// <summary>Whether <paramref name="why"/> refuses an edit, said in the status.</summary>
+    private bool Refused(string? why)
+    {
+        if (why == null)
+            return false;
+        Notify(why, Severity.Warning);
+        return true;
+    }
 
     // ── Shaping the structure ────────────────────────────────────────────────
 
@@ -126,6 +247,27 @@ internal sealed partial class PortSession
     }
 
     /// <summary>
+    /// Lets <paramref name="place"/>'s parts apply over <paramref name="over"/>'s: its group goes just after that one's (the later
+    /// group wins), or inside one pick-any group its option just before that one (the earlier option wins).
+    /// </summary>
+    public void LetWin(string place, string over)
+    {
+        if (Find(place) is not { } mine || Find(over) is not { } theirs || mine.Option == theirs.Option)
+            return;
+        if (mine.Group == theirs.Group)
+        {
+            mine.Group.Options.Remove(mine.Option);
+            mine.Group.Options.Insert(mine.Group.Options.IndexOf(theirs.Option), mine.Option);
+        }
+        else
+        {
+            Groups.Remove(mine.Group);
+            Groups.Insert(Groups.IndexOf(theirs.Group) + 1, mine.Group);
+        }
+        MarkDirty();
+    }
+
+    /// <summary>
     /// Takes an option out; whatever was put into it goes back with what it belongs to (an item to the
     /// default files). An option made for variant files leaves those files out of the mod.
     /// </summary>
@@ -158,19 +300,73 @@ internal sealed partial class PortSession
         MarkDirty();
     }
 
-    /// <summary>Everything put into a place that is going away goes back with what it belongs to.</summary>
+    /// <summary>
+    /// Everything put into a place that is going away goes back with what it belongs to, and what the place changed
+    /// goes with it: its own copies of a model or material, its texture changes and its own metadata rows. Read from
+    /// the places as saved, since the place is already gone.
+    /// </summary>
     private void Forget(Func<string?, bool> gone)
     {
         foreach (var item in Items)
+            if (ForgetGone(item, gone))
+                ItemReindexed(item);
+    }
+
+    /// <summary>A model or material selected by its position may have moved: the item is selected instead.</summary>
+    public void ItemReindexed(PortItem item)
+    {
+        if (Selection is { Kind: TargetKind.Model or TargetKind.Material or TargetKind.Texture } picked && picked.Item == item.Key)
+            Selection = new Target(TargetKind.Item, item.Key);
+    }
+
+    /// <summary>
+    /// What of <paramref name="item"/> was put into places that went (<paramref name="gone"/>): the item, an original model or
+    /// material, or a texture's file there comes back with what it belongs to; an option's copy, a texture change and own
+    /// metadata rows there go. Back in its own place, the item's own part wins over a copy or change of it there, as keeping
+    /// an option's files does on disk, and rows it had there fill in what it has none of. Parts in <paramref name="spared"/>
+    /// are left as they are. True when a model or material was taken out.
+    /// </summary>
+    internal static bool ForgetGone(PortItem item, Func<string?, bool> gone, IReadOnlySet<object>? spared = null)
+    {
+        static bool same(string? a, string? b) => string.Equals(a ?? PackPlace.Default, b ?? PackPlace.Default, StringComparison.OrdinalIgnoreCase);
+        if (gone(item.Meta.Option)) item.Meta.Option = null;
+        var home = item.Meta.Option;
+        item.Meta.InPlaces.RemoveAll(p => gone(p.Place));
+        foreach (var rows in item.Meta.InPlaces.Where(p => same(p.Place, home)).ToList())
         {
-            if (gone(item.Meta.Option)) item.Meta.Option = null;
-            foreach (var model in item.Models.Where(m => gone(m.Option))) model.Option = null;
-            foreach (var material in item.Materials)
+            if (item.Meta.EqpEntry == null && rows.OwnEqp)
+                (item.Meta.EqpEntry, item.Meta.EqpIsDefault) = (rows.EqpEntry, rows.EqpIsDefault);
+            foreach (var (race, id) in rows.EstByRace)
+                item.Meta.EstByRace.TryAdd(race, id);
+            item.Meta.InPlaces.Remove(rows);
+        }
+
+        int models = item.Models.Count, materials = item.Materials.Count;
+        item.Models.RemoveAll(m => m.IsOptionCopy && gone(m.Option));
+        foreach (var model in item.Models.Where(m => gone(m.Option))) model.Option = null;
+        item.Models.RemoveAll(m => m.IsOptionCopy && m.Option != null && same(m.Option, home) && spared?.Contains(m) != true
+                                   && item.Models.Exists(o => !o.IsOptionCopy && o.RaceGender == m.RaceGender && same(o.Option ?? home, home)));
+        for (int i = item.Materials.Count - 1; i >= 0; i--)
+        {
+            var material = item.Materials[i];
+            if (material.IsOptionCopy && (gone(material.Option)
+                || material.Option != null && same(material.Option, home) && spared?.Contains(material) != true
+                   && item.Materials.Exists(o => !o.IsOptionCopy && string.Equals(o.Name, material.Name, StringComparison.OrdinalIgnoreCase) && same(o.Option ?? home, home))))
+                PortSession.TakeOutMaterial(item, i);
+        }
+        foreach (var material in item.Materials)
+        {
+            if (gone(material.Option)) material.Option = null;
+            if (material.CopiedFrom != null && gone(material.CopiedFrom)) material.CopiedFrom = null;
+            foreach (var tex in material.Textures)
             {
-                if (gone(material.Option)) material.Option = null;
-                foreach (var tex in material.Textures.Where(t => gone(t.Option))) tex.Option = null;
+                if (gone(tex.Option)) tex.Option = null;
+                var own = tex.Option ?? material.Option ?? home;
+                tex.Changes.RemoveAll(c => gone(c.Place) || same(c.Place, own) && spared?.Contains(c) != true);
             }
         }
+        PromoteLoneCopies(item);
+        return item.Models.Count != models || item.Materials.Count != materials;
     }
 
     // ── Variants ─────────────────────────────────────────────────────────────
@@ -263,7 +459,7 @@ internal sealed partial class PortSession
             }
         }
         if (changed)
-            MarkDirty();
+            MarkFollowUp();   // part of the edit that needs the group, if any; no Undo step of its own
         return changed;
 
         PackGroup EnsureGroup(Guid? id, string name, Action<Guid> link)
@@ -349,7 +545,7 @@ internal sealed partial class PortSession
 
     /// <summary>
     /// Everything put into a place: the items it holds, then each model, material or texture of
-    /// another item put there on its own, then the variant files that go into it.
+    /// another item put there on its own or changed there, then the variant files that go into it.
     /// </summary>
     public List<Placed> ContentsOf(string place)
     {
@@ -382,6 +578,10 @@ internal sealed partial class PortSession
                 for (int t = 0; t < material.Textures.Count; t++)
                 {
                     var tex = material.Textures[t];
+                    // A texture changed here: this place writes its own file for the slot.
+                    foreach (var change in tex.Changes.Where(c => Valid(c.Place) == place))
+                        result.Add(new Placed(PlacedKind.Texture, item, $"{material.Name} · {TextureTypeInfo.DisplayName(tex.Type)}", item.Subject.DisplayName,
+                            new Target(TargetKind.Texture, item.Key, m, t), change.SourcePath));
                     if (tex.UseVariants && !tex.UseWhiteDummy || tex.IsShared)
                         continue;
                     var texPlace = PlaceOf(item, material, tex);

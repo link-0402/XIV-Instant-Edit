@@ -73,6 +73,9 @@ internal sealed class LiveHold
     /// <summary>Whether the item has changed since it was last saved or shown from a read.</summary>
     public bool Moved(uint key, string fingerprint) => !_saved.TryGetValue(key, out var saved) || saved != fingerprint;
 
+    /// <summary>Whether the item waits for its write to be read back, or has parts held back: a later read may yet be kept over by it.</summary>
+    public bool Waits(uint key) => _pending.Contains(key) || _waiting.Contains(key);
+
     /// <summary>Keep the session's item instead of the read one?</summary>
     public bool Keeps(uint key, string sessionFingerprint, string readFingerprint)
     {

@@ -80,6 +80,20 @@ internal sealed class ActiveSettings
         return option.IsDefault ? enabled : enabled && _active.Contains(option);
     }
 
+    /// <summary>
+    /// Whether the collection has <paramref name="option"/> picked, the mod enabled or not: the picks an option's view is seen
+    /// with. The default files always are. Null when that is not known.
+    /// </summary>
+    public bool? Picked(OptionRef option) => Enabled == null ? null : option.IsDefault || _active.Contains(option);
+
+    /// <summary>Settings as Penumbra would give them, for the offline suites.</summary>
+    internal static ActiveSettings ForRegression(bool? enabled, HashSet<OptionRef> active)
+    {
+        var settings = new ActiveSettings(null!);
+        settings.Set(enabled == null ? null : "Collection", enabled, active);
+        return settings;
+    }
+
     private void Reset() => Set(null, null, new HashSet<OptionRef>());
 
     private void Set(string? collection, bool? enabled, HashSet<OptionRef> active)

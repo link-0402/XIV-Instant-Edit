@@ -10,16 +10,19 @@ internal sealed record PaintEdit(IReadOnlyDictionary<int, byte[]> Before, PixelR
 /// unlocked channels differs from the clicked texel's by more than the tolerance (0 to 255); locked channels are
 /// neither compared nor written. Contiguous fills spread to the four neighbours, the other kind takes every match.
 /// The match is decided on the texture as it was before the fill; a mask weight then scales the paint per texel.
+/// With <c>over</c> (an overlay's layer) every channel is compared, any two clear texels match, and the colour is laid over
+/// the texels instead.
 /// Runs on a worker: a full 8K fill reads 64 million texels.
 /// </summary>
 internal static class FloodFill
 {
-    public static PaintEdit Run(RgbaImage painted, int x, int y, BrushSettings settings, int tolerance, bool contiguous, byte[]? mask = null)
+    public static PaintEdit Run(RgbaImage painted, int x, int y, BrushSettings settings, int tolerance, bool contiguous, byte[]? mask = null,
+        bool over = false)
     {
         var (width, height) = (painted.Width, painted.Height);
         if (mask != null && mask.Length != width * height)
             throw new ArgumentException("The mask doesn't match the texture's size.", nameof(mask));
-        var channels = settings.Channels;
+        var channels = over ? ChannelMask.All : settings.Channels;
         if (x < 0 || y < 0 || x >= width || y >= height || (channels & ChannelMask.All) == 0)
             return new PaintEdit(new Dictionary<int, byte[]>(), PixelRect.Empty);
         var pixels = painted.Pixels;
@@ -30,6 +33,9 @@ internal static class FloodFill
         bool Matches(int texel)
         {
             var p = texel * 4;
+            // On a layer, clear texels are alike whatever colour they kept, so an erased patch fills with what's around it.
+            if (over && reference.Item4 == 0 && pixels[p + 3] == 0)
+                return true;
             return ((channels & ChannelMask.R) == 0 || Math.Abs(pixels[p] - reference.Item1) <= tolerance)
                    && ((channels & ChannelMask.G) == 0 || Math.Abs(pixels[p + 1] - reference.Item2) <= tolerance)
                    && ((channels & ChannelMask.B) == 0 || Math.Abs(pixels[p + 2] - reference.Item3) <= tolerance)
@@ -45,7 +51,7 @@ internal static class FloodFill
                 for (var column = 0; column < width; column++)
                     region[row * width + column] = Matches(row * width + column);
             });
-        return Paint(painted, region, settings, mask);
+        return Paint(painted, region, settings, mask, over);
     }
 
     /// <summary> Marks the matching texels four-connected to the seed, a row run at a time. </summary>
@@ -85,7 +91,7 @@ internal static class FloodFill
     }
 
     /// <summary> Keeps the tiles the region touches, then paints the region. </summary>
-    private static PaintEdit Paint(RgbaImage painted, bool[] region, BrushSettings settings, byte[]? mask)
+    private static PaintEdit Paint(RgbaImage painted, bool[] region, BrushSettings settings, byte[]? mask, bool over)
     {
         var (width, height) = (painted.Width, painted.Height);
         var tilesX = (width + PaintStroke.TileSize - 1) / PaintStroke.TileSize;
@@ -127,6 +133,11 @@ internal static class FloodFill
                 if (weight <= 0)
                     continue;
                 var p = texel * 4;
+                if (over)
+                {
+                    PaintStroke.Over(pixels, p, (pixels[p], pixels[p + 1], pixels[p + 2], pixels[p + 3]), colour, weight, erase: false);
+                    continue;
+                }
                 if ((channels & ChannelMask.R) != 0)
                     pixels[p] = Blend(pixels[p], colour.R, weight);
                 if ((channels & ChannelMask.G) != 0)

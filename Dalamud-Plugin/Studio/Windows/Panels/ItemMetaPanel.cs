@@ -27,16 +27,89 @@ internal sealed class ItemMetaPanel
         _session = session;
     }
 
-    public void Draw(PortItem item)
+    // The rows edited: the item's own, or one option's own for it (PlaceMeta) in that option's view.
+    private Func<ulong?> _eqpEntry = () => null;
+    private Action<ulong?> _setEqp = _ => { };
+    private Dictionary<string, ushort> _est = new();
+    private Dictionary<string, ushort>? _underEst;
+    private bool _eqpUnder;
+    // The viewed option's own rows and the option, for the EQP's own Change in this option and Use the one underneath.
+    private PlaceMeta? _ownRows;
+    private string _ownPlace = string.Empty;
+
+    /// <param name="access">
+    /// Picked in an option's view: that option's own rows are edited, with "Use the one underneath"; without rows of its
+    /// own, the rows that apply there are shown read only, with "Change in this option".
+    /// </param>
+    public void Draw(PortItem item, PlaceAccess? access = null)
     {
+        var place = access?.Viewed;
+        var rows = place != null && _session.PlaceOf(item) != place ? item.Meta.In(place) : null;
+        bool readOnly = place != null && _session.PlaceOf(item) != place && rows == null;
+
         Lu.SectionHeader("Metadata");
         Lu.Tooltip("Saved to meta.json as Penumbra overrides for the game's defaults.");
+
+        if (rows != null)
+        {
+            ImGui.TextColored(Theme.Muted, "Only in " + _session.Label(place!));
+            if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Use the one underneath", "Takes out this option's own entries."))
+            {
+                _session.UseUnderneath(new Target(TargetKind.Meta, item.Key), place!);
+                return;
+            }
+            ImGui.Separator();
+        }
+        else if (readOnly)
+        {
+            ImGui.TextColored(Theme.Muted, "From " + access!.FromLabel);
+            if (Lu.IconTextButton(FontAwesomeIcon.Copy, "Change in this option", access.WhyNot ?? $"Gives {_session.Label(place!)} its own entries.",
+                    enabled: access.WhyNot == null))
+            {
+                _session.ChangeMetaIn(item, place!);
+                return;
+            }
+            ImGui.Separator();
+        }
+
+        // Read only from another place's own rows: those rows, not the item's.
+        var shown = rows ?? (readOnly && access!.From != _session.PlaceOf(item) ? item.Meta.In(access.From) : null);
+        if (shown != null)
+        {
+            // Rows with no EQP of their own: the item's applies there, shown read only.
+            _eqpUnder = !shown.OwnEqp;
+            _eqpEntry = shown.OwnEqp ? () => shown.EqpEntry : () => item.Meta.EqpEntry;
+            _setEqp   = entry => { shown.EqpEntry = entry; shown.EqpIsDefault = false; };
+            _est      = shown.EstByRace;
+            _underEst = item.Meta.EstByRace;
+        }
+        else
+        {
+            _eqpUnder = false;
+            _eqpEntry = () => item.Meta.EqpEntry;
+            _setEqp   = item.Meta.SetEqp;
+            _est      = item.Meta.EstByRace;
+            _underEst = null;
+        }
+
+        (_ownRows, _ownPlace) = (rows, place ?? string.Empty);
+        using (readOnly ? ReadOnlyUi.Begin() : null)
+        using (Lu.Disabled(ReadOnlyUi.Active))
+            DrawRows(item);
+    }
+
+    private void DrawRows(PortItem item)
+    {
 
         if (item.Subject is GearSubject gear)
         {
             DrawEqdp(item, gear);
             ImGui.Spacing();
-            DrawEqp(item, gear);
+            if (!DrawOwnEqpButton(item))
+                return;
+            using (_eqpUnder ? ReadOnlyUi.Begin() : null)
+            using (Lu.Disabled(ReadOnlyUi.Active))
+                DrawEqp(item, gear);
         }
         else if (item.Subject is FeatureSubject { Kind: SubjectKind.Hair } hair)
         {
@@ -54,6 +127,23 @@ internal sealed class ItemMetaPanel
         {
             Lu.Hint($"This {item.Subject.KindLabel.ToLowerInvariant()} needs no metadata. Its files replace the game's.");
         }
+    }
+
+    /// <summary>
+    /// In an option's own rows: "Change in this option" for the EQP when the item's applies there, "Use the one underneath"
+    /// when it has its own beside other rows. False when a click changed the rows (drawn again next frame).
+    /// </summary>
+    private bool DrawOwnEqpButton(PortItem item)
+    {
+        if (_ownRows is not { } rows)
+            return true;
+        if (!rows.OwnEqp)
+            return !Lu.IconTextButton(FontAwesomeIcon.Copy, "Change in this option", $"Gives {_session.Label(_ownPlace)} its own EQP.")
+                   || !_session.ChangeEqpIn(item, _ownPlace);
+        if (rows.EstByRace.Count > 0)
+            return !Lu.IconTextButton(FontAwesomeIcon.Undo, "Use the one underneath", "Takes out this option's own EQP.")
+                   || !_session.UseEqpUnderneath(item, _ownPlace);
+        return true;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -143,7 +233,7 @@ internal sealed class ItemMetaPanel
         }
 
         ulong vanilla = _host.GameData.VanillaEqp(gear.Item.ModelId);
-        ulong current = item.Meta.EqpEntry ?? vanilla;
+        ulong current = _eqpEntry() ?? vanilla;
         var changes = EqpInfo.Differences(slot, vanilla, current);
 
         Heading("EQP", "what this piece hides or shows",
@@ -170,7 +260,7 @@ internal sealed class ItemMetaPanel
                 if (ImGui.Checkbox($"{flag.Label}##eqp{flag.Bit}", ref on))
                 {
                     ulong next = on ? current | flag.Bit : current & ~flag.Bit;
-                    item.Meta.SetEqp(next == vanilla ? null : next);
+                    _setEqp(next == vanilla ? null : next);
                     _session.MarkDirty();
                 }
                 if (changed) ImGui.PopStyleColor();
@@ -180,12 +270,12 @@ internal sealed class ItemMetaPanel
         }
 
         ImGui.Spacing();
-        using (Lu.Disabled(item.Meta.EqpEntry == null))
+        using (Lu.Disabled(_eqpEntry() == null))
         {
             if (Lu.IconTextButton(FontAwesomeIcon.Undo, "Reset to vanilla",
-                    item.Meta.EqpEntry == null ? "Already matches the game's defaults — nothing is written." : $"Resets: {string.Join(", ", changes)}"))
+                    _eqpEntry() == null ? "Already matches the game's defaults — nothing is written." : $"Resets: {string.Join(", ", changes)}"))
             {
-                item.Meta.SetEqp(null);
+                _setEqp(null);
                 _session.MarkDirty();
             }
         }
@@ -206,7 +296,7 @@ internal sealed class ItemMetaPanel
 
     private void DrawEst(PortItem item, FeatureSubject hair)
     {
-        int set = item.Meta.EstByRace.Count;
+        int set = _est.Count;
         Heading("EST", "extra skeleton table", set == 0 ? "as the game has it" : $"{set} race(s) set");
         Lu.Tooltip("The skeleton this hair loads on each race. Hair with its own bones needs an entry.");
 
@@ -246,9 +336,11 @@ internal sealed class ItemMetaPanel
             else
                 ImGui.TextColored(Theme.Faint, "none");
 
-            // The value shown: this race's override, else its vanilla entry, else the base race's.
-            bool overridden = item.Meta.EstByRace.TryGetValue(race.RaceCode, out var stored);
-            int value = overridden ? stored : vanilla ?? baseSkeleton ?? 0;
+            // The value shown: this race's override, else (an option's rows) the item's own, else its vanilla entry, else the base race's.
+            bool overridden = _est.TryGetValue(race.RaceCode, out var stored);
+            int value = overridden ? stored
+                : _underEst != null && _underEst.TryGetValue(race.RaceCode, out var under) ? under
+                : vanilla ?? baseSkeleton ?? 0;
 
             ImGui.TableNextColumn();
             float pickW = Dalamud.Interface.Components.ImGuiComponents.GetIconButtonWithTextWidth(FontAwesomeIcon.Copy, "From hair");
@@ -279,8 +371,9 @@ internal sealed class ItemMetaPanel
     private void SetSkeleton(PortItem item, RaceGender race, int value, ushort? vanilla)
     {
         ushort clamped = (ushort)System.Math.Clamp(value, 0, ushort.MaxValue);
-        if (vanilla == clamped) item.Meta.EstByRace.Remove(race.RaceCode);
-        else                    item.Meta.EstByRace[race.RaceCode] = clamped;
+        // An option's row is written as it is, 0 included: it applies over the rows underneath while the option is on.
+        if (vanilla == clamped && _underEst == null) _est.Remove(race.RaceCode);
+        else                                         _est[race.RaceCode] = clamped;
         _session.MarkDirty();
     }
 

@@ -23,8 +23,8 @@ internal sealed record NodePopup(string Text, bool MakeUnique, IReadOnlyList<Nod
 /// </summary>
 internal static class NodeRules
 {
-    /// <summary>A file the place only uses: another place's, the game's or the body mod's.</summary>
-    public static bool External(NodeCard card) => card.Origin is NodeOrigin.Elsewhere or NodeOrigin.Game or NodeOrigin.BodyMod;
+    /// <summary>A file the place only uses: another place's, one underneath it, the game's or the body mod's.</summary>
+    public static bool External(NodeCard card) => card.Origin is NodeOrigin.Elsewhere or NodeOrigin.Beneath or NodeOrigin.Game or NodeOrigin.BodyMod;
 
     /// <summary>A file of this place that another place has too, as one file on disk.</summary>
     public static bool Shared(NodeCard card, NodeScene scene)
@@ -77,7 +77,7 @@ internal static class NodeRules
 
     /// <summary>
     /// What dropping one file from disk on a node does, or null when the node takes none or the page's drop
-    /// does more than one thing there. A file from elsewhere is replaced where it lives; where a game,
+    /// does more than one thing there. A file from elsewhere is replaced where it lives, which the hint names; where a game,
     /// body mod or swap file's drop lands depends on the chain, and a set-up's race model may add a variant.
     /// </summary>
     public static string? FileDropHint(NodeCard card, NodeScene scene)
@@ -93,7 +93,8 @@ internal static class NodeRules
                                   : scene.Kind == NodeSceneKind.Group && card.Places.Count > 1
                                       ? "Replaces this file in " + Joined(card.Places.Select(place => place.Short))
                                       : "Replaces this file",
-            NodeOrigin.Elsewhere => "Replaces this file",
+            NodeOrigin.Elsewhere => card.From is { } from ? "Replaces this file in " + from.Label : "Replaces this file",
+            NodeOrigin.Beneath   => "Sets this file in this option",
             NodeOrigin.Missing   => "Provides the file",
             _                    => null,
         };
@@ -115,6 +116,8 @@ internal static class NodeRules
         return card.Origin switch
         {
             NodeOrigin.Elsewhere when card.From is { } from => new NodePopup("Lives in " + from.Label, unique, [from], false),
+            // Changed in this option from its menu or by a drop, never made unique.
+            NodeOrigin.Beneath when card.From is { } from   => new NodePopup("From " + from.Label, false, [from], false),
             NodeOrigin.Game    => new NodePopup("A game file", false, [], true),
             NodeOrigin.BodyMod => new NodePopup("From the body mod", false, [], true),
             _                  => socket?.Blocked is { } blocked ? new NodePopup(blocked, false, [], false) : null,

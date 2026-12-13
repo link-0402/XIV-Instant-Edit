@@ -244,9 +244,12 @@ internal static class HistoryEntries
     public const string PhysicsLabel = "Saved physics";
 
     /// <summary>
-    /// A physics save into another mod (the mod a loaded file comes from, or a hair's mod), keyed by the edit, which its undo takes back.
+    /// A physics save into another mod (the mod a loaded file comes from, or a hair's mod), or a re-save into one of the builder's own mods,
+    /// keyed by the edit, which its undo takes back.
     /// It lists the new file (no before-hash when the save made it) and, unchanged, each file the options mapped before: a later save that
-    /// replaced this one's file shares it, so undoing this one undoes that one first. meta.json isn't listed: Penumbra rewrites it.
+    /// replaced this one's file shares it, so undoing this one undoes that one first. A re-save (<see cref="PhysicsOwnerEdit.OldHash"/>)
+    /// lists its old file, once the save deleted it, with the hash it had and its copy (<see cref="PhysicsOwnerEdit.OldBackup"/>); when
+    /// another mapping kept it, unchanged and without the copy, as its undo only maps it again. meta.json isn't listed: Penumbra rewrites it.
     /// <paramref name="modRoot"/> is Penumbra's mod folder; <paramref name="hashOf"/> hashes a file by its full path, "" when it is absent.
     /// </summary>
     public static HistoryEntry Physics(PhysicsOwnerEdit edit, string modRoot, string modName, Func<string, string> hashOf, DateTimeOffset at)
@@ -262,11 +265,15 @@ internal static class HistoryEntries
             var hash = hashOf(file.FullPath);
             return file with { BeforeHash = created ? string.Empty : hash, AfterHash = hash };
         }
+        // A re-save's old file the save deleted comes back from its copy; one another mapping kept is only mapped again, so it is listed unchanged.
+        HistoryFile OldOf(string relative) => FileOf(relative, false) is var old && edit.OldHash is { } oldHash && old.AfterHash.Length == 0
+            ? old with { BeforeHash = oldHash, BackupPath = edit.OldBackup ?? string.Empty }
+            : old;
         var added = Key(edit.NewRelative);
         var previous = (edit.Mappings is { } set ? set.Select(mapping => mapping.Old) : [edit.OldRelative]).OfType<string>().Select(Key)
             .Where(old => old.Length > 0 && !string.Equals(old, added, StringComparison.OrdinalIgnoreCase))
             .Distinct(StringComparer.OrdinalIgnoreCase);
-        var entry = Preview(new HistoryNote(HistorySource.Physics, PhysicsLabel), [FileOf(added, edit.CreatedFile), .. previous.Select(old => FileOf(old, false))], at);
+        var entry = Preview(new HistoryNote(HistorySource.Physics, PhysicsLabel), [FileOf(added, edit.CreatedFile), .. previous.Select(OldOf)], at);
         entry.Record = PhysicsRecord(edit);
         return entry;
     }

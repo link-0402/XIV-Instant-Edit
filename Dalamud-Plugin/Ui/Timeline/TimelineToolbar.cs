@@ -1,3 +1,4 @@
+using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using Dalamud.Interface.Utility.Raii;
@@ -8,21 +9,29 @@ using InstantEdit.Services.Animations.Timeline;
 namespace InstantEdit.Ui.Timeline;
 
 /// <summary>
-/// The action bar above the lanes, on one row: undo, redo, the play bar and on the right Scale events, Curves, the free camera
-/// and the Bones window. Also the status line's notes. Live, Preview and the time are in the header; layers are added from the lanes.
+/// The action bar above the lanes, on one row: undo, redo, the play bar and on the right Scale events, Curves, the free camera,
+/// Slappy and the Bones window. Also the status line's notes. Live, Preview and the time are in the header; layers are added from the lanes.
 /// </summary>
+/// <param name="slappy">Slappy &amp; Grabby's pairs for the Slappy popup; null until the plugin attaches them.</param>
 internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers pickers, TimelineLoader loader, LivePosePanel livePose,
     TimelineTexts texts, SaveFooter saveFooter, Window bonesWindow, BlenderMotionPanel blenderMotion, PlayBar playBar, FreeCamera freeCamera,
-    CurveView curves)
+    CurveView curves, Func<SlappyPairs?> slappy)
 {
     /// <summary>The reason an item waits while the timeline reads, saves or builds.</summary>
     public const string Busy = "Wait for the timeline to finish.";
 
     // The right end's width last frame and which switches were in it, to right-align it; 0 before it was drawn.
     private float rightWidth;
-    private bool rightBones, rightScale;
+    private bool rightBones, rightScale, rightSlappy;
     // The right end is on a line of its own, the bar leaving no room for it.
     private bool rightBelow;
+
+    private const string SlappyLabel = "Slappy";
+    private const string SlappyPopupId = "##timeline-slappy-popup";
+    // The Slappy button's corners this frame, which the popup opens under.
+    private Vector2 slappyMin, slappyMax;
+    // The popup was open last frame, and the press on the button now closed it: that click doesn't open it again.
+    private bool slappyWasOpen, slappyPressClosed;
 
     /// <summary> The free camera's tooltip: its keys and its speed now, in metres a second. </summary>
     internal static string FreeCameraTip(float speed) =>
@@ -55,17 +64,20 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
 
     /// <summary>
     /// The bar's right end: Scale events when the clip's length can change, Curves and Bones when the document takes bone layers
-    /// (an expression's own timeline has no bones to pose; its face does), and Free camera. On the bar's right, or on a line of
-    /// its own when the bar is full.
+    /// (an expression's own timeline has no bones to pose; its face does), Free camera, and Slappy while Slappy &amp; Grabby is
+    /// loaded. On the bar's right, or on a line of its own when the bar is full.
     /// </summary>
     private void DrawRight(TimelineEditor current)
     {
         var bones = current.Document.Layered;
         var scale = !current.KeepsLength && current.Document.Face == null;
+        var pairs = slappy();
+        var slappyButton = pairs?.Button() ?? default;
+        var showSlappy = slappyButton.Shown;
         var spacing = ImGui.GetStyle().ItemSpacing.X;
-        var width = rightWidth > 0 && rightBones == bones && rightScale == scale ? rightWidth
+        var width = rightWidth > 0 && rightBones == bones && rightScale == scale && rightSlappy == showSlappy ? rightWidth
             : ButtonWidth("Free camera") + (bones ? 2 * spacing + ButtonWidth("Curves") + ButtonWidth("Bones") : 0) +
-              (scale ? spacing + ButtonWidth(ScaleEventsLabel) : 0);
+              (scale ? spacing + ButtonWidth(ScaleEventsLabel) : 0) + (showSlappy ? spacing + ButtonWidth(SlappyLabel) : 0);
         var after = ImGui.GetItemRectMax().X - ImGui.GetWindowPos().X + Theme.Scaled(12);
         var right = ImGui.GetContentRegionMax().X - width;
         // Some room to spare before it comes back up, so the bar doesn't jump back and forth at one width.
@@ -86,6 +98,11 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
             ImGui.SameLine();
         }
         DrawFreeCamera();
+        if (showSlappy)
+        {
+            ImGui.SameLine();
+            DrawSlappyButton(slappyButton);
+        }
         if (bones)
         {
             ImGui.SameLine();
@@ -94,6 +111,11 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
         rightWidth = ImGui.GetItemRectMax().X - start;
         rightBones = bones;
         rightScale = scale;
+        rightSlappy = showSlappy;
+        if (showSlappy && pairs != null)
+            DrawSlappyPopup(pairs);
+        else
+            slappyWasOpen = false;
     }
 
     private static float ButtonWidth(string label) => ImGui.CalcTextSize(label).X + ImGui.GetStyle().FramePadding.X * 2;
@@ -140,6 +162,141 @@ internal sealed class TimelineToolbar(TimelineSession session, TimelinePickers p
             if (freeCamera.On)
                 ImGuiP.FocusWindow(default(ImGuiWindowPtr));
         }
+    }
+
+    /// <summary> Slappy, a toggle filled while its popup is open; greyed while Slappy &amp; Grabby has no pair calls. </summary>
+    private void DrawSlappyButton(SlappyButton button)
+    {
+        bool clicked;
+        var on = ImGui.IsPopupOpen(SlappyPopupId);
+        using (ImRaii.PushId("##timeline-slappy"))
+            clicked = Lu.ToggleButton(SlappyLabel, ref on, enabled: button.Enabled);
+        if (ImGui.IsItemActivated())
+            slappyPressClosed = slappyWasOpen;
+        TimelineUi.Tip(button.Tooltip);
+        slappyMin = ImGui.GetItemRectMin();
+        slappyMax = ImGui.GetItemRectMax();
+        if (clicked && button.Enabled && !slappyPressClosed)
+            ImGui.OpenPopup(SlappyPopupId);
+    }
+
+    /// <summary>
+    /// The Slappy popup under its button: the GPose note outside GPose, the off note while Slappy's switch is off; else DPS's state, Giver, Receiver and Spot with Add and
+    /// Clear all, then Slappy's pairs, read each frame, each with its remove button.
+    /// </summary>
+    private void DrawSlappyPopup(SlappyPairs pairs)
+    {
+        ImGui.SetNextWindowPos(new Vector2(slappyMax.X, slappyMax.Y), ImGuiCond.Appearing, new Vector2(1, 0));
+        using var popup = ImRaii.Popup(SlappyPopupId);
+        slappyWasOpen = popup.Success;
+        if (!popup.Success)
+            return;
+        var view = pairs.Popup();
+        if (view.Stage is SlappyStage.Hidden or SlappyStage.Greyed)
+        {
+            ImGui.CloseCurrentPopup();
+            return;
+        }
+        ImGui.TextColored(Theme.Label, SlappyLabel);
+        if (view.Stage == SlappyStage.OutsideGPose)
+        {
+            ImGui.TextColored(Theme.Muted, "Slappy pairs work in GPose.");
+            return;
+        }
+        if (view.Stage == SlappyStage.Off)
+        {
+            ImGui.TextColored(Theme.Muted, "Slappy is off.");
+            return;
+        }
+        if (view.DpsOff)
+        {
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextColored(Theme.Warning, "DPS is off in Slappy.");
+            ImGui.SameLine(0, Theme.Gap);
+            if (ImGui.Button("Turn it on##slappy-turn-on"))
+                pairs.TurnOn();
+        }
+        using (var facts = ImRaii.Table("##slappy-form", 2, ImGuiTableFlags.SizingFixedFit))
+        {
+            if (facts.Success)
+            {
+                ImGui.TableSetupColumn("##fact", ImGuiTableColumnFlags.WidthFixed);
+                ImGui.TableSetupColumn("##value", ImGuiTableColumnFlags.WidthFixed);
+                TimelineUi.Fact("Giver");
+                SlappyActorCombo("##slappy-giver", view.Actors, view.Giver, pairs.PickGiver);
+                TimelineUi.Fact("Receiver");
+                SlappyActorCombo("##slappy-receiver", view.Actors, view.Receiver, pairs.PickReceiver);
+                TimelineUi.Fact("Spot");
+                SlappySpotCombo(view.Spot, pairs.PickSpot);
+            }
+        }
+        using (ImRaii.Disabled(view.AddBlocked != null))
+        {
+            if (ImGui.Button("Add##slappy-add"))
+                pairs.Add(view);
+        }
+        if (view.AddBlocked is { } blocked)
+            TimelineUi.Tip(blocked);
+        ImGui.SameLine(0, Theme.Gap);
+        using (ImRaii.Disabled(view.Rows.Count == 0))
+        {
+            if (ImGui.Button("Clear all##slappy-clear"))
+                pairs.Clear();
+        }
+        if (view.Refused is { } refused)
+            ImGui.TextColored(Theme.Warning, refused);
+        ImGui.Separator();
+        if (view.Rows.Count == 0)
+            ImGui.TextColored(Theme.Muted, SlappyPairs.PickBoth);
+        for (var i = 0; i < view.Rows.Count; i++)
+        {
+            var row = view.Rows[i];
+            using var id = ImRaii.PushId(i);
+            if (Lu.GhostIconButton("##slappy-remove", FontAwesomeIcon.Times, "Remove"))
+                pairs.Remove(row.Pair);
+            ImGui.SameLine(0, Theme.Gap);
+            ImGui.AlignTextToFramePadding();
+            ImGui.TextUnformatted(row.Giver);
+            ImGui.SameLine();
+            Lu.Icon(FontAwesomeIcon.ArrowRight, Theme.Muted);
+            ImGui.SameLine();
+            ImGui.TextUnformatted(row.Target);
+        }
+    }
+
+    /// <summary> Giver or Receiver: the offered actors, "None" until one is picked. </summary>
+    private static void SlappyActorCombo(string id, IReadOnlyList<SlappyActor> actors, SlappyActor? picked, Action<int> pick)
+    {
+        ImGui.SetNextItemWidth(Theme.Scaled(160));
+        using var combo = ImRaii.Combo(id, picked?.Name ?? "None");
+        if (combo.Success)
+        {
+            foreach (var actor in actors)
+                if (ImGui.Selectable($"{actor.Name}##{actor.Index}", actor.Index == picked?.Index))
+                    pick(actor.Index);
+            return;
+        }
+        var at = -1;
+        for (var i = 0; i < actors.Count && at < 0; i++)
+            if (actors[i].Index == picked?.Index)
+                at = i;
+        if (LinkUi.ComboWheel.Scroll(ref at, actors.Count))
+            pick(actors[at].Index);
+    }
+
+    private static void SlappySpotCombo(int spot, Action<int> pick)
+    {
+        ImGui.SetNextItemWidth(Theme.Scaled(160));
+        using var combo = ImRaii.Combo("##slappy-spot", SlappyPairs.SpotName(spot));
+        if (combo.Success)
+        {
+            for (var i = 0; i < SlappyPairs.Spots.Length; i++)
+                if (ImGui.Selectable(SlappyPairs.Spots[i], i == spot))
+                    pick(i);
+            return;
+        }
+        if (LinkUi.ComboWheel.Scroll(ref spot, SlappyPairs.Spots.Length))
+            pick(spot);
     }
 
     /// <summary> Bones, a toggle filled while the Bones window is open. </summary>

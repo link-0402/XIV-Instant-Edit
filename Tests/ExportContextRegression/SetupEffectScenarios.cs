@@ -55,11 +55,14 @@ internal static class SetupEffectScenarios
         Scenarios.Run(NumbersPerSet);
         Scenarios.Run(RowsWithoutMaterials);
         Scenarios.Run(RowsWithMaterials);
+        Scenarios.Run(RowsWithMaterialsKeepTheModsFields);
         Scenarios.Run(NumberTheRowsName);
         Scenarios.Run(Refusals);
         Scenarios.Run(PartTogglesWithAnEffect);
+        Scenarios.Run(LeftOutPartsLetAnEffectPass);
         Scenarios.Run(CompilesFileAndRows);
         Scenarios.Run(HeldAndUnplaced);
+        Scenarios.Run(ItemsOfOneModelInOnePlace);
         Scenarios.Run(() => TheSessionSetsAndRemoves(root));
         Scenarios.Run(NodesOfTheSetUp);
         Scenarios.Run(() => AnOpenModsEffect(root));
@@ -151,6 +154,54 @@ internal static class SetupEffectScenarios
         Require(!Request(Item(Top), game).WritesImc, "set-up effect: without either it writes none");
     }
 
+    /// <summary>
+    /// An open mod whose rows have a sound, decals, part masks and animations of their own (as the effect window saves them,
+    /// effect 4 included): rows written for materials keep them, only the folder forced, when an effect is added and when
+    /// the first material is set up. Without an effect the number stays the game's, so Remove effect takes it out.
+    /// </summary>
+    private static void RowsWithMaterialsKeepTheModsFields()
+    {
+        var game = Game(ImcOf(Body.Part, [(2, 0, 2), (2, 0, 2), (3, 0, 1)]));
+        static ImcEntry Own(byte material, byte decal, ushort mask, byte animation) => new(material, decal, mask, 7, 4, animation);
+        var modRows = new ItemEffectRows(Body, [new ItemEffectRow(0, Own(2, 0, 0x3FF, 0)), new ItemEffectRow(1, Own(2, 5, 0x1F, 3)), new ItemEffectRow(2, Own(3, 6, 0x2F, 4))],
+            new HashSet<byte>());
+        Func<PortItem, ItemEffectTarget, ItemEffectRows?> mod = (_, _) => modRows;
+        var forced = Forced(game(Item(Top), Body)!, EquipSlot.Body);
+        (byte, byte, ushort, byte, byte)[] kept = [(1, 5, 0x1F, 7, 3), (2, 6, 0x2F, 7, 4)];
+        static (byte, byte, ushort, byte, byte) Fields(ModImcOverride row) => (row.Variant, row.DecalId, row.AttributeMask, row.SoundId, row.MaterialAnimationId);
+        static string Said(IEnumerable<ModImcOverride> rows) => string.Join(" ", rows.Select(row => $"{Fields(row)}/{row.MaterialId}/{row.VfxId}"));
+
+        var item = Item(Top, Disk());
+        var (effect, variants) = SetupEffectPlan.Build(item.Meta.Effect!, Number(item, mod), EquipSlot.Body, true, forced);
+        Require(effect.Problem == null && variants is { Count: 2 } && variants.Select(Fields).SequenceEqual(kept)
+                && variants.All(row => row.MaterialId == 1 && row.VfxId == effect.Number),
+            $"set-up effect: with materials the rows keep the mod's own sound, decals, masks and animations ({(variants == null ? "" : Said(variants))})");
+
+        // Through the session, as a mod window saves: a first material set up on an item without an effect.
+        var data = new ItemRequestData(_ => 0, (_, _) => Forced(game(item, Body)!, EquipSlot.Body), _ => null, _ => null,
+            (_, _) => [HyurM], (_, race) => race, (_, _, _) => null, _ => new HashSet<RaceGender> { HyurM }, (_, _, _) => 0,
+            (_, _) => null, (_, _) => true, (_, _) => null, _ => false, _ => null, _ => null, _ => []);
+        PortItem WithMaterial()
+        {
+            var top = Item(Top);
+            top.Materials.Add(new MaterialSetup { Name = "mt_c0101e6000_top_a" });
+            return top;
+        }
+        var open = Session(mod);
+        var first = WithMaterial();
+        open.Items.Add(first);
+        var rows = open.ItemRequest(first, data)?.ImcRows ?? [];
+        Require(rows.Select(Fields).SequenceEqual(kept) && rows.All(row => row is { MaterialId: 1, VfxId: 0 }),
+            $"set-up effect: in an open mod the first material keeps the mod's own fields, and the game's number ({Said(rows)})");
+
+        var draft = new PortSession(null!, new DraftStore(new StudioSettings(), () => { }));
+        var built = WithMaterial();
+        draft.Items.Add(built);
+        var drafted = draft.ItemRequest(built, data)?.ImcRows ?? [];
+        Require(drafted.Select(row => (row.Variant, row.DecalId, row.SoundId)).SequenceEqual([((byte)1, (byte)0, (byte)2), ((byte)2, (byte)0, (byte)1)]),
+            $"set-up effect: a build writes the game's own fields ({Said(drafted)})");
+    }
+
     private static void NumberTheRowsName()
     {
         // An open mod whose variants show different effects: 3 on the first, none on the second, 4 on the third.
@@ -239,6 +290,22 @@ internal static class SetupEffectScenarios
         Require(Plan(agreeing, inOption: true) is { Group: null, Problem: not null }, "set-up effect: an item in an option gets no group once it has an effect");
     }
 
+    /// <summary>A Parts group left out is not made, so it can't stand in an effect's way: the session lets the effect pass.</summary>
+    private static void LeftOutPartsLetAnEffectPass()
+    {
+        var game = Game(ImcOf(Body.Part, [Plain, Plain, Plain]));
+        var session = Session(game);
+        var top = Item(Top, Disk());
+        top.Meta.Option = "made-up-place";
+        top.Meta.Parts  = new PartToggleSetup { LeftOut = true };
+        var dyed = Item(DyedTop, Disk());   // the same model, with no set-up of its own
+        session.Items.AddRange([top, dyed]);
+        var number = SetupEffectPlan.Numbers([top], game)[top.Key];
+        Require(!SetupEffectPlan.PartsCarry(number, EquipSlot.Body, false, null, inOption: true)
+                && session.PartsCarryEffect(top, inOption: true) && session.PartsCarryEffect(dyed, inOption: true),
+            "set-up effect: a group in an option can't carry an effect, but one left out, also by another item of the model, lets it pass");
+    }
+
     // ── Live compile ─────────────────────────────────────────────────────────
 
     private static void CompilesFileAndRows()
@@ -296,6 +363,34 @@ internal static class SetupEffectScenarios
         Require(unplaced.Files.Count == 0 && unplaced.Manipulations.Count == 0 && unplaced.Unplaced.Contains(Body.EffectPath(1))
                 && unplaced.Unplaced.Any(path => path.StartsWith("meta:", StringComparison.Ordinal)),
             "set-up effect: an option the mod doesn't have yet keeps both back");
+    }
+
+    /// <summary>
+    /// Two items of one set and slot in one place: rows that differ (an effect beside materials) are an error on the later
+    /// item, since Penumbra keeps the first; rows that agree, or that go into different places, are fine.
+    /// </summary>
+    private static void ItemsOfOneModelInOnePlace()
+    {
+        var game = Game(ImcOf(Body.Part, [Plain, Plain, Plain]));
+        var top = Item(Top, Disk());
+        var dyed = Item(DyedTop);
+        var glowing = Request(top, game, materials: true).ImcRows;
+        List<PortIssue> Check(IReadOnlyList<ModImcOverride> rows, string? place = null)
+        {
+            var writtenBy = new Dictionary<string, (PortItem Item, JObject Row)>(StringComparer.Ordinal);
+            var issues = new List<PortIssue>();
+            PortValidator.ValidateImcAcrossItems(top, PackPlace.Default, glowing, writtenBy, issues);
+            PortValidator.ValidateImcAcrossItems(dyed, place ?? PackPlace.Default, rows, writtenBy, issues);
+            return issues;
+        }
+
+        var plain = Request(dyed, game, materials: true).ImcRows;
+        var differ = Check(plain);
+        Require(differ is [{ Severity: Severity.Error } issue] && issue.Target == new Target(TargetKind.Item, DyedTop.Key)
+                && issue.Message.Contains(Path.GetFileName(TopModel), StringComparison.Ordinal),
+            $"set-up effect: two items of one model writing different rows in one place is an error on the later one ({string.Join("; ", differ.Select(i => i.Message))})");
+        Require(Check(Request(Item(DyedTop, Disk()), game, materials: true).ImcRows).Count == 0, "set-up effect: two items writing the same rows is fine");
+        Require(Check(plain, "made-up-place").Count == 0, "set-up effect: rows in different places are fine");
     }
 
     // ── The session and the nodes ────────────────────────────────────────────
@@ -668,6 +763,9 @@ internal static class SetupEffectScenarios
         var gear = (GearSubject)item.Subject;
         var target = SetupEffectPlan.TargetOf(gear)!;
         var imc = (game ?? rows)(item, target) is { } gameRows ? Forced(gameRows, gear.Item.Slot) : null;
+        // In an open mod, rows written for materials keep the mod's own fields.
+        if (game != null && materials && imc != null && rows(item, target) is { } placeRows)
+            imc = SetupEffectPlan.KeepPlace(imc, placeRows);
         ItemEffectBuild? effect = null;
         if (item.Meta.Effect is { } setup && SetupEffectPlan.Numbers([item], rows).GetValueOrDefault(item.Key) is { } number)
             (effect, imc) = SetupEffectPlan.Build(setup, number, gear.Item.Slot, materials, imc);

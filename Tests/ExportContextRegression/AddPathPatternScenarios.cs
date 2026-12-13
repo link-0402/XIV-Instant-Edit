@@ -32,6 +32,131 @@ internal static class AddPathPatternScenarios
         LooksAreReadFromTheModsFiles(root);
         AnAddedFileIsWaitedForInItsOption(root);
         AnEmptyGroupStillOffersTheModsPaths();
+        TheModsPathsFillWhatThePatternLeavesOpen();
+        ARaceCodedFileTakesItsTwinsPath();
+        TwoFilesForOneOptionShareNoModPath();
+        AFileNamedLikeAModFileKeepsItsGuess();
+    }
+
+    private static void AFileNamedLikeAModFileKeepsItsGuess()
+    {
+        const string TopMask = "chara/equipment/e0001/texture/mt_c0201e0001_top_a_m.tex";
+        const string GlovesGuess = "chara/equipment/e0002/texture/mask.tex";
+        var mod = ModWith((TopMask, "Top/mask.tex"));
+        const string SameSetGuess = "chara/equipment/e0001/texture/mask.tex";
+        Require(AddPathPattern.FromMod([@"C:\new\mask.png"], [GlovesGuess], mod, [], true) is [GlovesGuess]
+                && AddPathPattern.FromMod([@"C:\new\mask.png"], [SameSetGuess], mod, [], true) is [SameSetGuess],
+            "an image named as a mod file keeps the guess it has, in another set or the same: that file may be another item's");
+        var models = ModWith((MalePath, "top.mdl"), (ModelPath, "female.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\female.mdl"], ["chara/equipment/e0002/model/female.mdl"], models, [], true)
+                is ["chara/equipment/e0002/model/female.mdl"],
+            "a model named as a mod file of another set keeps its guess");
+        Require(AddPathPattern.FromMod([@"C:\new\mask.png"], [""], mod, [], true) is [TopMask],
+            "without a guess it goes where that file is");
+        Require(AddPathPattern.FromMod([@"C:\new\mt_c0201e0001_top_a_m.png"], [GlovesGuess], mod, [], true) is [TopMask],
+            "a file named as the game path goes there from any set");
+    }
+
+    private const string MalePath    = "chara/equipment/e0001/model/c0101e0001_top.mdl";
+    private const string DiffusePath = "chara/equipment/e0001/texture/mt_c0201e0001_top_a_d.tex";
+
+    /// <summary>The paths of a mod with these files in its default files, and a group whose one option is empty.</summary>
+    private static List<PatternPath> ModWith(params (string GamePath, string RelPath)[] files)
+    {
+        var entries = string.Join(", ", files.Select(f => $"\"{f.GamePath}\": \"{f.RelPath}\""));
+        var meta = PenumbraModMeta.Parse($$"""
+            { "FileVersion": 4, "Name": "Top",
+              "DefaultData": { "Files": { {{entries}} } },
+              "Groups": [ { "Name": "Fit", "Type": "Single", "Options": [ { "Name": "Loose" } ] } ] }
+            """);
+        return AddPathPattern.OfMod(meta);
+    }
+
+    private static void TheModsPathsFillWhatThePatternLeavesOpen()
+    {
+        var model = ModWith((MalePath, "top.mdl"));
+        Require(model is [{ GamePath: MalePath, Options: 1 }], "the mod's paths are those its default files and options carry files at");
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], [""], model, [], distinct: true) is [MalePath],
+            "a model named for nothing, dropped on an empty option, goes to the mod's only model path");
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], ["chara/equipment/e0001/model/export.mdl"], model, [], true) is [MalePath],
+            "whatever its guess");
+
+        var twoRaces = ModWith((MalePath, "top.mdl"), (ModelPath, "female.mdl"));
+        const string Guess = "chara/equipment/e0001/model/export.mdl";
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], [Guess], twoRaces, [], true) is [Guess]
+                && AddPathPattern.FromMod([@"C:\new\export.mdl"], [""], twoRaces, [], true) is [""],
+            "with two model paths a model named for nothing keeps its guess");
+        Require(AddPathPattern.FromMod([@"C:\new\female.mdl"], [Guess], twoRaces, [], true) is [ModelPath],
+            "a file named as one of the mod's files goes where that one is");
+
+        var textures = ModWith((DiffusePath, "d.tex"), (NormalPath, "n.tex"));
+        const string TextureGuess = "chara/equipment/e0001/texture/top_diffuse.tex";
+        Require(AddPathPattern.FromMod([@"C:\new\top_diffuse.png"], [""], textures, [], true) is [DiffusePath],
+            "a diffuse with nowhere to go takes the mod's only diffuse path");
+        Require(AddPathPattern.FromMod([@"C:\new\top_diffuse.png"], [TextureGuess], textures, [], true) is [TextureGuess],
+            "a texture with a guess keeps it");
+        const string Weapon = "chara/weapon/w0101/obj/body/b0001/model/w0101b0001.mdl";
+        const string WeaponGuess = "chara/weapon/w0101/obj/body/b0001/model/w0201b0001.mdl";
+        var weapon = ModWith((Weapon, "sword.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\w0201b0001.mdl"], [""], weapon, [], true) is [""]
+                && AddPathPattern.FromMod([@"C:\new\w0201b0001.mdl"], [WeaponGuess], weapon, [], true) is [WeaponGuess]
+                && AddPathPattern.FromMod([@"C:\new\m0002b0001.mdl"], [""], ModWith(("chara/monster/m0001/obj/body/b0001/model/m0001b0001.mdl", "m.mdl")), [], true) is [""],
+            "a model named as another game file of the same kind (another weapon or monster) never takes the mod's model path");
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], [""], weapon, [], true) is [Weapon],
+            "a model named for nothing still does");
+
+        const string WeaponMaterial = "chara/weapon/w0101/obj/body/b0001/material/v0001/mt_w0101b0001_a.mtrl";
+        const string MaterialGuess = "chara/weapon/w0101/obj/body/b0001/material/v0001/mt_w0101b0001_b.mtrl";
+        var material = ModWith((WeaponMaterial, "a.mtrl"));
+        Require(AddPathPattern.FromMod([@"C:\new\mt_w0101b0001_b.mtrl"], [MaterialGuess], material, [], true) is [MaterialGuess]
+                && AddPathPattern.FromMod([@"C:\new\mt_w0101b0001_b.mtrl"], [""], material, [], true) is [""],
+            "a material named as another game file never takes the place of the mod's one material");
+        const string Demi = "chara/demihuman/d0001/obj/equipment/e0001/model/d0001e0001_top.mdl";
+        const string DemiGuess = "chara/demihuman/d0001/obj/equipment/e0001/model/d0001e0001_dwn.mdl";
+        var demi = ModWith((Demi, "top.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\d0001e0001_dwn.mdl"], [DemiGuess], demi, [], true) is [DemiGuess]
+                && AddPathPattern.FromMod([@"C:\new\d0001e0001_dwn.mdl"], [""], demi, [], true) is [""],
+            "nor a model named for another slot");
+        Require(AddPathPattern.FromMod([@"C:\new\top_final.mtrl"], [MaterialGuess], material, [], true) is [WeaponMaterial],
+            "a material named for no game file takes the mod's one material path");
+        Require(AddPathPattern.FromMod([@"C:\new\stripes.png"], [TextureGuess], textures, [], true) is [TextureGuess]
+                && AddPathPattern.FromMod([@"C:\new\c0201e0002_top.mdl"], [Guess], model, [], true) is [Guess],
+            "a guess is never taken away");
+    }
+
+    private static void ARaceCodedFileTakesItsTwinsPath()
+    {
+        var male = ModWith((MalePath, "top.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\c0201e0001_top.mdl"], [""], male, [], true) is [ModelPath],
+            "a model named for another race of the mod's model goes to that model's path with its own race code");
+        Require(AddPathPattern.FromMod([@"C:\new\C0201E0001_TOP.mdl"], [ModelPath], male, [], true) is [ModelPath],
+            "and so with the guess composed from the entry it was dropped on, never the other race's path");
+        Require(AddPathPattern.FromMod([@"C:\new\c0201e0002_top.mdl"], [""], male, [], true) is [""],
+            "a model named for another set stays open: its name says it is no model the mod has");
+
+        var twins = ModWith((MalePath, "top.mdl"), ("chara/equipment/e0001/model/c0401e0001_top.mdl", "top4.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\c0201e0001_top.mdl"], [""], twins, [], true) is [ModelPath],
+            "two twins that give it the same path give it that path");
+
+        const string Hair = "chara/human/c0101/obj/hair/h0005/model/c0101h0005_hir.mdl";
+        var hair = ModWith((Hair, "hair.mdl"));
+        Require(AddPathPattern.FromMod([@"C:\new\c0201h0005_hir.mdl"], ["chara/human/c0101/obj/hair/h0005/model/c0201h0005_hir.mdl"], hair, [], true)
+                is ["chara/human/c0201/obj/hair/h0005/model/c0201h0005_hir.mdl"],
+            "a hair's race folder takes the file's race code too");
+    }
+
+    private static void TwoFilesForOneOptionShareNoModPath()
+    {
+        var model = ModWith((MalePath, "top.mdl"));
+        string[] two = [@"C:\new\export.mdl", @"C:\new\other.mdl"];
+        Require(AddPathPattern.FromMod(two, ["", ""], model, [], distinct: true) is ["", ""],
+            "two models for one option share no path: both keep their guess");
+        Require(AddPathPattern.FromMod(two, ["", ""], model, [], distinct: false) is [MalePath, MalePath],
+            "two models that each become an option both go there");
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], [""], model, [MalePath], distinct: true) is [""],
+            "a path the group's pattern gave another file of the option is not given again");
+        Require(AddPathPattern.FromMod([@"C:\new\export.mdl"], [""], model, [MalePath], distinct: false) is [MalePath],
+            "unless each file becomes an option");
     }
 
     private static void AnEmptyGroupStillOffersTheModsPaths()

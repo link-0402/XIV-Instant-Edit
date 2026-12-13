@@ -18,7 +18,9 @@ internal readonly record struct PackPaste(Guid? Group, string? Place)
 
 /// <summary>
 /// Copy, Cut and Paste in the modpack's list. Nothing is built yet, so a copy has no files to take: a
-/// copied group or option is pasted with the same names and descriptions, empty. A cut option is moved
+/// copied group or option is pasted with the same names and descriptions, and each pasted option gets
+/// its own clones of the copies and texture changes its original has (see <see cref="CopyChanges"/>); what
+/// was put into the original whole stays there alone. A cut option is moved
 /// with what was put into it, as a drag moves it (see <see cref="Move"/>), and a group without an option of
 /// its name takes it as a new option, which a drag refuses.
 /// </summary>
@@ -27,7 +29,7 @@ internal sealed partial class PortSession
     private const string CopyFirst    = "Copy or cut a group or an option first.";
     private const string OptionOnMod  = "An option goes into a group.";
     private const string GroupInPlace = "A group goes beside the other groups.";
-    private const string EmptyCopy    = "A copy is empty. Cut an option to move what is in it.";
+    private const string EmptyCopy    = "Paste a copy onto a group. Cut an option to move what is in it.";
 
     private PackClip? _clip;
 
@@ -120,6 +122,8 @@ internal sealed partial class PortSession
                 Options     = from.Options.Select(o => new PackOption { Name = o.Name, Description = o.Description }).ToList(),
             };
             Groups.Add(made);
+            for (int i = 0; i < from.Options.Count; i++)
+                CopyChanges(PackPlace.Of(from.Id, from.Options[i].Id), PackPlace.Of(made.Id, made.Options[i].Id));
             MarkDirty();
             Focus(Target.ForPackGroup(made.Id));
             Notify($"Pasted the group {made.Name}.", Severity.Info);
@@ -140,6 +144,7 @@ internal sealed partial class PortSession
         var into = FindGroup(target.Group!.Value)!;
         var copy = new PackOption { Name = ModPaste.UniqueName(into.Options.Select(o => o.Name), option.Name), Description = option.Description };
         into.Options.Add(copy);
+        CopyChanges(PackPlace.Of(clipped.Group.Id, option.Id), PackPlace.Of(into.Id, copy.Id));
         MarkDirty();
         Focus(Target.ForPackOption(PackPlace.Of(into.Id, copy.Id)));
         Notify($"Pasted {copy.Name} into {into.Name}.", Severity.Info);

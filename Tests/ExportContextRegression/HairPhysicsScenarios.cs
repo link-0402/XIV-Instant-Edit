@@ -36,8 +36,11 @@ internal static class HairPhysicsScenarios
         SingleBoneBackChainAnchors();
         PonytailHasNoAnchor();
         NeighbouringChainsAreTied();
+        BunStandsAlone();
+        BunKindChanges();
         BackPresetValues();
         SidePresetValues();
+        BunPresetValues();
         OldTuningTakesNewPresets();
         ChestFitFollowsTheSkin();
         ChestShapesReachPastTheSkin();
@@ -651,6 +654,65 @@ internal static class HairPhysicsScenarios
             "Hair physics: neighbouring side locks are tied on each side, never across");
     }
 
+    private static readonly Vector3 Up = new(0, 0.04f, 0);
+
+    /// <summary>A back chain, a ponytail and two buns 3 cm apart, each standing 8 cm up off the crown.</summary>
+    private static HairSkeletonRequest Buns() => Rig(
+        Chain(4, "back", new(0.02f, 1.6f, -0.08f), Down, 3, 0.06f),
+        Chain(5, "ponytail", new(0, 1.65f, -0.1f), Down, 3, 0.06f),
+        Chain(6, "bun", new(0.015f, 1.7f, -0.04f), Up, 2, 0.04f),
+        Chain(7, "bun", new(-0.015f, 1.7f, -0.04f), Up, 2, 0.04f));
+
+    private static void BunStandsAlone()
+    {
+        var yoke = new PhybCapsule
+        {
+            Name = PhybName.From("hair_yoke"), StartBone = PhybName.From("j_sebo_c"), EndBone = PhybName.From("j_sebo_c"),
+            StartOffset = new(-0.14f, 0, -0.03f), EndOffset = new(0.14f, 0, -0.03f), Radius = 0.048f,
+        };
+        var file = Reread(Build(Buns(), Donor(), body: new HairBody(ShoulderRest(), Chest().Chest, Butt(), yoke)));
+        Require(file.Simulators.Select(s => (int)s.Group).SequenceEqual([23, 23, 23]) &&
+                file.Simulators[2].Chains.Select(c => c.Nodes[0].Bone.Text).SequenceEqual(["j_ex_hair_06_a", "j_ex_hair_07_a"]),
+            "Hair physics: buns get their own group 23 simulator after the ponytail");
+        var bun = file.Simulators[2];
+        Require(bun.Collisions.Count == 0 && bun.Attracts.Count == 0 && bun.Springs.Count == 0 && Bits(bun).All(bits => bits == 0),
+            "Hair physics: buns collide with nothing and get no back anchor, yoke or springs, even with a body and a bun beside them");
+        var chain = bun.Chains[0];
+        var nodes = chain.Nodes;
+        Require(chain.Dampening == 0.15f && chain.Friction == HairPhysicsPresets.Friction && nodes.Count == 3 &&
+                nodes.All(n => n.Radius == 0.02f && n.WindScale == 0.002f && n.GravityScale == 0) &&
+                nodes.Select(n => n.AttractByAnimation).SequenceEqual([0f, 0.05f, 0.025f]),
+            "Hair physics: a bun's nodes are weightless and pulled back to the animated pose");
+        Require(Near(nodes[0].ConeMaxAngle, Radians(10)) && Near(nodes[1].ConeMaxAngle, Radians(10)) && nodes[2].ConeMaxAngle == MathF.PI,
+            "Hair physics: an 8 cm bun keeps its 10 degree cones, and its tip swings free");
+        static byte[] Alone(PhybSimulator simulator) => new PhybFile { Simulators = [simulator.Clone()] }.ToBytes();
+        var before = Alone(file.Simulators[2]);
+        HairFit.Apply(file, new HairBody(Rest(), Chest().Chest, Butt(0.09f)), WithHair(Buns()));
+        Require(Alone(file.Simulators[2]).SequenceEqual(before), "Hair fit: buns stay byte for byte as they were");
+    }
+
+    private static void BunKindChanges()
+    {
+        var bun = Chain(6, "bun", new(0, 1.7f, -0.04f), Up, 2, 0.04f);
+        var first = Build(Rig(bun), Donor());
+        first.Simulators[0].Chains[0].Dampening = 0.3f;
+        var kinds = new Dictionary<string, string> { ["j_ex_hair_06_a"] = "bun" };
+        var notes = new List<string>();
+        Require(Build(Rig(bun), Donor(), notes, Reread(first), kinds).Simulators.Single() is { Group: 23 } kept &&
+                kept.Chains[0].Dampening == 0.3f && notes is ["Kept your physics settings for 1 of 1 chains."],
+            "Hair physics: a bun rebuilt over its previous file keeps its tuning");
+        bun.Chain.Kind = "ponytail";
+        Require(Build(Rig(bun), Donor(), null, Reread(first), kinds).Simulators.Single().Chains[0].Dampening == 0.05f,
+            "Hair physics: a bun made a ponytail gets the ponytail preset");
+        var back = Chain(4, "back", new(0, 1.6f, -0.08f), Down, 2, 0.06f);
+        var tuned = Build(Rig(back), Donor());
+        tuned.Simulators[0].Chains[0].Dampening = 0.3f;
+        back.Chain.Kind = "bun";
+        Require(Build(Rig(back), Donor(), null, Reread(tuned), new Dictionary<string, string> { ["j_ex_hair_04_a"] = "back" })
+                .Simulators.Single().Chains[0].Dampening == 0.15f,
+            "Hair physics: a back chain made a bun gets the bun preset");
+    }
+
     private static void BackPresetValues()
     {
         var back = HairPhysicsPresets.For("back");
@@ -666,6 +728,18 @@ internal static class HairPhysicsScenarios
         Require(side.Root == new HairNodePreset(0.01f, 0, 0.01f, 1, 30) && side.Middle == new HairNodePreset(0.02f, 0, 0.005f, 1, 180) &&
                 side.Tip == new HairNodePreset(0.02f, 0.005f, 0.005f, 0.825f, 180),
             "Hair physics: the side preset's nodes are 2 cm, the middle ones don't follow the head");
+    }
+
+    private static void BunPresetValues()
+    {
+        var bun = HairPhysicsPresets.For("bun");
+        Require(bun is { Dampening: 0.15f, ReferenceLength: 0.05f, Friction: HairPhysicsPresets.Friction } &&
+                bun.Root == new HairNodePreset(0.02f, 0, 0.002f, 0, 10, Narrows: false) &&
+                bun.Middle == new HairNodePreset(0.02f, 0.05f, 0.002f, 0, 10, Narrows: false) &&
+                bun.Tip == new HairNodePreset(0.02f, 0.025f, 0.002f, 0, 180),
+            "Hair physics: the bun preset is weightless and pulled to the animated pose, with 10 degree cones");
+        Require(HairPhysicsPresets.Group("bun", true) == 23 && HairPhysicsPresets.Shapes("bun", true).Count == 0,
+            "Hair physics: buns use the back hair row and collide with nothing");
     }
 
     private static void OldTuningTakesNewPresets()

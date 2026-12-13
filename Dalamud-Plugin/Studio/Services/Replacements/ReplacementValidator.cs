@@ -49,6 +49,9 @@ internal static class ReplacementValidator
             if (!seen.Add((option.Serialize().ToLowerInvariant(), path)))
                 issues.Add(new(Severity.Warning, target, $"{who}: replaced twice in {meta.OptionLabel(option)} — only one will be written."));
 
+            if (MadeWithoutFile(replacement))
+                continue;
+
             if (replacement.Authored is { } material)
             {
                 ValidateDyeableMasks(replacement, target, who, issues);
@@ -112,6 +115,16 @@ internal static class ReplacementValidator
         }
         return issues;
     }
+
+    /// <summary>
+    /// What the update writes without a file of the user's (<see cref="ModWriter"/>): a removal, a dummy model, and a set-up
+    /// texture that is a placeholder, a made mask, or a dyeable's index or mask. The rest is checked as a file.
+    /// </summary>
+    internal static bool MadeWithoutFile(Models.Project.ResourceReplacement replacement)
+        => replacement.Removes
+        || replacement.Generated is { Kind: Models.Project.GeneratedKind.DummyModel }
+        || replacement.Generated is { Kind: Models.Project.GeneratedKind.Texture, Slot: { } slot } generated
+           && (generated.Dyeable != null || slot.UseWhiteDummy || slot.UseMadeMask && slot.Type == TextureType.Mask);
 
     /// <summary>
     /// A model whose material slots are pointed elsewhere: only a model has slots, each name has to

@@ -29,6 +29,15 @@ public class MaterialSetup
     /// <summary>Build mode: where its .mtrl files (and its textures, unless put elsewhere) go in the mod — see <see cref="PackPlace"/>. Null goes with the item.</summary>
     public string? Option { get; set; }
 
+    /// <summary>An option's own copy of a material the item has elsewhere (see <see cref="MaterialCopy.IntoPlace"/>): "Use the one underneath" takes it away.</summary>
+    public bool IsOptionCopy { get; set; }
+
+    /// <summary>
+    /// For an option's copy: the place (see <see cref="PackPlace"/>) of the material it was copied from, or read from for one
+    /// read back. A mod window clones the copy from that place's own .mtrl while its own place has none yet.
+    /// </summary>
+    public string? CopiedFrom { get; set; }
+
     /// <summary>
     /// Written with the Translucent flag: the normal's opacity blends instead of being cut off at the
     /// alpha cutoff, for parts that are mostly see-through. Never on skin or stockings (that crashes the game).
@@ -64,6 +73,8 @@ public class MaterialSetup
             Name        = Name,
             ShaderType  = ShaderType,
             Option      = Option,
+            IsOptionCopy = IsOptionCopy,
+        CopiedFrom   = CopiedFrom,
             Translucent = Translucent,
             ShowBackfaces = ShowBackfaces,
             Template    = Template,
@@ -103,7 +114,7 @@ public class MaterialSetup
         return material;
     }
 
-    /// <summary>A gear material made new in the builder starts Translucent and showing its backfaces.</summary>
+    /// <summary>A gear material made new in the builder, set up from a model or matched to vanilla, starts Translucent and showing its backfaces.</summary>
     public static void NewGearDefaults(MaterialSetup material)
     {
         if (!Services.GameNormal.ReadsBlueAsOpacity(material.ShaderType))
@@ -291,6 +302,9 @@ public class TextureSlot
     /// <summary>Build mode: the group whose options a folder of variants becomes, one per image (matched by file name).</summary>
     public Guid? VariantGroup { get; set; }
 
+    /// <summary>Build mode: options that write their own file at this slot's game path, one per place (see <see cref="TextureChange"/>).</summary>
+    public List<TextureChange> Changes { get; set; } = new();
+
     public TextureSlot Clone() => new()
     {
         Option         = Option,
@@ -321,7 +335,39 @@ public class TextureSlot
         DyeableKeepShading    = DyeableKeepShading,
         DyeableMasks          = DyeableMasks.Select(m => m.Clone()).ToList(),
         GreenDirection        = GreenDirection,
+        Changes               = Changes.Select(c => c.Clone()).ToList(),
     };
+
+    /// <summary>
+    /// The slot as an option's <paramref name="change"/> writes it: the change's file in its place, as the texture itself,
+    /// not variants, a placeholder or a texture made from other images. Its compression and green direction stay.
+    /// </summary>
+    public TextureSlot WithChange(TextureChange change)
+    {
+        var changed = Clone();
+        changed.Changes.Clear();
+        changed.Option     = change.Place;
+        changed.SourcePath = change.SourcePath;
+        changed.UseVariants = changed.UseWhiteDummy = false;
+        changed.UseAlphaOverlay = changed.UseMadeMask = changed.UseDiffuseNormal = changed.UseHairDiffuseMask = false;
+        return changed;
+    }
+}
+
+/// <summary>
+/// A texture slot changed in one option: while that option is on, its own file is written at the slot's game path
+/// instead. The slot's material is not copied, so its shader settings stay shared with every option.
+/// </summary>
+[Serializable]
+public class TextureChange
+{
+    /// <summary>The option, as a <see cref="PackPlace"/> ("" for the default files).</summary>
+    public string Place { get; set; } = string.Empty;
+
+    /// <summary>The local image the option writes.</summary>
+    public string SourcePath { get; set; } = string.Empty;
+
+    public TextureChange Clone() => new() { Place = Place, SourcePath = SourcePath };
 }
 
 /// <summary>A region mask of a dyeable diffuse slot: the image and the dye its part takes.</summary>

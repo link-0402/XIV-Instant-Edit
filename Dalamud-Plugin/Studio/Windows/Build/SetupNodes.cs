@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.IO;
 using System.Linq;
 using Dalamud.Bindings.ImGui;
 using InstantEdit.Studio.Models;
@@ -29,8 +30,11 @@ internal sealed record SetupModLinks
     public required Func<PortItem, SetupEffect?> EffectOf { get; init; }
     public required Func<string, bool> Has { get; init; }
 
-    /// <summary>Opens an option (a place of the items) as the mod's files, with the file at the game path picked when it has one.</summary>
-    public required Action<string, string?> GoToPlace { get; init; }
+    /// <summary>Opens a place of the items in the mod window: an option's view of what it changes, the default files' files.</summary>
+    public required Action<string> GoToPlace { get; init; }
+
+    /// <summary>Lets the first place's parts apply over the second's, in the mod's own order and priorities (see <c>ModSession.LetWin</c>).</summary>
+    public required Action<string, string> LetWin { get; init; }
 }
 
 /// <summary>
@@ -45,6 +49,7 @@ internal sealed class SetupNodes
 {
     private const string NodeMenuId  = "##setupnodemenu";
     private const string PlaceMenuId = "##setupnodeplace";
+    private const string BackgroundMenuId = "##setupnodebackground";
 
     /// <summary>A scene is built again after every edit, and this often for files changing on disk.</summary>
     private static readonly TimeSpan RebuildEvery = TimeSpan.FromSeconds(2);
@@ -60,6 +65,7 @@ internal sealed class SetupNodes
     private NodeScene? _scene;
     private string? _sceneSignature;
     private int _sceneRevision = -1;
+    private int _sceneStamp;
     private readonly Stopwatch _sinceBuilt = new();
 
     // What each node shows, until the scene is built again or the folds, the findings or the thumbnail setting change.
@@ -92,6 +98,7 @@ internal sealed class SetupNodes
         _textures = textures;
         _editor   = editor;
         _mod      = mod;
+        Canvas    = new NodeCanvas(host.Configuration);
         _source   = new SetupSource
         {
             ModelFacts   = path => host.ModelFiles.Read(path),
@@ -104,7 +111,7 @@ internal sealed class SetupNodes
     }
 
     /// <summary>The canvas the scenes are drawn on: their folds, shown copies and the "Whole chain" tick.</summary>
-    public NodeCanvas Canvas { get; } = new();
+    public NodeCanvas Canvas { get; }
 
     private bool ShowThumbs => _host.Configuration.ShowThumbnails;
 
@@ -118,17 +125,34 @@ internal sealed class SetupNodes
     public NodeScene ForPlace(string place)
         => Cached(SetupSceneBuilder.PlaceKey(place), () => SetupSceneBuilder.ForPlace(place, _session, _source));
 
+    /// <summary>What an option of the draft could change (<see cref="SetupSceneBuilder.ForOptionView"/>), each group at its first option.</summary>
+    public NodeScene ForOption(string place)
+        => Cached(SetupSceneBuilder.PlaceKey(place), () =>
+        {
+            var precedence = PlacePrecedence.ForDraft(_session.Groups);
+            return SetupSceneBuilder.ForOptionView(place, _session, _source, precedence, precedence.DraftPicks());
+        });
+
+    /// <summary>
+    /// What an option of an open mod could change: the mod's own order and priorities (<paramref name="precedence"/>) with the
+    /// collection's picks (<paramref name="picks"/>). <paramref name="stamp"/> changes whenever either of them does.
+    /// </summary>
+    public NodeScene ForOption(string place, PlacePrecedence precedence, IReadOnlySet<string> picks, int stamp)
+        => Cached(SetupSceneBuilder.PlaceKey(place), () => SetupSceneBuilder.ForOptionView(place, _session, _source, precedence, picks), stamp);
+
     public NodeScene ForGroup(PackGroup group)
         => Cached(SetupSceneBuilder.GroupKey(group.Id), () => SetupSceneBuilder.ForGroup(group, _session, _source));
 
     /// <summary>
-    /// The scene shown, built again when the set-up changed and every few seconds. One built with
-    /// nothing changed keeps the object it had, and with it what the canvas arranged for it.
+    /// The scene shown, built again when the set-up or <paramref name="stamp"/> (what else it is built from) changed, and every
+    /// few seconds. One built with nothing changed keeps the object it had, and with it what the canvas arranged for it.
     /// </summary>
-    private NodeScene Cached(string key, Func<NodeScene> build)
+    private NodeScene Cached(string key, Func<NodeScene> build, int stamp = 0)
     {
-        if (_scene != null && _scene.Key == key && _sceneRevision == _session.Revision && _sinceBuilt.IsRunning && _sinceBuilt.Elapsed < RebuildEvery)
+        if (_scene != null && _scene.Key == key && _sceneRevision == _session.Revision && _sceneStamp == stamp
+            && _sinceBuilt.IsRunning && _sinceBuilt.Elapsed < RebuildEvery)
             return _scene;
+        _sceneStamp = stamp;
 
         var built = build();
         var signature = SetupSceneBuilder.Signature(built);
@@ -190,17 +214,23 @@ internal sealed class SetupNodes
     {
         if (_picked is { } picked && picked.Scene == scene.Key && picked.Selection == _session.Selection && scene.Find(picked.Card) != null)
             return picked.Card;
-        return item != null && _session.Selection is { } selection ? SetupSceneBuilder.Find(scene, selection) : null;
+        return (item != null || scene.Viewed != null && _session.SelectedIn == scene.Viewed) && _session.Selection is { } selection
+            ? SetupSceneBuilder.Find(scene, selection)
+            : null;
     }
 
     /// <summary>
-    /// Picks a node. In an item's set-up that selects what the inspector shows for it; in an option or a
-    /// group the option or group stays selected, and the node is only marked.
+    /// Picks a node. In an item's set-up that selects what the inspector shows for it; in an option's view, its part as the
+    /// option sees it (<see cref="PortSession.SelectIn"/>); in the default files or a group the selection stays, and the node is only marked.
     /// </summary>
     private void Pick(NodeScene scene, PortItem? item, NodeCard card, int row)
     {
         if (item != null)
             _session.Selection = SetupSceneBuilder.SelectionFor(item, scene, card, row, _session);
+        else if (SetupSceneBuilder.PickIn(scene, card, row, _session) is { } pick)
+            _session.SelectIn(pick.Target, pick.Place, pick.From);
+        else if (scene.Viewed is { } viewed)
+            _session.Selection = Target.ForPackOption(viewed);   // a node of no part: the option itself
         _picked = (scene.Key, card.Id, _session.Selection);
     }
 
@@ -219,8 +249,9 @@ internal sealed class SetupNodes
                 Pick(scene, item, clicked, result.ClickedRow ?? -1);
             }
         }
-        else if (scene.Find(result.Navigated ?? result.Dropped) is { } moved)
+        else if (scene.Find(result.Navigated ?? (scene.Viewed == null ? result.Dropped : null)) is { } moved)
         {
+            // In an option's view a drop has picked what it made (OptionDropRule).
             Pick(scene, item, moved, -1);
         }
 
@@ -258,6 +289,8 @@ internal sealed class SetupNodes
                 GoTo(place, chipped);
             else if (chip.Chip.Action == NodeChipAction.ToggleCopies && chipped.CopiesKey is { } copies)
                 Canvas.ShowCopies(scene, copies, !Canvas.ShowsCopies(scene, copies));
+            else if (!ReadOnlyUi.Active && OptionViewCalls.ForChip(chip.Chip, chipped, scene) is { } call)
+                Do(call, chipped);
         }
 
         if (result.AddRow is { } addRow && item != null
@@ -286,7 +319,11 @@ internal sealed class SetupNodes
             _picked = null;
             if (item != null)
                 _session.Selection = new Target(TargetKind.Item, item.Key);
+            else if (scene.Viewed is { } viewed && _session.SelectedIn == viewed)
+                _session.Selection = Target.ForPackOption(viewed);
         }
+        if (result.BackgroundRightClicked && !ReadOnlyUi.Active && SetupActions.ForBackground(scene, _session).Count > 0)
+            _openPopup = BackgroundMenuId;
     }
 
     /// <summary>The removal the Delete key picked, after the question its menu's Remove material asks.</summary>
@@ -340,8 +377,8 @@ internal sealed class SetupNodes
     };
 
     /// <summary>
-    /// Opens the place a node's chip or menu names. An option: the build window's view of it with the
-    /// node's part in view, or in an open mod the option's files. Another item: its set-up, with the part picked.
+    /// Opens the place a node's chip or menu names. An option: its view (the build window's, or an open mod's) with the
+    /// node's part in view. Another item: its set-up, with the part picked.
     /// </summary>
     private void GoTo(NodePlace place, NodeCard card)
     {
@@ -350,11 +387,9 @@ internal sealed class SetupNodes
         if (target.Kind == TargetKind.Option)
         {
             if (_mod != null)
-            {
-                _mod.GoToPlace(target.Option, GamePathOf(card, -1) is { Length: > 0 } path ? path : null);
-                return;
-            }
-            _session.Focus(target);
+                _mod.GoToPlace(target.Option);
+            else
+                _session.Focus(target);
             if (card.Tag is Target part)
                 _carried = (SetupSceneBuilder.PlaceKey(target.Option), part);
             return;
@@ -439,9 +474,14 @@ internal sealed class SetupNodes
         var owner = part.Item;
         var subject = owner.Subject;
         // Files are dropped on a node in its item's own set-up; another item's node, and an option's, only show.
-        bool own = item != null && owner == item && card.Origin != NodeOrigin.Elsewhere;
+        bool own = item != null && owner == item && card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath);
+        // In an option's view a model or a slot from underneath takes a file, which the option then has as its own; so does its own file for a slot.
+        var optionDrop = scene.Viewed is { } viewed && target.Kind is TargetKind.Model or TargetKind.Texture
+                         && (card.Origin == NodeOrigin.Beneath || card.Origin == NodeOrigin.Here && target.Kind == TargetKind.Texture && _session.ChangesIn(target, viewed))
+            ? OptionDropRule(target, viewed)
+            : null;
         var accent = card.Origin == NodeOrigin.Here ? Theme.Accent : (System.Numerics.Vector4?)null;
-        var worst = card.Origin != NodeOrigin.Elsewhere ? PortValidator.WorstUnder(_session.Issues, target) : null;
+        var worst = card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath) ? PortValidator.WorstUnder(_session.Issues, target) : null;
         var issueText = worst != null ? string.Join("\n", _session.Issues.Where(issue => issue.Target.IsWithin(target)).Select(issue => issue.Message)) : null;
         var variantFile = SetupSceneBuilder.VariantFileOf(card, _session);
         // In an option the first node of an item that goes where the item goes drags the whole item to another option.
@@ -462,7 +502,7 @@ internal sealed class SetupNodes
                 return new NodeSpec
                 {
                     Chips = chips, IconColor = accent, DrawThumb = itemIcon, Issue = worst, IssueText = issueText,
-                    Drop = own ? _editor.ModelDropRule(owner, model) : null, AfterButton = drag,
+                    Drop = own ? _editor.ModelDropRule(owner, model) : optionDrop, AfterButton = drag,
                     Tooltip = Lines(gamePath, file),
                 };
             }
@@ -484,7 +524,7 @@ internal sealed class SetupNodes
                 {
                     Chips = chips, IconColor = accent, DrawThumb = ShowThumbs ? Thumb(card, material, slot, variantFile) : null,
                     Issue = worst, IssueText = issueText,
-                    Drop = own && !slot.IsShared ? _textures.DropRule(slot, material) : null, AfterButton = drag,
+                    Drop = own && !slot.IsShared ? _textures.DropRule(slot, material) : optionDrop, AfterButton = drag,
                     Tooltip = Lines(gamePath, from),
                 };
             }
@@ -508,6 +548,31 @@ internal sealed class SetupNodes
                 return new NodeSpec { Chips = chips, IconColor = accent, Issue = worst, IssueText = issueText };
         }
     }
+
+    /// <summary>
+    /// A drop on a node of an option's view (<see cref="OptionViewCalls.Drop"/>): one .mdl becomes the option's own copy of the
+    /// model, fitted as any new model is; one image the option's own file for the slot. What it made is picked in the view.
+    /// </summary>
+    private FileDropRule OptionDropRule(Target target, string place) => new(
+        paths => OptionViewCalls.Drop(target, paths.Files, paths.Folders.Count, _session, place).Why,
+        paths =>
+        {
+            var drop = OptionViewCalls.Drop(target, paths.Files, paths.Folders.Count, _session, place);
+            if (drop.Kind == OptionDropKind.Refused || Resolve(target) is not { } part)
+                return;
+            if (drop.Kind == OptionDropKind.Model)
+            {
+                // An option's copy changes only its file: the item's materials and the other models' links stay as they are.
+                if (_session.ChangeModelIn(part.Item, target.Index, place, drop.File) && _session.Selection is { Kind: TargetKind.Model } copy)
+                    _session.SelectIn(copy, place);   // the copy ChangeModelIn picked
+            }
+            else
+            {
+                _session.ChangeTextureIn(part.Item, target.Index, target.SubIndex, place, drop.File);
+                _session.SelectIn(target, place);
+            }
+            _session.Notify($"{_session.Label(place)} ← {Path.GetFileName(drop.File)}", Severity.Info);
+        });
 
     /// <summary>A texture node's picture: its one variant's image, the game's file for a texture kept from the game, else the slot's own.</summary>
     private Action<float>? Thumb(NodeCard card, MaterialSetup material, TextureSlot slot, string? variantFile)
@@ -598,6 +663,50 @@ internal sealed class SetupNodes
         }
         DrawPlaceMenu(scene);
         DrawNodeMenu(scene, item);
+        DrawBackgroundMenu(scene, item);
+    }
+
+    /// <summary>A right click on the empty canvas: <see cref="SetupActions.ForBackground"/> says what it offers.</summary>
+    private void DrawBackgroundMenu(NodeScene scene, PortItem? item)
+    {
+        if (!ImGui.BeginPopup(BackgroundMenuId))
+            return;
+        List<SetupMenuItem> menu = ReadOnlyUi.Active ? [] : SetupActions.ForBackground(scene, _session);
+        if (menu.Count == 0)
+        {
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+            return;
+        }
+
+        foreach (var entry in menu)
+        {
+            if (entry.Action == SetupAction.Separator)
+            {
+                ImGui.Separator();
+                continue;
+            }
+            bool pressed = ImGui.MenuItem(SetupActions.Label(entry, _session.CopiedMaterial?.Name), string.Empty, false, entry.Enabled);
+            if (entry.Action == SetupAction.PasteMaterialIntoOption && scene.Viewed is { } viewed)
+                Lu.Tooltip(_session.WhyNoPasteInto(viewed) ?? "Pastes a separate copy used only when this option is enabled.");
+            else if (!entry.Enabled)
+                Lu.Tooltip("Copy a material first.");
+            if (!pressed)
+                continue;
+            switch (entry.Action)
+            {
+                case SetupAction.PasteMaterialOnto when item != null:
+                    _editor.RequestPaste(item, -1);
+                    break;
+                case SetupAction.AddMaterial:
+                    _openPopup = PortEditor.AddMaterialPopup;
+                    break;
+                case SetupAction.PasteMaterialIntoOption when scene.Viewed is { } place:
+                    _session.PasteMaterialInto(place);
+                    break;
+            }
+        }
+        ImGui.EndPopup();
     }
 
     /// <summary>What the dot of a socket that starts no wire opens: where the node lives, and the way there.</summary>
@@ -683,6 +792,11 @@ internal sealed class SetupNodes
     /// <summary>Performs a menu entry with the call its tile made (see <see cref="SetupAction"/>).</summary>
     private void Run(SetupMenuItem entry, NodeCard card, int socket, NodeScene scene)
     {
+        if (OptionViewCalls.For(entry, card, scene, _session) is { } call)
+        {
+            Do(call, card);
+            return;
+        }
         var target = SetupActions.SubjectOf(card, socket);
         var part = target is { } named ? Resolve(named) : null;
         int index = target?.Index ?? -1;
@@ -706,6 +820,9 @@ internal sealed class SetupNodes
                 break;
             case SetupAction.PasteMaterial when part is { Material: not null, Texture: null } p:
                 _editor.RequestPaste(p.Item, index);
+                break;
+            case SetupAction.PasteMaterialOnto when part is { Model: not null } p:
+                _editor.RequestPaste(p.Item, -1);
                 break;
             case SetupAction.MoveMaterialUp when part is { Material: not null, Texture: null } p:
                 _session.MoveMaterial(p.Item, index, -1);
@@ -756,6 +873,36 @@ internal sealed class SetupNodes
                 break;
             case SetupAction.Fold or SetupAction.Unfold:
                 Canvas.SetFolded(scene, card, entry.Action == SetupAction.Fold);
+                break;
+        }
+    }
+
+    /// <summary>Makes a call of an option's view: a menu entry or a chip of one of its nodes (<see cref="OptionViewCalls"/>).</summary>
+    private void Do(OptionCall call, NodeCard card)
+    {
+        var part = Resolve(call.Part);
+        switch (call.Kind)
+        {
+            case OptionCallKind.ChangeNow:
+                _session.ChangeIn(call.Part, call.Place);
+                break;
+            case OptionCallKind.PickModelFile when part is { Model: { } model } p:
+                _editor.BrowseModelIn(p.Item, model, call.Place);
+                break;
+            case OptionCallKind.PickTextureFile when part is { Material: { } material, Texture: { } slot } p:
+                _editor.BrowseTextureIn(p.Item, material, slot, call.Place);
+                break;
+            case OptionCallKind.ShowIn when call.To is { } to:
+                GoTo(to, card);
+                break;
+            case OptionCallKind.UseUnderneath:
+                _session.UseUnderneath(call.Part, call.Place);
+                break;
+            case OptionCallKind.LetWin when call.Over is { } over:
+                if (_mod != null)
+                    _mod.LetWin(call.Place, over);
+                else
+                    _session.LetWin(call.Place, over);
                 break;
         }
     }

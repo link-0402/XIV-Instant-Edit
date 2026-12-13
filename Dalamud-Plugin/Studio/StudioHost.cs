@@ -99,6 +99,9 @@ internal sealed class StudioHost : IDisposable
     /// <summary>The effects an item's set-up can take (the game's, the effect libraries', a file on disk); set by the plugin, null until then.</summary>
     public global::InstantEdit.Services.ItemEffects.ItemEffectService? ItemEffects { get; set; }
 
+    /// <summary>The shortcut keys the build window's Undo and Redo read; set by the plugin, null until then.</summary>
+    public global::InstantEdit.Ui.Timeline.ShortcutKeys? Keys { get; set; }
+
     private readonly Func<string> _cacheRoot;
     private readonly Func<ushort?> _playerRace;
     private readonly Func<System.Threading.Tasks.Task<string?>> _redrawPlayer;
@@ -147,6 +150,7 @@ internal sealed class StudioHost : IDisposable
         TextureCacheDirectory = Path.Combine(configDirectory, "studio-texcache");
 
         Pack       = new PortSession(this, new DraftStore(Configuration, () => Builds!.ForgetReport()));   // Builds is assigned on the next line; the callback runs later
+        Pack.KeepUndo();   // the build window's Undo and Redo, kept until the plugin unloads
         Builds     = new BuildController(this, Pack);
         Library    = new ModLibrary(this);
         Thumbnails = new TextureThumbnailCache();
@@ -444,6 +448,9 @@ internal sealed class StudioHost : IDisposable
             _closing.RemoveAt(i);
         }
 
+        // Edits also come from other windows (the stash), and while the build window is closed. The held item's id, not
+        // whether one is held: ImGui hands the focus from one box straight to the next, and those are two steps.
+        Pack.TickUndo(ImGuiP.GetActiveID());
         Pack.FlushIfDue();
         _windows.Draw();
 

@@ -518,12 +518,14 @@ internal sealed class ResourceActions
     /// <summary>
     /// Fills the rows nobody typed into with the game paths the group they go into already uses (see
     /// <see cref="AddPathPattern"/>): by the files' names at once, and for textures the names leave open by
-    /// their look, read in the background. A row the pattern says nothing for goes back to its first guess.
+    /// their look, read in the background. A row the pattern says nothing for takes what the whole mod's paths
+    /// say (<see cref="AddPathPattern.FromMod"/>), else goes back to its first guess.
     /// </summary>
     private void FillFromPattern(PenumbraModMeta meta, string modFolder)
     {
         StopLooks();
         bool distinct = _addMode != AddMode.OwnOptions;
+        var modPaths = AddPathPattern.OfMod(meta);
         var open = new List<(List<PendingAdd> Rows, List<string> Sources, List<PatternPath> Paths, int[] Picked)>();
         foreach (var place in _adds.Where(a => a.GamePath == a.Auto)
                      .GroupBy(a => (Group: PatternGroup(meta, a)?.Id, Option: _addMode == AddMode.PerFile ? a.Option : default)))
@@ -532,8 +534,11 @@ internal sealed class ResourceActions
             var sources = rows.Select(a => a.Source).ToList();
             var paths = place.Key.Group != null && meta.FindGroupView(place.Key.Group) is { } group ? AddPathPattern.Of(meta, group) : new List<PatternPath>();
             var picked = AddPathPattern.ByName(sources, paths, distinct);
+            var left = Enumerable.Range(0, rows.Count).Where(i => picked[i] < 0).ToList();
+            var fromMod = AddPathPattern.FromMod(left.Select(i => sources[i]).ToList(), left.Select(i => rows[i].Guess).ToList(), modPaths,
+                picked.Where(p => p >= 0).Select(p => paths[p].GamePath).ToList(), distinct);
             for (int i = 0; i < rows.Count; i++)
-                rows[i].GamePath = rows[i].Auto = picked[i] >= 0 ? paths[picked[i]].GamePath : rows[i].Guess;
+                rows[i].GamePath = rows[i].Auto = picked[i] >= 0 ? paths[picked[i]].GamePath : fromMod[left.IndexOf(i)];
 
             int textures = Enumerable.Range(0, rows.Count).Count(i => picked[i] < 0 && AddPathPattern.IsTexture(sources[i]));
             if (textures is > 0 and <= MaxLooks && paths.Count(p => AddPathPattern.IsTexture(p.GamePath)) is > 0 and <= MaxLooks)
@@ -868,6 +873,7 @@ internal sealed class ResourceActions
                 {
                     if (id != null)
                     {
+                        ListByOption();
                         _session.Notify($"Created group {name}. Drop files onto it to add options.", Severity.Info);
                         _session.FocusGroup(id);
                     }
@@ -879,6 +885,16 @@ internal sealed class ResourceActions
         if (ImGui.Button("Cancel", new Vector2(Theme.S(100), 0)))
             ImGui.CloseCurrentPopup();
         ImGui.EndPopup();
+    }
+
+    /// <summary>A group was made: listed by item the list shows no groups, so it turns to options, where the new one is.</summary>
+    private void ListByOption()
+    {
+        var cfg = _host.Configuration;
+        if (cfg.ContentsByOption)
+            return;
+        cfg.ContentsByOption = true;
+        cfg.Save();
     }
 
     /// <summary>Pick one (Single) or pick any (Multi), as two radio buttons after a label.</summary>
@@ -1042,7 +1058,7 @@ internal sealed class ResourceActions
         int yours = project.Sidecar.Replacements.Count(r => sets.Contains(OptionRef.Parse(r.Option)));
         DrawRemoveDetails(files, yours);
 
-        if (ConfirmRemove() && Wrote(() => _session.RemoveGroup(group.Id, _removeOptionFiles)))
+        if (ConfirmRemove(RemoveGroupBlock?.Invoke(group.Id)) && Wrote(() => _session.RemoveGroup(group.Id, _removeOptionFiles)))
         {
             _removeGroup = null;
             ImGui.CloseCurrentPopup();
@@ -1062,18 +1078,25 @@ internal sealed class ResourceActions
         ImGui.Spacing();
     }
 
-    /// <summary>A red Remove button and Cancel; true when Remove was clicked (Cancel closes the popup itself).</summary>
-    private bool ConfirmRemove()
+    /// <summary>Why a group can't be removed now (set by the window); null when it can.</summary>
+    public Func<string, string?>? RemoveGroupBlock { get; set; }
+
+    /// <summary>
+    /// A red Remove button and Cancel; true when Remove was clicked (Cancel closes the popup itself). Remove waits while
+    /// <paramref name="block"/> says why.
+    /// </summary>
+    private bool ConfirmRemove(string? block = null)
     {
         // A move worked out by the options' places: none goes until it is in.
         bool moving = _session.IsMoving;
+        var why = moving ? ModEditor.MovingReason : block;
         bool confirmed;
         ImGui.PushStyleColor(ImGuiCol.Text, Theme.Bad);
-        using (Lu.Disabled(moving))
-            confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0)) && !moving;
+        using (Lu.Disabled(why != null))
+            confirmed = ImGui.Button("Remove", new Vector2(Theme.S(110), 0)) && why == null;
         ImGui.PopStyleColor();
-        if (moving)
-            Lu.Tooltip(ModEditor.MovingReason);
+        if (why != null)
+            Lu.Tooltip(why);
         ImGui.SameLine();
         if (ImGui.Button("Cancel", new Vector2(Theme.S(110), 0)))
         {
@@ -1612,6 +1635,8 @@ internal sealed class ResourceActions
                 _session.SetReplacement(PathOf(_adds[i]), made[i], _adds[i].Source, isNew: true);
             var groupName = group?.Name ?? _newGroupName.Trim();
             _session.Notify($"Added {made.Count} option(s) to {groupName}, one per file.", Severity.Info);
+            if (group == null)
+                ListByOption();
             _session.FocusGroup(made[0].Group);
             return true;
         }

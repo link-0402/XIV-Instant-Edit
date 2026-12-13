@@ -995,12 +995,21 @@ public sealed class SettingsWindow : LinkUi.ToolWindow
         if (ImGui.IsItemDeactivatedAfterEdit())
             Save();
         ImGui.SameLine(0, Theme.Gap);
+        var zoom = Studio.Models.Nodes.NodeFit.ClampZoom(studio.NodeZoom);
+        ImGui.SetNextItemWidth(Theme.Scaled(140));
+        if (ImGui.SliderFloat("Node size", ref zoom, Studio.Models.Nodes.NodeFit.MinZoom, Studio.Models.Nodes.NodeFit.MaxZoom, "%.2fx"))
+            studio.NodeZoom = zoom;
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            Save();
+        Lu.Tooltip("Ctrl and the mouse wheel over the nodes also zoom");
+        ImGui.SameLine(0, Theme.Gap);
         if (ImGui.Button("Reset pane sizes"))
         {
             studio.ContentsWidth = Theme.DefaultContentsWidth;
             studio.InspectorWidth = Theme.DefaultInspectorWidth;
             studio.BrowserWidth = Theme.DefaultBrowserWidth;
             studio.TileScale = 1f;
+            studio.NodeZoom = 1f;
             Save();
         }
     }

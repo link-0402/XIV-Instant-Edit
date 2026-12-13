@@ -34,6 +34,7 @@ internal static class ModWriterScenarios
             await ABuildNamesTheModAsTyped(root);                       // writers-7
             await ASwitchedOffVanillaModelLosesItsEqdpBits(root);
             await ABuiltModelsPartTagsBecomeAToggleGroup(root);
+            await ABuildFollowsThePartsSetup(root);
             await MeshesOfOneMaterialCanBePointedApart(root);
             await FittedMaterialsWireTheirDiffuse(root);
             await ItemsShareTheirSameTextures(root);
@@ -268,6 +269,63 @@ internal static class ModWriterScenarios
                 && (int?)group?["DefaultSettings"] == 3,
             "with one option per tag, both on");
         Require(meta["DefaultData"]?["Manipulations"] == null, "and no variant overrides are written for an item without materials");
+    }
+
+    /// <summary>
+    /// A tagged body model built with the user's Parts set-up: the group takes its names and the parts that start on;
+    /// left out, the build writes no group and says nothing of it.
+    /// </summary>
+    private static async Task ABuildFollowsThePartsSetup(string root)
+    {
+        var midF = new RaceGender(PlayerRace.Midlander, PlayerGender.Female);
+        var source = Path.Combine(root, "set_up_top.mdl");
+        File.WriteAllBytes(source, ModCheckFixtures.Mdl(["/mt_c0201e6000_top_a.mtrl"], [
+            new ModCheckFixtures.Mesh(0, new ModCheckFixtures.Submesh("atr_tv_a"), new ModCheckFixtures.Submesh("atr_tv_b", "atr_nv_c")),
+        ]));
+        ModImcOverride Variant(byte variant) => new()
+        {
+            Slot = EquipSlot.Body, SetId = 6000, Variant = variant, DecalId = 0, VfxId = 0, MaterialAnimationId = 0, AttributeMask = 0x3FF, SoundId = 0,
+        };
+        async Task<(BuildReport Report, JsonNode Meta)> Build(string name, PartToggleSetup parts)
+        {
+            var modRoot = Path.Combine(root, name);
+            Directory.CreateDirectory(modRoot);
+            var report = await new BuildJob(new BuildRequest
+            {
+                ModRoot         = modRoot,
+                ModName         = name,
+                DisplayName     = name,
+                PluginDirectory = root,
+                Meta            = new ModMetaInfo(),
+                Items           = new List<ItemBuildRequest>
+                {
+                    new()
+                    {
+                        Subject            = new GearSubject(new GameDataService.GameItem { RowId = 1, Name = "Top", ModelId = 6000, Slot = EquipSlot.Body }),
+                        Models             = new List<RaceModelEntry> { new() { Race = midF.Race, Gender = midF.Gender, SourcePath = source } },
+                        Materials          = new List<MaterialSetup>(),
+                        ModelMaterialSlots = new List<ModelMaterialSlot>(),
+                        NativeRaces        = new HashSet<RaceGender> { midF },
+                        ImcOverrides       = new List<ModImcOverride> { Variant(1), Variant(2) },
+                        Parts              = parts,
+                    },
+                },
+            }).Task;
+            Require(report.FatalError == null, $"a build with a Parts set-up runs ({report.FatalError})");
+            return (report, JsonNode.Parse(File.ReadAllText(Path.Combine(modRoot, name, "meta.json")))!);
+        }
+
+        var (setUp, meta) = await Build("Parts Set Up", new PartToggleSetup { Name = "Layers", Parts = { ["a"] = new PartSetup { Name = "Jacket", Off = true } } });
+        var group = (meta["Groups"] as JsonArray)?.SingleOrDefault();
+        Require((string?)group?["Type"] == "Imc" && (string?)group?["Name"] == "Layers" && (int?)group?["DefaultSettings"] == 2
+                && (group?["Options"] as JsonArray)?.Select(o => ((string?)o?["Name"], (int?)o?["AttributeMask"])).SequenceEqual(new (string?, int?)[] { ("Jacket", 1), ("B", 2) }) == true,
+            $"the group takes the set-up's names, and only the part left on starts on ({group?["Name"]}, {group?["DefaultSettings"]})");
+        Require(setUp.Entries.Any(e => e is { Outcome: BuildOutcome.Ok, Label: "Layers" }) && setUp.Entries.Any(e => e.Label == "Part toggle atr_nv_c"),
+            "the report lists the group under its name, and the tag of another slot");
+
+        var (leftOut, leftMeta) = await Build("Parts Left Out", new PartToggleSetup { LeftOut = true });
+        Require(((leftMeta["Groups"] as JsonArray)?.Count ?? 0) == 0 && leftOut.Entries.All(e => !e.Label.StartsWith("Part toggle", StringComparison.Ordinal) && e.Label != "Top Parts"),
+            $"left out, the build writes no Parts group and no report row of it ({string.Join(", ", leftOut.Entries.Select(e => e.Label))})");
     }
 
     /// <summary>

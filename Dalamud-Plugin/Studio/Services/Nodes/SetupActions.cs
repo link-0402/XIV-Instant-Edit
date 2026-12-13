@@ -44,7 +44,10 @@ internal enum SetupAction
     /// <summary>New: <c>SetupWires.ResetMeshLinks(model)</c>, every mesh back to Automatic; offered while <c>SetupWires.MeshLinksChanged</c>.</summary>
     ResetMeshMaterials,
 
-    /// <summary><c>PortEditor.BrowseTexture(tex, mat)</c>, not on a shared slot; a drop is <c>TextureSlotEditor.DropRule(tex, mat)</c>.</summary>
+    /// <summary>
+    /// <c>PortEditor.BrowseTexture(tex, mat)</c>, not on a shared slot; a drop is <c>TextureSlotEditor.DropRule(tex, mat)</c>. On an
+    /// option's own file for a slot, in its view: <c>PortEditor.BrowseTextureIn</c> (<see cref="OptionViewCalls"/>).
+    /// </summary>
     ChooseSourceImage,
 
     /// <summary><c>PortSession.CopyMaterial(item, index)</c> ("Copy").</summary>
@@ -52,6 +55,18 @@ internal enum SetupAction
 
     /// <summary><c>PortEditor.RequestPaste(item, index)</c>; greyed while <c>PortSession.CopiedMaterial</c> is null.</summary>
     PasteMaterial,
+
+    /// <summary>
+    /// New: <c>PortEditor.RequestPaste(item, -1)</c>, the copied material after the item's others; on a race model and
+    /// the empty canvas of an item's set-up, so an item without materials takes one. Greyed while nothing is copied.
+    /// </summary>
+    PasteMaterialOnto,
+
+    /// <summary>
+    /// New, the empty canvas of an option's view in the build window: <c>PortSession.PasteMaterialInto(place)</c>, the
+    /// copied material as the option's own copy; greyed with <c>PortSession.WhyNoPasteInto</c>.
+    /// </summary>
+    PasteMaterialIntoOption,
 
     /// <summary><c>PortSession.MoveMaterial(item, index, -1)</c>; greyed on the first material.</summary>
     MoveMaterialUp,
@@ -110,6 +125,21 @@ internal enum SetupAction
     /// <summary><c>PackStructureView.AskRemove(group)</c> ("Remove group").</summary>
     RemoveGroup,
 
+    /// <summary>
+    /// New, on a part from underneath in an option's view: gives the option its own (<c>PortSession.ChangeIn</c> for a material
+    /// or the metadata; a model or a texture needs a file first, picked by the page). Greyed with <c>PortSession.WhyNoChangeIn</c>.
+    /// </summary>
+    ChangeInThisOption,
+
+    /// <summary>New, on a part from underneath: the view of the place it comes from (<see cref="SetupMenuItem.Place"/>), with the part in view.</summary>
+    ShowIn,
+
+    /// <summary>New, on an option's own copy of a part: <c>PortSession.UseUnderneath(target, viewed)</c>.</summary>
+    UseUnderneath,
+
+    /// <summary>New, on an option's own part another group's copy applies over: <c>PortSession.LetWin(viewed, winner)</c>.</summary>
+    LetWin,
+
     /// <summary>New: adds the node's copies key to <c>NodeViewState.OpenCopies</c>.</summary>
     ShowEveryCopy,
 
@@ -144,7 +174,15 @@ internal static class SetupActions
         var sections = new List<List<SetupMenuItem>>();
         bool item = scene.Kind == NodeSceneKind.Item;
 
-        if (!item)
+        if (scene.Viewed is { } viewed && card.Origin == NodeOrigin.Beneath && card.Tag is Target under)
+        {
+            // An option's view, a part from underneath: change it here, or see where it comes from.
+            sections.Add([new(SetupAction.ChangeInThisOption, Enabled: session.WhyNoChangeIn(under, viewed) == null)]);
+            sections.Add([new(SetupAction.CopyGamePath)]);
+            if (card.From is { } from)
+                sections.Add([new(SetupAction.ShowIn, from)]);
+        }
+        else if (!item)
         {
             // Options and groups: a node opens in its item's set-up.
             var go = new List<SetupMenuItem>();
@@ -155,6 +193,20 @@ internal static class SetupActions
             if (scene.Kind == NodeSceneKind.Group)
                 go.AddRange(card.Places.Select(place => new SetupMenuItem(SetupAction.GoTo, place)));
             sections.Add(go);
+
+            // An option's view, the option's own copy of a part: take it out, or let it apply over another group's.
+            if (scene.Viewed is { } here && card.Origin == NodeOrigin.Here && card.Tag is Target own)
+            {
+                var change = new List<SetupMenuItem>();
+                bool changes = session.ChangesIn(own, here);
+                if (changes && own.Kind == TargetKind.Texture)
+                    change.Add(new(SetupAction.ChooseSourceImage));   // the option's own file, picked again (OptionViewCalls)
+                if (changes)
+                    change.Add(new(SetupAction.UseUnderneath));
+                if (card.OutrankedBy != null)
+                    change.Add(new(SetupAction.LetWin, card.OnlyIn ?? SetupSceneBuilder.PlaceOf(session, here)));
+                sections.Add(change);
+            }
         }
         else if (card.Origin == NodeOrigin.Elsewhere)
         {
@@ -214,6 +266,19 @@ internal static class SetupActions
                 [new(SetupAction.MoveGroupUp, Enabled: at > 0), new(SetupAction.MoveGroupDown, Enabled: at >= 0 && at < session.Groups.Count - 1)],
                 [new(SetupAction.RemoveGroup)]]);
         }
+        return [];
+    }
+
+    /// <summary>
+    /// A right click on the empty canvas: in an item's set-up that takes materials, paste the copied one and add one; in an
+    /// option's view in the build window, paste the copied one as the option's own copy. Empty elsewhere.
+    /// </summary>
+    public static List<SetupMenuItem> ForBackground(NodeScene scene, PortSession session)
+    {
+        if (scene.Kind == NodeSceneKind.Item && scene.Find(SetupSceneBuilder.AddMaterialId) != null)
+            return Join([[new(SetupAction.PasteMaterialOnto, Enabled: session.CopiedMaterial != null)], [new(SetupAction.AddMaterial)]]);
+        if (scene.Kind == NodeSceneKind.Option && scene.Draft && scene.Viewed is { Length: > 0 } place)
+            return [new(SetupAction.PasteMaterialIntoOption, Enabled: session.WhyNoPasteInto(place) == null)];
         return [];
     }
 
@@ -319,7 +384,8 @@ internal static class SetupActions
                 List<SetupMenuItem> file = [new(SetupAction.Handoff), new(SetupAction.ChooseModelFile)];
                 if (source != null && SetupWires.MeshLinksChanged(item, entry, source))
                     file.Add(new(SetupAction.ResetMeshMaterials));
-                return [[new(SetupAction.CopyGamePath)], file, remove ? [new(SetupAction.RemoveRace)] : []];
+                return [[new(SetupAction.CopyGamePath)], file, [new(SetupAction.PasteMaterialOnto, Enabled: session.CopiedMaterial != null)],
+                    remove ? [new(SetupAction.RemoveRace)] : []];
             }
             case Target { Kind: TargetKind.Material } material when session.FindItem(material.Item) is { } item:
             {
@@ -389,6 +455,8 @@ internal static class SetupActions
         SetupAction.ChooseSourceImage => "Choose source image",
         SetupAction.CopyMaterial      => "Copy",
         SetupAction.PasteMaterial     => copied == null ? "Paste material" : $"Paste \"{copied}\" below",
+        SetupAction.PasteMaterialOnto => copied == null ? "Paste material" : $"Paste \"{copied}\"",
+        SetupAction.PasteMaterialIntoOption => copied == null ? "Paste material" : $"Paste \"{copied}\" here",
         SetupAction.MoveMaterialUp    => "Move up",
         SetupAction.MoveMaterialDown  => "Move down",
         SetupAction.AddTextureSlot    => "Add texture slot",
@@ -407,6 +475,10 @@ internal static class SetupActions
         SetupAction.MoveGroupUp       => "Move group up",
         SetupAction.MoveGroupDown     => "Move group down",
         SetupAction.RemoveGroup       => "Remove group",
+        SetupAction.ChangeInThisOption => "Change in this option",
+        SetupAction.ShowIn            => entry.Place is { } from ? "Show in " + from.Short : "Show where it comes from",
+        SetupAction.UseUnderneath     => "Use the one underneath",
+        SetupAction.LetWin            => entry.Place is { } win ? $"Let {win.Short} win" : "Let this option win",
         SetupAction.ShowEveryCopy     => "Show every option that has it",
         SetupAction.ShowOnlyInUse     => "Show only the one in use",
         SetupAction.Fold              => "Fold",

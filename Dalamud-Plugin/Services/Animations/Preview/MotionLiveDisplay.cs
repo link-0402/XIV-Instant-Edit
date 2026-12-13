@@ -103,12 +103,15 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         baseDiffers || MotionEvaluator.Changes(layers, links) || !excluded.IsDefaultOrEmpty || cuts is { Whole: false } || length != 0;
 
     /// <summary>
-    /// Whether a playing binding's tracks and the decoded motion's agree as far as both go: a save keeps a clip's
-    /// tracks in order, leaves out unticked bones and bones still at the reference, and adds the bones its layers
-    /// moved after them; a motion from Blender adds its own.
+    /// Whether a playing binding's tracks and the decoded motion's agree as far as both go: a save leaves out unticked bones and bones
+    /// still at the reference, and adds the bones its layers moved; a motion from Blender adds its own. A save puts its tracks in bone
+    /// order (since 2026-12-05), so a playing binding in bone order fits whichever tracks it left out or added. A save from before, or of a
+    /// <paramref name="partitioned"/> binding, which keeps its order, keeps the clip's tracks in order and adds its bones after them.
     /// </summary>
-    internal static bool TracksFit(ReadOnlySpan<short> playing, ReadOnlySpan<short> decoded)
+    internal static bool TracksFit(ReadOnlySpan<short> playing, ReadOnlySpan<short> decoded, bool partitioned = false)
     {
+        if (!partitioned && InBoneOrder(playing))
+            return true;
         // The playing tracks the decode has come in its order, decoded tracks a save left out skipped.
         var i = 0;
         for (var j = 0; i < playing.Length && j < decoded.Length; j++)
@@ -121,12 +124,21 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
         return true;
     }
 
+    /// <summary>Whether <paramref name="tracks"/> name their bones in ascending order, as a save writes them.</summary>
+    private static bool InBoneOrder(ReadOnlySpan<short> tracks)
+    {
+        for (var i = 1; i < tracks.Length; i++)
+            if (tracks[i] <= tracks[i - 1])
+                return false;
+        return true;
+    }
+
     /// <summary>
     /// Whether a playing binding is the clip: its tracks fit the decoded motion's, or <paramref name="own"/>, the clip's own
     /// file's, under a motion put in its place (imported, from Blender, a still pose), whose bake may lack a track the clip has.
     /// </summary>
-    internal static bool TracksMatch(ReadOnlySpan<short> playing, ReadOnlySpan<short> decoded, ReadOnlySpan<short> own) =>
-        TracksFit(playing, decoded) || !own.IsEmpty && TracksFit(playing, own);
+    internal static bool TracksMatch(ReadOnlySpan<short> playing, ReadOnlySpan<short> decoded, ReadOnlySpan<short> own, bool partitioned = false) =>
+        TracksFit(playing, decoded, partitioned) || !own.IsEmpty && TracksFit(playing, own, partitioned);
 
     /// <summary>For each of a copy's tracks, its place among the playing binding's tracks, or -1 when that binding has none for its bone.</summary>
     internal static int[] WeightSources(ReadOnlySpan<short> copy, ReadOnlySpan<short> playing)
@@ -598,7 +610,7 @@ internal sealed unsafe class MotionLiveDisplay : IDisposable
             animation->NumberOfFloatTracks != decoded.FloatTracks || !LengthFits(animation->Duration, decoded.Duration, saved))
             return false;
         return TracksMatch(new ReadOnlySpan<short>(binding->TransformTrackToBoneIndices.Data, binding->TransformTrackToBoneIndices.Length),
-            tracks.AsSpan(), own.AsSpan());
+            tracks.AsSpan(), own.AsSpan(), binding->PartitionIndices.Length != 0);
     }
 
     /// <summary>The built copy whose binding <paramref name="binding"/> is, if any.</summary>

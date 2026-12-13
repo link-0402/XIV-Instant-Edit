@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Newtonsoft.Json;
 
 namespace InstantEdit.Studio.Models;
 
@@ -128,6 +129,41 @@ internal sealed class DraftStore : IPackStore
         return changed;
     }
 
+    /// <summary>
+    /// Marks the options' copies of set-ups saved before copies were marked, once. Of the parts of one race or material name,
+    /// the first in the item's own place is the original, else the first in the list (a paste added at the end); the others
+    /// in other places are its copies. A place no longer there counts as the default files, as it did. True (and saved) when it ran.
+    /// </summary>
+    public bool MarkOptionCopies()
+    {
+        if (_settings.OptionCopyLayout >= 1)
+            return false;
+        string Valid(string? place)
+            => PackPlace.TryParse(place, out var g, out var o) && _settings.PackGroups.Find(group => group.Id == g)?.Find(o) != null ? place! : PackPlace.Default;
+        foreach (var key in _settings.ModelsByItem.Keys.Concat(_settings.MaterialsByItem.Keys).Distinct())
+        {
+            var home = Valid(_settings.MetaByItem.GetValueOrDefault(key)?.Option);
+            string PlaceOf(string? option) => option != null ? Valid(option) : home;
+            if (_settings.ModelsByItem.TryGetValue(key, out var models))
+                foreach (var race in models.Where(m => !m.UseVariants || m.UseDummy).GroupBy(m => m.RaceGender))
+                {
+                    var own = race.FirstOrDefault(m => PlaceOf(m.Option) == home) ?? race.First();
+                    foreach (var copy in race.Where(m => PlaceOf(m.Option) != home && PlaceOf(m.Option) != PlaceOf(own.Option)))
+                        copy.IsOptionCopy = true;
+                }
+            if (_settings.MaterialsByItem.TryGetValue(key, out var materials))
+                foreach (var name in materials.GroupBy(m => m.Name, StringComparer.OrdinalIgnoreCase))
+                {
+                    var own = name.FirstOrDefault(m => PlaceOf(m.Option) == home) ?? name.First();
+                    foreach (var copy in name.Where(m => PlaceOf(m.Option) != home && PlaceOf(m.Option) != PlaceOf(own.Option)))
+                        copy.IsOptionCopy = true;
+                }
+        }
+        _settings.OptionCopyLayout = 1;
+        _settings.Save();
+        return true;
+    }
+
     public void Add(uint key)
     {
         if (!Keys.Contains(key))
@@ -179,26 +215,115 @@ internal sealed class DraftStore : IPackStore
     /// <summary>Drops the mod id after a clean build: that mod is changed by opening it, and the next build makes another.</summary>
     public void ForgetModId()
     {
+        if (_settings.ModId is { } id)
+            _spentModIds.Add(id);
         _settings.ModId = null;
         _settings.Save();
     }
+
+    /// <summary>The mod ids clean builds used: an undo never gives one back to the modpack.</summary>
+    private readonly HashSet<Guid> _spentModIds = new();
 
     public void SaveSettings() => _settings.Save();
 
     public void Save(IReadOnlyList<PortItem> items, string modName, string modDescription)
     {
-        foreach (var item in items)
-        {
-            _settings.ModelsByItem[item.Key]             = item.Models.Select(m => m.Clone()).ToList();
-            _settings.MaterialsByItem[item.Key]          = item.Materials.Select(m => m.Clone()).ToList();
-            _settings.ModelMaterialSlotsByItem[item.Key] = item.IdentitySlots();
-            if (item.Meta.IsEmpty) _settings.MetaByItem.Remove(item.Key);
-            else                   _settings.MetaByItem[item.Key] = item.Meta.Clone();
-            if (item.Animation != null)
-                _settings.AnimationsByItem[item.Key] = item.Animation.Clone();
-        }
+        Put(items, _settings.ModelsByItem, _settings.MaterialsByItem, _settings.ModelMaterialSlotsByItem, _settings.MetaByItem, _settings.AnimationsByItem);
         _settings.ModName        = modName;
         _settings.ModDescription = modDescription;
         _settings.Save();
+    }
+
+    /// <summary>Writes every item's set-up into the dictionaries the settings keep them in.</summary>
+    private static void Put(IReadOnlyList<PortItem> items, IDictionary<uint, List<RaceModelEntry>> models, IDictionary<uint, List<MaterialSetup>> materials,
+        IDictionary<uint, List<ModelMaterialSlot>> slots, IDictionary<uint, ItemMeta> metas, IDictionary<uint, AnimationSetup> animations)
+    {
+        foreach (var item in items)
+        {
+            models[item.Key]    = item.Models.Select(m => m.Clone()).ToList();
+            materials[item.Key] = item.Materials.Select(m => m.Clone()).ToList();
+            slots[item.Key]     = item.IdentitySlots();
+            if (item.Meta.IsEmpty) metas.Remove(item.Key);
+            else                   metas[item.Key] = item.Meta.Clone();
+            if (item.Animation != null)
+                animations[item.Key] = item.Animation.Clone();
+        }
+    }
+
+    // ── Undo snapshots ───────────────────────────────────────────────────────
+
+    /// <summary>Written as the plugin's configuration is, so a snapshot holds what a save would.</summary>
+    private static readonly JsonSerializerSettings SnapshotJson = new()
+    {
+        TypeNameHandling = TypeNameHandling.Objects, TypeNameAssemblyFormatHandling = TypeNameAssemblyFormatHandling.Simple,
+    };
+
+    /// <summary>
+    /// The draft as a save of <paramref name="items"/> would leave it in the settings, as text: every set-up kept (also
+    /// of items taken out), the items, groups, name, description and mod id. Not the author, version and website: every
+    /// mod you build shares them, and Settings sets them too, so an undo leaves them alone. Nothing is written.
+    /// The same draft always gives the same text.
+    /// </summary>
+    public string Snapshot(IReadOnlyList<PortItem> items, string modName, string modDescription)
+    {
+        var state = new DraftState
+        {
+            ModelsByItem             = new(_settings.ModelsByItem),
+            MaterialsByItem          = new(_settings.MaterialsByItem),
+            ModelMaterialSlotsByItem = new(_settings.ModelMaterialSlotsByItem),
+            MetaByItem               = new(_settings.MetaByItem),
+            AnimationsByItem         = new(_settings.AnimationsByItem),
+            ModpackItems             = Keys.ToList(),
+            PackGroups               = Groups.ToList(),
+            ModName                  = modName,
+            ModDescription           = modDescription,
+            ModId                    = _settings.ModId,
+        };
+        Put(items, state.ModelsByItem, state.MaterialsByItem, state.ModelMaterialSlotsByItem, state.MetaByItem, state.AnimationsByItem);
+        return JsonConvert.SerializeObject(state, SnapshotJson);
+    }
+
+    /// <summary>
+    /// Puts a <see cref="Snapshot"/> back into the settings: set-ups it doesn't have go, as on <see cref="Reset"/>. A mod id a
+    /// clean build used since is not put back. Not saved: the caller saves once.
+    /// </summary>
+    public void Apply(string snapshot)
+    {
+        var state = JsonConvert.DeserializeObject<DraftState>(snapshot, SnapshotJson)
+                    ?? throw new InvalidOperationException("An undo snapshot could not be read.");
+        Refill(_settings.ModelsByItem, state.ModelsByItem);
+        Refill(_settings.MaterialsByItem, state.MaterialsByItem);
+        Refill(_settings.ModelMaterialSlotsByItem, state.ModelMaterialSlotsByItem);
+        Refill(_settings.MetaByItem, state.MetaByItem);
+        Refill(_settings.AnimationsByItem, state.AnimationsByItem);
+        Keys.Clear();
+        Keys.AddRange(state.ModpackItems);
+        Groups.Clear();
+        Groups.AddRange(state.PackGroups);
+        _settings.ModName        = state.ModName;
+        _settings.ModDescription = state.ModDescription;
+        _settings.ModId          = state.ModId is { } id && _spentModIds.Contains(id) ? null : state.ModId;
+
+        static void Refill<T>(Dictionary<uint, T> into, SortedDictionary<uint, T> from)
+        {
+            into.Clear();
+            foreach (var (key, value) in from)
+                into[key] = value;
+        }
+    }
+
+    /// <summary>The draft's part of the settings, keyed in order so the same draft always reads the same.</summary>
+    private sealed class DraftState
+    {
+        public SortedDictionary<uint, List<RaceModelEntry>> ModelsByItem { get; set; } = new();
+        public SortedDictionary<uint, List<MaterialSetup>> MaterialsByItem { get; set; } = new();
+        public SortedDictionary<uint, List<ModelMaterialSlot>> ModelMaterialSlotsByItem { get; set; } = new();
+        public SortedDictionary<uint, ItemMeta> MetaByItem { get; set; } = new();
+        public SortedDictionary<uint, AnimationSetup> AnimationsByItem { get; set; } = new();
+        public List<uint> ModpackItems { get; set; } = new();
+        public List<PackGroup> PackGroups { get; set; } = new();
+        public string ModName { get; set; } = string.Empty;
+        public string ModDescription { get; set; } = string.Empty;
+        public Guid? ModId { get; set; }
     }
 }

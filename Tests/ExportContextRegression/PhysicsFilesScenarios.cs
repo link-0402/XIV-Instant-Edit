@@ -1,10 +1,12 @@
 using System.Numerics;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using InstantEdit.Services;
 using InstantEdit.Services.History;
 using InstantEdit.Services.PenumbraMods;
 using InstantEdit.Services.Physics;
+using InstantEdit.Studio.Services.Backups;
 using static InstantEdit.TestSupport.Assertions;
 
 /// <summary>
@@ -54,20 +56,362 @@ internal static class PhysicsFilesScenarios
         HistoryUndoesAHairModSave(testRoot);
         HistoryUndoerRefusals(testRoot);
         HistoryUndoesAfterTheOldFilesDelete(testRoot);
+        ResaveBacksUpTheReplacedFile(testRoot);
+        ResaveWithoutACopyStillSaves(testRoot);
+        ResaveRowOrNoRow();
+        ResaveHistoryRow(testRoot);
+        ResaveUndoRestoresFromTheCopy(testRoot);
+        ResaveHistoryUndoesTwoSavesNewestFirst(testRoot);
+        ResaveUndoWithoutItsCopy(testRoot);
+        ResaveCopyLookup(testRoot);
+        ResaveNumbersPastTheFloor(testRoot);
+        ResaveUndoThenCleanUpNeverReusesANumber(testRoot);
+        ResaveOldFileAnotherOptionKeeps(testRoot);
+        ResaveSweepKeepsAFileAnOptionMaps(testRoot);
+        ResaveUndoOverAChangedOldFile(testRoot);
     }
 
     private static readonly DateTimeOffset At = new(2026, 12, 7, 12, 0, 0, TimeSpan.Zero);
 
-    /// <summary> The undoer the plugin wires, with the mod found in <paramref name="root"/> and no Physics window. </summary>
-    private static PhysicsUndoer HistoryUndoer(string root, List<string>? undone = null) => new(
+    /// <summary>
+    /// The undoer the plugin wires, with the mod found in <paramref name="root"/> and no Physics window; a re-save's copy is looked for in
+    /// <paramref name="backups"/> first.
+    /// </summary>
+    private static PhysicsUndoer HistoryUndoer(string root, List<string>? undone = null, string? backups = null) => new(
         // As the plugin's check: only the mod's folder, which nothing undone before it brings back.
         edit => Task.FromResult(Directory.Exists(Path.Combine(root, edit.ModDirectory)) ? null : (string?)"This mod changed. Read your character again."),
         edit =>
         {
-            PhysicsModService.UndoOwnerEdit(Path.Combine(root, edit.ModDirectory), edit);
+            PhysicsModService.UndoOwnerEdit(Path.Combine(root, edit.ModDirectory), edit, backups);
             undone?.Add(edit.NewRelative);
             return Task.FromResult<IReadOnlyList<string>>([]);
         });
+
+    private const string BodyGame = "chara/human/c0801/skeleton/base/b0001/phy_c0801b0001.phyb";
+    private const string FirstBody = "physics/phy_c0801b0001.1.phyb";
+    private const string SecondBody = "physics/phy_c0801b0001.2.phyb";
+    private const string ThirdBody = "physics/phy_c0801b0001.3.phyb";
+
+    /// <summary> A builder mod in a folder of its own whose default option maps the body physics to its first file, holding 1, 2, 3. </summary>
+    private static string BuilderMod(string testRoot, string name)
+    {
+        var folder = Path.Combine(testRoot, "PhysicsResave", name);
+        Directory.CreateDirectory(folder);
+        PhysicsModService.CreatePhysicsModFiles(folder, name, "test", BodyGame, [1, 2, 3]);
+        return folder;
+    }
+
+    /// <summary> The cache folder a test's copies go into, under the suite's test root. </summary>
+    private static string ResaveCache(string testRoot, string name) => Path.Combine(testRoot, "PhysicsResaveCache", name);
+
+    /// <summary> Keeps a copy as the physics builder does: into the cache's backup folder, named by its hash. </summary>
+    private static Func<string, ModFileBackup?> KeepIn(string cache) => path =>
+    {
+        var hash = ModBackupStore.StoreCopy(cache, File.ReadAllBytes(path));
+        return new ModFileBackup(hash, Path.Combine(cache, ModBackupStore.FolderName, hash));
+    };
+
+    /// <summary> A save into the builder mod at <paramref name="folder"/>, as the builder's save writes it, and the edit its history row takes back. </summary>
+    private static (string Relative, PhysicsModReplaced? Replaced, PhysicsOwnerEdit? Edit) Resave(string folder, byte[] bytes, Func<string, ModFileBackup?>? keep,
+        int floor = 0)
+    {
+        var relative = PhysicsModService.UpdateModFiles(ModFileKind.Physics, folder, BodyGame, bytes, keep, out var replaced, floor);
+        var saved = new PhysicsModSaved(Path.GetFileName(folder), Guid.Empty, relative, false, "Test Collection", [], replaced);
+        return (relative, replaced, PhysicsModService.ResaveEdit(saved, BodyGame));
+    }
+
+    /// <summary> The file the builder mod's default option maps the body physics to, with forward slashes. </summary>
+    private static string? BodyMapped(string folder)
+        => JsonNode.Parse(File.ReadAllText(Path.Combine(folder, "meta.json")))!["DefaultData"]!["Files"]![BodyGame]?.GetValue<string>().Replace('\\', '/');
+
+    private static string Hash(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+
+    private static bool SamePath(string a, string b) => string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+    private static void ResaveBacksUpTheReplacedFile(string testRoot)
+    {
+        const string name = "Backs Up";
+        var folder = BuilderMod(testRoot, name);
+        var cache = ResaveCache(testRoot, name);
+        var keep = KeepIn(cache);
+        var calls = new List<(string Path, byte[] Bytes, bool NewThere, string? Mapped)>();
+        var (relative, replaced, edit) = Resave(folder, [4, 5], path =>
+        {
+            calls.Add((path, File.ReadAllBytes(path), File.Exists(InMod(folder, SecondBody)), BodyMapped(folder)));
+            return keep(path);
+        });
+        var oldHash = Hash([1, 2, 3]);
+        Require(calls.Count == 1 && SamePath(calls[0].Path, InMod(folder, FirstBody)) && calls[0].Bytes.SequenceEqual(new byte[] { 1, 2, 3 }) &&
+                !calls[0].NewThere && calls[0].Mapped == FirstBody,
+            "physics re-save: the replaced file is handed to keep before anything is written, with its bytes");
+        Require(relative == SecondBody && BodyMapped(folder) == SecondBody && !File.Exists(InMod(folder, FirstBody)) &&
+                File.ReadAllBytes(InMod(folder, SecondBody)).SequenceEqual(new byte[] { 4, 5 }),
+            "physics re-save: the save maps the new file and deletes the old one");
+        var backup = Path.Combine(cache, ModBackupStore.FolderName, oldHash);
+        Require(replaced is { RelativePath: FirstBody } && replaced.Hash == oldHash && replaced.Backup == backup &&
+                File.ReadAllBytes(backup).SequenceEqual(new byte[] { 1, 2, 3 }),
+            "physics re-save: the save reports the file it replaced, its hash and its copy in the cache");
+        Require(edit is { ModDirectory: name, GamePath: BodyGame, OldRelative: FirstBody, NewRelative: SecondBody, CreatedFile: true, Mappings: null } &&
+                edit.OldHash == oldHash && edit.OldBackup == backup,
+            "physics re-save: its history edit maps the new file back to the replaced one, with the copy");
+    }
+
+    private static void ResaveWithoutACopyStillSaves(string testRoot)
+    {
+        var throwing = BuilderMod(testRoot, "Keep Throws");
+        var (relative, replaced, edit) = Resave(throwing, [4, 5], _ => throw new IOException("The cache folder is gone."));
+        Require(relative == SecondBody && BodyMapped(throwing) == SecondBody && !File.Exists(InMod(throwing, FirstBody)) && replaced is null && edit is null,
+            "physics re-save: a keep that throws doesn't stop the save, which reports nothing replaced and gets no history row");
+        var none = BuilderMod(testRoot, "Keep Gives None");
+        (relative, replaced, edit) = Resave(none, [4, 5], _ => null);
+        Require(relative == SecondBody && BodyMapped(none) == SecondBody && replaced is null && edit is null,
+            "physics re-save: a keep that gives no copy doesn't stop the save, which gets no history row");
+        var without = BuilderMod(testRoot, "Keep Not Asked");
+        (relative, replaced, edit) = Resave(without, [4, 5], null);
+        Require(relative == SecondBody && replaced is null && edit is null, "physics re-save: a save without keep (head tracking) reports nothing replaced");
+    }
+
+    private static void ResaveRowOrNoRow()
+    {
+        var replaced = new PhysicsModReplaced(FirstBody, Hash([1, 2, 3]), @"C:\cache\mod-backups\copy");
+        PhysicsModSaved Saved(bool created, PhysicsModReplaced? what) => new("IE Physics", Guid.Empty, SecondBody, created, "Test Collection", [], what);
+        Require(PhysicsModService.ResaveEdit(Saved(true, replaced), BodyGame) is null,
+            "physics re-save row: a save that made a new mod gets no row");
+        Require(PhysicsModService.ResaveEdit(Saved(false, null), BodyGame) is null,
+            "physics re-save row: a save that replaced no file gets no row");
+        Require(PhysicsModService.ResaveEdit(Saved(false, replaced with { Backup = "" }), BodyGame) is null &&
+                PhysicsModService.ResaveEdit(Saved(false, replaced with { Hash = "" }), BodyGame) is null,
+            "physics re-save row: a save that kept no copy gets no row");
+        Require(PhysicsModService.ResaveEdit(Saved(false, replaced), BodyGame.Replace('/', '\\')) ==
+                new PhysicsOwnerEdit("IE Physics", BodyGame, FirstBody, SecondBody, true, null, replaced.Hash, replaced.Backup),
+            "physics re-save row: a save into the existing mod that replaced a kept file gets a row taking it back");
+    }
+
+    private static void ResaveHistoryRow(string testRoot)
+    {
+        const string name = "Resave Row";
+        var folder = BuilderMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var (_, _, edit) = Resave(folder, [4, 5], KeepIn(ResaveCache(testRoot, name)));
+        var row = HistoryEntries.Physics(edit!, root, name, HistoryImport.HashFile, At);
+        var added = row.Files[0];
+        var old = row.Files.ElementAtOrDefault(1);
+        Require(row is { Source: HistorySource.Physics, Label: HistoryEntries.PhysicsLabel, Files.Count: 2 } && added.RelativePath == SecondBody &&
+                added.BeforeHash.Length == 0 && added.AfterHash == Hash([4, 5]) && added.BackupPath.Length == 0,
+            "physics re-save row: it lists the new file, made by the save");
+        Require(old is not null && old.RelativePath == FirstBody && old.GamePath == BodyGame && old.BeforeHash == Hash([1, 2, 3]) && old.AfterHash.Length == 0 &&
+                old.BackupPath == edit!.OldBackup,
+            "physics re-save row: it lists the replaced file with its hash and copy, deleted by the save");
+        Require(HistoryEntries.PhysicsEditOf(row) == edit, "physics re-save row: the row's record gives back the edit, with the copy");
+
+        // A save into another mod writes its record as before, and a record written before reads the same.
+        const string owner = "Resave Row Owner";
+        var into = PhysicsModService.WriteIntoOwner(OwnerMod(testRoot, owner), owner, HairGame, OldFile, [7, 8, 9, 10]);
+        var intoRow = HistoryEntries.Physics(into, root, owner, HistoryImport.HashFile, At);
+        var legacy = $"{{\"ModDirectory\":\"{owner}\",\"GamePath\":\"{HairGame}\",\"OldRelative\":\"{OldFile}\",\"NewRelative\":\"{into.NewRelative}\",\"CreatedFile\":true,\"Mappings\":null}}";
+        Require(intoRow.Record == legacy && intoRow.Files.All(file => file.BackupPath.Length == 0),
+            $"physics save history: a save into another mod keeps the record it had, without a copy (got {intoRow.Record})");
+        Require(HistoryEntries.PhysicsEditOf(new HistoryEntry { Record = legacy }) is { OldHash: null, OldBackup: null } back && back == into,
+            "physics save history: a record written before re-saves had rows still reads");
+    }
+
+    private static void ResaveUndoRestoresFromTheCopy(string testRoot)
+    {
+        const string name = "Resave Undo";
+        var folder = BuilderMod(testRoot, name);
+        var cache = ResaveCache(testRoot, name);
+        var (_, _, edit) = Resave(folder, [4, 5], KeepIn(cache));
+        PhysicsModService.UndoOwnerEdit(folder, edit!, Path.Combine(cache, ModBackupStore.FolderName));
+        Require(BodyMapped(folder) == FirstBody && File.ReadAllBytes(InMod(folder, FirstBody)).SequenceEqual(new byte[] { 1, 2, 3 }),
+            "physics re-save undo: the replaced file comes back from its copy, mapped again");
+        Require(File.Exists(InMod(folder, SecondBody)) && File.ReadAllBytes(InMod(folder, SecondBody)).SequenceEqual(new byte[] { 4, 5 }),
+            "physics re-save undo: the save's own file stays on disk, unmapped, so its number isn't used again");
+        var (third, _, next) = Resave(folder, [6], KeepIn(cache));
+        Require(third == ThirdBody && BodyMapped(folder) == ThirdBody && !File.Exists(InMod(folder, SecondBody)) && !File.Exists(InMod(folder, FirstBody)) &&
+                next is { OldRelative: FirstBody, NewRelative: ThirdBody },
+            $"physics re-save undo: the next save takes the next number and sweeps the file the undo left (got {third})");
+    }
+
+    private static void ResaveHistoryUndoesTwoSavesNewestFirst(string testRoot)
+    {
+        const string name = "Resave Chain";
+        var folder = BuilderMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        var cache = ResaveCache(testRoot, name);
+        var backups = Path.Combine(cache, ModBackupStore.FolderName);
+        var log = new HistoryLog(null);
+        var (_, _, first) = Resave(folder, [4, 5], KeepIn(cache));
+        var firstRow = log.Add(HistoryEntries.Physics(first!, root, name, HistoryImport.HashFile, At));
+        var (_, _, second) = Resave(folder, [6, 7], KeepIn(cache));
+        var secondRow = log.Add(HistoryEntries.Physics(second!, root, name, HistoryImport.HashFile, At.AddMinutes(1)));
+        // As the plugin's check: the copy in the cache by its hash, else where the save put it.
+        bool BackupExists(HistoryEntry entry, HistoryFile file) =>
+            file.BackupPath.Length > 0 && (File.Exists(Path.Combine(backups, file.BeforeHash)) || File.Exists(file.BackupPath));
+        var undone = new List<string>();
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.Physics] = HistoryUndoer(root, undone, backups) },
+            HistoryImport.HashFile, BackupExists);
+        Require(undo.Plan(secondRow.Id).Verdict == HistoryVerdict.Ready, "physics re-save history: the newest re-save undoes on its own");
+        var plan = undo.Plan(firstRow.Id);
+        Require(plan.Verdict == HistoryVerdict.NeedsChain && plan.Operations.Select(op => op.Entry.Id).SequenceEqual([secondRow.Id, firstRow.Id]),
+            $"physics re-save history: undoing the older re-save needs the newer one undone first (got {plan.Verdict})");
+        var alone = undo.RunAsync(plan, undoChain: false, overwriteChanged: false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(alone.Stopped is not null && alone.Undone == 0 && BodyMapped(folder) == ThirdBody,
+            "physics re-save history: the older row alone isn't undone without the chain");
+        var result = undo.RunAsync(plan, undoChain: true, overwriteChanged: false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(result.Stopped is null && result.Undone == 2 && undone.SequenceEqual([ThirdBody, SecondBody]) &&
+                log.Entries.All(entry => entry.State == HistoryState.Undone),
+            $"physics re-save history: both re-saves are undone, newest first, and marked (got {result.Stopped ?? "no stop"})");
+        Require(BodyMapped(folder) == FirstBody && File.ReadAllBytes(InMod(folder, FirstBody)).SequenceEqual(new byte[] { 1, 2, 3 }) &&
+                File.Exists(InMod(folder, SecondBody)) && File.Exists(InMod(folder, ThirdBody)),
+            "physics re-save history: the first version is mapped again, and the saves' numbered files stay unmapped");
+    }
+
+    private static void ResaveUndoWithoutItsCopy(string testRoot)
+    {
+        const string name = "Resave No Copy";
+        var folder = BuilderMod(testRoot, name);
+        var cache = ResaveCache(testRoot, name);
+        var backups = Path.Combine(cache, ModBackupStore.FolderName);
+        var (_, _, edit) = Resave(folder, [4, 5], KeepIn(cache));
+        var meta = File.ReadAllBytes(Path.Combine(folder, "meta.json"));
+        File.Delete(edit!.OldBackup!);
+        var refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit, backups));
+        Require(refusal == "The previous version's backup is gone." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+                !File.Exists(InMod(folder, FirstBody)),
+            $"physics re-save undo: with its copy gone the undo refuses and changes nothing (got {refusal ?? "no refusal"})");
+        File.WriteAllBytes(edit.OldBackup!, [9, 9]);
+        refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit, backups));
+        Require(refusal == "The previous version's backup is gone." && File.ReadAllBytes(Path.Combine(folder, "meta.json")).SequenceEqual(meta) &&
+                !File.Exists(InMod(folder, FirstBody)),
+            $"physics re-save undo: a copy with other bytes doesn't count (got {refusal ?? "no refusal"})");
+        // The old file is there with its bytes again: nothing needs the copy.
+        File.WriteAllBytes(InMod(folder, FirstBody), [1, 2, 3]);
+        refusal = Refusal(() => PhysicsModService.UndoOwnerEdit(folder, edit, backups));
+        Require(refusal is null && BodyMapped(folder) == FirstBody && File.ReadAllBytes(InMod(folder, FirstBody)).SequenceEqual(new byte[] { 1, 2, 3 }),
+            $"physics re-save undo: an old file that is there with its bytes needs no copy (got {refusal ?? "no refusal"})");
+    }
+
+    private static void ResaveCopyLookup(string testRoot)
+    {
+        var current = Path.Combine(testRoot, "PhysicsResaveLookup", "current");
+        var recordedFolder = Path.Combine(testRoot, "PhysicsResaveLookup", "recorded");
+        Directory.CreateDirectory(current);
+        Directory.CreateDirectory(recordedFolder);
+        byte[] bytes = [1, 2, 3];
+        var hash = Hash(bytes);
+        var inCurrent = Path.Combine(current, hash);
+        var recorded = Path.Combine(recordedFolder, hash);
+        File.WriteAllBytes(inCurrent, bytes);
+        File.WriteAllBytes(recorded, bytes);
+        Require(PhysicsModService.FindBackup(hash, current, recorded) is { } found && found.Path == inCurrent && found.Bytes.SequenceEqual(bytes),
+            "physics re-save copy: the copy in the cache as it is now comes first");
+        File.WriteAllBytes(inCurrent, [9]);
+        Require(PhysicsModService.FindBackup(hash, current, recorded)?.Path == recorded,
+            "physics re-save copy: a copy in the cache with other bytes is passed over for the recorded one");
+        File.Delete(inCurrent);
+        Require(PhysicsModService.FindBackup(hash, current, recorded)?.Path == recorded && PhysicsModService.FindBackup(hash, null, recorded)?.Path == recorded,
+            "physics re-save copy: without one in the cache, the recorded copy is used");
+        File.WriteAllBytes(recorded, [9]);
+        Require(PhysicsModService.FindBackup(hash, current, recorded) is null, "physics re-save copy: no copy with the file's bytes gives none");
+    }
+
+    /// <summary> Adds a single-choice group to the builder mod whose one option maps the body physics to <paramref name="relative"/>. </summary>
+    private static void AddBodyOption(string folder, string groupId, string optionId, string relative)
+    {
+        var path = Path.Combine(folder, "meta.json");
+        var meta = JsonNode.Parse(File.ReadAllText(path))!.AsObject();
+        if (meta["Groups"] is not JsonArray groups)
+            meta["Groups"] = groups = new JsonArray();
+        groups.Add(new JsonObject
+        {
+            ["Id"] = groupId, ["Name"] = "Style " + groups.Count, ["Type"] = "Single",
+            ["Options"] = new JsonArray(new JsonObject
+            {
+                ["Id"] = optionId, ["Name"] = "Kept", ["Files"] = new JsonObject { [BodyGame] = relative.Replace('/', '\\') },
+                ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray(),
+            }),
+        });
+        File.WriteAllText(path, meta.ToJsonString());
+    }
+
+    private static void ResaveNumbersPastTheFloor(string testRoot)
+    {
+        var folder = BuilderMod(testRoot, "Resave Floor");
+        Resave(folder, [4], null);
+        var (third, _, _) = Resave(folder, [5], null);
+        var (next, _, _) = Resave(folder, [6], null, floor: 4);
+        Require(third == ThirdBody && next == "physics/phy_c0801b0001.5.phyb" && BodyMapped(folder) == next &&
+                PhysicsModService.FileNumber(ModFileKind.Physics, next) == 5 && PhysicsModService.FileNumber(ModFileKind.Physics, "physics/notes.phyb") == 0,
+            $"physics re-save: the next number is past both the files on disk and the highest one written before (got {next})");
+    }
+
+    private static void ResaveUndoThenCleanUpNeverReusesANumber(string testRoot)
+    {
+        const string name = "Resave Clean Up";
+        var folder = BuilderMod(testRoot, name);
+        var cache = ResaveCache(testRoot, name);
+        // As the builder keeps it in its settings: the highest number a save wrote.
+        var last = 1;
+        var written = new List<string> { FirstBody };
+        var (saved, _, edit) = Resave(folder, [4, 5], KeepIn(cache), last);
+        written.Add(saved);
+        last = PhysicsModService.FileNumber(ModFileKind.Physics, saved);
+        PhysicsModService.UndoOwnerEdit(folder, edit!, Path.Combine(cache, ModBackupStore.FolderName));
+        // The Mod Browser's check then removes the file the undo left, unused.
+        File.Delete(InMod(folder, saved));
+        var (again, _, _) = Resave(folder, [6, 7], KeepIn(cache), last);
+        written.Add(again);
+        Require(saved == SecondBody && again == ThirdBody && written.Distinct(StringComparer.OrdinalIgnoreCase).Count() == written.Count &&
+                BodyMapped(folder) == ThirdBody,
+            $"physics re-save: save, undo, a clean-up of the left file, save: no number is written twice (got {string.Join(", ", written)})");
+    }
+
+    private static void ResaveOldFileAnotherOptionKeeps(string testRoot)
+    {
+        const string name = "Resave Kept Old";
+        var folder = BuilderMod(testRoot, name);
+        var root = Path.GetDirectoryName(folder)!;
+        AddBodyOption(folder, "5f2a8c41-93d7-4e06-b1c8-7a4e60d2f935", "c8e1b730-4f5a-42d9-8e63-1d9b7f0a2c46", FirstBody);
+        var (_, _, edit) = Resave(folder, [4, 5], KeepIn(ResaveCache(testRoot, name)));
+        var row = HistoryEntries.Physics(edit!, root, name, HistoryImport.HashFile, At);
+        var old = row.Files.ElementAtOrDefault(1);
+        Require(File.Exists(InMod(folder, FirstBody)) && old is not null && old.RelativePath == FirstBody && old.BeforeHash == Hash([1, 2, 3]) &&
+                old.AfterHash == old.BeforeHash && old.BackupPath.Length == 0,
+            "physics re-save row: an old file another option keeps is listed unchanged, without its copy");
+        // Its copy gone, the undo still only maps the old file again.
+        var log = new HistoryLog(null);
+        var added = log.Add(row);
+        var undo = new HistoryUndo(log, new Dictionary<HistorySource, IHistoryUndoer> { [HistorySource.Physics] = HistoryUndoer(root) },
+            HistoryImport.HashFile, (_, file) => file.BackupPath.Length == 0);
+        var plan = undo.Plan(added.Id);
+        var result = undo.RunAsync(plan, undoChain: false, overwriteChanged: false, CancellationToken.None).GetAwaiter().GetResult();
+        Require(plan.Verdict == HistoryVerdict.Ready && result.Stopped is null && BodyMapped(folder) == FirstBody,
+            $"physics re-save history: an undo that only maps the kept file again needs no copy (got {plan.Verdict}, {result.Stopped ?? "no stop"})");
+    }
+
+    private static void ResaveSweepKeepsAFileAnOptionMaps(string testRoot)
+    {
+        var folder = BuilderMod(testRoot, "Resave Sweep Option");
+        const string optional = "physics/phy_c0801b0001.7.phyb";
+        File.WriteAllBytes(InMod(folder, optional), [7]);
+        AddBodyOption(folder, "e4b29d06-71c3-4a58-9f2e-38c0a6d1b597", "0a7f3e92-c815-4d6b-a4f0-6b2d91e8c3a7", optional);
+        var (next, _, _) = Resave(folder, [4, 5], null);
+        Require(next == "physics/phy_c0801b0001.8.phyb" && File.Exists(InMod(folder, optional)) && !File.Exists(InMod(folder, FirstBody)),
+            $"physics re-save: a numbered file a group's option maps stays through the sweep (got {next})");
+    }
+
+    private static void ResaveUndoOverAChangedOldFile(string testRoot)
+    {
+        const string name = "Resave Changed Old";
+        var folder = BuilderMod(testRoot, name);
+        var cache = ResaveCache(testRoot, name);
+        var (_, _, edit) = Resave(folder, [4, 5], KeepIn(cache));
+        // Something wrote other bytes where the old file was; the history keeps a copy of them before it overwrites.
+        File.WriteAllBytes(InMod(folder, FirstBody), [9, 9]);
+        PhysicsModService.UndoOwnerEdit(folder, edit!, Path.Combine(cache, ModBackupStore.FolderName));
+        Require(BodyMapped(folder) == FirstBody && File.ReadAllBytes(InMod(folder, FirstBody)).SequenceEqual(new byte[] { 1, 2, 3 }),
+            "physics re-save undo: an old file holding other bytes gets the copy's bytes back");
+    }
 
     private static string? HistoryRefusal(Func<Task> call)
     {

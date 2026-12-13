@@ -81,20 +81,18 @@ internal static class ToolSetupScenarios
     {
         var manifest = File.ReadAllText(Path.Combine(RepositoryRoot(), "Blender-Addon", "blender_manifest.toml"));
         var minimum = InstalledSoftware.ParseVersion(BlenderSetup.ManifestValue(manifest, "blender_version_min"))!;
-        var limit = InstalledSoftware.ParseVersion(BlenderSetup.ManifestValue(manifest, "blender_version_max"))!;
         Require(BlenderSetup.MinimumVersion == new Version(minimum.Major, minimum.Minor) &&
-                BlenderSetup.VersionLimit == new Version(limit.Major, limit.Minor),
-            "setup's Blender range is the add-on manifest's");
+                BlenderSetup.ManifestValue(manifest, "blender_version_max") == "" && BlenderSetup.VersionLimit is null,
+            "setup's Blender range is the add-on manifest's, with no upper limit");
 
         static BlenderInstall Blender(string version) => new(@"C:\nowhere\blender.exe", version, "");
         var oldest = $"{BlenderSetup.MinimumVersion.Major}.{BlenderSetup.MinimumVersion.Minor}";
-        var first = $"{BlenderSetup.VersionLimit!.Major}.{BlenderSetup.VersionLimit.Minor}";
         Require(Blender("4.4").TooOld && !Blender("4.4").Supported && Blender(oldest).Supported && Blender("5.2").Supported,
             "Blender below the manifest's minimum is too old, the minimum itself is supported");
-        Require(Blender(first).TooNew && Blender("9.0").TooNew && !Blender(first).Supported,
-            "Blender at or past the manifest's exclusive maximum is too new");
+        Require(!Blender("5.3").TooNew && Blender("5.3").Supported && Blender("9.0").Supported,
+            "Blender 5.3 and later are supported");
         Require(BlenderSetup.UnsupportedReason(Blender("4.4")).StartsWith("Too old") &&
-                BlenderSetup.UnsupportedReason(Blender(first)).StartsWith("Too new") &&
+                BlenderSetup.UnsupportedReason(Blender("9.0")) == "" &&
                 BlenderSetup.UnsupportedReason(Blender("5.2")) == "" &&
                 BlenderSetup.UnsupportedReason(Blender("unknown")).Length > 0,
             "unsupported Blenders say why");

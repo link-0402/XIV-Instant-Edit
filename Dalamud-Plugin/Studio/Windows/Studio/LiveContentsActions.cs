@@ -10,6 +10,7 @@ using InstantEdit.Studio.Models.Resources;
 using InstantEdit.Studio.Services;
 using InstantEdit.Studio.Services.Project;
 using InstantEdit.Studio.Windows.Build;
+using InstantEdit.Studio.Windows.Panels;
 using InstantEdit.Studio.Windows.UI;
 
 namespace InstantEdit.Studio.Windows.Studio;
@@ -97,8 +98,9 @@ internal sealed class LiveContentsActions : IContentsActions
         var meta  = _session.Project!.Meta;
         var read  = _store.Read;
         bool reading = _store.Reading, byOption = ByOption;
-        return cache.Get((graph, meta, meta.Revision, read, reading, (_pack.Revision, _pack.Items.Count, byOption, filter, folding.Version)),
-            () => ContentsRows.Live(_pack.Items, read, reading, graph, meta, byOption, filter, folding));
+        var parts = byOption && !reading ? _pack.PartsGroups() : null;
+        return cache.Get((graph, meta, meta.Revision, read, reading, (_pack.Revision, _pack.Items.Count, byOption, filter, folding.Version, parts)),
+            () => ContentsRows.Live(_pack.Items, read, reading, graph, meta, byOption, filter, folding, parts));
     }
 
     public void DrawEmpty(bool filtered)
@@ -136,12 +138,19 @@ internal sealed class LiveContentsActions : IContentsActions
 
     public bool IsPicked(ContentsRow row) => row switch
     {
-        { Kind: ContentsRowKind.Item, Item: { } item }   => _pack.Selection is { } s && s.Item == item.Key,
+        { Kind: ContentsRowKind.Item, Item: { } item }   => _pack.Selection is { } s && s.Item == item.Key && _pack.SelectedIn == null,
         { Kind: ContentsRowKind.Root, Root: { } root }   => _session.Selection is { } s && Contains(root, s),
         { Kind: ContentsRowKind.Place, Place: { } place } => SelectedGroup() == null && SelectedOption() == place.Option,
-        { Kind: ContentsRowKind.Group, Group: { } group } => string.Equals(SelectedGroup(), group.Key, StringComparison.OrdinalIgnoreCase),
+        { Kind: ContentsRowKind.Part, Group: { } group, Part: { } part } => _session.Selection == PartTarget(group, part),
+        // A part picked whose row is gone (its group left out or held back) leaves its group picked.
+        { Kind: ContentsRowKind.Group, Group: { } group } => string.Equals(SelectedGroup(), group.Key, StringComparison.OrdinalIgnoreCase)
+            && !(_session.Selection is { Index: >= 0 } s && group.Parts is { } view && PartsGroupViews.Made(view) && s.Index < view.Parts.Count),
         _ => false,
     };
+
+    /// <summary>One part of a Parts group picked: its group, with the part's position as the index (the group alone has none).</summary>
+    private static Target PartTarget(ContentsGroup group, PartView part)
+        => Target.ForRoot(ResourceGraph.GroupRootId(group.Key)) with { Index = Math.Max(0, PartsGroupViews.IndexOf(group.Parts!, part.Letter)) };
 
     public void Pick(ContentsRow row, bool fromKeys)
     {
@@ -157,6 +166,7 @@ internal sealed class LiveContentsActions : IContentsActions
                 case { Kind: ContentsRowKind.Root, Root: { } root }:    _session.Focus(root.Target); break;
                 case { Kind: ContentsRowKind.Place, Place: { } place }: _session.FocusOption(place.Option!.Value); break;
                 case { Kind: ContentsRowKind.Group, Group: { } group }: _session.FocusGroup(group.Key); break;
+                case { Kind: ContentsRowKind.Part, Group: { } group, Part: { } part }: _session.Focus(PartTarget(group, part)); break;
             }
             return;
         }
@@ -165,6 +175,7 @@ internal sealed class LiveContentsActions : IContentsActions
         Target? next = row switch
         {
             { Kind: ContentsRowKind.Root, Root: { } root }    => root.Target,
+            { Kind: ContentsRowKind.Part, Group: { } group, Part: { } part } => PartTarget(group, part),
             { Kind: ContentsRowKind.Place, Place: { } place } => Target.ForRoot(ResourceGraph.OptionRootId(place.Option!.Value)),
             { Kind: ContentsRowKind.Group, Group: { } group } => Target.ForRoot(ResourceGraph.GroupRootId(group.Key)),
             _                                                 => null,
@@ -265,6 +276,10 @@ internal sealed class LiveContentsActions : IContentsActions
         {
             case { Kind: ContentsRowKind.Item, Item: { } item }:    DrawItem(item, size, indent, picked); break;
             case { Kind: ContentsRowKind.Root, Root: { } root }:    DrawRoot(root, size, picked); break;
+            case { Kind: ContentsRowKind.Group, Group: { Parts: { } view } group }: DrawPartsGroup(group, view, size, picked, folding); break;
+            case { Kind: ContentsRowKind.Part, Group: { Parts: { } view } group, Part: { } part }:
+                PartsGroupTiles.DrawPart(view, part, size, indent, picked, () => _session.Focus(PartTarget(group, part)));
+                break;
             case { Kind: ContentsRowKind.Group, Group: { } group }: DrawGroup(group, size, picked, folding); break;
             case { Kind: ContentsRowKind.Place, Place: { } place }: DrawOption(place, project.Meta, size, indent, picked); break;
         }
@@ -305,6 +320,11 @@ internal sealed class LiveContentsActions : IContentsActions
         }
         if (_pack.PlaceOf(item) == place)
             return;
+        if (_pack.WhyNotPlace(item, place) is { } why)
+        {
+            _session.Notify(why, Severity.Warning);
+            return;
+        }
         _pack.SetPlace(item, place);
         if (option is { } into)
             _session.PlaceAddedItem(subject.Key, into);
@@ -402,6 +422,17 @@ internal sealed class LiveContentsActions : IContentsActions
             _actions.BeginAddToGroup(dropped.Files, group.Id);
         if (result.Moved is { } moved)
             _move.Drop(moved, moveTo);
+    }
+
+    /// <summary>A Parts group made from a model's part tags, in the mod or not yet: one the mod has keeps its group menu.</summary>
+    private void DrawPartsGroup(ContentsGroup row, PartsGroupView view, Vector2 size, bool picked, ContentsFolding folding)
+    {
+        var result = PartsGroupTiles.DrawGroup(row, view, size, picked, folding, () => _session.FocusGroup(row.Key), inMod: row.Mod != null);
+        if (result.RightClicked && row.Mod is { } group)
+        {
+            _menuGroup = group;
+            _openMenu = GroupMenuId;
+        }
     }
 
     private void DrawOption(ContentsPlace place, PenumbraModMeta meta, Vector2 size, float indent, bool picked)
@@ -537,7 +568,16 @@ internal sealed class LiveContentsActions : IContentsActions
                 }
                 if (ImGui.MenuItem("Add files as separate options", string.Empty, false, takes))
                     _actions.BrowseAddToGroup(group.Id);
-                if (ImGui.MenuItem("Rename"))
+                // A Parts group made here is named in its panel, through its items: a rename here would read as changed elsewhere.
+                if (_store.IsMadeHereParts(group.Id))
+                {
+                    if (ImGui.MenuItem("Rename"))
+                    {
+                        _session.FocusGroup(group.Id);
+                        PartsGroupPanel.FocusName(group.Id);
+                    }
+                }
+                else if (ImGui.MenuItem("Rename"))
                     _actions.BeginRenameGroup(group.Id);
                 int groupAt = meta.FindGroupView(group.Id)?.Index ?? -1;
                 MoveItems(groupAt, meta.Groups.Count, delta => _editor.MoveGroup(group.Id, delta));

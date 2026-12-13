@@ -23,7 +23,7 @@ internal static class AnimationFileWriter
             ct.ThrowIfCancellationRequested();
             var label = $"{Path.GetFileName(plan.Source)} ({string.Join(", ", plan.Races.Select(r => $"c{r}"))})";
             step(label);
-            if (!File.Exists(plan.Source))
+            if (BuildPaths.Missing(plan.Source))
             {
                 report.Add(BuildOutcome.Failed, BuildCategory.Animation, label, plan.GamePath, "file not found", source);
                 continue;

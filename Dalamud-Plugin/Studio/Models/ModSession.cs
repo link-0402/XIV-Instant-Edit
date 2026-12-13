@@ -917,6 +917,18 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             Revision++;
     }
 
+    /// <summary>Makes a Single group Multi or the other way round (see <see cref="PenumbraModMeta.SetGroupType"/>); false when nothing changed.</summary>
+    public bool SetGroupType(string groupId, ModGroupType type)
+    {
+        if (Project is not { } project)
+            return false;
+        bool done = false;
+        if (!TryEditStructure(project, meta => done = meta.SetGroupType(groupId, type)) || !done)
+            return false;
+        Revision++;
+        return true;
+    }
+
     /// <summary>
     /// Renames an option. Files written here for it before keep their folder in the mod (named after
     /// the option as it was); only what is written from now on goes under the new name.
@@ -974,6 +986,32 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             }) || !removed)
             return;
         Forget(project, gone, moved, deleteFiles ? files : new List<string>(), view.Name);
+
+        // A group made here (a Parts group) is no longer: otherwise the next update would write it back, or find it changed elsewhere.
+        var sidecar = project.Sidecar;
+        if (sidecar.OwnedGroups.RemoveAll(g => string.Equals(g.Id, view.Id, StringComparison.OrdinalIgnoreCase)) > 0)
+            project.MarkSidecarDirty();
+        if (sidecar.Ledger.Groups.RemoveAll(g => string.Equals(g.Id, view.Id, StringComparison.OrdinalIgnoreCase)) > 0)
+            project.MarkLedgerDirty();
+        GroupsRemoved?.Invoke([view.Id]);
+    }
+
+    /// <summary>Raised once meta.json is written after groups were taken out of the mod here, with their ids.</summary>
+    public event Action<IReadOnlyCollection<string>>? GroupsRemoved;
+
+    /// <summary>
+    /// Whether the option at <paramref name="index"/> of a Multi or Imc group is picked by default (see
+    /// <see cref="PenumbraModMeta.SetOptionDefault"/>); false when nothing changed.
+    /// </summary>
+    public bool SetOptionDefault(string groupId, int index, bool on)
+    {
+        if (Project is not { } project)
+            return false;
+        bool done = false;
+        if (!TryEditStructure(project, meta => done = meta.SetOptionDefault(groupId, index, on)) || !done)
+            return false;
+        Revision++;
+        return true;
     }
 
     /// <summary>
@@ -1023,11 +1061,85 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     }
 
     /// <summary>
-    /// Raised once meta.json is written after options left the mod or changed address: the options that went
-    /// (by their old addresses), and those that moved (old address to new). On a mod without ids a reorder,
-    /// removal, move or merge moves others; a merge raises it once per step, in its order.
+    /// Lets <paramref name="mine"/>'s files apply over <paramref name="over"/>'s, in Penumbra's order inside a mod: its group
+    /// moves to just after that one's and takes that one's priority when it is higher; inside one Multi group its option moves
+    /// to just before that one and takes that one's option priority when it is higher. The moves go one place at a time
+    /// (see <see cref="MoveGroup"/>, <see cref="MoveOption"/>), so what is set up here follows them. False when nothing changed.
     /// </summary>
-    public event Action<IReadOnlyCollection<OptionRef>, IReadOnlyDictionary<OptionRef, OptionRef>>? Readdressed;
+    public bool LetWin(OptionRef mine, OptionRef over)
+    {
+        if (Project is not { } project || mine.IsDefault || over.IsDefault || mine == over
+            || project.Meta.FindGroupView(mine.Group) is not { } group || project.Meta.FindGroupView(over.Group) is not { } theirs)
+            return false;
+        bool changed = false;
+        ModGroupView? GroupAt(int index) => project.Meta.Groups.FirstOrDefault(g => g.Index == index);
+        if (group.Index == theirs.Index)
+        {
+            int at = IndexOf(group, mine), their = IndexOf(group, over);
+            if (at < 0 || their < 0)
+                return false;
+            // Moved up, it sits just before theirs; already before it, theirs stays where it is.
+            int winnerAt = at > their ? their + 1 : their;
+            // Each step looks the option up again by its place: on a mod without ids its address moves with it.
+            for (; at > their; at--)
+            {
+                if (GroupAt(group.Index) is not { } now || !MoveOption(now.Options[at].Ref, -1))
+                    return Changed(changed);
+                changed = true;
+            }
+            if (GroupAt(group.Index) is { } after && winnerAt < after.Options.Count)
+            {
+                var (option, winner) = (after.Options[at].Ref, after.Options[winnerAt].Ref);
+                int priority = project.Meta.OptionPriority(winner);
+                if (priority > project.Meta.OptionPriority(option))
+                    changed |= TryEditStructure(project, meta => meta.SetOptionPriority(option, priority));
+            }
+        }
+        else
+        {
+            int at = group.Index, their = theirs.Index;
+            // Moved down past theirs, it sits just after it, which went one place up; already after it, theirs stays.
+            int winnerAt = at < their ? their - 1 : their;
+            for (; at < their; at++)
+            {
+                if (GroupAt(at) is not { } now || !MoveGroup(now.Id, 1))
+                    return Changed(changed);
+                changed = true;
+            }
+            if (GroupAt(at) is { } mineNow && GroupAt(winnerAt) is { } winner)
+            {
+                int priority = project.Meta.GroupPriority(winner.Id);
+                if (priority > project.Meta.GroupPriority(mineNow.Id))
+                    changed |= TryEditStructure(project, meta => meta.SetGroupPriority(mineNow.Id, priority));
+            }
+        }
+        return Changed(changed);
+
+        bool Changed(bool any)
+        {
+            if (any)
+                Revision++;
+            return any;
+        }
+
+        static int IndexOf(ModGroupView view, OptionRef option)
+        {
+            for (int i = 0; i < view.Options.Count; i++)
+                if (view.Options[i].Ref == option)
+                    return i;
+            return -1;
+        }
+    }
+
+    /// <summary>
+    /// Raised once meta.json is written after options left the mod or changed address: the options that went
+    /// (by their old addresses), those that moved (old address to new), and of those that went the ones whose entries
+    /// joined another option (old address to that option's address now, see <see cref="OptionMove.Joined"/>). On a mod
+    /// without ids a reorder, removal, move or merge moves others; a merge raises it once per step, in its order.
+    /// </summary>
+    public event Action<IReadOnlyCollection<OptionRef>, IReadOnlyDictionary<OptionRef, OptionRef>, IReadOnlyDictionary<OptionRef, OptionRef>>? Readdressed;
+
+    private static readonly IReadOnlyDictionary<OptionRef, OptionRef> NoneJoined = new Dictionary<OptionRef, OptionRef>();
 
     /// <summary>
     /// After options (<paramref name="moved"/>) and groups (<paramref name="groups"/>) changed address without
@@ -1038,7 +1150,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     {
         if (project.ReaddressOptions(moved) is { } error)
             Notify($"{StudioProject.FileName} could not be saved ({error}).", Severity.Warning);
-        Readdressed?.Invoke(Array.Empty<OptionRef>(), moved);
+        Readdressed?.Invoke(Array.Empty<OptionRef>(), moved, NoneJoined);
 
         if (Selection is { Kind: TargetKind.Resource } open)
         {
@@ -1068,7 +1180,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
     {
         var result = project.ForgetOptions(gone, moved, deleteFiles,
             (rel, ex) => StudioServices.Log.Debug(ex, "[Studio] Could not delete {0}", rel));
-        Readdressed?.Invoke(gone, moved);
+        Readdressed?.Invoke(gone, moved, NoneJoined);
 
         // An option addressed by position now names the one that moved up into its place.
         bool Shifted(OptionRef option) => gone.Contains(option) || moved.ContainsKey(option);
@@ -1693,7 +1805,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
                 saveError = ex.Message;   // kept dirty: written with the next flush
             }
         }
-        Readdressed?.Invoke(result.Gone, result.Moved);
+        Readdressed?.Invoke(result.Gone, result.Moved, OptionMove.Joined(plan, result));
         if (saveError == null)
         {
             // Only files the backup holds: a target file changed since the plan stays.
@@ -1785,10 +1897,10 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         // Step by step, as the set-ups followed (see GroupMerge.Retarget).
         foreach (var step in result.Steps)
         {
-            if (step.Join != null && step.Result is { } joined)
-                Readdressed?.Invoke(joined.Gone, joined.Moved);
+            if (step.Join is { } join && step.Result is { } joined)
+                Readdressed?.Invoke(joined.Gone, joined.Moved, OptionMove.Joined(join, joined));
             else
-                Readdressed?.Invoke(Array.Empty<OptionRef>(), step.Moved);
+                Readdressed?.Invoke(Array.Empty<OptionRef>(), step.Moved, NoneJoined);
         }
         if (saveError == null)
         {

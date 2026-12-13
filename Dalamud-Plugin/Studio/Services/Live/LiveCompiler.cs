@@ -25,6 +25,9 @@ internal sealed class LiveCompile
     /// <summary>One recipe per file, by <see cref="WriteConflict.KeyFor"/> of its option and game path.</summary>
     public Dictionary<string, ResourceReplacement> Files { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>The part of the item's set-up each file is made from, by the same key as <see cref="Files"/>.</summary>
+    public Dictionary<string, Target> Parts { get; } = new(StringComparer.Ordinal);
+
     public List<LiveManipulation> Manipulations { get; } = new();
 
     /// <summary>Groups the item owns (its part toggles).</summary>
@@ -41,6 +44,12 @@ internal sealed class LiveCompile
 
     /// <summary>The whole item is held back: nothing of it is saved.</summary>
     public bool HeldWhole { get; set; }
+
+    /// <summary>
+    /// The item's set-up asks for its Parts group and the group can't be made (see <see cref="PartsProblem"/>): the window keeps the
+    /// item as the user has it until that changes, so the tick isn't lost to the next read.
+    /// </summary>
+    public bool PartsRefused { get; set; }
 }
 
 /// <summary>What the compile looks up outside the item's request.</summary>
@@ -72,6 +81,9 @@ internal sealed class LiveCompileInputs
 
     /// <summary>The mod's own part toggle group of each item, by item key (<see cref="ModItems.PartToggles"/>).</summary>
     public IReadOnlyDictionary<uint, string> PartToggles { get; init; } = new Dictionary<uint, string>();
+
+    /// <summary>The names of the mod's other groups a part toggle group can't take, besides <see cref="Groups"/>' (its Imc and Combining groups).</summary>
+    public IReadOnlyCollection<string> TakenNames { get; init; } = Array.Empty<string>();
 }
 
 /// <summary>
@@ -98,7 +110,7 @@ internal static class LiveCompiler
         if (subject is AnimationSubject)
         {
             foreach (var plan in item.AnimationFiles ?? [])
-                Put(inputs.OptionOf(item.Option), plan.GamePath, new ResourceReplacement { SourcePath = plan.Source });
+                Put(inputs.OptionOf(item.Option), plan.GamePath, new ResourceReplacement { SourcePath = plan.Source }, new Target(TargetKind.Item, subject.Key));
             return compile;
         }
 
@@ -110,7 +122,7 @@ internal static class LiveCompiler
                 compile.Held.Add(held[part]);
         }
 
-        bool Put(OptionRef? option, string gamePath, ResourceReplacement recipe)
+        bool Put(OptionRef? option, string gamePath, ResourceReplacement recipe, Target part)
         {
             gamePath = PathNormalizer.GamePath(gamePath);
             if (option is not { } where)
@@ -121,7 +133,9 @@ internal static class LiveCompiler
             }
             recipe.GamePath = gamePath;
             recipe.Option   = where.Serialize();
-            compile.Files.TryAdd(WriteConflict.KeyFor(where, gamePath), recipe);
+            var key = WriteConflict.KeyFor(where, gamePath);
+            if (compile.Files.TryAdd(key, recipe))
+                compile.Parts[key] = part;
             return true;
         }
 
@@ -166,19 +180,19 @@ internal static class LiveCompiler
                         BaseModelPath = basePath,
                         WrittenNames  = item.Materials.Select(m => $"{MaterialNaming.SanitizeFileName(subject.MaterialNameFor(m.Name, materialRace))}.mtrl").ToList(),
                     },
-                });
+                }, modelTarget);
             }
             else if (model.UseVariants)
             {
                 var files = model.VariantPaths.Select((path, index) => (Path: path, Index: index)).Where(v => !string.IsNullOrWhiteSpace(v.Path)).ToList();
                 var placeOf = VariantPlaceOf(inputs, model.VariantGroup, files.Select(f => f.Path).ToList());
                 foreach (var (path, index) in files)
-                    made |= Put(placeOf(path), gamePath, ModelRecipe(item, path, model.VariantLinks(index), materialRace));
+                    made |= Put(placeOf(path), gamePath, ModelRecipe(item, path, model.VariantLinks(index), materialRace), modelTarget);
                 place = item.Option;   // some option of the group is always picked, so the claim goes where the item goes
             }
             else if (!string.IsNullOrWhiteSpace(model.SourcePath))
             {
-                made = Put(inputs.OptionOf(model.Option), gamePath, ModelRecipe(item, model.SourcePath, model.MaterialLinks, materialRace));
+                made = Put(inputs.OptionOf(model.Option), gamePath, ModelRecipe(item, model.SourcePath, model.MaterialLinks, materialRace), modelTarget);
             }
 
             if (made && subject is GearSubject gear && !item.NativeRaces.Contains(model.RaceGender))
@@ -228,7 +242,7 @@ internal static class LiveCompiler
                         continue;
                     var placeOf = VariantPlaceOf(inputs, tex.VariantGroup, images);
                     foreach (var image in images)
-                        Put(placeOf(image), gamePath, new ResourceReplacement { SourcePath = image, Compression = tex.Compression });
+                        Put(placeOf(image), gamePath, new ResourceReplacement { SourcePath = image, Compression = tex.Compression }, texTarget);
                 }
                 else if (tex.UseWhiteDummy || tex.UseMadeMask && tex.Type == TextureType.Mask || !string.IsNullOrWhiteSpace(tex.SourcePath)
                          || makesIndex || shadesMask)
@@ -236,22 +250,35 @@ internal static class LiveCompiler
                     pointed[t] = gamePath;
                     if (texHeld)
                         continue;
-                    // A normal taking the diffuse's alpha reads the shader's opacity, whatever its file.
-                    bool shaderMatters = ShaderMatters(tex) || takesOpacity;
-                    Put(inputs.OptionOf(tex.Option), gamePath, new ResourceReplacement
+                    ResourceReplacement Recipe(TextureSlot slot)
                     {
-                        SourcePath  = tex.SourcePath,
-                        Compression = tex.Compression,
-                        Generated   = new GeneratedFile
+                        // A normal taking the diffuse's alpha reads the shader's opacity, whatever its file.
+                        bool shaderMatters = ShaderMatters(slot) || takesOpacity;
+                        var made = slot.Clone();
+                        made.Changes.Clear();   // each option's change is a recipe of its own, so adding one leaves this one as it was
+                        return new ResourceReplacement
                         {
-                            Kind         = GeneratedKind.Texture,
-                            Slot         = tex.Clone(),
-                            Shader       = shaderMatters ? mat.ShaderType : default,
-                            OpacityScale = shaderMatters && tex.Type == TextureType.Normal ? inputs.OpacityScale(mat) : 1f,
-                            Dyeable      = makesIndex || shadesMask ? dyeable : null,
-                            OpacityFrom  = takesOpacity ? dyeableDiffuse!.SourcePath : string.Empty,
-                        },
-                    });
+                            SourcePath  = slot.SourcePath,
+                            Compression = slot.Compression,
+                            Generated   = new GeneratedFile
+                            {
+                                Kind         = GeneratedKind.Texture,
+                                Slot         = made,
+                                Shader       = shaderMatters ? mat.ShaderType : default,
+                                OpacityScale = shaderMatters && slot.Type == TextureType.Normal ? inputs.OpacityScale(mat) : 1f,
+                                Dyeable      = makesIndex || shadesMask ? dyeable : null,
+                                OpacityFrom  = takesOpacity ? dyeableDiffuse!.SourcePath : string.Empty,
+                            },
+                        };
+                    }
+                    Put(inputs.OptionOf(tex.Option), gamePath, Recipe(tex), texTarget);
+                    // Each option writing its own file here, as a build does (ModBuilder): none for a slot made from the dyeable
+                    // diffuse, which reads no file, nor where the slot itself goes.
+                    if (makesIndex || shadesMask)
+                        continue;
+                    foreach (var change in tex.Changes)
+                        if (!string.Equals(change.Place, tex.Option ?? mat.Option ?? item.Option, StringComparison.OrdinalIgnoreCase))
+                            Put(inputs.OptionOf(change.Place), gamePath, Recipe(tex.WithChange(change)), texTarget);
                 }
             }
         }
@@ -317,6 +344,7 @@ internal static class LiveCompiler
                     {
                         recipe.CloneModMaterial = true;
                         recipe.TemplatePath = from ?? mat.FromMod;
+                        recipe.TemplateOption = mat.CopiedFrom != null ? inputs.OptionOf(mat.CopiedFrom)?.Serialize() : null;
                     }
                     else if (mat.FromGame.Length > 0 && mat.ModShader == mat.ShaderType)
                     {
@@ -329,7 +357,7 @@ internal static class LiveCompiler
                         recipe.CloneGameMaterial = true;
                         recipe.TemplatePath = found.GamePath;
                     }
-                    Put(inputs.OptionOf(mat.Option), gamePath, recipe);
+                    Put(inputs.OptionOf(mat.Option), gamePath, recipe, materialTarget);
                 }
             }
         }
@@ -356,16 +384,21 @@ internal static class LiveCompiler
                 if (held.ContainsKey(effectTarget))
                     Hold(effectTarget, gamePath);
                 else
-                    Put(inputs.OptionOf(item.Option), gamePath, recipe);
+                    Put(inputs.OptionOf(item.Option), gamePath, recipe, effectTarget);
             }
         }
 
         var eqp = item.EqpOverride is { } entry ? [entry] : new List<ModEqpOverride>();
         AddManipulations(compile, inputs.OptionOf(item.Option), subject.DisplayName,
             ModMetaWriter.ManipulationJsons([], item.ImcRows, eqp, item.EstOverrides ?? []));
+        // A place with metadata of its own for the item writes its rows there, over the item's.
+        foreach (var placed in item.MetaInPlaces)
+            AddManipulations(compile, inputs.OptionOf(placed.Place), subject.DisplayName,
+                ModMetaWriter.ManipulationJsons([], [], placed.Eqp is { } own ? [own] : new List<ModEqpOverride>(), placed.Est));
 
-        if (PartToggleGroup(item, inputs) is { } group)
+        if (PartToggleGroup(item, inputs, out bool partsRefused) is { } group)
             compile.Groups.Add(group);
+        compile.PartsRefused = partsRefused;
 
         return compile;
     }
@@ -466,25 +499,25 @@ internal static class LiveCompiler
 
     /// <summary>
     /// The IMC group a build makes for a gear item whose models carry the slot's part tags (see
-    /// <see cref="PartToggleGroups"/>); none when the mod already has a toggle group of its own for the item.
+    /// <see cref="PartToggleGroups"/>), named after the item its model's group is named after; none when the mod already has a
+    /// toggle group of its own for the item. <paramref name="refused"/>: the set-up asks for the group and it can't be made.
     /// </summary>
-    private static ModGroupOut? PartToggleGroup(ItemBuildRequest item, LiveCompileInputs inputs)
+    private static ModGroupOut? PartToggleGroup(ItemBuildRequest item, LiveCompileInputs inputs, out bool refused)
     {
+        refused = false;
         if (item.Subject is not GearSubject gear || item.PartAttributes.Count == 0)
             return null;
+        if (inputs.PartToggles.TryGetValue(gear.Key, out var own)
+            && !(Guid.TryParse(own, out var id) && id == PartToggleGroups.IdFor(gear.Item.Slot, gear.Item.ModelId)))
+            return null;   // the mod's own group: edited in Penumbra, never replaced by one made here
         bool forcesMaterial = item.WritesImc;
         bool inOption = inputs.OptionOf(item.Option) is { IsDefault: false };
-        var names = inputs.Groups.Select(g => g.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var name = $"{gear.DisplayName} Parts";
-        for (int n = 2; names.Contains(name); n++)
-            name = $"{gear.DisplayName} Parts ({n})";
-        var group = PartToggleGroups.Plan(name, gear.Item.Slot, gear.Item.ModelId, item.PartAttributes,
-            item.ImcOverrides, forcesMaterial, inputs.GroupPriority, inOption).Group;
-        if (group == null)
-            return null;
-        if (inputs.PartToggles.TryGetValue(gear.Key, out var own) && !(Guid.TryParse(own, out var id) && id == group.Id))
-            return null;   // the mod's own group: edited in Penumbra, never replaced by one made here
-        return group;
+        var names = inputs.Groups.Select(g => g.Name).Concat(inputs.TakenNames).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var name = PartToggleGroups.GroupName(item.Parts, PartToggleGroups.ItemNameOf(item), names);
+        var plan = PartToggleGroups.Plan(name, gear.Item.Slot, gear.Item.ModelId, item.PartAttributes,
+            item.ImcOverrides, forcesMaterial, inputs.GroupPriority, inOption, item.Parts);
+        refused = plan.Group == null && plan.Kind != PartsProblem.None;
+        return plan.Group;
     }
 
     /// <summary>

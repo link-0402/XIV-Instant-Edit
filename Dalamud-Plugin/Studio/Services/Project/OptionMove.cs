@@ -75,6 +75,15 @@ internal static class OptionMove
 {
     internal const string CantTake = "This group type does not support moves.";
 
+    /// <summary>
+    /// Where the option a move emptied went, by its old address: a whole option's entries joined the target (at its address
+    /// now). An option a file move emptied, and a removed group's other options, went nowhere, so they are not listed.
+    /// </summary>
+    public static IReadOnlyDictionary<OptionRef, OptionRef> Joined(MovePlan plan, MoveResult result)
+        => plan.Source.GamePath == null && result.Gone.Contains(plan.Source.Option)
+            ? new Dictionary<OptionRef, OptionRef> { [plan.Source.Option] = result.Target }
+            : new Dictionary<OptionRef, OptionRef>();
+
     /// <summary>Why it can't be dropped there, or null when it can.</summary>
     public static string? WhyNot(PenumbraModMeta meta, MoveSource source, MoveDrop drop)
     {

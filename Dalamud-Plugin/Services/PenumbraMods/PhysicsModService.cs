@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Dalamud.Plugin.Services;
 using Penumbra.Api.Enums;
@@ -12,9 +14,18 @@ using static InstantEdit.Services.PenumbraMods.ModPaths;
 
 namespace InstantEdit.Services.PenumbraMods;
 
-/// <summary> The physics builder's mod after a save: where it is, the file now mapped, and anything to report. </summary>
+/// <summary>
+/// The physics builder's mod after a save: where it is, the file now mapped, and anything to report. <paramref name="Replaced"/> is the
+/// one file a save into the existing mod replaced and backed up; null for a new mod, or when it replaced none, several or kept no backup.
+/// </summary>
 internal sealed record PhysicsModSaved(string Directory, Guid Identifier, string RelativePath, bool Created, string CollectionName,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings, PhysicsModReplaced? Replaced = null);
+
+/// <summary> A builder mod's file a save replaced: its mod-relative path with forward slashes, its SHA256 hex and its backup's full path. </summary>
+internal sealed record PhysicsModReplaced(string RelativePath, string Hash, string Backup);
+
+/// <summary> A copy a save kept of a file before replacing it: the file's SHA256 hex and the copy's full path. </summary>
+internal sealed record ModFileBackup(string Hash, string Path);
 
 /// <summary>
 /// A physics file saved into the mod it came from: the mod's folder, the game path, and the mod-relative
@@ -22,9 +33,14 @@ internal sealed record PhysicsModSaved(string Directory, Guid Identifier, string
 /// <paramref name="CreatedFile"/> says the save wrote the new file where none was, so an undo may delete it.
 /// A save into a hair's mod (<see cref="PhysicsModService.WriteIntoHairMod"/>) has no one old file: <paramref name="Mappings"/>
 /// holds each mapping it set and what that held before.
+/// A save into one of the builder's own mods that replaced a version (<see cref="PhysicsModService.ResaveEdit"/>) has
+/// <paramref name="OldHash"/>, the old file's SHA256 hex, and <paramref name="OldBackup"/>, where its copy was kept: the save deleted
+/// the old file, so its undo writes it back from the copy, and keeps the new file (its number is never used again).
 /// </summary>
 internal sealed record PhysicsOwnerEdit(string ModDirectory, string GamePath, string OldRelative, string NewRelative, bool CreatedFile,
-    IReadOnlyList<PhysicsHairMapping>? Mappings = null);
+    IReadOnlyList<PhysicsHairMapping>? Mappings = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OldHash = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OldBackup = null);
 
 /// <summary> A game path mapping a hair save set in one option (<see cref="EstEntryService.EstContainers"/> key): <paramref name="Old"/> is the file it held, null when it was added. </summary>
 internal sealed record PhysicsHairMapping(string Container, string Key, string? Old);
@@ -65,18 +81,26 @@ internal sealed class PhysicsModService
 
     /// <inheritdoc cref="SaveFileModAsync"/>
     internal Task<PhysicsModSaved> SavePhysicsModAsync(string? directory, Guid identifier, string name, string description,
-        string gamePath, byte[] bytes, int objectIndex, CancellationToken token)
-        => SaveFileModAsync(ModFileKind.Physics, directory, identifier, name, description, gamePath, bytes, objectIndex, token);
+        string gamePath, byte[] bytes, int objectIndex, CancellationToken token, Func<string, ModFileBackup?>? keep = null, int floor = 0)
+        => SaveFileModAsync(ModFileKind.Physics, directory, identifier, name, description, gamePath, bytes, objectIndex, token, keep, floor);
+
+    /// <summary> The version number of a saved copy's relative path ("physics/phy_c0801b0001.3.phyb" is 3), or 0 when it has none. </summary>
+    internal static int FileNumber(ModFileKind kind, string relative)
+        => FileVersion(kind).Match(Path.GetFileName(relative)) is { Success: true } match &&
+           int.TryParse(match.Groups["n"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number)
+            ? number
+            : 0;
 
     /// <summary>
     /// Writes <paramref name="bytes"/> as the file for <paramref name="gamePath"/> into the mod
     /// at <paramref name="directory"/> when it is still the mod with <paramref name="identifier"/>, or
     /// into a new mod named <paramref name="name"/> otherwise (refused when another mod has that name). Then reloads or adds the mod and enables
     /// it one above the highest other enabled mod in the collection of the object at <paramref name="objectIndex"/>.
-    /// Doesn't redraw.
+    /// Doesn't redraw. A save into the existing mod first hands the file it replaces to <paramref name="keep"/>, and numbers its file
+    /// after <paramref name="floor"/> too (<see cref="UpdateModFiles(ModFileKind, string, string, byte[], Func{string, ModFileBackup?}?, out PhysicsModReplaced?, int)"/>).
     /// </summary>
     internal async Task<PhysicsModSaved> SaveFileModAsync(ModFileKind kind, string? directory, Guid identifier, string name, string description,
-        string gamePath, byte[] bytes, int objectIndex, CancellationToken token)
+        string gamePath, byte[] bytes, int objectIndex, CancellationToken token, Func<string, ModFileBackup?>? keep = null, int floor = 0)
     {
         gamePath = NormalizeGamePath(gamePath);
         if (!IsSafeGameResourcePath(gamePath, kind.Extension) || bytes.Length == 0 || bytes.Length > kind.MaxBytes)
@@ -88,6 +112,7 @@ internal sealed class PhysicsModService
         string modDirectory;
         string relative;
         bool created;
+        PhysicsModReplaced? replaced = null;
         await _exportGate.WaitAsync(token).ConfigureAwait(false);
         try
         {
@@ -103,7 +128,7 @@ internal sealed class PhysicsModService
             if (FindPhysicsModFolder(root, directory, identifier, listed?.Keys) is { } existing)
             {
                 modDirectory = existing;
-                relative = UpdateModFiles(kind, Path.Combine(root, existing), gamePath, bytes);
+                relative = UpdateModFiles(kind, Path.Combine(root, existing), gamePath, bytes, keep, out replaced, floor);
                 created = false;
             }
             else
@@ -155,8 +180,19 @@ internal sealed class PhysicsModService
         if (!configure.Success)
             warnings.Add(configure.Message);
         warnings.AddRange(configure.WarningList);
-        return new PhysicsModSaved(modDirectory, newIdentifier, relative, created, collection.Name, warnings);
+        return new PhysicsModSaved(modDirectory, newIdentifier, relative, created, collection.Name, warnings, replaced);
     }
+
+    /// <summary>
+    /// The edit a save history row takes back for a builder save into <paramref name="gamePath"/>: the save replaced one backed-up file in
+    /// the existing mod, so its undo writes that file back from the copy and maps it again. Null for a save that made a new mod, or that
+    /// replaced no file or kept no copy of it: such a save gets no row.
+    /// </summary>
+    internal static PhysicsOwnerEdit? ResaveEdit(PhysicsModSaved saved, string gamePath)
+        => saved.Created || saved.Replaced is not { Hash.Length: > 0, Backup.Length: > 0, RelativePath.Length: > 0 } replaced
+            ? null
+            : new PhysicsOwnerEdit(saved.Directory, NormalizeGamePath(gamePath), replaced.RelativePath, ModRelative(saved.RelativePath), true,
+                OldHash: replaced.Hash, OldBackup: replaced.Backup);
 
     /// <summary>
     /// Drops <paramref name="gamePath"/> from the mod at <paramref name="directory"/> (followed by its identifier when renamed)
@@ -246,8 +282,11 @@ internal sealed class PhysicsModService
         return (edit, reload is null ? [] : [reload.Message]);
     }
 
-    /// <summary> Puts the mod's old file back (<see cref="UndoOwnerEdit"/>) and reloads the mod in Penumbra. Doesn't redraw. </summary>
-    internal async Task<IReadOnlyList<string>> UndoOwnerAsync(PhysicsOwnerEdit edit)
+    /// <summary>
+    /// Puts the mod's old file back (<see cref="UndoOwnerEdit"/>) and reloads the mod in Penumbra. Doesn't redraw.
+    /// <paramref name="backupFolder"/> is the cache's backup folder as it is now, where a re-save's copy is looked for first.
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> UndoOwnerAsync(PhysicsOwnerEdit edit, string? backupFolder = null)
     {
         if (!IsSafeModName(edit.ModDirectory))
             throw new IOException(OwnerChanged);
@@ -259,7 +298,7 @@ internal sealed class PhysicsModService
             var folder = Path.Combine(CheckedModRoot(directory), edit.ModDirectory);
             if (!Directory.Exists(folder))
                 throw new IOException(OwnerChanged);
-            UndoOwnerEdit(folder, edit);
+            UndoOwnerEdit(folder, edit, backupFolder);
         }
         finally
         {
@@ -324,20 +363,38 @@ internal sealed class PhysicsModService
 
     /// <inheritdoc cref="UpdatePhysicsModFiles"/>
     internal static string UpdateModFiles(ModFileKind kind, string folder, string gamePath, byte[] bytes)
+        => UpdateModFiles(kind, folder, gamePath, bytes, null, out _);
+
+    /// <summary>
+    /// Maps <paramref name="gamePath"/> to a new file in the mod's default option, numbered after the mod's files for it on disk, and
+    /// deletes the kind's files the mapping held before and the other numbered files of the game path's name that nothing maps any more
+    /// (an undo leaves its save's file: the game keeps a path's file once loaded, so a number is never written twice).
+    /// Before writing anything, each file the mapping held that is in the mod goes to <paramref name="keep"/>, which copies it and gives
+    /// the copy, or null. A <paramref name="keep"/> that throws or gives null never stops the save. <paramref name="replaced"/> is the file
+    /// replaced when the mapping held exactly one and <paramref name="keep"/> copied it; null otherwise. The new number is also past
+    /// <paramref name="floor"/>, the highest a save wrote into the mod before, so a file deleted since (a Mod Browser clean-up of what an
+    /// undo left) doesn't bring its number back.
+    /// </summary>
+    internal static string UpdateModFiles(ModFileKind kind, string folder, string gamePath, byte[] bytes, Func<string, ModFileBackup?>? keep,
+        out PhysicsModReplaced? replaced, int floor = 0)
     {
         // meta.json is read and written as one step under the gate Studio's writers take too; the one
         // file written in between is small.
         lock (Studio.Services.Project.ModFiles.Gate)
-            return UpdateModFilesLocked(kind, folder, gamePath, bytes);
+            return UpdateModFilesLocked(kind, folder, gamePath, bytes, keep, out replaced, floor);
     }
 
-    private static string UpdateModFilesLocked(ModFileKind kind, string folder, string gamePath, byte[] bytes)
+    private static string UpdateModFilesLocked(ModFileKind kind, string folder, string gamePath, byte[] bytes, Func<string, ModFileBackup?>? keep,
+        out PhysicsModReplaced? replaced, int floor)
     {
         var meta = LoadV4ModMetadata(folder);
         if (meta["DefaultData"] is not JsonObject defaults)
             meta["DefaultData"] = defaults = new JsonObject { ["FileSwaps"] = new JsonObject(), ["Manipulations"] = new JsonArray() };
         if (defaults["Files"] is not JsonObject files)
             defaults["Files"] = files = new JsonObject();
+
+        var previous = files.Where(pair => SameGamePath(pair.Key, gamePath)).Select(pair => (pair.Key, Value: JsonString(pair.Value))).ToList();
+        replaced = keep is null ? null : KeepPrevious(folder, previous.Select(pair => pair.Value), keep);
 
         var kindFolder = Path.Combine(folder, kind.Folder);
         var stem = Path.GetFileNameWithoutExtension(gamePath);
@@ -346,17 +403,65 @@ internal sealed class PhysicsModService
             ? Directory.EnumerateFiles(kindFolder, stem + ".*" + kind.Extension).Select(file => version.Match(Path.GetFileName(file)))
                 .Where(match => match.Success).Select(match => int.Parse(match.Groups["n"].Value, CultureInfo.InvariantCulture)).DefaultIfEmpty(0).Max()
             : 0;
-        var relative = RelativePath(kind, gamePath, used + 1);
+        var relative = RelativePath(kind, gamePath, Math.Max(used, floor) + 1);
         WriteModFile(kind, folder, relative, bytes);
 
-        var previous = files.Where(pair => SameGamePath(pair.Key, gamePath)).Select(pair => (pair.Key, Value: JsonString(pair.Value))).ToList();
         foreach (var (key, _) in previous)
             files.Remove(key);
         files[gamePath] = relative.Replace('/', '\\');
         TouchV4ModMetadata(meta);
         WriteJsonAtomic(Path.Combine(folder, "meta.json"), meta);
-        DeleteUnmapped(kind, folder, meta, previous.Select(pair => pair.Value));
+        DeleteUnmapped(kind, folder, meta, previous.Select(pair => pair.Value).Concat(NumberedFiles(kind, folder, stem)));
         return relative;
+    }
+
+    /// <summary>
+    /// Hands each file of <paramref name="values"/> (relative paths a mapping held) that is in the mod to <paramref name="keep"/>; the one
+    /// replaced when they name exactly one file and it was kept, else null. A <paramref name="keep"/> that throws counts as not kept.
+    /// </summary>
+    private static PhysicsModReplaced? KeepPrevious(string folder, IEnumerable<string?> values, Func<string, ModFileBackup?> keep)
+    {
+        var distinct = values.OfType<string>().Select(ModRelative).Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        PhysicsModReplaced? kept = null;
+        foreach (var relative in distinct)
+        {
+            ModFileBackup? copy;
+            try
+            {
+                if (InFolder(folder, relative) is not { } path || !File.Exists(path) || (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                    continue;
+                copy = keep(path);
+            }
+            catch (Exception)
+            {
+                // The save goes ahead without a copy, so without a history row.
+                copy = null;
+            }
+            if (copy is { Hash.Length: > 0, Path.Length: > 0 })
+                kept = new PhysicsModReplaced(relative, copy.Hash, copy.Path);
+        }
+        return distinct.Count == 1 ? kept : null;
+    }
+
+    /// <summary> The kind's numbered files of <paramref name="stem"/> in the mod ("physics/phy_c0801b0001.3.phyb"), as relative paths. </summary>
+    private static IEnumerable<string> NumberedFiles(ModFileKind kind, string folder, string stem)
+    {
+        var kindFolder = Path.Combine(folder, kind.Folder);
+        if (!Directory.Exists(kindFolder))
+            return [];
+        var version = FileVersion(kind);
+        try
+        {
+            return Directory.EnumerateFiles(kindFolder, stem + ".*" + kind.Extension).Select(Path.GetFileName).OfType<string>()
+                .Where(name => version.Match(name) is { Success: true } match &&
+                               string.Equals(name, stem + "." + match.Groups["n"].Value + kind.Extension, StringComparison.OrdinalIgnoreCase))
+                .Select(name => kind.Folder + "/" + name)
+                .ToList();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
     }
 
     /// <summary>
@@ -489,14 +594,22 @@ internal sealed class PhysicsModService
     /// Points the options that map the edit's game path to its new file back at the old one, and deletes the new file when
     /// the save created it and nothing maps it any more. Refused, changing nothing, when the old file is gone or no option
     /// maps the new file now. A save into a hair's mod gets each mapping it set back as it was, or removed where it added one.
+    /// A re-save into a builder mod (<see cref="PhysicsOwnerEdit.OldHash"/>) first writes the old file back from its copy when it is
+    /// gone or holds other bytes, and keeps the new file (<see cref="UndoResave"/>); <paramref name="backupFolder"/> is where its
+    /// copy is looked for first.
     /// </summary>
-    internal static void UndoOwnerEdit(string folder, PhysicsOwnerEdit edit)
+    internal static void UndoOwnerEdit(string folder, PhysicsOwnerEdit edit, string? backupFolder = null)
     {
         lock (Studio.Services.Project.ModFiles.Gate)
         {
             if (edit.Mappings is { } set)
             {
                 UndoHairModEdit(folder, edit, set);
+                return;
+            }
+            if (edit.OldHash is { } oldHash)
+            {
+                UndoResave(folder, edit, oldHash, backupFolder);
                 return;
             }
             if (InFolder(folder, edit.OldRelative) is not { } old || !File.Exists(old))
@@ -514,6 +627,73 @@ internal sealed class PhysicsModService
                 return;
             DeleteCreated(folder, added);
         }
+    }
+
+    /// <summary>
+    /// Takes back a re-save into a builder mod: writes the old file back from its copy when it is gone or holds other bytes than
+    /// <paramref name="oldHash"/>, then points the options that map the game path to the new file back at it. The new file stays: the game
+    /// keeps a path's file once loaded, so its number must not come back with other bytes (the next save sweeps it). Refused, changing
+    /// nothing, when no option maps the new file now or the copy the restore needs is gone. Caller holds the gate.
+    /// </summary>
+    private static void UndoResave(string folder, PhysicsOwnerEdit edit, string oldHash, string? backupFolder)
+    {
+        if (InFolder(folder, edit.OldRelative) is not { } old)
+            throw new IOException("The previous file is missing.");
+        var meta = LoadV4ModMetadata(folder);
+        var mappings = OwnerMappings(meta, edit.GamePath, edit.NewRelative);
+        if (mappings.Count == 0)
+            throw new IOException(OwnerChanged);
+        byte[]? restore = null;
+        if (!string.Equals(HashOf(old), oldHash, StringComparison.OrdinalIgnoreCase))
+            restore = (FindBackup(oldHash, backupFolder, edit.OldBackup) ?? throw new IOException("The previous version's backup is gone.")).Bytes;
+        var created = restore != null && !File.Exists(old);
+        try
+        {
+            if (restore != null)
+                WriteModFile(ModFileKind.Physics, folder, ModRelative(edit.OldRelative), restore);
+            foreach (var (files, key) in mappings)
+                files[key] = ModRelative(edit.OldRelative).Replace('/', '\\');
+            TouchV4ModMetadata(meta);
+            WriteJsonAtomic(Path.Combine(folder, "meta.json"), meta);
+        }
+        catch
+        {
+            // Nothing maps the restored file without the new meta.json.
+            if (created)
+                DeleteCreated(folder, old);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// A re-save's copy of the file it replaced, with the path it was read from: by <paramref name="hash"/> in <paramref name="backupFolder"/>
+    /// (the cache's backup folder as it is now), else at <paramref name="recorded"/> (where the save kept it). Only bytes whose SHA256 hex is
+    /// <paramref name="hash"/> count; null when neither has them.
+    /// </summary>
+    internal static (string Path, byte[] Bytes)? FindBackup(string hash, string? backupFolder, string? recorded)
+    {
+        if (hash.Length == 0)
+            return null;
+        foreach (var path in new[] { string.IsNullOrEmpty(backupFolder) ? null : Path.Combine(backupFolder, hash), recorded })
+        {
+            if (string.IsNullOrEmpty(path))
+                continue;
+            try
+            {
+                var bytes = File.ReadAllBytes(path);
+                if (string.Equals(Convert.ToHexString(SHA256.HashData(bytes)), hash, StringComparison.OrdinalIgnoreCase))
+                    return (path, bytes);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return null;
+    }
+
+    /// <summary> A file's SHA256 hex, or "" when it is absent or can't be read. </summary>
+    private static string HashOf(string path)
+    {
+        try { return File.Exists(path) ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))) : string.Empty; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return string.Empty; }
     }
 
     /// <summary>

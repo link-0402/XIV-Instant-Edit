@@ -23,7 +23,7 @@ from .animation import GAME_TO_BLENDER
 RIG_PROPERTY = "xiv_hair_rig"
 BONE_PREFIX = "j_ex_hair_"
 # The plugin's checks (HairSkeletonRequest.Validate), repeated here to name what fails.
-CHAIN_KINDS = ("bangs", "side", "back", "ponytail")
+CHAIN_KINDS = ("bangs", "side", "back", "ponytail", "bun")
 MAX_RIG_BONES = 64
 _BONE_NAME = re.compile(r"j_ex_hair_[0-9]{2}_[a-z]")
 # The vanilla hair skeleton's bones. A rig points the EST entry at its own skeleton, so they don't load.

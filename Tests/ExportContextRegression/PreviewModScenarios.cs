@@ -185,6 +185,172 @@ internal static class PreviewModScenarios
         MaterialBesideModel(testRoot);
         RollbackOnPartialWrite(testRoot);
         HistoryCollector(testRoot);
+        UndoAddedFiles(testRoot);
+        WritesRoutes();
+    }
+
+    /// <summary>
+    /// The history's undo of files a write added: their mappings go from every entry that got them, a file nothing maps then is backed up
+    /// and deleted with the folders it leaves empty, a file another mapping still uses stays; a mod it can't read refuses.
+    /// </summary>
+    private static void UndoAddedFiles(string testRoot)
+    {
+        const string material = "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl";
+        const string texture = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_base.tex";
+        const string deleted = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_norm_split.tex";
+        const string inFolder = "chara/human/c0801/obj/face/f0002/split/deeper/c0801f0002_fac_x.tex";
+        const string kept = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_mask_split.tex";
+        const string other = "chara/human/c0801/obj/face/f0003/texture/c0801f0003_fac_mask.tex";
+        const string modName = "Added Ring Mod";
+        var mods = Path.Combine(testRoot, "AddedUndoMods");
+        if (Directory.Exists(mods))
+            Directory.Delete(mods, true);
+        var mod = Path.Combine(mods, modName);
+        string Full(string gamePath) => Path.Combine(mod, gamePath.Replace('/', '\\'));
+        foreach (var (path, bytes) in new[] { (material, new byte[] { 2 }), (texture, new byte[] { 3 }) })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Full(path))!);
+            File.WriteAllBytes(Full(path), bytes);
+        }
+        JsonObject Option(string name, JsonObject files) => new() { ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = name, ["Files"] = files };
+        var meta = ModMetadata.CreateV4ModMetadata(modName, "A", "", "", new JsonObject
+        {
+            ["Files"] = new JsonObject { [material] = material.Replace('/', '\\'), [texture] = texture.Replace('/', '\\') },
+        });
+        meta["Groups"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["Type"] = "Single", ["Id"] = Guid.NewGuid().ToString("D"), ["Name"] = "Look",
+                ["Options"] = new JsonArray
+                {
+                    Option("A", new JsonObject { [material] = material.Replace('/', '\\') }),
+                    Option("B", new JsonObject { [material] = material.Replace('/', '\\') }),
+                    Option("C", new JsonObject()),
+                },
+            },
+        };
+        File.WriteAllText(Path.Combine(mod, "meta.json"), meta.ToJsonString());
+        var backups = new ModelBackupStore(Path.Combine(testRoot, "AddedUndoBackups"));
+        var plan = PreviewModWriter.PlanFileAdditions(mod, modName, Full(material), material, [(deleted, [44]), (inFolder, [55]), (kept, [66])], "Open the material again");
+        var changed = new List<HistoryFile>();
+        PreviewModWriter.WriteInPlace([plan], [(Full(texture), modName, texture, [33])], backups, new PreviewWriteUndo(), changed);
+        JsonObject[] Entries()
+        {
+            var read = JsonNode.Parse(File.ReadAllText(Path.Combine(mod, "meta.json")))!;
+            return [read["DefaultData"]!["Files"]!.AsObject(), .. read["Groups"]![0]!["Options"]!.AsArray().Select(option => option!["Files"]!.AsObject())];
+        }
+        bool Maps(JsonObject files, string gamePath) => files.Any(pair => string.Equals(pair.Key, gamePath, StringComparison.OrdinalIgnoreCase));
+        Require(Entries() is [var d, var a, var b, var c] && new[] { d, a, b }.All(files => Maps(files, deleted) && Maps(files, inFolder) && Maps(files, kept)) &&
+                !Maps(c, deleted),
+            "preview mods: the added files are mapped where the material is");
+
+        // Another option maps the kept file at another game path since, spelled with a leading ".\".
+        var withOther = JsonNode.Parse(File.ReadAllText(Path.Combine(mod, "meta.json")))!;
+        withOther["Groups"]![0]!["Options"]![2]!["Files"]![other] = ".\\" + kept.Replace('/', '\\');
+        File.WriteAllText(Path.Combine(mod, "meta.json"), withOther.ToJsonString());
+
+        var added = changed.Where(HistoryUndoers.IsAdded).ToList();
+        var replaced = changed.Single(file => !HistoryUndoers.IsAdded(file));
+        var at = new DateTimeOffset(2026, 12, 12, 9, 30, 0, TimeSpan.Zero);
+        PreviewModWriter.CheckAddedFiles(added, backups);
+        var (warnings, changedMods) = PreviewModWriter.UndoAddedFiles(added, backups, at);
+        var deletedBackups = backups.List(modName, deleted);
+        Require(added.Count == 3 && warnings.Count == 0 && changedMods.SequenceEqual([modName]) && !File.Exists(Full(deleted)) && !File.Exists(Full(inFolder)) &&
+                File.Exists(Full(kept)),
+            "preview mods: undoing added files deletes those nothing maps and keeps one another mapping uses, also spelled with ./");
+        Require(Entries() is [var d2, var a2, var b2, var c2] && new[] { d2, a2, b2, c2 }.All(files => !Maps(files, deleted) && !Maps(files, inFolder) && !Maps(files, kept)) &&
+                Maps(c2, other) && Maps(d2, material) && Maps(a2, material) && Maps(b2, material),
+            "preview mods: undoing added files takes their mappings from every entry and leaves the others");
+        Require(!Directory.Exists(Path.Combine(mod, "chara", "human", "c0801", "obj", "face", "f0002", "split")) &&
+                Directory.Exists(Path.GetDirectoryName(Full(deleted))) && Directory.Exists(mod),
+            "preview mods: undoing added files removes the folders they leave empty, and no other");
+        Require(deletedBackups.Count == 1 && File.ReadAllBytes(backups.Resolve(deletedBackups[0].TargetId, deletedBackups[0].Name)).SequenceEqual(new byte[] { 44 }) &&
+                backups.ReadRestoredFrom(backups.Resolve(deletedBackups[0].TargetId, deletedBackups[0].Name)) == at && backups.List(modName, kept).Count == 0,
+            "preview mods: an added file is backed up before it is deleted, marked as an undo's, and a kept one isn't");
+
+        PreviewModWriter.RestoreFiles(backups, [(Full(texture), modName, texture, backups.Resolve(replaced.BackupTargetId, replaced.BackupName))], at);
+        Require(File.ReadAllBytes(Full(texture)).SequenceEqual(new byte[] { 3 }), "preview mods: the write's replaced file goes back from its backup");
+
+        Require(PreviewModWriter.UndoAddedFiles(added, backups, at) is { Warnings.Count: 0, Changed.Count: 0 } && File.Exists(Full(kept)) &&
+                backups.List(modName, deleted).Count == 1,
+            "preview mods: undoing added files again finds them done and changes no mod");
+
+        string? Refusal(IReadOnlyList<HistoryFile> files, ModelBackupStore? store = null)
+        {
+            try { PreviewModWriter.CheckAddedFiles(files, store ?? backups); return null; }
+            catch (IOException e) { return e.Message; }
+        }
+        var gone = added[0] with { ModDirectory = "Gone Ring Mod", ModName = "Gone Ring Mod" };
+        Require(Refusal([gone]) is null && PreviewModWriter.UndoAddedFiles([gone], backups, at) is { Warnings.Count: 0, Changed.Count: 0 },
+            "preview mods: an added file whose mod folder is gone is done");
+        Require(Refusal([added[1] with { ModStableId = Guid.Parse("e2b84d16-7a3c-4f59-9d01-6c8e5f3a27b4") }]) == $"Another mod is now in the folder of {modName}.",
+            "preview mods: undoing an added file refuses when another mod sits in its mod's folder");
+        Require(Refusal([added[1] with { ModStableId = ModMetadata.ReadModStableIdentifierForRegression(mod) }]) is null,
+            "preview mods: undoing an added file goes ahead when the folder still holds its mod");
+        Require(Refusal(added, ModelBackupStore.Unavailable("The cache folder isn't available.")) == "The cache folder isn't available.",
+            "preview mods: undoing added files refuses when no backup can be made");
+        var broken = Path.Combine(mods, "Broken Ring Mod");
+        Directory.CreateDirectory(broken);
+        File.WriteAllText(Path.Combine(broken, "meta.json"), "{ not json");
+        Require(Refusal([added[0] with { ModDirectory = "Broken Ring Mod", ModName = "Broken Ring Mod" }]) == "The meta.json of Broken Ring Mod can't be read.",
+            "preview mods: undoing an added file refuses when its mod's meta.json can't be read");
+        Require(Refusal([added[0] with { RelativePath = "../" + modName + "/" + kept }]) is not null && File.Exists(Full(kept)),
+            "preview mods: undoing an added file refuses a path outside its mod");
+    }
+
+    /// <summary> Where applying a preview, or the face asymmetry's automatic mode, sends each file: one place for the rules. </summary>
+    private static void WritesRoutes()
+    {
+        PreviewSource Mod(string gamePath, byte[] bytes) => new()
+        {
+            GamePath = gamePath, ActualPath = @"C:\Mods\Ring Mod\" + gamePath.Replace('/', '\\'), State = ResourceSourceState.LoadedMod, ModName = "Ring Mod",
+            ModDirectory = "Ring Mod", RelativePath = gamePath, Sha256 = PreviewSource.Hash(bytes),
+        };
+        PreviewSource Game(string gamePath) => new() { GamePath = gamePath, ActualPath = gamePath, State = ResourceSourceState.GameData, Sha256 = "AB" };
+        PreviewModFile Record(string gamePath, PreviewSource source, bool newFile = false, List<string>? gamePaths = null, Dictionary<string, string>? rewrites = null) => new()
+        {
+            Kind = "file", GamePath = gamePath, GamePaths = gamePaths ?? [], PreviewRelativePath = "Files/" + gamePath, PreviewSha256 = "00", Source = source,
+            NewFile = newFile, TextureRewrites = rewrites ?? new(StringComparer.OrdinalIgnoreCase),
+        };
+
+        const string model = "chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl";
+        const string texture = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_base.tex";
+        const string added = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_norm.tex";
+        const string game = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_mask.tex";
+        var modelSource = Mod(model, [1]);
+        var writes = PreviewModService.Writes(
+        [
+            (Record(model, modelSource), [11]),
+            (Record(texture, Mod(texture, [3])), [3]),
+            (Record("/" + added.Replace('/', '\\'), modelSource, newFile: true), [44]),
+            (Record(game, Game(game), gamePaths: [game, "chara/human/c0801/obj/face/f0003/texture/c0801f0003_fac_mask.tex"]), [55]),
+        ]);
+        Require(writes.ModWrites.Count == 1 && writes.ModWrites[0].Source == modelSource && writes.ModWrites[0].Bytes.SequenceEqual(new byte[] { 11 }),
+            "preview writes: a changed mod file is written over its source");
+        Require(writes.ModWrites.All(w => w.Source.GamePath != texture), "preview writes: a mod file whose bytes are the source's is skipped");
+        Require(writes.Additions.Count == 1 && writes.Additions[0].Material == modelSource && writes.Additions[0].GamePath == added &&
+                writes.Additions[0].Bytes.SequenceEqual(new byte[] { 44 }),
+            "preview writes: a new file beside a mod file joins that file's mod at its normalized game path");
+        Require(writes.GameFiles.Count == 1 && writes.GameFiles[0].RelativePath == "Files/" + game && writes.GameFiles[0].Bytes.SequenceEqual(new byte[] { 55 }) &&
+                writes.GameFiles[0].GamePaths.SequenceEqual([game, "chara/human/c0801/obj/face/f0003/texture/c0801f0003_fac_mask.tex"]),
+            "preview writes: a game-data file goes into the new mod at Files/<game path>, mapped from every game path it replaces");
+
+        // Materials get their stored texture paths back before the hash check: one equal to its source then is skipped.
+        const string material = "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl";
+        const string previewTexture = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_base_ns1a2b3c4d.tex";
+        var rewrites = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [previewTexture] = texture };
+        var previewMaterial = NeckSeamScenarios.Material([previewTexture], [(SkinMaterial.SkinTypeKey, SkinMaterial.SkinTypeFace)], []);
+        var restored = MashupPlanning.RewriteMaterialTexturePaths(previewMaterial, rewrites);
+        var rewritten = PreviewModService.Writes(
+        [
+            (Record(material, Mod(material, restored), rewrites: rewrites), previewMaterial),
+            (Record(material, Game(material), rewrites: rewrites), previewMaterial),
+        ]);
+        Require(PreviewSource.Hash(previewMaterial) != PreviewSource.Hash(restored) && rewritten.ModWrites.Count == 0,
+            "preview writes: a material equal to its source once its texture paths are put back is skipped");
+        Require(rewritten.GameFiles.Count == 1 && SkinMaterial.Read(rewritten.GameFiles[0].Bytes).Textures.SequenceEqual([texture]),
+            "preview writes: a written material reads its stored texture paths again");
     }
 
     /// <summary> A write with a collector lists each mod file it replaced, with its hashes and backup; a write put back lists nothing. </summary>
@@ -210,11 +376,13 @@ internal static class PreviewModScenarios
         {
             ["Files"] = new JsonObject { [model] = model.Replace('/', '\\'), [material] = material.Replace('/', '\\'), [texture] = texture.Replace('/', '\\') },
         }).ToJsonString());
+        const string fresh = "chara/human/c0801/obj/face/f0002/texture/c0801f0002_fac_mask_split.tex";
         var backups = new ModelBackupStore(Path.Combine(testRoot, "HistoryBackups"));
-        PreviewModWriter.FileAdditionPlan Plan() => PreviewModWriter.PlanFileAdditions(mod, modName, Full(material), material, [(added, [44])], "Open the material again");
+        PreviewModWriter.FileAdditionPlan Plan() =>
+            PreviewModWriter.PlanFileAdditions(mod, modName, Full(material), material, [(added, [44]), (fresh, [55])], "Open the material again");
         (string, string, string, byte[])[] targets = [(Full(model), modName, model, [11]), (Full(texture), modName, texture, [33])];
         var written = new Dictionary<string, byte[]> { [model] = [11], [texture] = [33], [added] = [44] };
-        bool Untouched() => old.All(pair => File.ReadAllBytes(Full(pair.Key)).SequenceEqual(pair.Value));
+        bool Untouched() => old.All(pair => File.ReadAllBytes(Full(pair.Key)).SequenceEqual(pair.Value)) && !File.Exists(Full(fresh));
 
         var changed = new List<HistoryFile>();
         var undo = new PreviewWriteUndo();
@@ -224,10 +392,46 @@ internal static class PreviewModScenarios
                                     listed.BeforeHash == PreviewSource.Hash(old[path]) && listed.AfterHash == PreviewSource.Hash(written[path]) &&
                                     listed.BackupTargetId == backups.Describe(modName, path).Id &&
                                     File.ReadAllBytes(backups.Resolve(listed.BackupTargetId, listed.BackupName)).SequenceEqual(old[path]);
-        Require(changed.Count == 3 && Listed(model) && Listed(texture) && Listed(added) && changed.Single(file => file.RelativePath == added).GamePath == added,
+        bool ListedNew(IReadOnlyList<HistoryFile> files, byte[] bytes) => files.Count(file => file.RelativePath == fresh) == 1 &&
+            files.Single(file => file.RelativePath == fresh) is var listed && HistoryUndoers.IsAdded(listed) && listed.ModDirectory == modName &&
+            string.Equals(listed.FullPath, Full(fresh), StringComparison.OrdinalIgnoreCase) && listed.GamePath == fresh &&
+            listed.BeforeHash.Length == 0 && listed.BackupName.Length == 0 && listed.BackupTargetId.Length == 0 && listed.AfterHash == PreviewSource.Hash(bytes);
+        Require(changed.Count == 4 && Listed(model) && Listed(texture) && Listed(added) && changed.Single(file => file.RelativePath == added).GamePath == added,
             "preview mods: a write lists each file it replaced (an added file already there too) with its hashes and the backup that holds the old bytes");
+        Require(ListedNew(changed, [55]), "preview mods: a write lists a file it added to the mod, with no before-hash and no backup");
         Require(undo.Restore().Count == 0 && changed.Count == 0 && Untouched(),
             "preview mods: a write put back (its fix mod failed) takes its files off the list");
+
+        // A write that only adds files is listed too; two materials adding the same new file list it once, as added, with what it holds last.
+        PreviewModWriter.FileAdditionPlan Beside(string anchor, byte[] bytes, string file = fresh) =>
+            PreviewModWriter.PlanFileAdditions(mod, modName, Full(anchor), anchor, [(file, bytes)], "Open the material again");
+        var addsOnly = new List<HistoryFile>();
+        var addsUndo = new PreviewWriteUndo();
+        var addedId = Guid.Parse("c7a35e19-4f2b-4d86-b0e3-91d6a2f84c5b");
+        PreviewSource Beneath(string gamePath) => new()
+        {
+            GamePath = gamePath, ActualPath = Full(gamePath), State = ResourceSourceState.LoadedMod, ModName = "Ring Mod Shown", ModDirectory = modName,
+            RelativePath = gamePath, ModStableId = addedId, Sha256 = PreviewSource.Hash(old[gamePath]),
+        };
+        PreviewModWriter.WriteInPlace([Beside(material, [55]), Beside(texture, [66])], [], backups, addsUndo, addsOnly,
+            PreviewModWriter.DescribeWritten([], [(Beneath(material), fresh, [55]), (Beneath(texture), fresh, [66])]));
+        Require(addsOnly.Count == 1 && ListedNew(addsOnly, [66]) && File.ReadAllBytes(Full(fresh)).SequenceEqual(new byte[] { 66 }) &&
+                backups.List(modName, fresh).Count == 0,
+            "preview mods: a write that only adds a file lists it, once and with no backup, when two materials add it");
+        Require(addsOnly[0].ModName == "Ring Mod Shown" && addsOnly[0].ModStableId == addedId,
+            "preview mods: an added file gets its mod's name and id from the file it went beside");
+        Require(addsUndo.Restore().Count == 0 && addsOnly.Count == 0 && Untouched(), "preview mods: an adds-only write put back lists nothing");
+
+        // A file already there that two materials replace in one write: listed once, with the first before-hash and backup, and the last bytes.
+        var twice = new List<HistoryFile>();
+        var twiceUndo = new PreviewWriteUndo();
+        var backupsBefore = backups.List(modName, added).Count;
+        PreviewModWriter.WriteInPlace([Beside(material, [44], added), Beside(texture, [77], added)], [], backups, twiceUndo, twice);
+        Require(twice is [var once] && once.BeforeHash == PreviewSource.Hash(old[added]) && once.AfterHash == PreviewSource.Hash([77]) &&
+                File.ReadAllBytes(backups.Resolve(once.BackupTargetId, once.BackupName)).SequenceEqual(old[added]) &&
+                backups.List(modName, added).Count == backupsBefore + 1,
+            "preview mods: a file two materials replace in one write is listed once, backed up once, with what it holds last");
+        Require(twiceUndo.Restore().Count == 0 && twice.Count == 0 && Untouched(), "preview mods: that write put back lists nothing");
 
         var stepChanged = new List<HistoryFile>();
         var stepUndo = new PreviewWriteUndo();

@@ -56,11 +56,28 @@ internal static class LiveSaveScenarios
             await LiveAddEmote(root);
             await DyeableBuildAndSave(root);
             await OptionMaterialSurvivesEdits(root);
+            await GroupTypeSurvivesSaves(root);
+            await OptionChangesRoundTrip(root);
+            await MetaChangeRoundTrip(root);
+            await ChangesFollowTheModsOptions(root);
+            await OptionMaterialsReadAndFollow(root);
+            await OptionMaterialSwapSavesNothing(root);
+            await CopyMovedToAnotherOptionSaves(root);
+            await MovedCopyKeepsItsOwnFile(root);
+            await WaitingItemFollowsTheOptions(root);
+            await PickedPlacesFollowTheOptions(root);
+            await OptionWithoutEqpKeepsNone(root);
+            await NewOptionTakesItsChange(root);
             await FilesMarksAnItemsFiles(root);
             await EffectBuilt(root);
             await EffectSavedLive(root);
             await EffectWithPartToggles(root);
             await EffectWithoutModel(root);
+            await PartsLeftOutAndAdded(root);
+            await PartsRenamed(root);
+            await PartsDefaults(root);
+            await PartsOwnGroupUntouched(root);
+            await PartsRefusedTickKept(root);
         }
         finally
         {
@@ -914,9 +931,12 @@ internal static class LiveSaveScenarios
         pack.Items.AddRange(store.Merge([]));
 
         PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        string Materials() => string.Join(", ", Top().Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}"));
+        var redPlace = store.Read.Ids.Place(red);
         var setUp = MaterialNamed(Top(), "_a");
-        Require(setUp is { Option: null } && Top().Materials.Count(m => m.Name == setUp.Name) == 1,
-            $"{name}: material a reads back as one set-up, the default files' own ({setUp?.Option ?? "null"})");
+        Require(setUp is { Option: null } && Top().Materials.Count(m => m.Name == setUp.Name) == 2
+                && Top().Materials.Count(m => m.Name == setUp.Name && m.Option == redPlace) == 1,
+            $"{name}: material a reads back as the default files' set-up and Red's own copy ({Materials()})");
 
         var defaultBytes = File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, defaultRel));
         setUp!.Translucent = true;
@@ -946,7 +966,744 @@ internal static class LiveSaveScenarios
         Require(after.TryGetFile(OptionRef.Default, materialPath, out var defaultAfter)
                 && !File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, defaultAfter)).SequenceEqual(defaultBytes),
             $"{name}: the edit went into the default files' material");
-        Require(MaterialNamed(Top(), "_a") is { Option: null }, $"{name}: material a stays the default files' own");
+        Require(MaterialNamed(Top(), "_a") is { Option: null } && Top().Materials.Count(m => m.Name == setUp.Name && m.Option == redPlace) == 1,
+            $"{name}: material a stays the default files' own, and Red keeps its copy ({Materials()})");
+    }
+
+    /// <summary>
+    /// A read top's material a copied into Red ("Change in this option") and saved, then that copy moved to Blue and saved:
+    /// each save is written, and Blue ends up with material a, Red without it.
+    /// </summary>
+    private static async Task CopyMovedToAnotherOptionSaves(string root)
+    {
+        const string name = "Copy Moved";
+        var mod = await Build(root, name);
+        var meta = PenumbraModMeta.Load(mod);
+        var materialPath = meta.AllFiles().First(f => f.Option.IsDefault && f.GamePath.EndsWith("_top_a.mtrl", StringComparison.Ordinal)).GamePath;
+        OptionRef Colour(string option) => meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == option).Ref;
+
+        var (project, store, pack, Save) = SavingWindow(mod, name);
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        string Materials() => string.Join(", ", Top().Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}"));
+
+        var a = Top().Materials.FindIndex(m => m.Name.EndsWith("_a", StringComparison.Ordinal) && m.Option == null);
+        Require(pack.ChangeIn(new Target(TargetKind.Material, Top().Key, a), store.Read.Ids.Place(Colour("Red"))), $"{name}: Red gets its own copy of material a ({Materials()})");
+        await Save("the copy made in Red");
+        string Entries() => string.Join("; ", project.Sidecar.Replacements.Where(r => r.GamePath.EndsWith("_top_a.mtrl", StringComparison.Ordinal))
+            .Select(r => $"{r.Option}|{r.Removes}|{r.CloneModMaterial}"));
+        Require(PenumbraModMeta.Load(mod).TryGetFile(Colour("Red"), materialPath, out _), $"{name}: Red has material a ({Materials()}; written: {Entries()})");
+
+        var copy = Top().Materials.Single(m => m.IsOptionCopy);
+        pack.SetPlace(copy, store.Read.Ids.Place(Colour("Blue")));
+        Require(copy.Option == store.Read.Ids.Place(Colour("Blue")), $"{name}: the copy moves to Blue ({Materials()})");
+        await Save("the copy moved to Blue");
+        var after = PenumbraModMeta.Load(mod);
+        Require(after.TryGetFile(Colour("Blue"), materialPath, out _) && !after.TryGetFile(Colour("Red"), materialPath, out _),
+            $"{name}: Blue has material a and Red no longer ({Materials()})");
+    }
+
+    /// <summary>
+    /// Material a in the default files and a recolour of its own in Red, read back as Red's copy. Moved to Blue and saved,
+    /// Blue's material a is Red's recolour, not the default files' material.
+    /// </summary>
+    private static async Task MovedCopyKeepsItsOwnFile(string root)
+    {
+        const string name = "Moved Copy File";
+        var mod = await Build(root, name);
+        var meta = PenumbraModMeta.Load(mod);
+        var (materialPath, defaultRel) = meta.AllFiles().Where(f => f.Option.IsDefault && f.GamePath.EndsWith("_top_a.mtrl", StringComparison.Ordinal))
+            .Select(f => (f.GamePath, meta.TryGetFile(OptionRef.Default, f.GamePath, out var rel) ? rel : string.Empty)).First();
+        OptionRef Colour(string option) => meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == option).Ref;
+        var recolour = MtrlReader.Read(File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, defaultRel)));
+        Require(recolour.ShaderDataParsed && recolour.DataSet.Length > 0, $"{name}: the built material a has a colour table ({recolour.DataSet.Length} bytes)");
+        recolour.DataSet[0] ^= 0x5A;
+        var redRel = Path.Combine("red", Path.GetFileName(materialPath));
+        Directory.CreateDirectory(Path.Combine(mod, "red"));
+        File.WriteAllBytes(Path.Combine(mod, redRel), MaterialPatcher.Write(recolour));
+        meta.SetFile(Colour("Red"), materialPath, redRel);
+        meta.Save(mod, backupFirst: false);
+
+        var (_, store, pack, Save) = SavingWindow(mod, name);
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        string Materials() => string.Join(", ", Top().Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}<{m.CopiedFrom}"));
+        var copy = Top().Materials.SingleOrDefault(m => m.IsOptionCopy);
+        Require(copy != null && copy.CopiedFrom == store.Read.Ids.Place(Colour("Red")), $"{name}: Red's material a reads back as its copy, read from Red ({Materials()})");
+        if (copy == null)
+            return;
+        pack.SetPlace(copy, store.Read.Ids.Place(Colour("Blue")));
+        await Save("the copy moved to Blue");
+        var after = PenumbraModMeta.Load(mod);
+        Require(after.TryGetFile(Colour("Blue"), materialPath, out var blueRel)
+                && MtrlReader.Read(File.ReadAllBytes(PathNormalizer.ToDiskPath(mod, blueRel))).DataSet.SequenceEqual(recolour.DataSet),
+            $"{name}: Blue's material a is Red's recolour, not the default files' material ({Materials()})");
+    }
+
+    /// <summary>
+    /// The top with an EQP row in the default files, and a skeleton row of its own in Red with no EQP row there: Red reads with
+    /// no EQP of its own. The top's EQP edited and saved, read back while the save is still waited on (the window keeps its
+    /// top), and edited and saved again: Red never gets an EQP row (a copy of the top's taken at the first read would be
+    /// written there, the read back being different), and an unedited read writes nothing.
+    /// </summary>
+    private static async Task OptionWithoutEqpKeepsNone(string root)
+    {
+        const string name = "Option Without EQP";
+        var mod = await Build(root, name);
+        var meta = PenumbraModMeta.Load(mod);
+        var red = meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == "Red").Ref;
+        meta.UpsertManipulation(OptionRef.Default, Newtonsoft.Json.Linq.JObject.Parse(
+            """{"Type":"Eqp","Manipulation":{"Entry":4369,"SetId":6000,"Slot":"Body"}}"""));
+        meta.UpsertManipulation(red, Newtonsoft.Json.Linq.JObject.Parse(
+            """{"Type":"Est","Manipulation":{"Entry":7,"Gender":"Male","Race":"Midlander","SetId":6000,"Slot":"Body"}}"""));
+        meta.Save(mod, backupFirst: false);
+
+        Action? beforeMerge = null;
+        var (project, store, pack, Save) = SavingWindow(mod, name, EqpRequestFor, () => beforeMerge?.Invoke());
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        string RedEqp() => string.Join(", ", PenumbraModMeta.Load(mod).Manipulations(red).Where(m => (string?)m["Type"] == "Eqp").Select(m => m.ToString(Newtonsoft.Json.Formatting.None)));
+        var place = store.Read.Ids.Place(red);
+        Require(Top().Meta.EqpEntry == 4369 && Top().Meta.In(place) is { OwnEqp: false, EqpEntry: null },
+            $"{name}: the top reads its EQP, Red's rows none of their own ({Top().Meta.EqpEntry}; {Top().Meta.In(place)?.EqpEntry})");
+
+        pack.MarkDirty();
+        pack.Flush();
+        Require(project.Sidecar.Manipulations.Count == 0, $"{name}: saved as read, nothing is written ({project.Sidecar.Manipulations.Count})");
+
+        Top().Meta.SetEqp(0x0123_4567_89AB_CDEFUL);
+        var top = Top();
+        beforeMerge = () => store.Hold.Saved(top.Key, "a save not read back yet");
+        await Save("the top's EQP edited");
+        beforeMerge = null;
+        Top().Meta.SetEqp(0x0FED_CBA9_8765_4321UL);
+        await Save("the top's EQP edited again");
+        Require(RedEqp().Length == 0, $"{name}: Red gets no EQP row from the top's edits ({RedEqp()})");
+    }
+
+    /// <summary>
+    /// <see cref="RequestFor"/> with the gear's EQP entry and what each place with metadata of its own writes, as
+    /// <c>PortSession.ItemRequest</c> adds them (over a game entry of 0).
+    /// </summary>
+    private static ItemBuildRequest EqpRequestFor(PortItem item)
+    {
+        const ulong Vanilla = 0;
+        var basic = RequestFor(item);
+        return new ItemBuildRequest
+        {
+            Option              = basic.Option,
+            Subject             = basic.Subject,
+            Models              = basic.Models,
+            Materials           = basic.Materials,
+            ModelMaterialSlots  = basic.ModelMaterialSlots,
+            NativeRaces         = basic.NativeRaces,
+            MaterialRaces       = basic.MaterialRaces,
+            MaterialRaceByModel = basic.MaterialRaceByModel,
+            DummyBasePaths      = basic.DummyBasePaths,
+            EqpOverride         = item.Subject is GearSubject && item.Meta.EqpToBuild(Vanilla, item.ReplacesFiles) is { } eqp
+                ? new ModEqpOverride { Slot = EquipSlot.Body, SetId = 6000, Entry = eqp } : null,
+            MetaInPlaces        = PortSession.MetaInPlaces(item, item.Meta.InPlaces, [], (_, _) => null, item.Subject is GearSubject ? Vanilla : null),
+        };
+    }
+
+    /// <summary>
+    /// An open mod's window that saves as the plugin does: each save is written, read back and merged. The window shows the
+    /// mod as read to start with. <paramref name="beforeMerge"/> runs between the read and the merge (to hold an item there).
+    /// </summary>
+    private static (ModProject Project, ModStore Store, PortSession Pack, Func<string, Task> Save) SavingWindow(string mod, string name,
+        Func<PortItem, ItemBuildRequest>? requests = null, Action? beforeMerge = null)
+    {
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var project = ModProject.Load(mod);
+        var session = new ModSession(editor);
+        var sync = new ModSync(editor, session);
+        SetBacking(editor, nameof(ModEditor.Project), project);
+        SetBacking(editor, nameof(ModEditor.Session), session);
+        SetBacking(editor, nameof(ModEditor.Sync), sync);
+        session.Attach(project);
+        int generation = 1;
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, generation), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        var store = new ModStore(editor, new Catalog()) { Requests = requests ?? RequestFor, Issues = () => [] };
+        var pack = new PortSession(null!, store);
+        Require(store.Refresh(), $"{name}: the store reads the mod");
+        pack.Items.AddRange(store.Merge([]));
+        store.Items = () => pack.Items;
+
+        async Task Save(string step)
+        {
+            pack.MarkDirty();
+            pack.Flush();
+            session.Flush();
+            var request = Request(mod, project.Sidecar.Replacements.Select(r => r.Clone()).ToList());
+            // Requests with metadata write its entries too, as the plugin's saves do.
+            if (requests != null)
+                request.Manipulations.AddRange(project.Sidecar.Manipulations.Select(m => m.Clone()));
+            var report = await new WriteJob(request).Task;
+            Require(report.FatalError == null && !report.Entries.Any(e => e.Outcome == WriteOutcome.Failed), $"{name}: {step}, the save is written ({Describe(report)})");
+            project.AdoptLedger(report.NewLedger!);
+            session.AdoptWritten(request.Replacements);
+            typeof(ModSync).GetField("_writtenRevision", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(sync, session.SetUpRevision);
+            project.RefreshFromDisk(force: true);
+            session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, ++generation), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+            store.Refresh();
+            beforeMerge?.Invoke();
+            var merged = store.Merge(pack.Items);
+            pack.Items.Clear();
+            pack.Items.AddRange(merged);
+        }
+
+        return (project, store, pack, Save);
+    }
+
+    // ── Options changing parts ───────────────────────────────────────────────
+
+    private static readonly Guid ModelGroup = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b11");
+    private static readonly Guid ModelOne   = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b12");
+    private static readonly Guid ModelTwo   = Guid.Parse("d4a91c37-5e2b-4f80-b6c3-29e7f1a05b13");
+
+    /// <summary>
+    /// Option 2 of a built mod changes the top's model and normal and the hair's skeleton entry. Read back, all three are option 2's;
+    /// compiled as read, they are what the build wrote. Each used from underneath again, option 2's entries go (their files stay on
+    /// disk) while the default files keep theirs.
+    /// </summary>
+    private static async Task OptionChangesRoundTrip(string root)
+    {
+        const string name = "Option Changes";
+        var mod = await BuildOptionChanges(root, name);
+        var built = PenumbraModMeta.Load(mod);
+        var two = PackPlace.Of(ModelGroup, ModelTwo);
+        var twoRef = built.FindGroupView(ModelGroup.ToString())!.Options.Single(o => o.Name == "2").Ref;
+        var modelPath = new GearSubject(TopItem).ModelGamePath(HyurM);
+        Require(built.TryGetFile(twoRef, modelPath, out var twoModelRel), $"{name}: the build put option 2's model in it");
+
+        var read = Read(mod);
+        var top = read.Items.Single(i => i.Subject is GearSubject);
+        var hair = read.Items.Single(i => i.Subject is FeatureSubject);
+        var material = MaterialNamed(top, "_a")!;
+        var normal = Slot(material, TextureType.Normal)!;
+        Require(top.Models.Count(m => m.Option == two) == 1 && top.Models.Count(m => m.Option == null) == 1,
+            $"{name}: the model reads back as the default files' and option 2's own ({string.Join(", ", top.Models.Select(m => m.Option ?? "null"))})");
+        Require(normal.Changes is [{ } change] && change.Place == two && built.TryGetFile(twoRef, normal.GamePath, out var twoNormalRel)
+                && SamePath(change.SourcePath, PathNormalizer.ToDiskPath(mod, twoNormalRel)),
+            $"{name}: the normal reads back with option 2's file as its change there ({normal.Changes.Count})");
+        Require(hair.Meta.EstByRace.GetValueOrDefault(HyurM.RaceCode) == 12 && hair.Meta.In(two)?.EstByRace.GetValueOrDefault(HyurM.RaceCode) == 34,
+            $"{name}: the skeleton entry reads back per place ({hair.Meta.EstByRace.GetValueOrDefault(HyurM.RaceCode)}, {hair.Meta.In(two)?.EstByRace.GetValueOrDefault(HyurM.RaceCode)})");
+
+        var topBaseline = CompileOptions(top, read);
+        var hairBaseline = CompileOptions(hair, read);
+        // Both items' entries against the mod's: the top writes its Eqdp entry, the hair its skeleton entries.
+        List<string> MetaOff(PenumbraModMeta meta)
+        {
+            var both = new LiveCompile();
+            both.Manipulations.AddRange(CompileOptions(top, read).Manipulations);
+            both.Manipulations.AddRange(CompileOptions(hair, read).Manipulations);
+            return MetaDiffers(both, meta);
+        }
+        var written = built.AllFiles().Select(f => WriteConflict.KeyFor(f.Option, f.GamePath)).ToHashSet(StringComparer.Ordinal);
+        var made = topBaseline.Files.Keys.Concat(hairBaseline.Files.Keys).ToHashSet(StringComparer.Ordinal);
+        Require(made.SetEquals(written) && MetaOff(built).Count == 0,
+            $"{name}: the read items compile to what the build wrote (missing: {string.Join(", ", written.Except(made))}; extra: {string.Join(", ", made.Except(written))}; meta: {string.Join(", ", MetaOff(built))})");
+        Require(LiveReconciler.Plan(topBaseline, CompileOptions(top, read), NoneBefore, NoneApplied, NoneShared).IsEmpty
+                && LiveReconciler.Plan(hairBaseline, CompileOptions(hair, read), NoneBefore, NoneApplied, NoneShared).IsEmpty,
+            $"{name}: saved as read, nothing is written");
+
+        // Use the one underneath for each, as the session does.
+        var session = new PortSession(null!, new DraftStore(new StudioSettings(), () => { }));
+        session.Groups.AddRange(read.Groups.Select(g => g.Clone()));
+        session.Items.Add(top);
+        session.Items.Add(hair);
+        int m = top.Materials.IndexOf(material), t = material.Textures.IndexOf(normal);
+        bool underneath = session.UseUnderneath(new Target(TargetKind.Model, top.Key, top.Models.FindIndex(x => x.Option == null)), two)
+                          & session.UseUnderneath(new Target(TargetKind.Texture, top.Key, m, t), two)
+                          & session.UseUnderneath(new Target(TargetKind.Meta, hair.Key), two);
+        Require(underneath && top.Models.Count == 1 && normal.Changes.Count == 0 && hair.Meta.In(two) == null,
+            $"{name}: each of the three is used from underneath in option 2 ({top.Models.Count}, {normal.Changes.Count}, {hair.Meta.InPlaces.Count})");
+
+        var topPlan = LiveReconciler.Plan(topBaseline, CompileOptions(top, read), NoneBefore, NoneApplied, NoneShared);
+        var hairPlan = LiveReconciler.Plan(hairBaseline, CompileOptions(hair, read), NoneBefore, NoneApplied, NoneShared,
+            new LiveMetaState { Holds = HoldsOf(read, hair) });
+        Require(topPlan.Set.Count == 2 && topPlan.Set.All(r => r.Removes && r.Option == twoRef.Serialize()) && hairPlan.Set.Count == 0
+                && hairPlan.Write is [{ Removes: true } est] && est.Option == twoRef,
+            $"{name}: the save takes out option 2's model, normal and skeleton entry, and nothing else ({string.Join(", ", topPlan.Set.Select(r => $"{r.Option}|{r.GamePath}|{r.Removes}"))}; {hairPlan.Write.Count} entries)");
+
+        var request = Request(mod, Live(topPlan, built));
+        request.Manipulations.AddRange(hairPlan.Write.Select(w => new ManipulationEdit
+        {
+            Option = w.Option.Serialize(), Identity = w.Identity, Json = w.Json.ToString(Newtonsoft.Json.Formatting.None), Removes = w.Removes, Label = w.Label,
+        }));
+        var report = await new WriteJob(request).Task;
+        Require(report.FatalError == null && !report.Entries.Any(e => e.Outcome == WriteOutcome.Failed), $"{name}: the save is written ({Describe(report)})");
+
+        var after = PenumbraModMeta.Load(mod);
+        Require(!after.TryGetFile(twoRef, modelPath, out _) && !after.TryGetFile(twoRef, normal.GamePath, out _)
+                && after.TryGetFile(OptionRef.Default, modelPath, out _) && after.TryGetFile(OptionRef.Default, normal.GamePath, out _),
+            $"{name}: option 2's model and normal are gone from it, the default files keep theirs");
+        Require(File.Exists(PathNormalizer.ToDiskPath(mod, twoModelRel)), $"{name}: option 2's model file is left on disk");
+        var estAfter = Manipulations(after).Where(kv => kv.Value["Type"]?.ToString() == "Est").Select(kv => kv.Key).ToList();
+        Require(estAfter.Count == 1 && MetaOff(after).Count == 0,
+            $"{name}: the default files keep their skeleton entry, option 2's is gone ({string.Join(", ", estAfter)}; differ: {string.Join(", ", MetaOff(after))})");
+
+        var again = Read(mod);
+        var topAgain = again.Items.Single(i => i.Subject is GearSubject);
+        Require(topAgain.Models.All(x => x.Option == null) && Slot(MaterialNamed(topAgain, "_a")!, TextureType.Normal)!.Changes.Count == 0
+                && again.Items.Single(i => i.Subject is FeatureSubject).Meta.InPlaces.Count == 0,
+            $"{name}: read again, option 2 changes nothing");
+    }
+
+    /// <summary>The hair's skeleton entry edited in option 2 is written there alone; the default files' entry stays.</summary>
+    private static async Task MetaChangeRoundTrip(string root)
+    {
+        const string name = "Option Meta Edit";
+        var mod = await BuildOptionChanges(root, name);
+        var two = PackPlace.Of(ModelGroup, ModelTwo);
+        var read = Read(mod);
+        var hair = read.Items.Single(i => i.Subject is FeatureSubject);
+        var baseline = CompileOptions(hair, read);
+        if (hair.Meta.In(two) is { } rows)
+            rows.EstByRace[HyurM.RaceCode] = 56;
+        var plan = LiveReconciler.Plan(baseline, CompileOptions(hair, read), NoneBefore, NoneApplied, NoneShared, new LiveMetaState { Holds = HoldsOf(read, hair) });
+        Require(plan.Write is [{ Removes: false } edit] && !edit.Option.IsDefault && plan.Set.Count == 0,
+            $"{name}: the edit writes option 2's entry only ({plan.Write.Count})");
+
+        var request = Request(mod, []);
+        request.Manipulations.AddRange(plan.Write.Select(w => new ManipulationEdit
+        {
+            Option = w.Option.Serialize(), Identity = w.Identity, Json = w.Json.ToString(Newtonsoft.Json.Formatting.None), Label = w.Label,
+        }));
+        var report = await new WriteJob(request).Task;
+        Require(report.FatalError == null && report.Conflicts.Count == 0, $"{name}: the entry is written ({Describe(report)})");
+        var again = Read(mod).Items.Single(i => i.Subject is FeatureSubject);
+        Require(again.Meta.EstByRace.GetValueOrDefault(HyurM.RaceCode) == 12 && again.Meta.In(two)?.EstByRace.GetValueOrDefault(HyurM.RaceCode) == 56,
+            $"{name}: read again, option 2 has the new entry and the default files the old ({again.Meta.EstByRace.GetValueOrDefault(HyurM.RaceCode)}, {again.Meta.In(two)?.EstByRace.GetValueOrDefault(HyurM.RaceCode)})");
+    }
+
+    /// <summary>
+    /// The mod window's session and store over the built mod, its options addressed by position when <paramref name="byPosition"/>
+    /// (a mod made before groups and options had ids): the store reads it, and the pack shows what it read.
+    /// </summary>
+    private static (ModProject Project, ModSession Session, ModStore Store, PortSession Pack) OpenInWindow(string mod, bool byPosition)
+    {
+        if (byPosition)
+        {
+            var metaPath = Path.Combine(mod, PenumbraModMeta.FileName);
+            var json = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+            foreach (var group in json["Groups"]!.AsArray())
+            {
+                group!.AsObject().Remove("Id");
+                foreach (var option in group["Options"]!.AsArray())
+                    option!.AsObject().Remove("Id");
+            }
+            File.WriteAllText(metaPath, json.ToJsonString());
+            File.Delete(Path.Combine(mod, StudioProject.FileName));
+        }
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var project = ModProject.Load(mod);
+        var session = new ModSession(editor);
+        SetBacking(editor, nameof(ModEditor.Project), project);
+        SetBacking(editor, nameof(ModEditor.Session), session);
+        SetBacking(editor, nameof(ModEditor.Sync), new ModSync(editor, session));
+        session.Attach(project);
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, 1), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        var store = new ModStore(editor, new Catalog()) { Issues = () => [] };
+        var pack = new PortSession(null!, store);
+        store.Requests = item => pack.ItemRequest(item, GameData());
+        store.Items = () => pack.Items;
+        store.Reindexed = pack.ItemReindexed;
+        store.Readdressed = pack.FollowPlaces;
+        Require(store.Refresh(), "the store reads the mod");
+        pack.Items.AddRange(store.Merge([]));
+        return (project, session, store, pack);
+    }
+
+    /// <summary>The game data <c>PortSession.ItemRequest</c> reads, as <see cref="RequestFor"/> has it: Hyur men's materials, the game's top for a dummy.</summary>
+    private static ItemRequestData GameData() => new(
+        _ => 0, (_, _) => null, _ => null, _ => null,
+        (_, _) => [HyurM], (_, _) => HyurM, (_, _, _) => null, _ => new HashSet<RaceGender> { HyurM, ElezenM, LalaM },
+        (_, _, _) => 0, (_, _) => null, (_, _) => true, (_, _) => null, path => path == TopModel,
+        path => path == TopModel ? VanillaModelReader.Read(InstantEdit.TestSupport.TestModels.TwoMeshModel()) : null, _ => null, _ => []);
+
+    /// <summary>
+    /// In the mod window, on a mod whose options are addressed by position: an item's texture change and own metadata rows follow
+    /// their option when the colours trade places, the rows of an option that is removed go while the change of the one moving
+    /// up follows it, and the change goes with its group.
+    /// </summary>
+    private static async Task ChangesFollowTheModsOptions(string root)
+    {
+        const string name = "Changes Follow";
+        var (project, session, store, pack) = OpenInWindow(await Build(root, name), byPosition: true);
+        OptionRef Where(string option) => project.Meta.Groups.Single(g => g.Name == "Colour").Options.Single(o => o.Name == option).Ref;
+        var top = pack.Items.Single(i => i.Subject is GearSubject);
+        var normal = Slot(MaterialNamed(top, "_a")!, TextureType.Normal)!;
+        normal.Changes.Add(new TextureChange { Place = store.Read.Ids.Place(Where("Red")), SourcePath = @"C:\made\up\normal_red.tex" });
+        top.Meta.InPlaces.Add(new PlaceMeta { Place = store.Read.Ids.Place(Where("Blue")), EqpEntry = 0x1234, OwnEqp = true });
+        string Said() => $"{string.Join(", ", normal.Changes.Select(c => c.Place))}; {string.Join(", ", top.Meta.InPlaces.Select(p => p.Place))}";
+
+        var colour = Where("Red").Group;
+        Require(session.MoveOption(Where("Red"), 1) && Where("Red") == new OptionRef(colour, "#1"), $"{name}: Red moves below Blue ({Where("Red")})");
+        Require(normal.Changes is [{ } red] && red.Place == store.Read.Ids.Place(Where("Red"))
+                && top.Meta.InPlaces is [{ } blue] && blue.Place == store.Read.Ids.Place(Where("Blue")),
+            $"{name}: the change follows Red and the rows Blue as they trade places ({Said()})");
+
+        session.RemoveOption(Where("Blue"), deleteFiles: false);
+        Require(Where("Red") == new OptionRef(colour, "#0") && normal.Changes is [{ } moved] && moved.Place == store.Read.Ids.Place(Where("Red"))
+                && top.Meta.InPlaces.Count == 0,
+            $"{name}: Blue's rows go with it, and Red's change follows Red up ({Said()})");
+
+        session.RemoveGroup(colour, deleteFiles: false);
+        Require(normal.Changes.Count == 0, $"{name}: the change goes with its group ({Said()})");
+    }
+
+    /// <summary>
+    /// A mod with material a in each colour and none in the default files, addressed by position: one colour's reads back as
+    /// the original and the other's as its copy, not both as copies. The original's colour removed with its files kept, the
+    /// other moves up into its address: the top, shown as read, isn't held for that, and a save afterwards writes nothing of it.
+    /// </summary>
+    private static async Task OptionMaterialsReadAndFollow(string root)
+    {
+        const string name = "Option Materials";
+        var mod = await OptionMaterialsMod(root, name);
+
+        var (project, session, store, pack) = OpenInWindow(mod, byPosition: true);
+        OptionRef Where(string option) => project.Meta.Groups.Single(g => g.Name == "Colour").Options.Single(o => o.Name == option).Ref;
+        var top = pack.Items.Single(i => i.Subject is GearSubject);
+        var aName = MaterialNamed(top, "_a")!.Name;
+        string Materials() => string.Join(", ", top.Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}"));
+        var a = top.Materials.Where(m => m.Name == aName).ToList();
+        Require(a.Count == 2 && a.Count(m => m.IsOptionCopy) == 1 && a.Count(m => pack.IsCopy(top, m)) == 1,
+            $"{name}: material a reads back as one colour's original and the other's copy ({Materials()})");
+
+        var original = a.Single(m => !m.IsOptionCopy).Option;
+        var gone = new[] { "Red", "Blue" }.Single(c => store.Read.Ids.Place(Where(c)) == original);
+        var stays = gone == "Red" ? "Blue" : "Red";
+        session.RemoveOption(Where(gone), deleteFiles: false);
+        Require(!store.Holds(top), $"{name}: with {gone} removed, the top shown as read isn't held as the window had it ({Materials()})");
+        string Written() => string.Join("; ", project.Sidecar.Replacements.Select(r => $"{r.Option}|{r.GamePath}|{r.SourcePath}").Order(StringComparer.Ordinal));
+        var before = Written();
+        pack.MarkDirty();
+        pack.Flush();
+        session.Flush();
+        Require(Written() == before, $"{name}: a save afterwards writes nothing of the top into {stays}, now at {gone}'s address ({Written()})");
+    }
+
+    /// <summary>
+    /// The same mod, the top shown as read but waiting for a write to be read back: Red, the first colour, removed, the top
+    /// is held and its material a in Blue follows Blue up to Red's address, so the read the hold keeps it over doesn't leave
+    /// it naming an option that is gone.
+    /// </summary>
+    private static async Task WaitingItemFollowsTheOptions(string root)
+    {
+        const string name = "Waiting Item";
+        var mod = await OptionMaterialsMod(root, name);
+        var (project, session, store, pack) = OpenInWindow(mod, byPosition: true);
+        OptionRef Where(string option) => project.Meta.Groups.Single(g => g.Name == "Colour").Options.Single(o => o.Name == option).Ref;
+        var top = pack.Items.Single(i => i.Subject is GearSubject);
+        string Materials() => string.Join(", ", top.Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}"));
+        var blue = top.Materials.Single(m => m.Option == store.Read.Ids.Place(Where("Blue")));
+        store.Hold.Saved(top.Key, "a save not read back yet");
+
+        session.RemoveOption(Where("Red"), deleteFiles: false);
+        Require(store.Holds(top) && top.Materials.Contains(blue) && blue.Option == store.Read.Ids.Place(Where("Blue")),
+            $"{name}: with Red removed, the waiting top is held and Blue's material a follows Blue ({Materials()}; Blue at {store.Read.Ids.Place(Where("Blue"))})");
+    }
+
+    /// <summary>
+    /// The same mod, addressed by position. Material a picked in Blue's view: Red, the first colour, removed, it is still picked
+    /// in Blue's view at Blue's new address, and the next read (the top shown as read, which follows then) doesn't leave
+    /// another part picked at its old position. Blue's option picked and removed leaves the group picked.
+    /// </summary>
+    private static async Task PickedPlacesFollowTheOptions(string root)
+    {
+        const string name = "Picked Places";
+        var mod = await OptionMaterialsMod(root, name);
+        var (project, session, store, pack) = OpenInWindow(mod, byPosition: true);
+        OptionRef Where(string option) => project.Meta.Groups.Single(g => g.Name == "Colour").Options.Single(o => o.Name == option).Ref;
+        string Place(string option) => store.Read.Ids.Place(Where(option));
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        string Materials() => string.Join(", ", Top().Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}"));
+        var blue = Place("Blue");
+        var inBlue = Top().Materials.FindIndex(m => m.Option == blue);
+        var target = new Target(TargetKind.Material, Top().Key, inBlue);
+        pack.SelectIn(target, blue, blue);
+
+        session.RemoveOption(Where("Red"), deleteFiles: false);
+        Require(Place("Blue") != blue && pack.SelectedIn == Place("Blue") && pack.PickedFrom == Place("Blue"),
+            $"{name}: with Red removed, material a is still picked in Blue's view, at Blue's new address ({pack.SelectedIn}, from {pack.PickedFrom}; Blue at {Place("Blue")})");
+
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, 2), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        pack.EnsureLoaded();
+        Require(pack.Selection is { Kind: TargetKind.Item } || pack.Selection is { Kind: TargetKind.Material, Index: var at } && at < Top().Materials.Count
+                && Top().Materials[at].Option == Place("Blue") && Top().Materials[at].Name == Top().Materials.Find(m => m.Option == Place("Blue"))?.Name,
+            $"{name}: after the next read, what is picked is Blue's material a or the top ({pack.Selection}; {Materials()})");
+
+        pack.Selection = Target.ForPackOption(Place("Blue"));
+        PackPlace.TryParse(Place("Blue"), out var colour, out _);
+        session.RemoveOption(Where("Blue"), deleteFiles: false);
+        Require(pack.Selection == Target.ForPackGroup(colour), $"{name}: with Blue removed while picked, its group is picked ({pack.Selection})");
+    }
+
+    /// <summary>A mod with the top's model and material a in each colour, files of their own, and none in the default files.</summary>
+    private static async Task<string> OptionMaterialsMod(string root, string name)
+    {
+        var mod = await Build(root, name);
+        var meta = PenumbraModMeta.Load(mod);
+        var (materialPath, defaultRel) = meta.AllFiles().Where(f => f.Option.IsDefault && f.GamePath.EndsWith("_top_a.mtrl", StringComparison.Ordinal))
+            .Select(f => (f.GamePath, meta.TryGetFile(OptionRef.Default, f.GamePath, out var rel) ? rel : string.Empty)).First();
+        // The model and material a in each colour, files of their own, as a mod made with one .mtrl per option has them.
+        Require(meta.TryGetFile(OptionRef.Default, TopModel, out var modelRel), $"{name}: the built mod has the top's model");
+        foreach (var (path, from) in new[] { (materialPath, defaultRel), (TopModel, modelRel) })
+        {
+            foreach (var colour in new[] { "Red", "Blue" })
+            {
+                var into = meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == colour).Ref;
+                var rel = Path.Combine(colour.ToLowerInvariant(), Path.GetFileName(path));
+                Directory.CreateDirectory(Path.Combine(mod, colour.ToLowerInvariant()));
+                File.Copy(PathNormalizer.ToDiskPath(mod, from), Path.Combine(mod, rel));
+                meta.SetFile(into, path, rel);
+            }
+            meta.RemoveFile(OptionRef.Default, path);
+        }
+        meta.Save(mod, backupFirst: false);
+        return mod;
+    }
+
+    /// <summary>
+    /// A material swap: the top's model and material a in the default files, and Blue with only its own file at material a's
+    /// path. It reads back as Blue's own copy, and a save of the unedited mod writes and removes nothing.
+    /// </summary>
+    private static async Task OptionMaterialSwapSavesNothing(string root)
+    {
+        const string name = "Option Material Swap";
+        var mod = await Build(root, name);
+        var meta = PenumbraModMeta.Load(mod);
+        var (materialPath, defaultRel) = meta.AllFiles().Where(f => f.Option.IsDefault && f.GamePath.EndsWith("_top_a.mtrl", StringComparison.Ordinal))
+            .Select(f => (f.GamePath, meta.TryGetFile(OptionRef.Default, f.GamePath, out var rel) ? rel : string.Empty)).First();
+        var blue = meta.FindGroupView(ColourGroup.ToString())!.Options.Single(o => o.Name == "Blue").Ref;
+        Directory.CreateDirectory(Path.Combine(mod, "swap"));
+        File.Copy(PathNormalizer.ToDiskPath(mod, defaultRel), Path.Combine(mod, "swap", Path.GetFileName(materialPath)));
+        meta.SetFile(blue, materialPath, Path.Combine("swap", Path.GetFileName(materialPath)));
+        meta.Save(mod, backupFirst: false);
+
+        string Files() => string.Join("; ", Directory.GetFiles(mod, "*", SearchOption.AllDirectories)
+            .Where(f => !f.Contains(Path.DirectorySeparatorChar + ".", StringComparison.Ordinal))
+            .Select(f => $"{Path.GetRelativePath(mod, f)}={Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(File.ReadAllBytes(f)))[..8]}")
+            .Order(StringComparer.Ordinal));
+        var (project, session, store, pack) = OpenInWindow(mod, byPosition: false);
+        var top = pack.Items.Single(i => i.Subject is GearSubject);
+        var aName = MaterialNamed(top, "_a")!.Name;
+        var bluePlace = store.Read.Ids.Place(blue);
+        string Materials() => string.Join(", ", top.Materials.Select(m => $"{m.Name}@{m.Option ?? "null"}{(m.IsOptionCopy ? " copy" : "")}"));
+        Require(top.Materials.Count(m => m.Name == aName) == 2 && top.Materials.Exists(m => m.Name == aName && m.Option == null && !m.IsOptionCopy)
+                && top.Materials.Exists(m => m.Name == aName && m.Option == bluePlace && m.IsOptionCopy),
+            $"{name}: Blue's own file reads as Blue's copy of material a ({Materials()})");
+
+        string Written() => string.Join("; ", project.Sidecar.Replacements.Select(r => $"{r.Option}|{r.GamePath}|{r.SourcePath}").Order(StringComparer.Ordinal));
+        var (files, written) = (Files(), Written());
+        pack.MarkDirty();
+        pack.Flush();
+        session.Flush();
+        Require(Written() == written, $"{name}: an unedited save writes no replacement ({Written()})");
+        Require(Files() == files, $"{name}: and writes or removes no file of the mod ({Files()} was {files})");
+    }
+
+    /// <summary>
+    /// In the mod window: an option made there and a texture change put in it, saved through the store with the request
+    /// <c>PortSession.ItemRequest</c> makes. The change takes the option's id in the mod, and the mod gets the file there.
+    /// </summary>
+    private static async Task NewOptionTakesItsChange(string root)
+    {
+        const string name = "New Option Change";
+        var mod = await Build(root, name);
+        var (project, _, store, pack) = OpenInWindow(mod, byPosition: false);
+        var colour = store.Groups.Single(g => g.Name == "Colour");
+        var green = new PackOption { Id = Guid.Parse("3b8e1f60-9a2d-4c75-b1e4-6d0f8a2c7e19"), Name = "Green", Key = "green" };
+        colour.Options.Add(green);
+        var top = pack.Items.Single(i => i.Subject is GearSubject);
+        var normal = Slot(MaterialNamed(top, "_a")!, TextureType.Normal)!;
+        var file = Path.Combine(root, name + " Sources", "normal_green.tex");
+        File.WriteAllBytes(file, TextureEditScenarios.Tex(Bc7, 64, 64, 1, 210));
+        var before = PackPlace.Of(colour.Id, green.Id);
+        normal.Changes.Add(new TextureChange { Place = before, SourcePath = file });
+
+        store.Save(pack.Items, store.ModName, store.ModDescription);
+        Require(before != PackPlace.Of(colour.Id, green.Id), $"{name}: the mod gives the new option an id of its own ({before})");
+        var made = project.Meta.Groups.Single(g => g.Name == "Colour").Options.SingleOrDefault(o => o.Name == "Green")?.Ref;
+        Require(made is { } option && normal.Changes is [{ } change] && change.Place == store.Read.Ids.Place(option) && change.Place == PackPlace.Of(colour.Id, green.Id),
+            $"{name}: the change takes the id the mod gave the new option ({made}; {string.Join(", ", normal.Changes.Select(c => c.Place))})");
+        Require(made is { } at && project.Sidecar.Replacements.Any(r => OptionRef.Parse(r.Option) == at && PathNormalizer.SameGamePath(r.GamePath, normal.GamePath)
+                                                                    && SamePath(r.SourcePath, file)),
+            $"{name}: the save sets the change's file in the new option ({string.Join(", ", project.Sidecar.Replacements.Select(r => $"{r.Option}|{r.GamePath}"))})");
+    }
+
+    /// <summary>
+    /// The top for Hyur men with material a (a BC7 normal, placeholders for the rest) and the hairstyle with its skeleton
+    /// entry 12; option 2 of group Model has its own top model, its own normal and the hair's own skeleton entry 34.
+    /// </summary>
+    private static async Task<string> BuildOptionChanges(string root, string name)
+    {
+        var sources = Path.Combine(root, name + " Sources");
+        Directory.CreateDirectory(sources);
+        string Source(string file, byte[] bytes)
+        {
+            var path = Path.Combine(sources, file);
+            File.WriteAllBytes(path, bytes);
+            return path;
+        }
+        var two = PackPlace.Of(ModelGroup, ModelTwo);
+        var material = MaterialSetup.FromPreset(MaterialPresets.All.First(p => p.Name == "Gear with Diffuse"), "mt_c0101e6000_top_a");
+        foreach (var tex in material.Textures)
+            tex.UseWhiteDummy = true;
+        var normal = Slot(material, TextureType.Normal)!;
+        normal.UseWhiteDummy = false;
+        normal.SourcePath    = Source("normal.tex", TextureEditScenarios.Tex(Bc7, 64, 64, 1, 100));
+        normal.Compression   = TextureCompression.Auto;
+        normal.Changes.Add(new TextureChange { Place = two, SourcePath = Source("normal_long.tex", TextureEditScenarios.Tex(Bc7, 64, 64, 1, 200)) });
+
+        var modRoot = Path.Combine(root, "Mods");
+        Directory.CreateDirectory(modRoot);
+        var build = await new BuildJob(new BuildRequest
+        {
+            ModRoot         = modRoot,
+            ModName         = name,
+            DisplayName     = name,
+            PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
+            Meta            = new ModMetaInfo(),
+            Items           = new List<ItemBuildRequest>
+            {
+                new()
+                {
+                    Subject             = new GearSubject(TopItem),
+                    Models              = new List<RaceModelEntry>
+                    {
+                        new() { Race = HyurM.Race, Gender = HyurM.Gender, Option = PackPlace.Default,
+                                SourcePath = Source("top.mdl", ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"])) },
+                        new() { Race = HyurM.Race, Gender = HyurM.Gender, Option = two,
+                                SourcePath = Source("top_long.mdl", ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"], bones: ["j_kosi", "j_sebo_a", "j_sebo_b"])) },
+                    },
+                    Materials           = new List<MaterialSetup> { material },
+                    ModelMaterialSlots  = new List<ModelMaterialSlot> { new() { MaterialIndex = 0 } },
+                    NativeRaces         = new HashSet<RaceGender> { HyurM },
+                    MaterialRaces       = [HyurM],
+                    MaterialRaceByModel = new Dictionary<string, RaceGender> { [HyurM.RaceCode] = HyurM },
+                },
+                new()
+                {
+                    Subject            = Hair,
+                    Models             = new List<RaceModelEntry> { new() { Race = HyurM.Race, Gender = HyurM.Gender, Option = PackPlace.Default,
+                                                                            SourcePath = Source("hair.mdl", InstantEdit.TestSupport.TestModels.TwoMeshModel()) } },
+                    Materials          = new List<MaterialSetup>(),
+                    ModelMaterialSlots = new List<ModelMaterialSlot>(),
+                    NativeRaces        = new HashSet<RaceGender> { HyurM },
+                    EstOverrides       = [new ModEstOverride { RaceGender = HyurM, SetId = 205, SkeletonId = 12 }],
+                    MetaInPlaces       = [new PlaceMetaBuild(two, null, [new ModEstOverride { RaceGender = HyurM, SetId = 205, SkeletonId = 34 }])],
+                },
+            },
+            Groups = new List<PackGroup>
+            {
+                new() { Id = ModelGroup, Name = "Model", Options = [new() { Id = ModelOne, Name = "1" }, new() { Id = ModelTwo, Name = "2" }] },
+            },
+        }).Task;
+        Require(build.FatalError == null && build.Failed == 0,
+            $"the mod {name} is built ({build.FatalError}{string.Join("; ", build.Entries.Where(e => e.Outcome == BuildOutcome.Failed).Select(e => $"{e.Label}: {e.Detail}"))})");
+        return Path.Combine(modRoot, name);
+    }
+
+    /// <summary>A read item compiled as <c>PortSession.ItemRequest</c> asks for it, with a hair's skeleton entries in each place.</summary>
+    private static LiveCompile CompileOptions(PortItem item, ModItems read)
+    {
+        var basic = RequestFor(item);
+        static RaceGender Race(string code) => RaceInfo.FromCode(ushort.Parse(code, System.Globalization.CultureInfo.InvariantCulture))!.Value;
+        List<ModEstOverride> Est(IReadOnlyDictionary<string, ushort> rows) => item.Subject is FeatureSubject feature
+            ? rows.Select(e => new ModEstOverride { RaceGender = Race(e.Key), SetId = feature.Id, SkeletonId = e.Value }).ToList()
+            : [];
+        var request = new ItemBuildRequest
+        {
+            Option              = basic.Option,
+            Subject             = basic.Subject,
+            Models              = basic.Models,
+            Materials           = basic.Materials,
+            ModelMaterialSlots  = basic.ModelMaterialSlots,
+            NativeRaces         = basic.NativeRaces,
+            MaterialRaces       = basic.MaterialRaces,
+            MaterialRaceByModel = basic.MaterialRaceByModel,
+            DummyBasePaths      = basic.DummyBasePaths,
+            EstOverrides        = Est(item.Meta.EstByRace),
+            MetaInPlaces        = item.Meta.InPlaces.Select(p => new PlaceMetaBuild(p.Place, null, Est(p.EstByRace))).ToList(),
+        };
+        return LiveCompiler.Compile(request, new LiveCompileInputs
+        {
+            OptionOf       = read.Ids.OptionOf,
+            PresetPath     = MaterialPresetLibrary.FindPresetPath,
+            Groups         = read.Groups,
+            VariantOptions = read.VariantOptions,
+        });
+    }
+
+    /// <summary>
+    /// A group switched to multi-select in the mod window stays so, its default pick as that option's bit, through
+    /// set-up edits saved into its options: the first made while the window's groups were still read as single-select.
+    /// </summary>
+    private static async Task GroupTypeSurvivesSaves(string root)
+    {
+        const string name = "Group Type";
+        var mod = await Build(root, name);
+        var metaPath = Path.Combine(mod, PenumbraModMeta.FileName);
+        var json = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+        json["Groups"]!.AsArray().Single(g => (string?)g!["Name"] == "Colour")!["DefaultSettings"] = 1;   // Blue picked
+        File.WriteAllText(metaPath, json.ToJsonString());
+
+        var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+        var project = ModProject.Load(mod);
+        var session = new ModSession(editor);
+        var sync = new ModSync(editor, session);
+        SetBacking(editor, nameof(ModEditor.Project), project);
+        SetBacking(editor, nameof(ModEditor.Session), session);
+        SetBacking(editor, nameof(ModEditor.Sync), sync);
+        session.Attach(project);
+        int generation = 1;
+        session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, generation), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+        var store = new ModStore(editor, new Catalog()) { Requests = RequestFor, Issues = () => [] };
+        var pack = new PortSession(null!, store);
+        Require(store.Refresh(), $"{name}: the store reads the mod");
+        pack.Items.AddRange(store.Merge([]));
+
+        var groupId = ColourGroup.ToString();
+        string Type() => (string?)PenumbraModMeta.Load(mod).CopyGroup(groupId)?["Type"] ?? "(none)";
+        long? Default() => (long?)PenumbraModMeta.Load(mod).CopyGroup(groupId)?["DefaultSettings"];
+        bool InColours() => project.Sidecar.Replacements.Any(r => string.Equals(OptionRef.Parse(r.Option).Group, groupId, StringComparison.OrdinalIgnoreCase));
+        PortItem Top() => pack.Items.Single(i => i.Subject is GearSubject);
+        async Task Save()
+        {
+            pack.MarkDirty();
+            for (int i = 0; i < 3; i++)
+            {
+                pack.Flush();
+                session.Flush();
+                var request = Request(mod, project.Sidecar.Replacements.Select(r => r.Clone()).ToList());
+                var report = await new WriteJob(request).Task;
+                Require(report.FatalError == null && !report.Entries.Any(e => e.Outcome == WriteOutcome.Failed), $"{name}: the save is written ({Describe(report)})");
+                project.AdoptLedger(report.NewLedger!);
+                session.AdoptWritten(request.Replacements);
+                typeof(ModSync).GetField("_writtenRevision", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(sync, session.SetUpRevision);
+                project.RefreshFromDisk(force: true);
+                session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(mod, project.Meta, [], [], null, ++generation), new ModFileFactsCache(), Vanilla(), CancellationToken.None);
+                store.Refresh();
+                var merged = store.Merge(pack.Items);
+                pack.Items.Clear();
+                pack.Items.AddRange(merged);
+            }
+        }
+
+        session.SetGroupType(groupId, ModGroupType.Multi);
+        Require(Type() == "Multi" && Default() == 2 && pack.Groups.Single(g => g.Id == ColourGroup) is { Multi: false },
+            $"{name}: the group is multi-select on disk with Blue's bit, the window's groups still read before ({Type()}, {Default()})");
+
+        // The colours' images, one in each option, set to another compression.
+        Slot(MaterialNamed(Top(), "_b")!, TextureType.Diffuse)!.Compression = TextureCompression.Bc7;
+        await Save();
+        Require(InColours(), $"{name}: the edit is saved into the colours");
+        Require(Type() == "Multi" && Default() == 2 && pack.Groups.Single(g => g.Id == ColourGroup) is { Multi: true },
+            $"{name}: after the save the group is still multi-select with Blue's bit, and the window reads it so ({Type()}, {Default()})");
+
+        Slot(MaterialNamed(Top(), "_b")!, TextureType.Diffuse)!.Compression = TextureCompression.Bc3;
+        await Save();
+        Require(Type() == "Multi" && Default() == 2, $"{name}: and after another save ({Type()}, {Default()})");
     }
 
     /// <summary>
@@ -1578,6 +2335,321 @@ internal static class LiveSaveScenarios
         }
     }
 
+    // ── Parts groups in a mod window ─────────────────────────────────────────
+
+    private static readonly string PartsId = PartToggleGroups.IdFor(EquipSlot.Body, 6000).ToString();
+
+    /// <summary>
+    /// A top whose parts are tagged and a mod without a Parts group reads as one left out; one of untagged parts as none.
+    /// Ticked, the save writes the group. Unticked, it leaves the mod and what is made here at once, the top leaves it out,
+    /// and a later save of the top neither makes it again nor finds it changed elsewhere. Ticked again, before or after
+    /// a write, it is written again. A model with tags swapped in where there were none makes the group.
+    /// </summary>
+    private static async Task PartsLeftOutAndAdded(string root)
+    {
+        const string which = "parts left out";
+        var mod = await BuildEffectMod(root, "Parts Elsewhere", false, null, tagged: true, agree: true);
+        var metaPath = Path.Combine(mod, PenumbraModMeta.FileName);
+        var json = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+        json["Groups"] = new JsonArray();   // as a mod made elsewhere, with the parts tagged and no group for them
+        File.WriteAllText(metaPath, json.ToJsonString());
+
+        var w = new LiveWindow(mod, EffectVanilla(agree: true));
+        Require(w.Top.Meta.Parts is { LeftOut: true, Name: "", Parts.Count: 0 } && w.Store.Read.Items.Single().Meta.Parts is { LeftOut: true },
+            $"{which}: tagged parts and no group read as the group left out");
+
+        w.Top.Meta.Parts = null;
+        await w.Save($"{which}, added");
+        Require(PartsOptions(mod).SequenceEqual(["A", "B"]) && Owned(w) && w.Top.Meta.Parts == null,
+            $"{which}: ticked, the save writes the group, made here, and it reads back as made by default ({string.Join(", ", PartsOptions(mod))})");
+
+        // Unticked: out of the mod, the sidecar and its ledger at once; ticked again before anything is written.
+        w.Session.RemoveGroup(PartsId, deleteFiles: false);
+        Require(PenumbraModMeta.Load(mod).CopyGroup(PartsId) == null && !Owned(w) && !Ledgered(w) && w.Top.Meta.Parts is { LeftOut: true },
+            $"{which}: unticked, the group leaves the mod and what is made here, and the top leaves it out");
+        w.Reread();
+        Require(w.Top.Meta.Parts is { LeftOut: true }, $"{which}: read back, the top still leaves it out");
+        w.Top.Meta.Parts = null;
+        await w.Save($"{which}, added again at once");
+        Require(PartsOptions(mod).SequenceEqual(["A", "B"]) && Owned(w), $"{which}: ticked again at once, it is written again");
+
+        // Unticked, then another edit of the top saved.
+        w.Session.RemoveGroup(PartsId, deleteFiles: false);
+        w.Reread();
+        w.Top.Models[0].SourcePath = TaggedModel(root, "Parts Elsewhere", "ab", "atr_tv_a", "atr_tv_b");
+        await w.Save($"{which}, another edit");
+        Require(PenumbraModMeta.Load(mod).CopyGroup(PartsId) == null && !Owned(w) && w.Top.Meta.Parts is { LeftOut: true },
+            $"{which}: another edit of the top saved leaves the group out, with nothing changed elsewhere");
+
+        w.Top.Meta.Parts = null;
+        await w.Save($"{which}, added after a write");
+        Require(PartsOptions(mod).SequenceEqual(["A", "B"]) && Owned(w), $"{which}: ticked after a write, it is written again");
+
+        // Untagged parts: no group and nothing left out, until a model with tags comes in.
+        var plain = await BuildEffectMod(root, "Parts Untagged", false, null, agree: true);
+        var p = new LiveWindow(plain, EffectVanilla(agree: true));
+        Require(p.Top.Meta.Parts == null && PenumbraModMeta.Load(plain).Groups.Count == 0, $"{which}: untagged parts read as no set-up");
+        p.Top.Models[0].SourcePath = TaggedModel(root, "Parts Untagged", "ab", "atr_tv_a", "atr_tv_b");
+        await p.Save($"{which}, tags swapped in");
+        Require(PartsOptions(plain).SequenceEqual(["A", "B"]) && p.Top.Meta.Parts == null,
+            $"{which}: a model with tags swapped in makes the group ({string.Join(", ", PartsOptions(plain))})");
+    }
+
+    /// <summary>
+    /// A build's Parts group renamed in the window's set-up: the save writes the names, the mod reads back as the window
+    /// has it, and a window opened later has nothing to save. Renamed again, then back, the mod has the build's group again.
+    /// </summary>
+    private static async Task PartsRenamed(string root)
+    {
+        const string which = "parts renamed";
+        var mod = await BuildEffectMod(root, "Parts Renamed", false, null, tagged: true, agree: true);
+        var vanilla = EffectVanilla(agree: true);
+        var w = new LiveWindow(mod, vanilla);
+        Require(w.Top.Meta.Parts == null && PartsOptions(mod).SequenceEqual(["A", "B"]), $"{which}: a build's group reads as made by default");
+
+        w.Top.Meta.Parts = PartsSetup("Top Bits", ("a", "Sleeves", false));
+        await w.Save(which);
+        Require(PartsName(mod) == "Top Bits" && PartsOptions(mod).SequenceEqual(["Sleeves", "B"]),
+            $"{which}: the save writes the names ({PartsName(mod)}: {string.Join(", ", PartsOptions(mod))})");
+        var read = w.Store.Read.Items.Single(i => i.Subject is GearSubject);
+        Require(read.Meta.Parts is { Name: "Top Bits" } && Print(w.Top) == Print(read), $"{which}: read back, the mod's top is the window's");
+
+        var later = new LiveWindow(mod, vanilla);
+        int revision = later.Session.SetUpRevision;
+        later.Pack.MarkDirty();
+        later.Pack.Flush();
+        Require(later.Top.Meta.Parts is { Name: "Top Bits" } && later.Session.SetUpRevision == revision,
+            $"{which}: a window opened later reads the names and has nothing to save");
+
+        w.Top.Meta.Parts = PartsSetup("Top Pieces", ("a", "Sleeves", false));
+        await w.Save($"{which} again");
+        Require(PartsName(mod) == "Top Pieces" && PartsOptions(mod).SequenceEqual(["Sleeves", "B"]), $"{which}: renamed again ({PartsName(mod)})");
+
+        w.Top.Meta.Parts = null;
+        await w.Save($"{which} back");
+        Require(PartsName(mod) == "Top Parts" && PartsOptions(mod).SequenceEqual(["A", "B"]) && !Owned(w) && w.Top.Meta.Parts == null,
+            $"{which}: back to its names, the mod has the build's group and nothing is made here ({PartsName(mod)}: {string.Join(", ", PartsOptions(mod))})");
+    }
+
+    /// <summary>
+    /// Which parts start on, for a group in the mod: set in meta.json at once and in the set-up, kept when the group is
+    /// written again for a renamed part, and following each part when a tag comes in between two others.
+    /// </summary>
+    private static async Task PartsDefaults(string root)
+    {
+        const string which = "parts defaults";
+        var mod = await BuildEffectMod(root, "Parts Defaults", false, null, tagged: true, agree: true);
+        var w = new LiveWindow(mod, EffectVanilla(agree: true));
+        long? Defaults() => (long?)PenumbraModMeta.Load(mod).CopyGroup(PartsId)?["DefaultSettings"];
+
+        w.Top.Models[0].SourcePath = TaggedModel(root, "Parts Defaults", "ac", "atr_tv_a", "atr_tv_c");
+        await w.Save($"{which}, tags a and c");
+        Require(PartsOptions(mod).SequenceEqual(["A", "C"]) && Defaults() == 0b11, $"{which}: tags a and c, both on ({Defaults()})");
+
+        Require(w.Session.SetOptionDefault(PartsId, 1, false) && Defaults() == 0b01, $"{which}: c off is set in the mod at once ({Defaults()})");
+        Require(!w.Session.SetOptionDefault(PartsId, 1, false) && !w.Session.SetOptionDefault(PartsId, 5, true),
+            $"{which}: setting it again, or an option the group lacks, changes nothing");
+        w.Top.Meta.Parts = PartsSetup("", ("c", "", true));
+        await w.Save($"{which}, c off");
+        Require(Defaults() == 0b01 && w.Top.Meta.Parts is { } off && off.Parts.Keys.SequenceEqual(["c"]) && off.Parts["c"].Off,
+            $"{which}: saved and read back, c is off ({Defaults()})");
+
+        w.Top.Meta.Parts = PartsSetup("", ("a", "Sleeves", false), ("c", "", true));
+        await w.Save($"{which}, a renamed");
+        Require(PartsOptions(mod).SequenceEqual(["Sleeves", "C"]) && Defaults() == 0b01, $"{which}: the group written again keeps c off ({Defaults()})");
+
+        w.Top.Models[0].SourcePath = TaggedModel(root, "Parts Defaults", "abc", "atr_tv_a", "atr_tv_b", "atr_tv_c");
+        await w.Save($"{which}, tag b added");
+        Require(PartsOptions(mod).SequenceEqual(["Sleeves", "B", "C"]) && Defaults() == 0b011
+                && w.Top.Meta.Parts is { } after && after.Parts.Keys.SequenceEqual(["a", "c"]) && after.Parts["c"].Off,
+            $"{which}: with b between, a and b are on and c stays off ({Defaults()}; {string.Join(", ", PartsOptions(mod))})");
+    }
+
+    /// <summary>The mod's own toggle group for the top is never written by a save of it, whatever its set-up says.</summary>
+    private static async Task PartsOwnGroupUntouched(string root)
+    {
+        const string which = "parts own group";
+        const string own = "2f9c6e81-5a3d-4b07-8e14-d6a0b7c3f925";
+        var mod = await BuildEffectMod(root, "Parts Own", false, null, tagged: true, agree: true);
+        var metaPath = Path.Combine(mod, PenumbraModMeta.FileName);
+        var json = JsonNode.Parse(File.ReadAllText(metaPath))!.AsObject();
+        var group = json["Groups"]!.AsArray().Single()!.AsObject();
+        group["Id"] = own;
+        group["Name"] = "Own Toggles";
+        File.WriteAllText(metaPath, json.ToJsonString());
+        var before = PenumbraModMeta.Load(mod).CopyGroup(own)!;
+
+        var w = new LiveWindow(mod, EffectVanilla(agree: true));
+        Require(w.Top.Meta.Parts == null && w.Store.Read.PartToggles.GetValueOrDefault(w.Top.Key) == own, $"{which}: the top reads with no set-up");
+        w.Top.Meta.Parts = PartsSetup("Top Bits", ("a", "Sleeves", false));
+        w.Top.Models[0].SourcePath = TaggedModel(root, "Parts Own", "abc", "atr_tv_a", "atr_tv_b", "atr_tv_c");
+        await w.Save(which);
+        var after = PenumbraModMeta.Load(mod);
+        Require(after.Groups.Count == 1 && Newtonsoft.Json.Linq.JToken.DeepEquals(after.CopyGroup(own), before) && after.CopyGroup(PartsId) == null && !Owned(w),
+            $"{which}: the save leaves the mod's own group as it was and makes none ({string.Join(", ", after.Groups.Select(g => g.Name))})");
+    }
+
+    /// <summary>
+    /// A top in an option with materials of its own, in a mod with no Parts group: ticked, the group can't be made, and the window
+    /// keeps the tick through a read until the top goes into the default files; then the save writes the group and the read settles.
+    /// </summary>
+    private static async Task PartsRefusedTickKept(string root)
+    {
+        const string which = "parts refused tick";
+        var mod = await BuildEffectMod(root, "Parts Refused", true, null, tagged: true, agree: true, inOption: true);
+        // The game's material, which the top's copy is made from once it leaves the option that holds the mod's.
+        var vanilla = EffectVanilla(agree: true);
+        foreach (var folder in new[] { "v0001", "v0002" })
+            vanilla.Add($"chara/equipment/e6000/material/{folder}/mt_c0101e6000_top_a.mtrl", ModCheckFixtures.Mtrl(["chara/equipment/e6000/texture/v01_c0101e6000_top_n.tex"]));
+        var w = new LiveWindow(mod, vanilla);
+        Require(PenumbraModMeta.Load(mod).CopyGroup(PartsId) == null && w.Top.Meta.Parts is { LeftOut: true } && w.Pack.PlaceOf(w.Top) != PackPlace.Default,
+            $"{which}: the build made no group for the top in an option, and it reads as left out ({w.Pack.PlaceOf(w.Top)})");
+
+        w.Top.Meta.Parts = null;
+        await w.Save($"{which}, ticked");
+        w.Reread();
+        var view = w.Pack.PartsGroups().SingleOrDefault();
+        Require(w.Top.Meta.Parts == null && view is { LeftOut: false, Problem: PartsProblem.InOption } && PenumbraModMeta.Load(mod).CopyGroup(PartsId) == null
+                && w.Store.NotSaved.Count == 0,
+            $"{which}: ticked and saved, a read keeps the tick, the group can't be made, and no save failed ({view?.Problem}, {w.Top.Meta.Parts?.LeftOut})");
+
+        w.Pack.SetPlace(w.Top, PackPlace.Default);
+        await w.Save($"{which}, moved to the default files");
+        var read = w.Store.Read.Items.Single(i => i.Subject is GearSubject);
+        Require(PartsOptions(mod).SequenceEqual(["A", "B"]) && w.Top.Meta.Parts == null && read.Meta.Parts == null && Print(w.Top) == Print(read),
+            $"{which}: in the default files, the save writes the group and the read settles ({string.Join(", ", PartsOptions(mod))}; {read.Meta.Parts?.LeftOut})");
+    }
+
+    /// <summary>A model of the top whose parts carry <paramref name="tags"/>, outside the mod.</summary>
+    private static string TaggedModel(string root, string mod, string name, params string[] tags)
+    {
+        var folder = Path.Combine(root, mod + " Models");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, name + ".mdl");
+        File.WriteAllBytes(path, ModCheckFixtures.Mdl(["/mt_c0101e6000_top_a.mtrl"],
+            [new ModCheckFixtures.Mesh(0, tags.Select(t => new ModCheckFixtures.Submesh(t)).ToArray())]));
+        return path;
+    }
+
+    /// <summary>The top's Parts set-up, normalised as the window keeps it.</summary>
+    private static PartToggleSetup? PartsSetup(string name, params (string Letter, string Name, bool Off)[] parts)
+        => PartToggleSetup.Normalised(new PartToggleSetup { Name = name, Parts = parts.ToDictionary(p => p.Letter, p => new PartSetup { Name = p.Name, Off = p.Off }) },
+            PartToggleGroups.DefaultName("Top"));
+
+    private static string? PartsName(string mod) => (string?)PenumbraModMeta.Load(mod).CopyGroup(PartsId)?["Name"];
+
+    private static List<string> PartsOptions(string mod)
+        => (PenumbraModMeta.Load(mod).CopyGroup(PartsId)?["Options"] as Newtonsoft.Json.Linq.JArray)?.Select(o => (string?)o["Name"] ?? string.Empty).ToList() ?? [];
+
+    private static bool Owned(LiveWindow w) => w.Project.Sidecar.OwnedGroups.Any(g => string.Equals(g.Id, PartsId, StringComparison.OrdinalIgnoreCase));
+
+    private static bool Ledgered(LiveWindow w) => w.Project.Sidecar.Ledger.Groups.Any(g => string.Equals(g.Id, PartsId, StringComparison.OrdinalIgnoreCase));
+
+    private static string Print(PortItem item) => ItemFingerprint.Of(item, item.IdentitySlots(), _ => null);
+
+    /// <summary>
+    /// The top's request as <c>PortSession.ItemRequest</c> makes it for its Parts group: its place and its parts', models with their
+    /// tags, variants, and the set-up and name the window's <paramref name="pack"/> gives it (the item's own without one).
+    /// </summary>
+    private static ItemBuildRequest PartsRequestFor(PortSession? pack, PortItem item)
+    {
+        var request = EffectRequest(item, PlaceRows(null, agree: true), agree: true);
+        var place = pack?.PlaceOf(item) ?? item.Meta.Option ?? PackPlace.Default;
+        for (int i = 0; i < request.Models.Count; i++)
+            request.Models[i].Option = pack?.PlaceOf(item, item.Models[i]) ?? item.Models[i].Option ?? place;
+        for (int m = 0; m < request.Materials.Count; m++)
+        {
+            var material = request.Materials[m];
+            material.Option = pack?.PlaceOf(item, item.Materials[m]) ?? item.Materials[m].Option ?? place;
+            for (int t = 0; t < material.Textures.Count; t++)
+                material.Textures[t].Option = pack?.PlaceOf(item, item.Materials[m], item.Materials[m].Textures[t])
+                    ?? item.Materials[m].Textures[t].Option ?? material.Option;
+        }
+        return new ItemBuildRequest
+        {
+            Option              = place,
+            Subject             = request.Subject,
+            Models              = request.Models,
+            Materials           = request.Materials,
+            ModelMaterialSlots  = request.ModelMaterialSlots,
+            NativeRaces         = request.NativeRaces,
+            MaterialRaces       = request.MaterialRaces,
+            MaterialRaceByModel = request.MaterialRaceByModel,
+            VanillaEqdp         = request.VanillaEqdp,
+            ImcOverrides        = request.ImcOverrides,
+            PartAttributes      = request.PartAttributes,
+            Parts               = (pack?.PartsSetup(item) ?? item.Meta.Parts)?.Clone(),
+            PartsItemName       = pack?.PartsNamedAfter(item) ?? string.Empty,
+        };
+    }
+
+    /// <summary>
+    /// An open mod's window as far as its items go, as <c>LivePage</c> wires it: the session, the store reading the models' tags,
+    /// and the items, saved through the store, written as the sync writes them, and read back.
+    /// </summary>
+    private sealed class LiveWindow
+    {
+        private readonly string _mod;
+        private readonly FakeVanillaFiles _vanilla;
+        private readonly ModSync _sync;
+        private int _generation;
+
+        public ModProject Project { get; }
+        public ModSession Session { get; }
+        public ModStore Store { get; }
+        public PortSession Pack { get; }
+
+        public LiveWindow(string mod, FakeVanillaFiles vanilla)
+        {
+            _mod = mod;
+            _vanilla = vanilla;
+            var editor = (ModEditor)RuntimeHelpers.GetUninitializedObject(typeof(ModEditor));
+            Project = ModProject.Load(mod);
+            Session = new ModSession(editor);
+            _sync = new ModSync(editor, Session);
+            SetBacking(editor, nameof(ModEditor.Project), Project);
+            SetBacking(editor, nameof(ModEditor.Session), Session);
+            SetBacking(editor, nameof(ModEditor.Sync), _sync);
+            Session.Attach(Project);
+            var models = new ModelFileCache();
+            Store = new ModStore(editor, new Catalog()) { Requests = item => PartsRequestFor(Pack, item), Issues = () => [], ModelAttributes = path => models.Read(path).Attributes };
+            Pack = new PortSession(null!, Store) { PartsRequestForRegression = item => PartsRequestFor(Pack, item), PartsRules = Store.PartsRules() };
+            Session.GroupsRemoved += ids => Pack.LeaveOutParts(ids);
+            Reread();
+        }
+
+        public PortItem Top => Pack.Items.Single(i => i.Subject is GearSubject);
+
+        /// <summary>The mod on disk read again, and the items merged as the window merges them.</summary>
+        public void Reread()
+        {
+            Project.RefreshFromDisk(force: true);
+            Session.Graph = ResourceGraphBuilder.Build(GraphInput.ForMod(_mod, Project.Meta, [], [], null, ++_generation), new ModFileFactsCache(), _vanilla, CancellationToken.None);
+            Store.Refresh();
+            var merged = Store.Merge(Pack.Items);
+            Pack.Items.Clear();
+            Pack.Items.AddRange(merged);
+        }
+
+        /// <summary>Saves the items, writes what that set up and reads the mod back, three times over, with nothing changed elsewhere.</summary>
+        public async Task Save(string which)
+        {
+            Pack.MarkDirty();
+            for (int i = 0; i < 3; i++)
+            {
+                Pack.Flush();
+                Session.Flush();
+                var request = SessionRequest(Project, _vanilla);
+                var report = await new WriteJob(request).Task;
+                Require(report.FatalError == null && report.Failed == 0 && report.Conflicts.Count == 0, $"{which}: it is written ({Describe(report)})");
+                Project.AdoptLedger(report.NewLedger!);
+                Session.AdoptWritten(request.Replacements);
+                typeof(ModSync).GetField("_writtenRevision", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(_sync, Session.SetUpRevision);
+                Reread();
+            }
+        }
+    }
+
     /// <summary>What an IMC group writes to every variant, as (material folder, effect, sound), and whether it changes the mask alone.</summary>
     private static (int Material, int Vfx, int Sound, bool MaskOnly)? GroupEntry(Newtonsoft.Json.Linq.JObject? group)
         => group?["DefaultEntry"] is Newtonsoft.Json.Linq.JObject entry
@@ -1667,6 +2739,9 @@ internal static class LiveSaveScenarios
             Slot = EquipSlot.Body, SetId = 6000, Variant = row.Variant, DecalId = row.Entry.DecalId, VfxId = row.Entry.VfxId,
             MaterialAnimationId = row.Entry.MaterialAnimationId, AttributeMask = row.Entry.AttributeMask, SoundId = row.Entry.SoundId,
         }).ToList();
+        // Rows written for materials keep the place's own fields (the game's, but in an open mod).
+        if (materials.Count > 0 && rows(item, TopEffect) is { } placeRows)
+            imc = SetupEffectPlan.KeepPlace(imc, placeRows);
         ItemEffectBuild? effect = null;
         if (item.Meta.Effect is { } setup && SetupEffectPlan.Numbers([item], rows).GetValueOrDefault(item.Key) is { } number)
             (effect, imc) = SetupEffectPlan.Build(setup, number, EquipSlot.Body, materials.Count > 0, imc, readGame);
@@ -1701,10 +2776,11 @@ internal static class LiveSaveScenarios
     /// <summary>
     /// The top for Hyur men from a model of one material, with or without that material set up (placeholders),
     /// and <paramref name="effect"/>, built as a mod. <paramref name="tagged"/>: the model's parts carry
-    /// atr_tv_a and atr_tv_b; <paramref name="agree"/>: the game's variants read one folder and play one sound.
+    /// atr_tv_a and atr_tv_b; <paramref name="agree"/>: the game's variants read one folder and play one sound;
+    /// <paramref name="inOption"/>: the top and its files go into option Red of a group Colour.
     /// </summary>
     private static async Task<string> BuildEffectMod(string root, string name, bool materials, ItemEffectSetup? effect, bool tagged = false, bool agree = false,
-        bool withModel = true)
+        bool withModel = true, bool inOption = false)
     {
         var sources = Path.Combine(root, name + " Sources");
         Directory.CreateDirectory(sources);
@@ -1724,6 +2800,12 @@ internal static class LiveSaveScenarios
             item.Materials.Add(material);
         }
         item.Meta.Effect = effect;
+        var groups = new List<PackGroup>();
+        if (inOption)
+        {
+            groups.Add(new PackGroup { Id = ColourGroup, Name = "Colour", Options = [new() { Id = ColourRed, Name = "Red", Key = "red" }] });
+            item.Meta.Option = PackPlace.Of(ColourGroup, ColourRed);
+        }
 
         var modRoot = Path.Combine(root, "Mods");
         Directory.CreateDirectory(modRoot);
@@ -1734,7 +2816,8 @@ internal static class LiveSaveScenarios
             DisplayName     = name,
             PluginDirectory = Path.Combine(AppContext.BaseDirectory, "Studio"),
             Meta            = new ModMetaInfo(),
-            Items           = new List<ItemBuildRequest> { EffectRequest(item, PlaceRows(null, agree), EffectVanilla(agree).TryReadBytes, agree) },
+            Items           = new List<ItemBuildRequest> { inOption ? PartsRequestFor(null, item) : EffectRequest(item, PlaceRows(null, agree), EffectVanilla(agree).TryReadBytes, agree) },
+            Groups          = groups,
         }).Task;
         Require(build.FatalError == null && build.Failed == 0,
             $"the mod {name} is built ({build.FatalError}{string.Join("; ", build.Entries.Where(e => e.Outcome == BuildOutcome.Failed).Select(e => $"{e.Label}: {e.Detail}"))})");

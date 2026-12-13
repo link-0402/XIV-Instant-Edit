@@ -66,7 +66,8 @@ internal sealed class BrushSettings
 /// path. Each texel keeps the most coverage any dab of the stroke gave it, so overlapping dabs don't build up past
 /// the opacity: a texel is its value before the stroke moved toward the target by coverage x opacity x mask, in the
 /// unlocked channels only. The brush's target is its colour, the eraser's the original texel. The texels as they
-/// were before the stroke are kept per 64 x 64 tile, for undo and for that blend.
+/// were before the stroke are kept per 64 x 64 tile, for undo and for that blend. On an overlay's layer
+/// (<see cref="OnLayer"/>) the brush lays its colour over the texel instead and the eraser lowers its alpha, in every channel.
 /// </summary>
 internal sealed class PaintStroke
 {
@@ -80,6 +81,7 @@ internal sealed class PaintStroke
     private readonly BrushSettings settings;
     private readonly PaintTool tool;
     private readonly byte[]? mask;
+    private readonly bool layer;
     private readonly Dictionary<int, byte[]> before = [];
     private readonly Dictionary<int, float[]> coverage = [];
     private (float X, float Y)? last;
@@ -91,6 +93,15 @@ internal sealed class PaintStroke
     /// <param name="original">The texture as opened, which the eraser brings back.</param>
     /// <param name="mask">A weight per texel (0 to 255) where the stroke may paint; null paints everywhere.</param>
     public PaintStroke(RgbaImage painted, RgbaImage original, BrushSettings settings, PaintTool tool, byte[]? mask = null)
+        : this(painted, original, settings, tool, mask, layer: false)
+    {
+    }
+
+    /// <summary> A stroke on an overlay's layer, whose texels the brush covers and the eraser clears. </summary>
+    public static PaintStroke OnLayer(RgbaImage layer, BrushSettings settings, PaintTool tool, byte[]? mask = null)
+        => new(layer, layer, settings, tool, mask, layer: true);
+
+    private PaintStroke(RgbaImage painted, RgbaImage original, BrushSettings settings, PaintTool tool, byte[]? mask, bool layer)
     {
         if (original.Width != painted.Width || original.Height != painted.Height)
             throw new ArgumentException("The original and the painted texture differ in size.", nameof(original));
@@ -101,6 +112,7 @@ internal sealed class PaintStroke
         this.settings = settings.Clone();
         this.tool = tool;
         this.mask = mask;
+        this.layer = layer;
     }
 
     /// <summary> The texels each touched tile held before the stroke, by <see cref="TileKey"/>; edge tiles are cut to the texture. </summary>
@@ -205,6 +217,11 @@ internal sealed class PaintStroke
                 var strength = weight * opacity;
                 var p = texel * 4;
                 var k = local * 4;
+                if (layer)
+                {
+                    Over(painted.Pixels, p, (kept[k], kept[k + 1], kept[k + 2], kept[k + 3]), colour, strength, tool == PaintTool.Eraser);
+                    continue;
+                }
                 if ((channels & ChannelMask.R) != 0)
                     painted.Pixels[p] = Blend(kept[k], tool == PaintTool.Eraser ? original.Pixels[p] : colour.R, strength);
                 if ((channels & ChannelMask.G) != 0)
@@ -247,4 +264,36 @@ internal sealed class PaintStroke
     }
 
     private static byte Blend(byte from, byte to, float strength) => (byte)MathF.Round(from + (to - from) * strength);
+
+    /// <summary>
+    /// Writes a layer texel at <paramref name="index"/>: <paramref name="from"/> with the colour laid over it at
+    /// <paramref name="strength"/> (the colour's own alpha doesn't count: the brush's opacity is the strength), or with
+    /// <paramref name="erase"/> its alpha lowered by <paramref name="strength"/>. Colour stays unpremultiplied; a texel left
+    /// clear keeps its colour.
+    /// </summary>
+    internal static void Over(byte[] pixels, int index, (byte R, byte G, byte B, byte A) from, (byte R, byte G, byte B, byte A) colour, float strength,
+        bool erase)
+    {
+        var alpha = from.A / 255f;
+        if (erase)
+        {
+            (pixels[index], pixels[index + 1], pixels[index + 2]) = (from.R, from.G, from.B);
+            pixels[index + 3] = (byte)MathF.Round(from.A * (1 - strength));
+            return;
+        }
+        var cover = strength;
+        var under = alpha * (1 - cover);
+        var outAlpha = cover + under;
+        if (outAlpha <= 0)
+        {
+            (pixels[index], pixels[index + 1], pixels[index + 2], pixels[index + 3]) = (from.R, from.G, from.B, 0);
+            return;
+        }
+        pixels[index] = Mix(colour.R, from.R);
+        pixels[index + 1] = Mix(colour.G, from.G);
+        pixels[index + 2] = Mix(colour.B, from.B);
+        pixels[index + 3] = (byte)MathF.Round(Math.Clamp(outAlpha, 0, 1) * 255);
+
+        byte Mix(byte over, byte value) => (byte)MathF.Round(Math.Clamp((over * cover + value * under) / outAlpha, 0, 255));
+    }
 }

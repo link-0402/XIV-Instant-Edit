@@ -3,13 +3,17 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using InstantEdit.Studio.Models;
+using Newtonsoft.Json.Linq;
 
 namespace InstantEdit.Studio.Services;
 
 internal enum Severity { Info, Warning, Error }
 
-/// <summary>One problem with the current set-up, pointing at the object that has it.</summary>
-internal readonly record struct PortIssue(Severity Severity, Target Target, string Message);
+/// <summary>One problem with the current set-up, pointing at the object that has it, and the fix it offers when its remedy is clear.</summary>
+internal readonly record struct PortIssue(Severity Severity, Target Target, string Message, PortFix? Fix = null);
+
+/// <summary>A problem's one-click remedy: what the Fix button's tooltip says it does, and doing it.</summary>
+internal sealed record PortFix(string Tip, Action Apply);
 
 /// <summary>
 /// Checks every item in Build mode's modpack for everything the build would otherwise only discover
@@ -38,8 +42,18 @@ internal static class PortValidator
         // other's files. Like the build, a file in one option and the same path in another are apart.
         var writtenBy = new Dictionary<string, PortItem>(StringComparer.OrdinalIgnoreCase);
         var writtenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Only gear items of one set and slot in one place write rows for one variant, and only an effect among them makes
+        // those rows differ: their rows are worked out as the build's.
+        var rowsBy = new Dictionary<string, (PortItem Item, JObject Row)>(StringComparer.Ordinal);
+        var shareRows = session.Items.Where(i => i.Animation == null && i.Subject is GearSubject)
+            .GroupBy(i => (session.PlaceOf(i), ((GearSubject)i.Subject).Item.Slot, ((GearSubject)i.Subject).Item.ModelId))
+            .Where(same => same.Count() > 1 && same.Any(i => i.Meta.Effect != null)).SelectMany(same => same).ToHashSet();
         foreach (var item in session.Items)
+        {
             ValidateItem(session, item, gameData, templates, models, images, writtenBy, writtenPaths, issues);
+            if (shareRows.Contains(item) && session.ItemRequest(item) is { } request)
+                ValidateImcAcrossItems(item, request.Option, request.ImcRows, rowsBy, issues);
+        }
         ValidateSharedTextures(session, writtenPaths, issues);
         ValidatePlaces(session, issues);
         ValidateNames(session.Groups, issues);
@@ -52,11 +66,11 @@ internal static class PortValidator
     /// Where things go in the mod: a place that names an option no longer there falls back to what it
     /// belongs to; a variant file its group has no option for (a full multi-select group) is left out.
     /// </summary>
-    private static void ValidatePlaces(PortSession session, List<PortIssue> issues)
+    internal static void ValidatePlaces(PortSession session, List<PortIssue> issues)
     {
         const string Gone = "uses a missing option, so it goes with its item instead. Pick another place in the inspector.";
         foreach (var group in session.Groups)
-            if (group.Options.All(o => session.ContentsOf(PackPlace.Of(group.Id, o.Id)).Count == 0))
+            if (group.Options.All(o => !session.HasContents(PackPlace.Of(group.Id, o.Id))))
                 issues.Add(new(Severity.Info, Target.ForPackGroup(group.Id),
                     $"Group {group.Name}: nothing is assigned to any of its options, so it will be left out of the build."));
         foreach (var item in session.Items)
@@ -159,8 +173,9 @@ internal static class PortValidator
 
         ValidateModels(session, item, gameData, models, issues);
         ValidateVanillaModelsKept(item, gameData, issues);
-        ValidateMeta(item, gameData, issues);
+        ValidateMeta(session, item, gameData, issues);
         ValidateMaterials(item, gameData, templates, images, issues);
+        ValidateTextureChanges(session, item, issues);
         ValidateWrittenMaterials(item, session, gameData, issues);
         ValidateEffect(session, item, issues);
         ValidateAcrossItems(item, WrittenFiles(session, item, gameData), writtenBy, writtenPaths, issues);
@@ -320,29 +335,76 @@ internal static class PortValidator
     /// <summary>The metadata overrides: EST skeletons per race. EQP and EST entries are meant to differ
     /// from the game's own — that is what setting one does — so a changed entry is not itself
     /// flagged here; only ones that would not actually work are.</summary>
-    private static void ValidateMeta(PortItem item, GameDataService gameData, List<PortIssue> issues)
+    private static void ValidateMeta(PortSession session, PortItem item, GameDataService gameData, List<PortIssue> issues)
+        => ValidateMeta(session, item, gameData.VanillaHairSkeleton, gameData.HasHairSkeleton, issues);
+
+    /// <summary>
+    /// As above, with the game's hair skeletons read through <paramref name="vanillaSkeleton"/> and <paramref name="hasSkeleton"/>.
+    /// Each model is checked against the skeleton of its own place; a copy in an option loading what its race's model
+    /// loads adds nothing.
+    /// </summary>
+    internal static void ValidateMeta(PortSession session, PortItem item, Func<RaceGender, ushort, ushort?> vanillaSkeleton,
+        Func<RaceGender, ushort, bool> hasSkeleton, List<PortIssue> issues)
     {
         if (item.Subject is not FeatureSubject { Kind: SubjectKind.Hair } hair)
             return;
 
+        var itemPlace = session.PlaceOf(item);
+        var checkedRaces = new HashSet<(RaceGender Race, ushort? Skeleton)>();
         for (int i = 0; i < item.Models.Count; i++)
         {
             var race = item.Models[i].RaceGender;
             var modelTarget = new Target(TargetKind.Model, item.Key, i);
-            var vanilla = gameData.VanillaHairSkeleton(race, hair.Id);
-            var skeleton = PortSession.EffectiveHairSkeleton(item, race, gameData);
+            var place = session.PlaceOf(item, item.Models[i]);
+            var vanilla = vanillaSkeleton(race, hair.Id);
+            var skeleton = PortSession.EffectiveHairSkeleton(item, race, place == itemPlace ? null : place, itemPlace, vanillaSkeleton, hasSkeleton);
+            if (!checkedRaces.Add((race, skeleton)))
+                continue;
+            var who = place == itemPlace ? race.DisplayName : $"{race.DisplayName} in {session.Label(place)}";
 
-            if (skeleton is { } id && !gameData.HasHairSkeleton(race, id) && !item.Meta.ShipsHairSkeleton(race, id))
+            if (skeleton is { } id && !hasSkeleton(race, id) && !item.Meta.ShipsHairSkeleton(race, id))
                 issues.Add(new(Severity.Warning, modelTarget,
-                    $"{race.DisplayName}: skeleton h{id:D4} does not exist for this race. Pick an available skeleton, or leave it unset."));
+                    $"{who}: skeleton h{id:D4} does not exist for this race. Pick an available skeleton, or leave it unset."));
             else if (skeleton == null)
                 issues.Add(new(Severity.Info, modelTarget,
-                    $"{race.DisplayName}: no skeleton entry for {hair.KindLabel.ToLowerInvariant()} {hair.Id}, so the game uses its default. Set " +
+                    $"{who}: no skeleton entry for {hair.KindLabel.ToLowerInvariant()} {hair.Id}, so the game uses its default. Set " +
                     "one under Metadata if this model has its own bones."));
             else if (vanilla != skeleton)
                 issues.Add(new(Severity.Info, modelTarget,
-                    $"{race.DisplayName}: the mod sets skeleton h{skeleton:D4} for this {hair.KindLabel.ToLowerInvariant()}" +
+                    $"{who}: the mod sets skeleton h{skeleton:D4} for this {hair.KindLabel.ToLowerInvariant()}" +
                     (vanilla == null ? " — the game has no entry of its own." : $", where the game uses h{vanilla:D4}.")));
+        }
+    }
+
+    /// <summary>
+    /// Each texture change (see <see cref="TextureSlot.Changes"/>): an error when its file is missing, as the build would fail it,
+    /// and a warning when its slot no longer writes a file of its own (shared, the dyeable diffuse, or made from it), so the
+    /// option's file is left out.
+    /// </summary>
+    internal static void ValidateTextureChanges(PortSession session, PortItem item, List<PortIssue> issues)
+    {
+        for (int m = 0; m < item.Materials.Count; m++)
+        {
+            var mat = item.Materials[m];
+            for (int t = 0; t < mat.Textures.Count; t++)
+            {
+                var tex = mat.Textures[t];
+                var target = new Target(TargetKind.Texture, item.Key, m, t);
+                var who = $"{mat.Name} / {TextureTypeInfo.DisplayName(tex.Type)}";
+                bool unused = !WritesTexture(mat, tex) || DyeableSetup.MakesIndex(mat, tex) || DyeableSetup.ShadesMask(mat, tex)
+                              || tex.UseVariants && !tex.UseWhiteDummy;   // its files are its group's options'
+                foreach (var change in tex.Changes.Where(c => session.Exists(c.Place)))
+                {
+                    if (unused)
+                    {
+                        var place = change.Place;
+                        issues.Add(new(Severity.Warning, target, $"{who}: {session.Label(place)}'s own file for this texture isn't used.",
+                            new PortFix($"Remove {session.Label(place)}'s file for it.", () => session.UseUnderneath(target, place))));
+                    }
+                    else if (string.IsNullOrWhiteSpace(change.SourcePath) || !File.Exists(change.SourcePath))
+                        issues.Add(new(Severity.Error, target, $"{who} in {session.Label(change.Place)}: file not found."));
+                }
+            }
         }
     }
 
@@ -617,8 +679,8 @@ internal static class PortValidator
 
     /// <summary>
     /// The files an item writes, each with the place it goes into, as the build places them: a
-    /// model, material or texture into its own place (else the item's), and a slot of variants into
-    /// its variant group. Materials go under the races the build writes them for (the shared race of
+    /// model, material or texture into its own place (else the item's), a slot of variants into
+    /// its variant group, and a texture change into its option. Materials go under the races the build writes them for (the shared race of
     /// a feature, see <see cref="GameDataService.MaterialRaces"/>).
     /// </summary>
     private static List<(string Place, string Path, Target Target)> WrittenFiles(PortSession session, PortItem item, GameDataService gameData)
@@ -653,8 +715,13 @@ internal static class PortValidator
                 var tex = mat.Textures[t];
                 if (!WritesTexture(mat, tex)) continue;
                 var place = tex.UseVariants && !tex.UseWhiteDummy ? VariantPlace(session.VariantGroupOf(tex), item) : session.PlaceOf(item, mat, tex);
-                files.Add((place, subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix)),
-                    new Target(TargetKind.Texture, item.Key, m, t)));
+                var texturePath = subject.TextureGamePath(MaterialNaming.ComposeTextureName(mat.Name, tex.Postfix));
+                files.Add((place, texturePath, new Target(TargetKind.Texture, item.Key, m, t)));
+                // Each option changing the texture writes its own file at the same path.
+                bool madeFromDyeable = DyeableSetup.MakesIndex(mat, tex) || DyeableSetup.ShadesMask(mat, tex);
+                bool variants = tex.UseVariants && !tex.UseWhiteDummy;
+                foreach (var change in tex.Changes.Where(c => !madeFromDyeable && !variants && session.Exists(c.Place) && c.Place != place))
+                    files.Add((change.Place, texturePath, new Target(TargetKind.Texture, item.Key, m, t)));
             }
         }
         files.AddRange(EffectFiles(session, item));
@@ -694,6 +761,34 @@ internal static class PortValidator
             writtenBy[key] = item;
         }
     }
+
+    /// <summary>
+    /// Two items in the pack writing different IMC rows for one variant into the same place (two items of one set and slot,
+    /// one with an effect): Penumbra keeps the first row it reads, so the other item's is lost. Rows that agree are fine.
+    /// <paramref name="writtenBy"/> holds the first row of each place and identity, and the item that writes it.
+    /// </summary>
+    internal static void ValidateImcAcrossItems(PortItem item, string place, IReadOnlyList<ModImcOverride> rows,
+        Dictionary<string, (PortItem Item, JObject Row)> writtenBy, List<PortIssue> issues)
+    {
+        foreach (var json in ModMetaWriter.ManipulationJsons([], rows, [], []))
+        {
+            var row = JObject.Parse(json);
+            var key = $"{place}|{Project.PenumbraModMeta.IdentityOf(row)}";
+            if (!writtenBy.TryGetValue(key, out var first))
+            {
+                writtenBy[key] = (item, row);
+                continue;
+            }
+            if (first.Item == item || JToken.DeepEquals(first.Row, row))
+                continue;
+            issues.Add(new(Severity.Error, new Target(TargetKind.Item, item.Key),
+                $"{item.Subject.DisplayName} and {first.Item.Subject.DisplayName} write different variant rows for {ModelName(item.Subject)}. Only one will apply."));
+            return;
+        }
+    }
+
+    /// <summary>The file name of a subject's model, as its IMC rows go with it.</summary>
+    private static string ModelName(PortSubject subject) => Path.GetFileName(subject.ModelGamePath(RaceInfo.BaseFor(PlayerGender.Male)));
 
     /// <summary>Counts issues of a severity whose target lives on a stage.</summary>
     public static int Count(IReadOnlyList<PortIssue> issues, StageId stage, Severity severity)
