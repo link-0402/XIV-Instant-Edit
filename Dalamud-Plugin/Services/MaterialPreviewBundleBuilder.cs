@@ -58,6 +58,11 @@ public sealed partial class MaterialPreviewBundleBuilder
     private static readonly Regex RacialMaterialName = new(
         @"^mt_c\d{4}(?<identity>.+\.mtrl)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Skin materials the game loads under a face or body id shifted by hundreds: second-clan faces (f0101-f0104)
+    // for f0001-f0004 models, Au Ra b0101 skin (often another race code too) for b0001 names.
+    private static readonly Regex ShiftedSkinMaterialName = new(
+        @"^mt_c\d{4}(?<kind>[fb])\d{2}(?<id>\d{2})(?<rest>.*\.mtrl)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private readonly IDataManager _data;
     private readonly IPluginLog _log;
@@ -776,6 +781,19 @@ public sealed partial class MaterialPreviewBundleBuilder
             }
         }
 
+        // Only a single loaded candidate counts; none or several keep the old fallback.
+        var shiftedIdentity = ShiftedSkinMaterialIdentity(fileName);
+        if (shiftedIdentity is not null)
+        {
+            var shiftedCandidates = resources.Keys
+                .Where(path => string.Equals(
+                    ShiftedSkinMaterialIdentity(FileName(path)), shiftedIdentity,
+                    StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (shiftedCandidates.Length == 1 && resources[shiftedCandidates[0]].Count == 1)
+                return shiftedCandidates[0];
+        }
+
         var fallback = DeriveMaterialPath(modelGamePath, modelMaterial);
         if (!IsSafeGameResourcePath(fallback, ".mtrl"))
             return null;
@@ -791,6 +809,12 @@ public sealed partial class MaterialPreviewBundleBuilder
     {
         var match = RacialMaterialName.Match(fileName);
         return match.Success ? match.Groups["identity"].Value : null;
+    }
+
+    private static string? ShiftedSkinMaterialIdentity(string fileName)
+    {
+        var match = ShiftedSkinMaterialName.Match(fileName);
+        return match.Success ? match.Groups["kind"].Value + match.Groups["id"].Value + match.Groups["rest"].Value : null;
     }
 
     private async Task<byte[]?> ReadResourceAsync(

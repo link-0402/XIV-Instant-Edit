@@ -161,8 +161,11 @@ internal sealed class BonePosing(TimelineSession session, MotionDecode decode)
         try
         {
             // Kept without the document's motion from Blender, which undo must be able to take away. The capture gets the
-            // choice too: the reload after a save matches the saved file from the capture's clip.
-            var chosen = session.Animations!.Observer.ChooseSkeleton(fresh.Capture.ActorId, fresh.Clip, candidate);
+            // choice too: the reload after a save matches the saved file from the capture's clip. Another race's clip (Load as different
+            // race) keeps its choice to itself: the listener would put it on the actor's own clip, whose key it shares.
+            var chosen = fresh.LoadedAs is { DonorPath: not null }
+                ? RaceLoads.Chosen(fresh.Clip, candidate)
+                : session.Animations!.Observer.ChooseSkeleton(fresh.Capture.ActorId, fresh.Clip, candidate);
             session.Source = TimelineSession.WithResolution(session.Matched(session.Source ?? fresh), chosen.Resolution) with { Clip = chosen };
             skeletonChoiceError = null;
         }

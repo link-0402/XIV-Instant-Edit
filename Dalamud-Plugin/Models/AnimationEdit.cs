@@ -146,6 +146,12 @@ internal sealed record AnimationBakeRequest(Guid Id, AnimationCapture Capture, A
     /// <summary>The option the save's files go in; null for In place and Library, and in journals written before options.</summary>
     public AnimationOptionTarget? Option { get; init; }
 
+    /// <summary>
+    /// Whether a timeline save writes the clip's silent twin (the no-sounds copy beside it); false writes none, and an In place save takes out
+    /// the one the mod maps for the clip. Journals written before the option load with it on.
+    /// </summary>
+    public bool SilentTwin { get; init; } = true;
+
     /// <summary>The saves of one Save every actor that this one belongs to, undone together; null for a save on its own.</summary>
     public Guid? Batch { get; init; }
 }
@@ -205,6 +211,13 @@ internal sealed record AnimationTimelineEdit(bool Startup, int EntryIndex, float
     public ImmutableArray<string> RaceCopies { get; init; } = [];
 
     /// <summary>
+    /// The game path of the other half of an emote's no-target pair the save also wrote with the saved motion, keeping its own timeline
+    /// (see <see cref="Services.Animations.NoTargetPairs"/>): sp04_no_target.pap beside sp04.pap, or the reverse. Null when it wrote none,
+    /// and in journals written before it.
+    /// </summary>
+    public string? NoTargetPair { get; init; }
+
+    /// <summary>
     /// The bending props' own motion the save baked, by slot set, when one of them has bone layers (see
     /// <see cref="TimelineDocument.PropsLayered"/>): Edit again brings it back. Null otherwise, and in journals written before it.
     /// </summary>
@@ -221,6 +234,12 @@ internal sealed record AnimationTimelineEdit(bool Startup, int EntryIndex, float
     /// with a prop's layers, so Edit again tells by these that the mod is still as this edit saved it. Null without prop motion.
     /// </summary>
     public ImmutableDictionary<ushort, string>? PropFileHashes { get; init; }
+
+    /// <summary>
+    /// The race whose file the saved motion came from (Load as different race), such as "c0201": the file is read as saved while that race
+    /// is chosen, not from that race's file again. Null for the file's own motion, and in journals written before it.
+    /// </summary>
+    public string? AsRace { get; init; }
 }
 /// <summary>
 /// The face a face session saved: its file, its entry and motion name, where it starts on the timeline and its length
@@ -252,12 +271,14 @@ internal sealed record AnimationEditResult(Guid Id, bool Success, string Message
 /// <paramref name="KeepOwn"/> says Keep its own was picked by hand, so it isn't taken for no choice; false in edits kept before it.
 /// <paramref name="PropBaseHashes"/> are the hashes of the saved prop motion each As saved prop of the document starts from, by slot
 /// set: the edits come back only onto the same ones. Null when there are none, and in edits kept before it.
+/// <paramref name="AsRace"/> is the race the clip was loaded as (Load as different race), such as "c0201": the edits come back on that
+/// race's motion. Null for the actor's own, and in edits kept before it.
 /// </summary>
 internal sealed record TimelineAutosave(AnimationCapture Capture, bool Startup, string FileHash, string? BaseHash,
     TimelineDocument Document, ImmutableArray<(TimelineSoundKey Key, TimelineSoundEdit Edit)> SoundEdits,
     ImmutableArray<TimelineImport> Imports, DateTime SavedUtc, int Format = 0, string? FaceHash = null,
     SkeletonStandard? Repair = null, string? RepairModel = null, bool KeepOwn = false,
-    ImmutableDictionary<ushort, string>? PropBaseHashes = null)
+    ImmutableDictionary<ushort, string>? PropBaseHashes = null, string? AsRace = null)
 {
     /// <summary>The format whose prop summons keep their places: one without a place was put back where the game has it.</summary>
     public const int PlacesFormat = 1;
@@ -362,6 +383,8 @@ internal sealed class AnimationLibraryEdit
     public string Name { get; set; } = "";
     public string Pack { get; set; } = "";
     public AnimationFileChange File { get; set; } = null!;
+    // A race file whose bytes an earlier race file of the save has: it maps that file (same target, staged copy and hash), written once by it.
+    public bool SharedFile { get; set; }
     // Set once an undo turned the library the save made off, so a retry after a stop doesn't turn it off again.
     public bool Disabled { get; set; }
 }
@@ -408,8 +431,9 @@ internal sealed record AnimationFileChange(string GamePath, string Target, strin
     // this entry carries. Nothing is staged or written for it; commit maps it with its
     // file and undo removes that mapping, never the file. Null for every other entry.
     string? AliasOf = null,
-    // Set for an added copy of an All races save: a mod that outranks it at its game path is
-    // Penumbra's decision, so activation checks its file, not what the path resolves to.
+    // Set for an added copy of an All races save, and for the other half of a no-target pair, added beside
+    // the edited file or renamed in place: a mod that outranks it at its game path is Penumbra's decision,
+    // so activation checks its file, not what the path resolves to.
     bool RaceCopy = false,
     // Set for a clip's silent twin (SilentTwin), at the clip's game path: the clip plays there, so
     // activation checks its file, and only the Sounds and effects switch maps it.

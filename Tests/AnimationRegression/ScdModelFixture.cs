@@ -9,6 +9,85 @@ internal static class ScdModelFixture
         RoundTrip(check, reject);
         Values(check, reject);
         Structure(check, reject);
+        Loops(check);
+    }
+
+    /// <summary>Loop on gives each playing track the shape looping files have (no KeyOff, LoopStart, the audio's length, LoopEnd); off gives the one-shot back.</summary>
+    private static void Loops(Action<bool, string> check)
+    {
+        static List<ScdCommand> Track(ScdModel m, int sound = 0, int entry = 0) => m.Tracks[m.Sounds[sound].Entries[entry].Track].Commands;
+        static int Ms(ScdModel m, int sound = 0, int entry = 0) => ScdEdits.AudioMilliseconds(m, m.Sounds[sound].Entries[entry].Audio);
+        static int[] AfterKeyOn(List<ScdCommand> t) => [.. t.Skip(t.FindIndex(c => c.Type == ScdTrack.KeyOn) + 1).Select(c => c.Type)];
+        static bool LoopShape(List<ScdCommand> t, int ms)
+        {
+            var keyOn = t.FindIndex(c => c.Type == ScdTrack.KeyOn);
+            return keyOn >= 0 && ms > 0 && AfterKeyOn(t).SequenceEqual([ScdTrack.LoopStart, ScdTrack.Interval, ScdTrack.LoopEnd, ScdTrack.End]) &&
+                   t[keyOn + 1].Payload is { Length: 8 } start && start.All(b => b == 0) && BinaryPrimitives.ReadInt32LittleEndian(t[keyOn + 2].Payload) == ms &&
+                   !t.Exists(c => c.Type == ScdTrack.KeyOff);
+        }
+        static string Hex(IEnumerable<ScdCommand> t) => string.Join(",", t.Select(c => $"{c.Type:X2}:{Convert.ToHexString(c.Payload)}"));
+        static byte[] Int(int value)
+        {
+            var payload = new byte[4];
+            BinaryPrimitives.WriteInt32LittleEndian(payload, value);
+            return payload;
+        }
+
+        var template = AudioFixture.Template();
+        var original = Track(ScdModel.Read(template));
+        var m = ScdModel.Read(template);
+        ScdEdits.SetLoop(m, 0, true);
+        var keyOn = original.FindIndex(c => c.Type == ScdTrack.KeyOn);
+        check(LoopShape(Track(m), Ms(m)) && Hex(Track(m).Take(keyOn + 1)) == Hex(original.Take(keyOn + 1)),
+            "Loop on gives a one-shot track LoopStart, the audio's length and LoopEnd in place of its wait and KeyOff");
+        var bytes = m.Write();
+        var reread = ScdModel.Read(bytes);
+        check(ScdFile.Read(bytes).Sounds[0].Loops && LoopShape(Track(reread), Ms(reread)), "the loop track writes and reads back through both readers");
+        ScdEdits.SetLoop(reread, 0, true);
+        check(reread.Write().AsSpan().SequenceEqual(bytes), "Loop on a second time changes nothing more");
+        ScdEdits.SetLoop(reread, 0, false);
+        check(AfterKeyOn(Track(reread)).SequenceEqual([ScdTrack.Interval, ScdTrack.KeyOff, ScdTrack.End]) &&
+              BinaryPrimitives.ReadInt32LittleEndian(Track(reread)[keyOn + 1].Payload) == Ms(reread) && (reread.Sounds[0].Attributes & ScdSound.LoopAttribute) == 0,
+            "Loop off gives the track back as KeyOn, Interval, KeyOff, End");
+
+        // Entries 2 and 3 share a track and play audio of different lengths: each gets a loop of its own.
+        var set = ScdModel.Read(RandomSet(4, sharedTrack: true));
+        ScdEdits.SetLoop(set, 0, true);
+        check(Enumerable.Range(0, 4).All(i => LoopShape(Track(set, 0, i), Ms(set, 0, i))) && set.Sounds[0].Entries[2].Track != set.Sounds[0].Entries[3].Track,
+            "a track two alternatives share is split, each looping its own audio's length");
+        var two = TwoSoundsSharingAudio();
+        two.Sounds[1].Entries[0] = two.Sounds[1].Entries[0] with { Track = two.Sounds[0].Entries[0].Track };
+        ScdEdits.SetLoop(two, 0, true);
+        check(LoopShape(Track(two), Ms(two)) && Track(two, 1).Exists(c => c.Type == ScdTrack.KeyOff) && !Track(two, 1).Exists(c => c.Type == ScdTrack.LoopStart),
+            "a track another sound shares is copied first, so that sound stays a one-shot");
+
+        // A vanilla loop: its audio loops from sample 128 and its loop wait isn't the audio's length. It stays as it is.
+        var vanilla = ScdModel.Read(template);
+        var audio = vanilla.Audio[vanilla.Sounds[0].Entries[0].Audio];
+        (audio.LoopStart, audio.LoopEnd) = (128, (int)Math.Round(audio.Seconds * audio.SampleRate));
+        var vanillaTrack = Track(vanilla);
+        vanillaTrack.RemoveRange(keyOn + 1, vanillaTrack.Count - keyOn - 1);
+        vanillaTrack.AddRange([new(ScdTrack.LoopStart, new byte[8]), new(ScdTrack.Interval, Int(999)), new(ScdTrack.LoopEnd, []), new(ScdTrack.End, [])]);
+        var vanillaTracks = vanilla.Write();
+        ScdEdits.SetLoop(vanilla, 0, true);
+        check(audio.LoopStart == 128 && BinaryPrimitives.ReadInt32LittleEndian(Track(vanilla)[keyOn + 2].Payload) == 999 &&
+              Hex(Track(vanilla)) == Hex(Track(ScdModel.Read(vanillaTracks))),
+            "Loop on leaves a loop over part of the audio as it is");
+        // The same track over a whole loop: its loop wait follows the audio (a cut can shorten it).
+        (audio.LoopStart, audio.LoopEnd) = (0, (int)Math.Round(audio.Seconds * audio.SampleRate));
+        ScdEdits.SetLoop(vanilla, 0, true);
+        check(LoopShape(Track(vanilla), Ms(vanilla)), "a loop over the whole audio gets its loop wait set to the audio's length");
+
+        var unknown = ScdModel.Read(template);
+        var wait = ScdEdits.Wait(unknown, unknown.Sounds[0].Entries[0].Track);
+        unknown.Audio[unknown.Sounds[0].Entries[0].Audio].Seconds = 0;
+        ScdEdits.SetLoop(unknown, 0, true);
+        check(wait > 0 && LoopShape(Track(unknown), wait), "audio of unknown length loops the track's own wait");
+        var jumps = ScdModel.Read(template);
+        Track(jumps).Insert(Track(jumps).Count - 1, new ScdCommand(ScdTrack.Jump, new byte[8]));
+        var jumpTypes = AfterKeyOn(Track(jumps));
+        ScdEdits.SetLoop(jumps, 0, true);
+        check(AfterKeyOn(Track(jumps)).SequenceEqual(jumpTypes), "a track that jumps stays as it is");
     }
 
     private static void Structure(Action<bool, string> check, Action<Action, string> reject)

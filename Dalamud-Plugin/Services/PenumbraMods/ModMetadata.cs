@@ -421,6 +421,10 @@ internal static class ModMetadata
     internal static bool MapsOtherGamePaths(string modRoot, IReadOnlyCollection<string> gamePaths) =>
         AnimationMappingContainers(LoadV4ModMetadata(modRoot)).Any(files => files.Any(pair => !gamePaths.Any(path => SameGamePath(pair.Key, path))));
 
+    /// <summary>Whether a DefaultData, group, option or container of the mod maps any game path to <paramref name="relativePath"/>.</summary>
+    internal static bool MapsFile(string modRoot, string relativePath) =>
+        AnimationMappingContainers(LoadV4ModMetadata(modRoot)).Any(files => files.Any(pair => JsonString(pair.Value) is { } value && SameRelative(value, relativePath)));
+
     /// <summary>
     /// The mod-relative files the DefaultData, groups, options and containers of the mod map
     /// <paramref name="gamePath"/> to, each once, in the order they come.
@@ -451,6 +455,30 @@ internal static class ModMetadata
                         !result.Contains(file, StringComparer.OrdinalIgnoreCase))
                         result.Add(file);
         return result;
+    }
+
+    /// <summary>
+    /// Whether no container that can play beside the options mapping <paramref name="ownerGamePath"/> to <paramref name="ownerFile"/> maps
+    /// <paramref name="gamePath"/> to <paramref name="file"/> too: a rename of that file in those options then leaves nothing else giving it.
+    /// Those options themselves, the other options of a Single group one of them is in (never on with it) and the Sounds and effects
+    /// switch's (only the switch fills them) don't count; the default data, other groups' options and a Multi group's other options do.
+    /// </summary>
+    internal static bool OnlyOwnerOptionsMap(string modRoot, string ownerGamePath, string ownerFile, string gamePath, string file)
+    {
+        var meta = LoadV4ModMetadata(modRoot);
+        var (owner, mapped) = (NormalizedModFile(ownerFile), NormalizedModFile(file));
+        static bool Maps(JsonObject files, string path, string to) => files.Any(pair => SameGamePath(pair.Key, path) &&
+            string.Equals(NormalizedModFile(JsonString(pair.Value)), to, StringComparison.OrdinalIgnoreCase));
+        var apart = new HashSet<JsonObject>(SilentTwinMeta.SwitchOptions(meta).Select(option => option["Files"]).OfType<JsonObject>(),
+            ReferenceEqualityComparer.Instance);
+        if (meta["Groups"] is JsonArray groups)
+            foreach (var group in groups.OfType<JsonObject>())
+                if (string.Equals(JsonString(group["Type"]), "Single", StringComparison.OrdinalIgnoreCase) && group["Options"] is JsonArray options &&
+                    options.OfType<JsonObject>().Select(option => option["Files"]).OfType<JsonObject>().ToArray() is var files &&
+                    files.Any(option => Maps(option, ownerGamePath, owner)))
+                    apart.UnionWith(files);
+        return AnimationMappingContainers(meta).Where(files => Maps(files, gamePath, mapped))
+            .All(files => apart.Contains(files) || Maps(files, ownerGamePath, owner));
     }
 
     /// <summary>

@@ -595,8 +595,9 @@ def check_wind_left_alone() -> None:
         colour_layer(authored, "vc0", (1.0, 1.0, 1.0, 1.0))
         colour_layer(authored, "VC1", (0.05, 0.0, 0.0, 1.0))
         _model, meshes, notes = export([authored], folder, "wind_authored")
-        require(near(meshes[0]["colour1"], (13, 0, 0, 255), 0) and not any("hair wind" in line for line in notes),
-                f"a hair's authored vc1 stays as it is ({meshes[0]['colour1'][:1]}, {notes})")
+        require(near(meshes[0]["colour1"], (13, 0, 0, 255), 0) and "Hair has its own wind colours: Hair Wind skipped." in notes
+                and "Added hair wind." not in notes,
+                f"a hair's authored vc1 stays as it is and the report says so ({meshes[0]['colour1'][:1]}, {notes})")
 
         face = wind_hair("0.0 Brows", armature, game_path="chara/human/c0101/obj/face/f0001/material/mt_c0101f0001_fac_b.mtrl")
         model, _meshes, _notes = export([face], folder, "wind_face")
@@ -611,6 +612,17 @@ def check_wind_left_alone() -> None:
         model, _meshes, notes = export([scalp], folder, "wind_scalp")
         require(colour_count(model) == 1 and "No hair bone weights: hair wind skipped." in notes,
                 f"a hair with no hair bone weights gets no wind and the report says so ({usages(model)}, {notes})")
+
+
+def check_wind_replaces_windless_vc1() -> None:
+    with temporary_scene_data(), tempfile.TemporaryDirectory(prefix="xiv-ie-rules-") as folder, wind_setting():
+        a = wind_hair("0.0 Hair", rig(bones=WIND_BONES))
+        colour_layer(a, "vc0", (1.0, 1.0, 1.0, 1.0))
+        colour_layer(a, "vc1", (0.0, 0.0, 0.0, 1.0))  # an imported mod hair's vc1: no wind anywhere
+        model, meshes, notes = export([a], folder, "wind_windless")
+        require(colour_count(model) == 2 and "Added hair wind." in notes
+                and wind_by_vertex(meshes[0]) == [[0], [255], [HALF_WIND], [255]],
+                f"a hair whose vc1 has no wind gets the ramp ({wind_by_vertex(meshes[0])}, {notes})")
 
 
 def check_wind_mixed_parts() -> None:
@@ -628,7 +640,8 @@ def check_wind_mixed_parts() -> None:
                 f"({meshes[0]['colour1'][~side][:1]}, {wind_by_vertex(meshes[0], 3.0)})")
 
 
-CHECKS = (check_wind_off, check_wind_ramp, check_wind_without_vc0, check_wind_strength, check_wind_left_alone, check_wind_mixed_parts,
+CHECKS = (check_wind_off, check_wind_ramp, check_wind_without_vc0, check_wind_strength, check_wind_left_alone,
+          check_wind_replaces_windless_vc1, check_wind_mixed_parts,
           check_flow_generated, check_flow_zero_replaced, check_flow_authored, check_flow_name_fallback,
           check_flow_switched_off, check_flow_mixed_parts, check_flow_half_precision, check_flow_timing,
           check_iris_missing, check_iris_white, check_iris_authored, check_iris_joined_eye, check_iris_name_fallback,

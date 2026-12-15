@@ -36,10 +36,10 @@ internal sealed record FaceCopyRequest(AnimationCapture Capture, string Race, st
 /// A face session saved into a library: <paramref name="Source"/>'s face with <paramref name="Document"/>'s edits, or unchanged
 /// when it has none, under <paramref name="Name"/> (cfxf_ and its stem). <paramref name="GameNames"/> and
 /// <paramref name="Replace"/> as in <see cref="FaceCopyRequest"/>. With <paramref name="Expression"/> (Use for), that expression then
-/// plays the face from a new mod.
+/// plays the face from a new mod. With <paramref name="AllRaces"/> the library gets the face for every other player race and face folder too.
 /// </summary>
 internal sealed record FaceLibrarySave(AnimationTimelineSource Source, TimelineDocument Document, FaceCopyTarget Target, string Name,
-    IReadOnlySet<string> GameNames, bool Replace, ExpressionUseTarget? Expression = null);
+    IReadOnlySet<string> GameNames, bool Replace, ExpressionUseTarget? Expression = null, bool AllRaces = false);
 
 /// <summary>
 /// What a copy did, by face name in the library. <paramref name="JournalId"/> is the save's, null when nothing was written:
@@ -57,6 +57,12 @@ internal sealed record FaceCopyOutcome(Guid? JournalId, string LibraryName, Immu
 
     /// <summary>Use for was cancelled: the library save stands, but the face session stays open (no Back, no event switch).</summary>
     public bool Cancelled { get; init; }
+
+    /// <summary>All races: how many other face folders' library files the save wrote the face into; null without All races or before its folders were made.</summary>
+    public int? RaceFaces { get; init; }
+
+    /// <summary>All races: some races got no face (a folder couldn't get the saved face or its library file, or a race's faces are unknown).</summary>
+    public bool RacesMissing { get; init; }
 }
 
 /// <summary>
@@ -202,14 +208,28 @@ internal sealed partial class AnimationEditService
         }
         else
             copy = new FaceCopySource(gamePath, face.Clip.Name, save.Name);
+        // All races: every other face folder's library file goes into the same save, made once the own folder's needs no yes.
+        RaceFaceFiles? raceFaces = null;
+        Func<LibrarySide, Task<RaceFaceFiles>>? races = null;
+        if (save.AllRaces)
+        {
+            if (!ushort.TryParse(parts[2].AsSpan(1), out var ownRace)) throw new InvalidDataException("This face is not in a face folder.");
+            // With Use for, the face its expression plays is a base the saved face's motion is carried from, as Use for carries it.
+            (string Motion, string? Pack)? played = null;
+            if (save.Expression is { } use)
+                try { played = ExpressionUse.PlayedFace((await ExpressionTimelineAsync(use, token)).Vanilla); }
+                catch (Exception e) when (e is not OperationCanceledException) { log.Debug(e, $"All races: {use.Name}'s face couldn't be read."); }
+            races = async library => raceFaces = await RaceFaceFilesAsync(save, copy, (ownRace, parts[4]), played, library,
+                Path.Combine(journals.DirectoryFor(id), "races"), token);
+        }
         var outcome = await CopyFacesCoreAsync(new FaceCopyRequest(source.Capture, parts[2], parts[4], save.Target, [copy], save.Replace,
-            edited ? AnimationOperation.EditTimeline : AnimationOperation.CopyFaces, save.GameNames), token, id);
+            edited ? AnimationOperation.EditTimeline : AnimationOperation.CopyFaces, save.GameNames), token, id, races);
         // Use for, once the library holds the face (not while a face of the same name waits for a yes): the library save stands whatever happens.
         if (save.Expression is not { } expression || !outcome.Asks.IsEmpty)
             return outcome;
         try
         {
-            var (mod, problem) = await UseForExpressionAsync(save, expression, copy, parts[2], parts[4], token);
+            var (mod, problem) = await UseForExpressionAsync(save, expression, copy, parts[2], parts[4], token, raceFaces?.Faces);
             return outcome with { Expression = $"{expression.Name} plays it from {mod}.", ExpressionError = problem };
         }
         catch (OperationCanceledException)
@@ -227,7 +247,12 @@ internal sealed partial class AnimationEditService
         }
     }
 
-    private async Task<FaceCopyOutcome> CopyFacesCoreAsync(FaceCopyRequest request, CancellationToken token, Guid? journalId = null)
+    /// <summary>
+    /// <see cref="CopyFacesAsync"/>'s work. <paramref name="races"/> (an All races library save) makes the other face folders' library files once
+    /// the own folder's plan needs no yes: they are staged with the library's own file, in one journal, or their names are asked about first.
+    /// </summary>
+    private async Task<FaceCopyOutcome> CopyFacesCoreAsync(FaceCopyRequest request, CancellationToken token, Guid? journalId = null,
+        Func<LibrarySide, Task<RaceFaceFiles>>? races = null)
     {
         native.EnsureAvailable();
         var capture = request.Capture;
@@ -266,19 +291,33 @@ internal sealed partial class AnimationEditService
         var copies = request.Faces.Select(face => new FaceCopy(FaceEntry(Bytes(face), face.Motion, prints), face.Name, face.Built != null)).ToList();
         var held = CopyTargets(currentBytes, prints);
         var plan = FaceLibraryCopy.Plan(held, copies, resident, request.Replace);
-        if (plan.Build == null)
+        var others = races != null && plan.Asks.IsEmpty ? await races(new LibrarySide(modDirectory, root, marker, created)) : null;
+        if (others is { Asks.IsEmpty: false })
+        {
+            Status = $"{marker.Name} already has a different face with that name.";
+            return new FaceCopyOutcome(null, marker.Name, plan.Added, plan.Already, plan.Replaced, others.Asks, marker.Pack);
+        }
+        if (plan.Build == null && others is not { Files.Count: > 0 })
         {
             Status = plan.Asks.IsEmpty ? $"{marker.Name} already has these faces." : $"{marker.Name} already has a different face with that name.";
-            return new FaceCopyOutcome(null, marker.Name, plan.Added, plan.Already, plan.Replaced, plan.Asks, marker.Pack);
+            return new FaceCopyOutcome(null, marker.Name, plan.Added, plan.Already, plan.Replaced, plan.Asks, marker.Pack)
+                { RaceFaces = others?.Written, RacesMissing = others?.Missing == true };
         }
 
         Status = "Building the library";
         var id = journalId ?? Guid.NewGuid();
-        var mergeDirectory = Path.Combine(journals.DirectoryFor(id), "merge");
-        Directory.CreateDirectory(mergeDirectory);
-        var built = await FacePapBuilder.BuildAsync(framework, modelId, new AnimationPap(copies[0].Source.Pap).ModelType, plan.Build, mergeDirectory, token);
-        if (!new AnimationPap(built).Entries.Select(e => e.Name).SequenceEqual(plan.Build.Select(b => b.Name)))
-            throw new InvalidDataException("The built library file did not match the expected faces.");
+        byte[] built;
+        if (plan.Build == null)
+            // The own folder holds the face already: its file goes into the save as it is, with the other folders' files.
+            built = currentBytes!;
+        else
+        {
+            var mergeDirectory = Path.Combine(journals.DirectoryFor(id), "merge");
+            Directory.CreateDirectory(mergeDirectory);
+            built = await FacePapBuilder.BuildAsync(framework, modelId, new AnimationPap(copies[0].Source.Pap).ModelType, plan.Build, mergeDirectory, token);
+            if (!new AnimationPap(built).Entries.Select(e => e.Name).SequenceEqual(plan.Build.Select(b => b.Name)))
+                throw new InvalidDataException("The built library file did not match the expected faces.");
+        }
 
         var manifest = new AnimationDependencyManifest([.. reads.Values.Select(r => r.Resource),
                 .. request.Faces.Select(f => f.Built?.Resource).OfType<AnimationResource>(), .. current is { } file ? [file] : Array.Empty<AnimationResource>()],
@@ -286,19 +325,121 @@ internal sealed partial class AnimationEditService
         // An edited face's save keeps no layers to open again: the library holds the face, not the session.
         var bake = new AnimationBakeRequest(id, capture, AnimationDestination.Library, marker.Name, false, request.Operation);
         var journal = await commits.PrepareAsync(bake, manifest, ImmutableDictionary<string, byte[]>.Empty, token,
-            library: new AnimationCommitService.LibraryFile(gamePath, built, modDirectory, root, marker, created, current));
+            library: new AnimationCommitService.LibraryFile(gamePath, built, modDirectory, root, marker, created, current),
+            raceLibraries: others?.Files, shareSameRaceFiles: true);
         recovery = recovery.Insert(0, journal);
         await commits.CommitAsync(journal, manifest, () => CheckActorAsync(capture, false), message =>
         {
             Status = message;
             if (message.StartsWith("Committing", StringComparison.Ordinal)) CanCancel = false;
         }, token);
-        await FaceLibraries.UpdateAsync(modDirectory, marker.Name, root, gamePath);
+        // Every library file the save wrote: the own folder's, and an All races save's file for each other face folder.
+        await FaceLibraries.UpdateAsync(modDirectory, marker.Name, root, LibraryPaths(journal));
         journal.State = "Completed";
         journal.Message = request.Operation == AnimationOperation.EditTimeline ? $"Face saved to {marker.Name}." : $"Faces copied to {marker.Name}.";
         journals.Save(journal);
         Status = journal.Message;
-        return new FaceCopyOutcome(id, marker.Name, plan.Added, plan.Already, plan.Replaced, [], marker.Pack);
+        return new FaceCopyOutcome(id, marker.Name, plan.Added, plan.Already, plan.Replaced, [], marker.Pack)
+            { RaceFaces = others?.Written, RacesMissing = others?.Missing == true };
+    }
+
+    /// <summary>The library a copy writes into, as <see cref="LibraryTargetAsync"/> found it: its folder name, root, marker and whether the copy makes it.</summary>
+    private sealed record LibrarySide(string ModDirectory, string Root, FaceLibraryMarker Marker, bool Created);
+
+    /// <summary>
+    /// An All races library save's other face folders (<see cref="RaceFaceFilesAsync"/>): each one's library file to write, the faces made for
+    /// them (which Use for takes as made), how many folders it writes the face into, and whether some races got none; or the names to ask about
+    /// before anything is written.
+    /// </summary>
+    private sealed record RaceFaceFiles(List<AnimationCommitService.LibraryFile> Files, FolderFaces? Faces, int Written, bool Missing, ImmutableArray<string> Asks);
+
+    /// <summary>
+    /// An All races library save (<paramref name="save"/>, the saved face <paramref name="copy"/>): <paramref name="library"/>'s file for every
+    /// other player race and face folder (<see cref="FolderFacesAsync"/>, never the expression's plain face), each that folder's file as the
+    /// collection gives it with the face added under the save's name. A folder holding that very face (same fingerprint) is left as it is; one
+    /// holding another face of that name has it replaced with <see cref="FaceLibrarySave.Replace"/>, else the save asks once the faces are made,
+    /// with nothing written (the yes makes them again). A folder whose library file can't be read (another mod gives it, the library maps it twice), whose faces always have that name loaded, or
+    /// that can't get the saved face gets nothing and is noted. Nothing is written.
+    /// </summary>
+    private async Task<RaceFaceFiles> RaceFaceFilesAsync(FaceLibrarySave save, FaceCopySource copy, (ushort Race, string Face) own,
+        (string Motion, string? Pack)? played, LibrarySide library, string workDirectory, CancellationToken token)
+    {
+        var capture = save.Source.Capture;
+        var marker = library.Marker;
+        var plan = await FaceFoldersAsync(capture.CollectionId, own, token);
+        // Each other folder's library file as the collection gives it; one that can't be read gets nothing.
+        var currents = new Dictionary<(ushort Race, string Face), (AnimationResource? Current, byte[]? Bytes)>();
+        var none = new List<string>();
+        Status = "Reading the library";
+        foreach (var (race, face) in plan.Folders.Skip(1))
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                currents[(race, face)] = library.Created ? (null, null)
+                    : await LibraryCurrentAsync(capture, library.ModDirectory, library.Root, marker, FacePackPath($"c{race:D4}", face, marker.Pack), false, token);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
+            {
+                log.Debug(e, $"All races: no library file for c{race:D4} {face}.");
+                none.Add($"c{race:D4} {face}");
+            }
+        }
+        var saved = copy.Built?.Pap ?? (await resources.ReadAsync(capture.CollectionId, copy.GamePath, token)).Bytes;
+        var faces = await FolderFacesAsync(save, "Making the faces", "All races", copy, saved, own, played, false, plan, workDirectory, token);
+        var files = new List<AnimationCommitService.LibraryFile>();
+        var (holding, already, step, asked) = (0, 0, 0, false);
+        none.AddRange(faces.None.Where(name => !none.Contains(name)));
+        foreach (var ((race, face), pack, _, _) in faces.Packs)
+        {
+            token.ThrowIfCancellationRequested();
+            var name = $"c{race:D4} {face}";
+            Status = $"Adding the faces to the library ({++step} of {faces.Packs.Count})";
+            if (!currents.TryGetValue((race, face), out var current))
+                continue;
+            try
+            {
+                var resident = await ResidentMotionsAsync(capture.CollectionId, ExpressionUse.ResidentPath(race, face), token);
+                byte[][] paps = current.Bytes == null ? [pack] : [pack, current.Bytes];
+                var prints = await framework.RunOnFrameworkThread(() =>
+                    paps.ToDictionary(bytes => bytes, AnimationRuntime.InspectPap, (IEqualityComparer<byte[]>)ReferenceEqualityComparer.Instance));
+                // The PAPs are parsed off the game thread the prints were read on.
+                // A face of the save's name there unlike the one made for it is asked about (FaceLibraryCopy.Plan), as the own folder's is.
+                var merged = await Task.Run(() => FaceLibraryCopy.Plan(CopyTargets(current.Bytes, prints),
+                    [new FaceCopy(FaceEntry(pack, save.Name, prints), save.Name, copy.Built != null)], resident, save.Replace), token);
+                if (merged.Asks.Length > 0)
+                {
+                    asked = true;
+                    break;
+                }
+                if (merged.Build == null)
+                {
+                    already++;
+                    holding++;
+                    continue;
+                }
+                var built = await BuildFacesAsync(race, merged.Build, Path.Combine(workDirectory, $"c{race:D4}{face}", "library"), token);
+                files.Add(new AnimationCommitService.LibraryFile(FacePackPath($"c{race:D4}", face, marker.Pack), built, library.ModDirectory, library.Root,
+                    marker, false, current.Current));
+                holding++;
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or InvalidOperationException or UnauthorizedAccessException)
+            {
+                log.Debug(e, $"All races: {name}'s library file couldn't take the face.");
+                none.Add(name);
+            }
+        }
+        if (asked)
+        {
+            log.Information($"All races {save.Name} into {marker.Name}: other face folders hold another face of that name; asking before writing.");
+            return new RaceFaceFiles([], null, 0, false, [save.Name]);
+        }
+        // Hashed off the game thread the last build may have ended on.
+        var writers = await Task.Run(() => AnimationCommitService.SameBytesWriters([.. files.Select(file => file.Bytes)]), token);
+        log.Information($"All races {save.Name} into {marker.Name}: {holding} of {plan.Folders.Length - 1} other face folders hold it, {already} had it already; " +
+                        $"{files.Count} paths written as {writers.Where((writer, i) => writer == i).Count()} files; " +
+                        $"none {(none.Count == 0 ? "0" : $"{none.Count} ({string.Join(", ", none)})")}.");
+        return new RaceFaceFiles(files, faces, files.Count, faces.Problem != null || none.Count > 0, []);
     }
 
     /// <summary>

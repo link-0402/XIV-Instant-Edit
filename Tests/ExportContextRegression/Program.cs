@@ -319,6 +319,7 @@ try
     Scenarios.Run(UiViewModelScenarios.RunHistory);
     Scenarios.Run(UiViewModelScenarios.RunPhysicsNavigation);
     Scenarios.Run(UiViewModelScenarios.RunSlappyPairs);
+    Scenarios.Run(UiViewModelScenarios.RunRaceLoadMenu);
     Scenarios.Run(PartsGroupScenarios.Run);
     Scenarios.Run(ResourceUiNamesScenarios.Run);
     Scenarios.Run(AnimationRowScenarios.Run);
@@ -925,6 +926,40 @@ static async Task CheckExportContextsAsync(string testRoot)
             swappedResources,
             materialWarnings) is null && materialWarnings.Any(item => item.Contains("race remapping")),
         "dependency capture rejects ambiguous race-swapped material mappings");
+    const string faceModel = "chara/human/c1401/obj/face/f0001/model/c1401f0001_fac.mdl";
+    const string clanFaceTeeth = "chara/human/c1401/obj/face/f0101/material/mt_c1401f0101_fac_teeth.mtrl";
+    const string baseFaceTeeth = "chara/human/c1401/obj/face/f0001/material/mt_c1401f0001_fac_teeth.mtrl";
+    var clanFaceResources = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+    {
+        [clanFaceTeeth] = [@"D:\Mods\Face Mod\mt_c1401f0101_fac_teeth.mtrl"],
+    };
+    var shiftedWarnings = new List<string>();
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            faceModel, "/mt_c1401f0001_fac_teeth.mtrl", clanFaceResources, shiftedWarnings) == clanFaceTeeth &&
+            shiftedWarnings.Count == 0,
+        "dependency capture resolves a base face material to the second-clan face material the character loaded");
+    const string shiftedBodySkin = "chara/human/c1401/obj/body/b0101/material/v0001/mt_c1401b0101_bibo.mtrl";
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            "chara/human/c0201/obj/body/b0001/model/c0201b0001_top.mdl",
+            "/mt_c0201b0001_bibo.mtrl",
+            new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                [shiftedBodySkin] = [@"D:\Mods\Body Mod\mt_c1401b0101_bibo.mtrl"],
+            },
+            shiftedWarnings) == shiftedBodySkin && shiftedWarnings.Count == 0,
+        "dependency capture resolves a body skin material loaded under another race and body id");
+    clanFaceResources["chara/human/c1401/obj/face/f0201/material/mt_c1401f0201_fac_teeth.mtrl"] =
+        [@"D:\Mods\Face Mod\mt_c1401f0201_fac_teeth.mtrl"];
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            faceModel, "/mt_c1401f0001_fac_teeth.mtrl", clanFaceResources, shiftedWarnings) == baseFaceTeeth &&
+            shiftedWarnings.Count == 0,
+        "dependency capture keeps the model's own face material path when several face ids could match");
+    clanFaceResources[baseFaceTeeth] = [@"D:\Mods\Face Mod\mt_c1401f0001_fac_teeth.mtrl"];
+    clanFaceResources.Remove("chara/human/c1401/obj/face/f0201/material/mt_c1401f0201_fac_teeth.mtrl");
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            faceModel, "/mt_c1401f0001_fac_teeth.mtrl", clanFaceResources, shiftedWarnings) == baseFaceTeeth &&
+            shiftedWarnings.Count == 0,
+        "dependency capture prefers a loaded material of the same name over a shifted face id");
     Require(MaterialPreviewBundleBuilder.ReadModelMaterials(MinimalModel(
             "/mt_c0801h0154_hir_b_c0801.mtrl")).SequenceEqual(
             ["/mt_c0801h0154_hir_b_c0801.mtrl"]),

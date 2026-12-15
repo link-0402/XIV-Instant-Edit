@@ -55,6 +55,7 @@ internal static class FaceAsymmetryScenarios
         SplitFaceTexturesStillOneSide();
         BrowsSplitWithSkin();
         BrowsOnSplitFace();
+        AutomaticLeavesModelAlone();
         BrowsRefusedBesideSkin();
         BrowsWriteFailureLeavesSkin();
         BrowsShareOneExtent();
@@ -519,6 +520,40 @@ internal static class FaceAsymmetryScenarios
         Require(again is { Kind: FaceCheckKind.Asymmetric, Plan: null }, $"once split, the brows are left alone (got {again.Kind}: {again.Reason})");
     }
 
+    private static void AutomaticLeavesModelAlone()
+    {
+        FaceCheck Auto(NeckSeamModelInput face, IReadOnlyDictionary<string, NeckSeamSource> sources, FaceParts parts = FaceParts.Skin)
+            => FaceAsymmetryPlanner.Check(face, new HashSet<string>(StringComparer.OrdinalIgnoreCase), sources, parts, splitModel: false);
+
+        var (mirrored, mirroredSources) = Captured();
+        var unsplit = Auto(mirrored, mirroredSources);
+        Require(unsplit.Kind == FaceCheckKind.Unsupported && unsplit.Reason == FaceAsymmetryPlanner.UnsplitReason && unsplit.Plan is null,
+            $"a face never split is refused without a model split (got {unsplit.Kind}: {unsplit.Reason})");
+
+        var model = SplitFace(sculpt: 0.004f);
+        var (split, splitSources) = SplitCaptured([ColumnTexture(OneSide), ColumnTexture(OneSide), ColumnTexture(OneSide)], model: model);
+        var textures = Auto(split, splitSources);
+        Require(textures.Kind == FaceCheckKind.Ready && textures.Plan is { } plan && plan.Model.SequenceEqual(model) &&
+                plan.Textures.Count == 3 && plan.Textures.All(j => j.Image.Width == 16),
+            $"a split face's one-side textures are still mirrored, the model kept as it is (got {textures.Kind}: {textures.Reason})");
+
+        // The skin is split with one-side textures; the brows still share one UV and would need the model split.
+        var (captured, browsSources) = BrowsCaptured(SplitU, (BrowsMaterial, MirroredU));
+        var oneSide = ColumnTexture(OneSide);
+        var face = captured with { Materials = [captured.Materials[0] with { Textures = FaceTextures.ToDictionary(p => p, _ => oneSide, StringComparer.OrdinalIgnoreCase) },
+            captured.Materials[1]] };
+        var skinOnly = Auto(face, browsSources, FaceParts.Skin | FaceParts.Brows);
+        Require(skinOnly.Plan is { } skinPlan && skinPlan.Model.SequenceEqual(face.Bytes) && skinPlan.Textures.Count == 3 &&
+                skinPlan.Textures.All(j => j.MaterialPath == FaceMaterialPath) &&
+                skinPlan.Changes[^1] == "Brows and lashes left alone: press Make asymmetric to split this face first.",
+            $"brows that need a split are left alone while the skin's textures go ahead (got {skinOnly.Kind}: {string.Join(" | ", skinOnly.Plan?.Changes ?? [skinOnly.Reason])})");
+
+        var (both, bothSources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
+        var none = Auto(both, bothSources, FaceParts.Skin | FaceParts.Brows);
+        Require(none.Kind == FaceCheckKind.Unsupported && none.Reason == FaceAsymmetryPlanner.UnsplitReason && none.Plan is null,
+            $"skin and brows that both need a split are refused (got {none.Kind}: {none.Reason})");
+    }
+
     private static void BrowsRefusedBesideSkin()
     {
         var (face, sources) = BrowsCaptured(MirroredU, (BrowsMaterial, (_, _, col) => Column(col, 0.01f, 0.5f, 1.02f)));
@@ -840,8 +875,10 @@ internal static class FaceAsymmetryScenarios
         if (mirrored.Width != 8 || mirrored.Height != 8)
             return;
         var all = Enumerable.Range(0, 8).SelectMany(y => Enumerable.Range(0, 4).Select(x => (x, y))).ToList();
-        Require(all.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, p.x, p.y))), "the right half is the source");
-        Require(all.All(p => Texel(mirrored, 3 - p.x, p.y).SequenceEqual(Texel(source, p.x, p.y))), "the left half is the source flipped, alpha included");
+        Require(all.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, Math.Max(p.x, 1), p.y))), "the right half is the source");
+        Require(all.All(p => Texel(mirrored, 3 - p.x, p.y).SequenceEqual(Texel(source, Math.Max(p.x, 1), p.y))), "the left half is the source flipped, alpha included");
+        Require(Enumerable.Range(0, 8).All(y => Texel(mirrored, 3, y).SequenceEqual(Texel(source, 1, y)) && Texel(mirrored, 4, y).SequenceEqual(Texel(source, 1, y))),
+            "the centre texels repeat source column 1: column 0 lies outside the face's UVs and often holds junk");
     }
 
     private static void MirrorInvertsNormalRedOnLeftOnly()
@@ -854,10 +891,10 @@ internal static class FaceAsymmetryScenarios
             return;
         }
         var all = Enumerable.Range(0, 8).SelectMany(y => Enumerable.Range(0, 4).Select(x => (x, y))).ToList();
-        Require(all.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, p.x, p.y))), "a normal map's right half is the source, red kept");
+        Require(all.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, Math.Max(p.x, 1), p.y))), "a normal map's right half is the source, red kept");
         Require(all.All(p =>
         {
-            var (left, from) = (Texel(mirrored, 3 - p.x, p.y), Texel(source, p.x, p.y));
+            var (left, from) = (Texel(mirrored, 3 - p.x, p.y), Texel(source, Math.Max(p.x, 1), p.y));
             return left[0] == 255 - from[0] && left.AsSpan(1).SequenceEqual(from.AsSpan(1));
         }), "a normal map's left half inverts red only");
     }
@@ -870,8 +907,8 @@ internal static class FaceAsymmetryScenarios
         if (mirrored.Width != 8 || mirrored.Height != 8)
             return;
         var used = Enumerable.Range(0, 8).SelectMany(y => Enumerable.Range(0, 4).Select(x => (x, y))).ToList();
-        Require(used.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, p.x, p.y))), "extent 0.5: the right half is the used columns");
-        Require(used.All(p => Texel(mirrored, 3 - p.x, p.y).SequenceEqual(Texel(source, p.x, p.y))), "extent 0.5: the left half is the used columns flipped");
+        Require(used.All(p => Texel(mirrored, 4 + p.x, p.y).SequenceEqual(Texel(source, Math.Max(p.x, 1), p.y))), "extent 0.5: the right half is the used columns");
+        Require(used.All(p => Texel(mirrored, 3 - p.x, p.y).SequenceEqual(Texel(source, Math.Max(p.x, 1), p.y))), "extent 0.5: the left half is the used columns flipped");
         Reject(() => FaceTextureMirror.Build(source, 0.75f, normal: false), "an extent other than 0.5 or 1 is refused");
     }
 

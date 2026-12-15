@@ -20,7 +20,7 @@ internal sealed record AnimationLibraryItem(AnimationLibraryGroup Group, ushort 
 
 /// <summary>
 /// Everything the loader offers, from the Emote and ActionTimeline sheets: emotes with their sitting
-/// and upper-body versions, the dances and cheers, the standing idles and the ground, chair and bed poses numbered as
+/// and upper-body versions and the one the game plays without a target (/dote alone), the dances and cheers, the standing idles and the ground, chair and bed poses numbered as
 /// /changepose cycles them (each with the start that plays before it), every movement track, the expressions, and every other timeline by its
 /// key (a few by name, such as Teleport and Return). The poses come from the hidden emotes /changepose plays, so a new pose appears by itself.
 /// </summary>
@@ -153,10 +153,31 @@ internal static class AnimationLibrary
             listed.Add(id);
         }
 
-        // Emotes and expressions, by name.
-        foreach (var emote in emotes.Where(e => e.Name.Length > 0 && e.Command.Length > 0 && e.Timelines.Length > 0)
-                     .OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase))
+        // The emotes the game plays without a target (/dote alone plays its own file), which have no command: by the key they stand in for.
+        var noTarget = emotes.Where(e => e.Command.Length == 0 && e.Timelines.Length > 0 && timelines.TryGetValue(e.Timelines[0], out var row) &&
+                row.Key.EndsWith(NoTargetPairs.Suffix, StringComparison.Ordinal))
+            .ToLookup(e => NoTargetPairs.PairKey(timelines[e.Timelines[0]].Key), StringComparer.Ordinal);
+        var commands = emotes.Where(e => e.Name.Length > 0 && e.Command.Length > 0 && e.Timelines.Length > 0).ToArray();
+        var commandKeys = commands.Where(e => timelines.ContainsKey(e.Timelines[0])).Select(e => timelines[e.Timelines[0]].Key).ToHashSet(StringComparer.Ordinal);
+
+        // A no-target emote right after the emote it stands in for, named and grouped as that one; one without it by its own name.
+        void AddNoTarget(EmoteRow emote, string name, string detail)
         {
+            var id = emote.Timelines[0];
+            if (!listed.Contains(id))
+                Add(IsDance(NoTargetPairs.PairKey(timelines[id].Key)) ? AnimationLibraryGroup.Dances : AnimationLibraryGroup.Emotes, id,
+                    NoTargetPairs.NoTargetName(name), detail);
+        }
+
+        // Emotes and expressions, by name.
+        foreach (var emote in commands.Concat(noTarget.Where(group => !commandKeys.Contains(group.Key)).SelectMany(group => group).Where(e => e.Name.Length > 0))
+                     .OrderBy(e => e.Command.Length > 0 ? e.Name : NoTargetPairs.NoTargetName(e.Name), StringComparer.OrdinalIgnoreCase))
+        {
+            if (emote.Command.Length == 0)
+            {
+                AddNoTarget(emote, emote.Name, timelines[emote.Timelines[0]].Key);
+                continue;
+            }
             var main = emote.Timelines[0];
             if (!timelines.TryGetValue(main, out var mainRow))
                 continue;
@@ -171,6 +192,8 @@ internal static class AnimationLibrary
             for (var i = 1; i < Math.Min(emote.Timelines.Length, Versions.Length); i++)
                 if (Versions[i] is { } version && emote.Timelines[i] is var id and > 0 && empty?.Contains(id) != true && seen.Add(id))
                     Add(group, id, $"{emote.Name} ({version})", emote.Command, startOf: i == 1 ? main : (ushort)0);
+            foreach (var alone in noTarget[mainRow.Key])
+                AddNoTarget(alone, emote.Name, emote.Command);
         }
 
         // A pose and the start its emote plays before it, each a row of its own.

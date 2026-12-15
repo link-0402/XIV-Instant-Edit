@@ -11,7 +11,7 @@ internal sealed record ScdShares(ImmutableArray<int> Shares, int Nothing);
 /// running totals with order = index: 33/66/100 is three equal chances (76 of 126 vanilla sets
 /// count up this way; confirmed in game 2026-11-22). The game plays only a set's first
 /// <see cref="MaxPlayedSounds"/> entries: a roll that lands past them plays nothing. A track several entries share is
-/// split before one entry's volume or wait changes, so no other alternative moves. Pitch,
+/// split before one entry's volume, wait or loop changes, so no other alternative moves. Pitch,
 /// modulation, routing, attributes other than Loop, and markers are never touched. Dalamud-free.
 /// </summary>
 internal static partial class ScdEdits
@@ -197,7 +197,10 @@ internal static partial class ScdEdits
     /// <summary>
     /// The Loop attribute. Turning it on also gives every Vorbis or MS-ADPCM audio the sound plays
     /// that has no loop points a loop over all of it, in the codec's units (Vorbis data bytes,
-    /// MS-ADPCM samples), as <c>TimelineEffectFiles.WithLoopPoints</c> does.
+    /// MS-ADPCM samples), as <c>TimelineEffectFiles.WithLoopPoints</c> does, and the track of each entry
+    /// whose audio plays the loop shape looping files have (<see cref="LoopTrack"/>): the attribute alone
+    /// plays a one-shot track once. Turning it off takes the loop off those tracks (<see cref="UnloopTracks"/>);
+    /// the loop points stay.
     /// </summary>
     public static void SetLoop(ScdModel m, int sound, bool on)
     {
@@ -206,7 +209,10 @@ internal static partial class ScdEdits
             throw new InvalidDataException("This sound can't loop.");
         target.Attributes = on ? target.Attributes | ScdSound.LoopAttribute : target.Attributes & ~ScdSound.LoopAttribute;
         if (!on)
+        {
+            UnloopTracks(m, sound);
             return;
+        }
         foreach (var index in target.Entries.Select(e => e.Audio).Where(a => a >= 0 && a < m.Audio.Count).Distinct())
         {
             var audio = m.Audio[index];
@@ -215,6 +221,100 @@ internal static partial class ScdEdits
             audio.LoopStart = 0;
             audio.LoopEnd = audio.Codec == ScdCodec.Vorbis ? audio.Data.Length : checked((int)Math.Round(audio.Seconds * audio.SampleRate));
         }
+        LoopTracks(m, sound, pointedOnly: false);
+    }
+
+    /// <summary>
+    /// Gives the track of each entry of <paramref name="sound"/> whose audio plays the loop shape (<see cref="LoopTrack"/>), only
+    /// those whose audio has loop points when <paramref name="pointedOnly"/>. The attribute and the loop points aren't touched.
+    /// </summary>
+    internal static void LoopTracks(ScdModel m, int sound, bool pointedOnly)
+    {
+        var entries = RequireSound(m, sound).Entries;
+        for (var i = 0; i < entries.Count; i++)
+            if (PlayedTrack(m, entries[i]) is { } track && m.Audio[entries[i].Audio] is var audio && (!pointedOnly || audio.LoopEnd > audio.LoopStart) &&
+                LoopTrack(m.Tracks[track].Commands, audio) is { } looped)
+                m.Tracks[OwnTrack(m, sound, i)].Commands = looped;
+    }
+
+    /// <summary>
+    /// Takes LoopStart and LoopEnd off the track of each entry of <paramref name="sound"/> whose audio plays, and adds a KeyOff
+    /// before End when none follows KeyOn: a loop track as <see cref="SetLoop"/> writes it comes back as KeyOn, Interval, KeyOff,
+    /// End. Tracks that jump stay as they are. The attribute and the loop points aren't touched.
+    /// </summary>
+    internal static void UnloopTracks(ScdModel m, int sound)
+    {
+        var entries = RequireSound(m, sound).Entries;
+        for (var i = 0; i < entries.Count; i++)
+            if (PlayedTrack(m, entries[i]) is { } track && Unlooped(m.Tracks[track].Commands) is { } once)
+                m.Tracks[OwnTrack(m, sound, i)].Commands = once;
+    }
+
+    /// <summary>The entry's track when it has one and its audio plays; else null.</summary>
+    private static int? PlayedTrack(ScdModel m, ScdModelEntry entry) =>
+        entry.Track >= 0 && entry.Track < m.Tracks.Count && entry.Audio >= 0 && entry.Audio < m.Audio.Count &&
+        m.Audio[entry.Audio] is { Null: false } audio && audio.Codec != ScdCodec.Empty && audio.Data.Length > 0 ? entry.Track : null;
+
+    /// <summary>
+    /// <paramref name="track"/> in the shape every looping vanilla and mod SCD measured has: up to KeyOn as it was, the
+    /// commands other than Interval it had before KeyOff, then LoopStart, Interval (the audio's length), LoopEnd, End, with
+    /// no KeyOff. A track that already loops is kept, but when its loop is one Interval and the audio loops whole, that
+    /// Interval follows the audio's length (a cut can shorten it). An unknown length uses the track's wait. Null when
+    /// nothing changes: a track that jumps, never starts its audio or doesn't end on End, or a length that is still unknown.
+    /// </summary>
+    private static List<ScdCommand>? LoopTrack(List<ScdCommand> track, ScdModelAudio audio)
+    {
+        var keyOn = track.FindIndex(c => c.Type == ScdTrack.KeyOn);
+        if (keyOn < 0 || track.Any(Jumps))
+            return null;
+        var ms = Milliseconds(audio);
+        var loopStart = track.FindIndex(c => c.Type == ScdTrack.LoopStart);
+        if (loopStart >= 0 || track.Exists(c => c.Type == ScdTrack.LoopEnd))
+        {
+            if (ms <= 0 || !ScdGain.WholeLoop(audio) || loopStart < 0 || loopStart + 2 >= track.Count || track[loopStart + 1].Type != ScdTrack.Interval ||
+                track[loopStart + 2].Type != ScdTrack.LoopEnd || BinaryPrimitives.ReadInt32LittleEndian(track[loopStart + 1].Payload) == ms)
+                return null;
+            var followed = Copy(track);
+            followed[loopStart + 1] = new ScdCommand(ScdTrack.Interval, IntervalPayload(ms));
+            return followed;
+        }
+        if (track[^1].Type != ScdTrack.End)
+            return null;
+        if (ms <= 0)
+            ms = Intervals(track, keyOn).Sum(i => BinaryPrimitives.ReadInt32LittleEndian(track[i].Payload));
+        if (ms <= 0)
+            return null;
+        var stop = WaitEnd(track, keyOn);
+        return
+        [
+            .. Copy(track.GetRange(0, keyOn + 1)),
+            .. Copy(track.GetRange(keyOn + 1, stop - keyOn - 1).FindAll(c => c.Type != ScdTrack.Interval)),
+            new ScdCommand(ScdTrack.LoopStart, new byte[8]),
+            new ScdCommand(ScdTrack.Interval, IntervalPayload(ms)),
+            new ScdCommand(ScdTrack.LoopEnd, []),
+            new ScdCommand(ScdTrack.End, []),
+        ];
+    }
+
+    /// <summary><paramref name="track"/> without LoopStart and LoopEnd, with a KeyOff before End when none follows KeyOn; null when it jumps or lacks either loop command.</summary>
+    private static List<ScdCommand>? Unlooped(List<ScdCommand> track)
+    {
+        if (track.Any(Jumps) || !track.Exists(c => c.Type == ScdTrack.LoopStart) || !track.Exists(c => c.Type == ScdTrack.LoopEnd))
+            return null;
+        var once = Copy(track.FindAll(c => c.Type is not (ScdTrack.LoopStart or ScdTrack.LoopEnd)));
+        var keyOn = once.FindIndex(c => c.Type == ScdTrack.KeyOn);
+        if (keyOn >= 0 && once.FindIndex(keyOn + 1, c => c.Type == ScdTrack.KeyOff) < 0 && once.FindIndex(keyOn + 1, c => c.Type == ScdTrack.End) is >= 0 and var end)
+            once.Insert(end, new ScdCommand(ScdTrack.KeyOff, []));
+        return once;
+    }
+
+    private static List<ScdCommand> Copy(List<ScdCommand> commands) => [.. commands.Select(c => c with { Payload = c.Payload.ToArray() })];
+
+    private static byte[] IntervalPayload(int milliseconds)
+    {
+        var payload = new byte[4];
+        BinaryPrimitives.WriteInt32LittleEndian(payload, milliseconds);
+        return payload;
     }
 
     /// <summary>

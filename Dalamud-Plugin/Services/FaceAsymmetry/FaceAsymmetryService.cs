@@ -24,7 +24,8 @@ internal sealed class FaceAsymmetryPreviewStore(string configDirectory)
 /// parts (skin, brows and lashes) its own texture space (<see cref="FaceAsymmetryPlanner"/>), and puts the result in a preview mod, which
 /// is then applied to the source mods or discarded. Previews are remembered across plugin reloads.
 /// With the automatic mode on, each new face of the local player is written straight into its mods once it has loaded,
-/// as applying a preview writes it, with no preview; a preview made by hand goes when a mod setting change can change its face.
+/// as applying a preview writes it, with no preview; it only rewrites the textures of a face already split by Make asymmetric,
+/// never the model. A preview made by hand goes when a mod setting change can change its face.
 /// </summary>
 internal sealed class FaceAsymmetryService : IDisposable
 {
@@ -226,6 +227,7 @@ internal sealed class FaceAsymmetryService : IDisposable
 
     /// <summary>
     /// One run: reads the face, checks it and makes its preview; the automatic mode writes it straight into the mods instead,
+    /// changing only the textures of a face Make asymmetric already split (a face that needs its model split is refused),
     /// and leaves a face it wrote alone in the character's collection, so undoing the write doesn't bring it back; a write that
     /// GPose or a cutscene would interrupt waits for the next run. The automatic mode skips faces it
     /// handled or was told to leave alone, and a face a preview made by hand already shows; a face other than
@@ -315,7 +317,8 @@ internal sealed class FaceAsymmetryService : IDisposable
             _busyText = "Checking the face";
             var previewMods = captured.Sources.Values.Select(s => s.ModDirectory).Where(d => d.Length > 0 && HoldsPreview(d))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var check = await Task.Run(() => FaceAsymmetryPlanner.Check(face, previewMods, captured.Sources, parts, OneSideExtent(model)), token).ConfigureAwait(false);
+            var check = await Task.Run(() => FaceAsymmetryPlanner.Check(face, previewMods, captured.Sources, parts, OneSideExtent(model),
+                splitModel: !automatic), token).ConfigureAwait(false);
             string? made = null;
             if (check.Plan is { } plan)
             {

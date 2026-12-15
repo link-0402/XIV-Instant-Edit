@@ -41,6 +41,8 @@ internal static class FaceAsymmetryPlanner
     public const string TooWideReason = "The face textures would be wider than 4096.";
     public const string MissingTextureReason = "A face texture could not be read.";
     public const string SharedTextureReason = "A face texture is also used by another material.";
+    /// <summary> Why a part that would split the face model is refused when the check may not split it (the automatic mode). </summary>
+    public const string UnsplitReason = "Press Make asymmetric to split this face first.";
     /// <summary>
     /// The record kinds of the preview's model and, in previews made before textures were widened in place, materials (see <see cref="Records"/>);
     /// textures use <see cref="TextureKind"/> and <see cref="BrowsTextureKind"/>.
@@ -83,8 +85,10 @@ internal static class FaceAsymmetryPlanner
     /// <param name="sources">Where each captured file came from, keyed by normalized game path.</param>
     /// <param name="oneSideExtent">For a face already split: how much of a one-side texture's width the face uses (0.5 or 1),
     /// which the split model can't tell; the game's own model at that path can.</param>
+    /// <param name="splitModel">False to leave the model as it is (the automatic mode): a part that would split it is refused
+    /// with <see cref="UnsplitReason"/>, so only the textures of a face already split change.</param>
     public static FaceCheck Check(NeckSeamModelInput face, IReadOnlySet<string> previewMods, IReadOnlyDictionary<string, NeckSeamSource> sources,
-        FaceParts parts = FaceParts.Skin, float oneSideExtent = 1f)
+        FaceParts parts = FaceParts.Skin, float oneSideExtent = 1f, bool splitModel = true)
     {
         IEnumerable<string> paths = [face.GamePath, .. face.Materials.SelectMany(m => m.Textures.Keys.Prepend(m.GamePath))];
         if (paths.Any(path => sources.TryGetValue(PathRules.NormalizeGamePath(path), out var source) &&
@@ -99,6 +103,11 @@ internal static class FaceAsymmetryPlanner
                 results.Add((Try(() => Writable(Skin(face, model, oneSideExtent), model), SkinRefused), SkinRefused));
             if (parts.HasFlag(FaceParts.Brows))
                 results.Add((Try(() => Writable(Brows(face, model), model), BrowsRefused), BrowsRefused));
+            // Refused before the shared textures, so a part left unsplit doesn't count among the split materials.
+            if (!splitModel)
+                for (var i = 0; i < results.Count; i++)
+                    if (results[i].Part.Edits.Count > 0)
+                        results[i] = (results[i].Refused(UnsplitReason), results[i].Refused);
             RefuseSharedTextures(face, results);
             var ready = results.Select(r => r.Part).Where(p => p.Kind == FaceCheckKind.Ready).ToList();
             if (ready.Count == 0)

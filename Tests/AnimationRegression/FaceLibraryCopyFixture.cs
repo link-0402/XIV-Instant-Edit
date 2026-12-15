@@ -39,6 +39,12 @@ internal static class FaceLibraryCopyFixture
         check(FaceLibraryCopy.Plan(library, [otherGrin], Resident, true) is { Replaced: ["cfxf_grin"], Build: [var kept, var copied] } &&
               kept == (Held, 1, "cfxf_pout") && copied == (SetB, 2, "cfxf_grin"),
             "with a yes the copy replaces the library's face of that name");
+        // All races asks each other folder this way: an edited face made there again, the same as the one it holds, is no question.
+        check(FaceLibraryCopy.Plan(library, [new FaceCopy(new FaceCopyEntry("cfxf_grin", 3, "grin", SetB), "cfxf_grin", true)], Resident, false)
+                  is { Build: null, Already: ["cfxf_grin"], Asks.IsEmpty: true } &&
+              FaceLibraryCopy.Plan(library, [new FaceCopy(new FaceCopyEntry("cfxf_grin", 3, "edited grin", SetB), "cfxf_grin", true)], Resident, false)
+                  is { Build: null, Asks: ["cfxf_grin"] },
+            "all races: a folder holding the same face isn't asked about; one holding another face of that name is");
 
         var renamed = new FaceCopy(otherGrin.Source, "cfxf_grin2");
         check(FaceLibraryCopy.Plan(library, [renamed], Resident, false) is { Added: ["cfxf_grin2"], Build.Count: 3 },

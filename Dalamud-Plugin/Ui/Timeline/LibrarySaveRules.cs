@@ -73,10 +73,22 @@ internal static class LibrarySaveRules
     /// </summary>
     public static bool OnEvent(bool useOnEvent, bool sameOrigin, FaceCopyOutcome outcome) => useOnEvent && sameOrigin && !outcome.Cancelled;
 
-    /// <summary>Save's tooltip for a library: an edited face is saved, an unedited one copied, into <paramref name="library"/> as <paramref name="motion"/>.</summary>
-    public static string Tooltip(bool edited, string library, bool created, string motion)
+    /// <summary>
+    /// Save's tooltip for a library: an edited face is saved, an unedited one copied, into <paramref name="library"/> as <paramref name="motion"/>;
+    /// with <paramref name="allRaces"/> for every race and face.
+    /// </summary>
+    public static string Tooltip(bool edited, string library, bool created, string motion, bool allRaces = false)
     {
         var into = created ? $"a new library, {library}," : library;
-        return edited ? $"Save the face into {into} as {motion}." : $"Copy the face into {into} as {motion}.";
+        var tip = edited ? $"Save the face into {into} as {motion}" : $"Copy the face into {into} as {motion}";
+        return allRaces ? tip + ", for every race and face." : tip + ".";
     }
+
+    /// <summary>
+    /// What an All races library save adds to its message: how many other faces got the face (<paramref name="faces"/>, null without All
+    /// races), and, when <paramref name="missing"/>, that some races got none.
+    /// </summary>
+    public static (string? Message, string? Problem) Races(int? faces, bool missing) => faces is not { } count ? (null, null)
+        : (count switch { 0 => null, 1 => "Also saved for 1 other face.", _ => $"Also saved for {count} other faces." },
+           missing ? "Some races got no face." : null);
 }

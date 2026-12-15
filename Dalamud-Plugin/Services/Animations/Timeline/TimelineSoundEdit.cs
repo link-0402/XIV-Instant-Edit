@@ -242,6 +242,12 @@ internal static partial class TimelineSoundEdits
             ScdEdits.SetBus(target, bus);
         if (edit.Loop is { } loop)
             ScdEdits.SetLoop(m, sound, loop);
+        // A sound that really loops (the mark, and loop points on its Vorbis and MS-ADPCM audio) keeps or gets the loop track, whose
+        // wait follows a cut or dB that changed its length. One marked to loop without points plays once and gets none added.
+        else if ((target.Attributes & ScdSound.LoopAttribute) != 0 &&
+                 ScdGain.Played(m, target).Select(a => m.Audio[a]).Where(a => a.Codec is ScdCodec.Vorbis or ScdCodec.MsAdpcm).ToArray() is { Length: > 0 } coded &&
+                 coded.All(a => a.LoopEnd > a.LoopStart))
+            ScdEdits.SetLoop(m, sound, true);
         ScdEdits.UpdatePlayLength(m, sound);
         ScdEdits.Compact(m);
         var bytes = m.Write();

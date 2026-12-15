@@ -245,6 +245,46 @@ internal static partial class TmbFileFixture
             "use for: the expression's own face is tried once when it is the face as it is, after the bake when edited");
         check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, null, null).IsEmpty && ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, null).IsEmpty,
             "use for: a folder with neither face gets no file");
+        const string vanilla = "chara/human/c0101/animation/f0001/nonresident/emot/smile.pap";
+        (string, string) onSmile = (vanilla, "cfxf_smile");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", onSmile).SequenceEqual([
+                new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(own, "cfxf_joy", false),
+                new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: a face not edited that differs from its base is carried onto the game's face first, then the folder's own copy, then the expression's face");
+        const string joy = "chara/human/c0101/animation/f0001/nonresident/emot/joy.pap";
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", (joy, "cfxf_joy"))[0] == new ExpressionUse.FolderAttempt(joy, "cfxf_joy", false, Transfer: true),
+            "use for: the face is carried onto the game's copy of its own motion there when the game has one");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", onSmile, ownFromSaved: true).SequenceEqual([
+                new ExpressionUse.FolderAttempt(own, "cfxf_joy", false), new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true),
+                new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: a folder whose own copy comes from the same mod or library as the saved face takes that copy first, then the carried face, then the expression's face");
+        check(ExpressionUse.FolderAttempts(null, "cfxf_joy", false, game, "cfxf_smile", onSmile, ownFromSaved: true).SequenceEqual([
+                new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]) &&
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile, ownFromSaved: true)
+                .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")),
+            "use for: without an own copy the carried face goes first; an edited face keeps today's attempts whoever gives its copy");
+        check(ExpressionUse.FolderAttempts(game, "cfxf_smile", false, game, "cfxf_smile", (game, "cfxf_smile")).SequenceEqual([
+                new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false)]),
+            "use for: a carried face on the expression's own face keeps the copy as it is after it, once");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile)
+                .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")) &&
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", null)
+                .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile")),
+            "use for: an edited face, and one the same as its base (nothing to carry), keep today's attempts");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", fallback: false).SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", true)]) &&
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", onSmile, ownFromSaved: true, fallback: false).SequenceEqual([
+                  new ExpressionUse.FolderAttempt(own, "cfxf_joy", false), new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true)]),
+            "all races: a library entry never falls back to the expression's own face");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", onSmile, fallback: false)
+                  .SequenceEqual([new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true)]) &&
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", fallback: false).IsEmpty,
+            "all races: a face not edited takes no copy of it from another mod or the game, carried or not");
+        check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, "cfxf_smile", fallback: false).IsEmpty &&
+              ExpressionUse.FolderAttempts(null, "cfxf_joy", false, null, null, fallback: false).IsEmpty,
+            "all races: a folder without the face the edit was made from gets no library entry");
+        check(ExpressionUse.FolderAttempts(game, "cfxf_smile", false, game, "cfxf_smile", ownFromSaved: true, fallback: false)
+                  .SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false)]),
+            "all races: the folder's own copy from where the saved face comes is kept, also when it is the expression's face");
 
         check(ExpressionUse.SourcePack(own) == "emot/joy" && ExpressionUse.SourcePack(game) == null && ExpressionUse.SourcePack("chara/human/c0101/animation/f0001/nonresident/ie_0a1b2c3d.pap") == "ie_0a1b2c3d",
             "use for: the pack of the face the edit was made from, none for a resident face");
@@ -844,9 +884,13 @@ internal static partial class TmbFileFixture
         unmarked[ScdFile.Read(scd).Sounds[0].Offset + 4] &= 0xFE;
         check(TimelineEffectFiles.UnloopedSeconds(scd, 0) == length && TimelineEffectFiles.UnloopedSeconds(scd, length + 1) == null &&
               TimelineEffectFiles.UnloopedSeconds(unmarked, 0) == null && TimelineEffectFiles.UnloopedSeconds(looped, 0) == null &&
-              audio is { LoopStart: 0 } && audio.LoopEnd == (int)Math.Round(length * audio.SampleRate) &&
-              Enumerable.Range(0, scd.Length).Count(i => scd[i] != looped[i]) <= 4,
+              audio is { LoopStart: 0 } && audio.LoopEnd == (int)Math.Round(length * audio.SampleRate),
             "a sound marked to loop without loop points plays once; loop points over all of it (MS-ADPCM in samples) make it loop");
+        var loopedTrack = ScdModel.Read(looped).Tracks[0].Commands.Select(c => c.Type).ToList();
+        check(loopedTrack.Contains(ScdTrack.LoopStart) && loopedTrack.Contains(ScdTrack.LoopEnd) && !loopedTrack.Contains(ScdTrack.KeyOff) &&
+              ScdModel.Read(TimelineEffectFiles.WithLoopPoints(looped, 0)).Write().SequenceEqual(looped) &&
+              TimelineEffectFiles.WithLoopPoints(unmarked, 0).SequenceEqual(unmarked),
+            "the looping copy's track loops too, a second pass changes nothing, and a sound not marked to loop is left alone");
 
         var copy = TimelineEffectFiles.LoopingCopy("vfx/mod/carpet.avfx", carpet, true, [(music, scd)], 0);
         var soundCopy = copy.Files.Keys.Single(k => k.EndsWith(".scd"));
@@ -854,7 +898,8 @@ internal static partial class TmbFileFixture
               copy.Beside is { } beside && beside[copy.GamePath] == "vfx/mod/carpet.avfx" && beside[soundCopy] == music &&
               TimelineEffectFiles.EndsAt(copy.Files[copy.GamePath]) == null &&
               AnimationDependencies.ReadVfxPaths(copy.Files[copy.GamePath]).Sounds.SequenceEqual([soundCopy]) &&
-              TimelineEffectFiles.UnloopedSeconds(copy.Files[soundCopy], 0) == null,
+              TimelineEffectFiles.UnloopedSeconds(copy.Files[soundCopy], 0) == null &&
+              !ScdModel.Read(copy.Files[soundCopy]).Tracks[0].Commands.Exists(c => c.Type == ScdTrack.KeyOff),
             "the looping copy turns off the kill, plays a looping copy of the sound, and names what each copy replaces");
         // Another option's file of the effect or sound gets its own copy, made the same way.
         var rebuilt = copy.Rebuild![copy.GamePath];

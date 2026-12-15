@@ -208,6 +208,30 @@ internal static class TimelineToolsFixture
                   "Doze (upper body)", "Sit", "Sit (start)", "Sit on Ground", "Sit on Ground (start)"]) &&
               withDances.All(i => i.Group != AnimationLibraryGroup.Other || i.Timeline is not (9000 or 9001 or 9010 or 9011 or 9020)),
             "dances and the cheer series list under Dances by key, each start after its loop; plain /cheer stays an emote");
+        // The emotes the game plays without a target have no command: each comes right after the emote it stands in for, named after it.
+        var withAlone = AnimationLibrary.Build([.. timelines, new(9200, "emote_sp/sp90", 2), new(9201, "emote_sp/sp90_no_target", 2),
+                new(9202, "emote_sp/sp90_start", 2), new(9210, "emote/dance90", 2), new(9211, "emote/dance90_no_target", 2),
+                new(9220, "emote_sp/sp91_no_target", 2), new(9230, "emote_sp/sp92", 2), new(9240, "emote_sp/sp93_no_target", 2)],
+            [.. emotes, Emote(300, "Fond Wave", "/fondwave", "General", 9200, 9202), Emote(301, "", "", "General", 9201),
+                Emote(302, "Twirl", "/twirl", "Special", 9210), Emote(303, "Twirl Alone", "", "Special", 9211),
+                Emote(304, "Wink", "", "General", 9220), Emote(305, "Hidden Bow", "", "General", 9230), Emote(306, "", "", "General", 9240)]);
+        string[] AloneGroup(AnimationLibraryGroup group) => [.. withAlone.Where(i => i.Group == group).Select(i => i.Name)];
+        check(AloneGroup(AnimationLibraryGroup.Emotes).SequenceEqual(["Doze", "Doze (on the ground)", "Doze (in a chair)", "Doze (upper body)",
+                  "Fond Wave", "Fond Wave (start)", "Fond Wave (no target)", "Sit", "Sit (start)", "Sit on Ground", "Sit on Ground (start)",
+                  "Wink (no target)"]) &&
+              AloneGroup(AnimationLibraryGroup.Dances).SequenceEqual(["Twirl", "Twirl (no target)"]),
+            "a no-target emote follows the emote it stands in for, after its versions, named and grouped as that one; one without it goes by its own name");
+        check(withAlone.Single(i => i.Timeline == 9201) is { Detail: "/fondwave", Key: "emote_sp/sp90_no_target", StartOf: 0, Face: false } &&
+              withAlone.Single(i => i.Timeline == 9220) is { Detail: "emote_sp/sp91_no_target" } &&
+              withAlone.Where(i => i.StartOf != 0).All(i => withAlone[withAlone.IndexOf(i) - 1].Timeline == i.StartOf),
+            "it shows the command of the emote it stands in for, or its key; a start still sits right under its loop");
+        check(withAlone.Where(i => i.Timeline is 9201 or 9211 or 9220).All(i => i.Group != AnimationLibraryGroup.Other) &&
+              withAlone.Single(i => i.Timeline == 9230).Group == AnimationLibraryGroup.Other &&
+              withAlone.Single(i => i.Timeline == 9240).Group == AnimationLibraryGroup.Other && !withAlone.Any(i => i.Name == "Hidden Bow"),
+            "no other emote without a command is listed by name, nor a no-target one with no name to give it: those stay in Other by key");
+        check(AnimationLibrary.Matches(withAlone.Single(i => i.Timeline == 9201), "/fondwave") &&
+              AnimationLibrary.Matches(withAlone.Single(i => i.Timeline == 9201), "no target"),
+            "a no-target emote is found by its emote's command and by its name");
         check(AnimationLibrary.KeyName("event_base/event_base_chair_talk") == "Chair talk" && AnimationLibrary.KeyName("emote/dance") == "Dance" &&
               AnimationLibrary.KeyName("x") == "X",
             "a key's name drops its folder and the folder's prefix");

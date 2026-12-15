@@ -134,23 +134,38 @@ internal static class ExpressionUse
 
     /// <summary>
     /// One way a face folder gets the face (<see cref="FolderAttempts"/>): face <paramref name="Motion"/> in <paramref name="Path"/>, baked with the
-    /// edit's layers or as it is; <paramref name="Fallback"/> when it is the expression's own face rather than the one the edit was made from.
+    /// edit's layers or as it is; <paramref name="Fallback"/> when it is the expression's own face rather than the one the edit was made from;
+    /// <paramref name="Transfer"/> when the saved face's motion is carried onto it, the game's own (<see cref="FaceTransfer"/>).
     /// </summary>
-    internal sealed record FolderAttempt(string Path, string Motion, bool Bake, bool Fallback = false);
+    internal sealed record FolderAttempt(string Path, string Motion, bool Bake, bool Fallback = false, bool Transfer = false);
 
     /// <summary>
-    /// The ways a face folder other than the saving character's gets the face, tried in order until one works: its own copy of the face the
-    /// edit was made from (<paramref name="sourcePath"/>, <paramref name="editMotion"/>), baked with the edit's layers when the face was
-    /// <paramref name="edited"/>; else the face the expression's game timeline plays there (<paramref name="expressionPath"/>,
-    /// <paramref name="expressionMotion"/>) as it is, so the folder keeps a face. A path the folder has none of (null) is left out, and so is the
-    /// second when it is the first as it is. None: the folder gets no file.
+    /// The ways a face folder other than the saving character's gets the face, tried in order until one works: for a face not
+    /// <paramref name="edited"/> that differs from the game's face it was made from, its motion carried onto that face as the game has it there
+    /// (<paramref name="transfer"/>); its own copy of the face the edit was made from (<paramref name="sourcePath"/>, <paramref name="editMotion"/>),
+    /// baked with the edit's layers when the face was <paramref name="edited"/>; else the face the expression's game timeline plays there
+    /// (<paramref name="expressionPath"/>, <paramref name="expressionMotion"/>) as it is, so the folder keeps a face. An own copy from the same mod
+    /// or library as the saved face (<paramref name="ownFromSaved"/>) is that face made for the folder, so it goes before the carried one; the
+    /// game's file or another mod's version there is not the saved face, so the carried one goes first. A path the folder has none of (null) is
+    /// left out, and so is the expression's face when it is the copy as it is. None: the folder gets no file. Without <paramref name="fallback"/>
+    /// (a library entry, which must be the saved face) the expression's own face is never tried, and a face not edited takes the folder's own
+    /// copy only when it comes from where the saved face does (<paramref name="ownFromSaved"/>): another's version is another face.
     /// </summary>
-    public static ImmutableArray<FolderAttempt> FolderAttempts(string? sourcePath, string editMotion, bool edited, string? expressionPath, string? expressionMotion)
+    public static ImmutableArray<FolderAttempt> FolderAttempts(string? sourcePath, string editMotion, bool edited, string? expressionPath, string? expressionMotion,
+        (string Path, string Motion)? transfer = null, bool ownFromSaved = false, bool fallback = true)
     {
-        var attempts = ImmutableArray.CreateBuilder<FolderAttempt>(2);
+        var attempts = ImmutableArray.CreateBuilder<FolderAttempt>(3);
+        var carried = transfer is { } onto && !edited ? new FolderAttempt(onto.Path, onto.Motion, false, Transfer: true) : null;
+        if (!fallback && !edited && !ownFromSaved)
+            sourcePath = null;
+        var ownFirst = ownFromSaved && sourcePath != null;
+        if (carried != null && !ownFirst)
+            attempts.Add(carried);
         if (sourcePath != null)
             attempts.Add(new FolderAttempt(sourcePath, editMotion, edited));
-        if (expressionPath != null && expressionMotion != null && !attempts.Contains(new FolderAttempt(expressionPath, expressionMotion, false)))
+        if (carried != null && ownFirst)
+            attempts.Add(carried);
+        if (fallback && expressionPath != null && expressionMotion != null && !attempts.Contains(new FolderAttempt(expressionPath, expressionMotion, false)))
             attempts.Add(new FolderAttempt(expressionPath, expressionMotion, false, true));
         return attempts.ToImmutable();
     }

@@ -146,6 +146,13 @@ internal sealed class AnimationCatalog
         .DistinctBy(timeline => timeline.Key, StringComparer.Ordinal).Select(timeline => (timeline.Key, timeline.Name)).ToArray();
 
     // Built on first use; two threads building it at once build the same index.
+    private Dictionary<string, Timeline>? byKey;
+
+    /// <summary>The timeline the game has with <paramref name="key"/>, the lowest row of those sharing it; null when none has it.</summary>
+    public Timeline? FindKey(string key) => (byKey ??=timelines.Values.Concat(others.Values).GroupBy(timeline => timeline.Key, StringComparer.Ordinal)
+        .ToDictionary(group => group.Key, group => group.MinBy(timeline => timeline.Id)!, StringComparer.Ordinal)).GetValueOrDefault(key);
+
+    // Built on first use; two threads building it at once build the same index.
     private Dictionary<string, Timeline>? startKeys;
 
     /// <summary>

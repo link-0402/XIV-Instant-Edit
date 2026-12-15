@@ -29,9 +29,11 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// out (<see cref="ImcManipulation.Remove"/>) count in place only. In place, <paramref name="dropSlots"/> names the game prop slot sets
     /// whose files an earlier save added beside the animation <c>For</c>: they leave the mod (<see cref="SlotFilesToDrop"/>).
     /// <paramref name="raceLibraries"/> are more files of <paramref name="library"/>'s library, one per other race and face folder an All races save
-    /// writes lips for: each in the same library, at a game path of its own.
+    /// writes lips for: each in the same library, at a game path of its own. With <paramref name="shareSameRaceFiles"/> race files with the same
+    /// bytes share one file, written once and mapped at each of their game paths (<see cref="SameBytesWriters"/>).
     /// <paramref name="raceOwners"/> names, for each race copy in <paramref name="outputs"/> that an in-place save renames over a file the edited
-    /// option maps, the file whose option it is (game path and mod-relative file): only that option's mappings take the copy.
+    /// option maps, the file whose option it is (game path and mod-relative file): only that option's mappings take the copy. So it does for a
+    /// no-target pair (<see cref="AnimationTimelineEdit.NoTargetPair"/>) renamed over the file the edited option maps there.
     /// <paramref name="facePacks"/> are the face packs the save puts into its own mod, by game path (<see cref="StageFacePacksAsync"/>); in place
     /// they go into the mod of <paramref name="facePacksFor"/>, the file the save edits (the captured clip's when null).
     /// <paramref name="ownFiles"/> are the added files of library sounds and effects copied into the mod, journaled as
@@ -49,7 +51,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         IReadOnlyList<ImcManipulation>? imc = null, (string For, IReadOnlyCollection<ushort> Sets)? dropSlots = null,
         IReadOnlyList<LibraryFile>? raceLibraries = null, IReadOnlyDictionary<string, (string GamePath, string File)>? raceOwners = null,
         IReadOnlyList<(string GamePath, byte[] Bytes)>? facePacks = null, string? facePacksFor = null, IReadOnlySet<string>? ownFiles = null,
-        IReadOnlySet<string>? besideOwnFile = null)
+        IReadOnlySet<string>? besideOwnFile = null, bool shareSameRaceFiles = false)
     {
         if (raceLibraries is { Count: > 0 } && library == null)
             throw new InvalidDataException("Race library files need the main library file.");
@@ -119,11 +121,12 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 {
                     renamedFrom = source.RelativePath!;
                     // A copy of an All races save moves to the copies' folder, so a shared file's other path gets a file of its own.
-                    // Only its option's mappings take it: another option (another role) mapping the same file keeps that file.
-                    if (IsRaceCopy(request, gamePath))
+                    // Only its option's mappings take it, as they take a no-target pair's: another option (another role) mapping the same
+                    // file keeps that file.
+                    if (WritesBeside(request, gamePath))
                         option = raceOwners != null && raceOwners.TryGetValue(gamePath, out var owner) ? owner
                             : throw new InvalidDataException($"{gamePath} is missing its source option file.");
-                    relative = option != null ? RaceCopyRelative(gamePath) : AnimationFileRename.NextRelativePath(renamedFrom);
+                    relative = IsRaceCopy(request, gamePath) ? RaceCopyRelative(gamePath) : AnimationFileRename.NextRelativePath(renamedFrom);
                     target = Path.GetFullPath(Path.Combine(root, relative));
                     if (File.Exists(target)) throw new IOException($"{target} already exists.");
                 }
@@ -139,8 +142,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             await File.WriteAllBytesAsync(staged, bytes, token);
             var after = AnimationPap.Hash(bytes);
             if (AnimationPap.Hash(await File.ReadAllBytesAsync(staged, token)) != after) throw new IOException("The temporary output file could not be verified.");
+            // A no-target pair is the edit's courtesy: what its path resolves to after the rename never fails the save, only its file is checked.
             journal.Files.Add(new AnimationFileChange(gamePath, target, mod, root, relative, before, after, "", staged, renamedFrom,
-                RenamedFor: option?.GamePath, RenamedForFile: option?.File));
+                RenamedFor: option?.GamePath, RenamedForFile: option?.File, RaceCopy: IsNoTargetPair(request, gamePath)));
         }
         if (added is { } extra)
         {
@@ -171,9 +175,9 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 if (!AnimationDependencies.SafeGamePath(owner) || (files.ContainsKey(owner) && owner != extra.For) || extra.Files.ContainsKey(owner))
                     throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.");
                 var copies = request.Destination == AnimationDestination.InPlace ? extra.Copies?.GetValueOrDefault(gamePath) : null;
-                // A race copy plays where the edited file does now, and in place so does a file that goes only with the edited file's own
-                // (besideOwnFile): that file's rename is committed first, and the mappings follow it.
-                var raceCopy = IsRaceCopy(request, gamePath);
+                // A race copy and a no-target pair play where the edited file does now, and in place so does a file that goes only with the
+                // edited file's own (besideOwnFile): that file's rename is committed first, and the mappings follow it.
+                var raceCopy = WritesBeside(request, gamePath);
                 var ownFile = raceCopy || request.Destination == AnimationDestination.InPlace && besideOwnFile?.Contains(gamePath) == true;
                 var ownerFile = ownFile ? journal.Files.FirstOrDefault(file => file.AddedFor == null && file.GamePath == owner)?.RelativePath
                     ?? throw new InvalidDataException($"{gamePath} can't be mapped beside {owner}.") : copies?.From;
@@ -222,7 +226,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         await StageTwinsAsync(journal, request, dir, token);
         if (facePacks is { Count: > 0 }) await StageFacePacksAsync(journal, request, manifest, facePacks, facePacksFor, dir, token);
         if (library != null) journal.Library = await StageLibraryAsync(journal, library, dir, token);
-        if (raceLibraries is { Count: > 0 }) await StageRaceLibrariesAsync(journal, library!, raceLibraries, dir, token);
+        if (raceLibraries is { Count: > 0 }) await StageRaceLibrariesAsync(journal, library!, raceLibraries, dir, token, shareSameRaceFiles);
         if (libraryFiles is { Count: > 0 }) await StageLibraryFilesAsync(journal, libraryFiles, dir, token);
         store.Save(journal);
         return journal;
@@ -247,7 +251,8 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     /// Stages each written clip's silent twin (<see cref="Timeline.SilentTwin"/>) beside it, at the clip's game path. A twin the mod
     /// already maps for the clip is renamed in place on any save, stripped from the new output; a timeline save stages a new one where
     /// the mod's Sounds and effects switch can take it (<see cref="SilentTwinMeta.Place"/>: not in a Combining group or a full one). A save
-    /// that takes out the clip's last sound and effect stages none: the commit takes its twin out. A rebake of a clip without a twin reads nothing.
+    /// that takes out the clip's last sound and effect stages none: the commit takes its twin out. A timeline save with <see cref="AnimationBakeRequest.SilentTwin"/>
+    /// off stages none either. A rebake of a clip without a twin reads nothing.
     /// </summary>
     private static async Task StageTwinsAsync(AnimationEditJournal journal, AnimationBakeRequest request, string dir, CancellationToken token)
     {
@@ -273,7 +278,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             string? fresh = null;
             if (existing.Count == 0)
             {
-                if (!timeline) continue;
+                if (!timeline || !request.SilentTwin) continue;
                 fresh = AnimationFileRename.NextRelativePath(TwinFolder(journal, request, clip.GamePath) + clip.GamePath);
                 var meta = !inPlace ? Written() : Current(clip.ModRoot) is not { } mod ? null
                     : clip.AddedFor == null ? mod : MappedBeside(mod, clip, journal.Files);
@@ -284,7 +289,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             var output = await File.ReadAllBytesAsync(clip.Staged, token);
             byte[]? stripped;
             // A timeline that can't be read refuses the save only when a twin must be kept in step; otherwise the clip gets none.
-            try { stripped = Timeline.SilentTwin.Strip(output); }
+            try { stripped = request.SilentTwin ? Timeline.SilentTwin.Strip(output) : null; }
             catch (InvalidDataException) when (existing.Count == 0) { continue; }
             if (stripped == null)
             {
@@ -459,26 +464,37 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
     internal static bool IsRaceCopy(AnimationBakeRequest? request, string gamePath) =>
         request is { Operation: AnimationOperation.EditTimeline, Timeline: { } edit } && edit.RaceCopies.Contains(gamePath, StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Whether <paramref name="gamePath"/> is the other half of the no-target pair <paramref name="request"/>'s save writes (see <see cref="NoTargetPairs"/>).</summary>
+    internal static bool IsNoTargetPair(AnimationBakeRequest? request, string gamePath) =>
+        request is { Operation: AnimationOperation.EditTimeline, Timeline.NoTargetPair: { } pair } && string.Equals(pair, gamePath, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Whether <paramref name="gamePath"/> is a PAP <paramref name="request"/>'s save writes beside the edited file, a race copy or a no-target pair: added, it maps
+    /// only where the edited file's own file is; renamed in place, only in the option <c>raceOwners</c> names (see <see cref="PrepareAsync"/>).
+    /// </summary>
+    internal static bool WritesBeside(AnimationBakeRequest? request, string gamePath) => IsRaceCopy(request, gamePath) || IsNoTargetPair(request, gamePath);
+
     /// <summary>A race copy's file in its mod, under a fresh name each save: the game keeps a cached file by its physical path.</summary>
     internal static string RaceCopyRelative(string gamePath) => AnimationFileRename.NextRelativePath(RaceCopies.Folder + gamePath);
 
     /// <summary>
     /// Where a file <paramref name="request"/> adds goes in its mod. A save into an option puts it in <paramref name="optionFolder"/>
     /// under a fresh name, all but a race copy, which stays in the copies' folder so a later All races save still finds it.
-    /// In place, a game prop slot's file gets a fresh name too: the game keeps a cached file by its path, and an earlier save's is taken out.
+    /// In place, a game prop slot's file and a no-target pair get a fresh name too: the game keeps a cached file by its path, and an earlier
+    /// save's is taken out, or another option's pair is there.
     /// </summary>
     internal static string AddedRelative(AnimationBakeRequest request, string gamePath, string? optionFolder = null) =>
         IsRaceCopy(request, gamePath) ? RaceCopyRelative(gamePath)
         : optionFolder != null ? AnimationFileRename.NextRelativePath(optionFolder + gamePath)
         : request.Destination == AnimationDestination.NewMod ? "files/" + gamePath
-        : Timeline.GearPropSlots.OfFile(gamePath) != null ? AnimationFileRename.NextRelativePath(AddedFolder + gamePath)
+        : Timeline.GearPropSlots.OfFile(gamePath) != null || IsNoTargetPair(request, gamePath) ? AnimationFileRename.NextRelativePath(AddedFolder + gamePath)
         : AddedFolder + gamePath;
 
     /// <summary>
     /// The kinds of file an edit may add: sounds, effects and what effects use, a prop's private copy (the model,
     /// materials and textures of a weapon body in b9000..b9999, which the game doesn't ship), for a timeline edit of
     /// <paramref name="request"/>'s startup that startup's own animation (an instant startup beside its loop), and
-    /// the copies its All races save lists, and a bending prop's game prop slot files (<see cref="Timeline.GearPropSlots.OfFile"/>).
+    /// the copies its All races save lists and the no-target pair it writes, and a bending prop's game prop slot files (<see cref="Timeline.GearPropSlots.OfFile"/>).
     /// </summary>
     internal static bool AddedGamePath(string gamePath, AnimationBakeRequest? request = null) => AnimationDependencies.SafeGamePath(gamePath) &&
         (Path.GetExtension(gamePath).ToLowerInvariant() is ".scd" or ".avfx" or ".atex" or ".tmb" ||
@@ -487,7 +503,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
          request is { Operation: AnimationOperation.EditTimeline, Timeline.Startup: true, Capture.Startup: { } startup } &&
          string.Equals(gamePath, startup.GamePath, StringComparison.OrdinalIgnoreCase) &&
          gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase) ||
-         IsRaceCopy(request, gamePath) && gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase));
+         WritesBeside(request, gamePath) && gamePath.EndsWith(".pap", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>A weapon body in b9000..b9999, which the game doesn't ship: where a prop's private copy goes (the Preview's rule too).</summary>
     internal static readonly System.Text.RegularExpressions.Regex PrivatePropBody = new(@"^chara/weapon/w\d{4}/obj/body/b9\d{3}/",
@@ -1883,10 +1899,11 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
 
     /// <summary>
     /// Stages the library file in the job folder as <paramref name="name"/>, at a fresh path in the library (the game keeps an unchanged
-    /// path's file). <paramref name="inMadeLibrary"/>: a race file of a library the save makes, whose folder isn't there yet.
+    /// path's file). <paramref name="inMadeLibrary"/>: a race file of a library the save makes, whose folder isn't there yet. A race file with
+    /// <paramref name="sharesWith"/>, an earlier race file of the save with the same bytes, maps that one's file instead of staging its own.
     /// </summary>
     private async Task<AnimationLibraryEdit> StageLibraryAsync(AnimationEditJournal journal, LibraryFile library, string dir, CancellationToken token,
-        string name = "library.staged", bool inMadeLibrary = false)
+        string name = "library.staged", bool inMadeLibrary = false, AnimationLibraryEdit? sharesWith = null)
     {
         token.ThrowIfCancellationRequested();
         var marker = library.Marker;
@@ -1926,6 +1943,21 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
             }
         }
         var renamedFrom = library.Current?.RelativePath;
+        if (sharesWith != null)
+        {
+            var writer = sharesWith.File;
+            if (sharesWith.SharedFile || writer.AfterHash != AnimationPap.Hash(library.Bytes))
+                throw new InvalidDataException("Invalid face library target.");
+            var shared = new AnimationLibraryEdit
+            {
+                ModDirectory = library.ModDirectory, ModRoot = root, Created = library.Created, Name = marker.Name, Pack = marker.Pack,
+                Automatic = marker.Automatic, Mixed = library.Mixed, SharedFile = true,
+                File = new AnimationFileChange(library.GamePath, writer.Target, library.ModDirectory, root, writer.RelativePath, library.Current?.Hash ?? "",
+                    writer.AfterHash, "", writer.Staged, renamedFrom),
+            };
+            ValidateLibrary(journal, shared);
+            return shared;
+        }
         string relative, target;
         // A name none of the save's other library files takes: a file the library maps at several race paths gives each its own.
         do
@@ -1968,12 +2000,14 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
 
     /// <summary>
     /// Stages <paramref name="races"/>, the library's other race and face folders, after its own file (<paramref name="library"/>): each a
-    /// file of the same library at a game path of its own, staged as that file is, never as a library it makes.
+    /// file of the same library at a game path of its own, staged as that file is, never as a library it makes. With <paramref name="share"/>
+    /// one with the bytes of an earlier one maps that one's file (<see cref="SameBytesWriters"/>).
     /// </summary>
     private async Task StageRaceLibrariesAsync(AnimationEditJournal journal, LibraryFile library, IReadOnlyList<LibraryFile> races, string dir,
-        CancellationToken token)
+        CancellationToken token, bool share = false)
     {
         var paths = new List<string> { library.GamePath };
+        var writers = share ? SameBytesWriters([.. races.Select(race => race?.Bytes ?? [])]) : null;
         for (var i = 0; i < races.Count; i++)
         {
             var race = races[i] ?? throw new InvalidDataException("Invalid face library target.");
@@ -1984,9 +2018,30 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 throw new InvalidDataException($"{race.GamePath} would be written twice.");
             paths.Add(race.GamePath);
             journal.RaceLibraries.Add(await StageLibraryAsync(journal, race with { Created = false, Mixed = library.Mixed }, dir, token,
-                $"library-race-{i}.staged", library.Created));
+                $"library-race-{i}.staged", library.Created, writers != null && writers[i] != i ? journal.RaceLibraries[writers[i]] : null));
         }
         ValidateLibraries(journal);
+    }
+
+    /// <summary>
+    /// For each of <paramref name="files"/>, the first one with the same bytes: itself for the first of its bytes, which is written, else the
+    /// earlier one whose file it maps.
+    /// </summary>
+    internal static int[] SameBytesWriters(IReadOnlyList<byte[]> files)
+    {
+        var writers = new int[files.Count];
+        var first = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+        for (var i = 0; i < files.Count; i++)
+        {
+            var hash = AnimationPap.Hash(files[i]);
+            if (!first.TryGetValue(hash, out var same))
+                first[hash] = same = [];
+            var match = same.FirstOrDefault(j => files[j].AsSpan().SequenceEqual(files[i]), -1);
+            writers[i] = match < 0 ? i : match;
+            if (match < 0)
+                same.Add(i);
+        }
+        return writers;
     }
 
     /// <summary>The library files a save writes: its library's own, then each race file (none for a save without a library).</summary>
@@ -2008,6 +2063,7 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         var paths = new List<string> { library.File.GamePath };
         // Each file of the save at a target of its own: two writes to one file would leave one path mapping the other's bytes.
         var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { Path.GetFullPath(library.File.Target) };
+        var writers = new List<AnimationLibraryEdit>();
         foreach (var race in journal.RaceLibraries)
         {
             if (race?.File is null || race.Created || !string.Equals(race.ModDirectory, library.ModDirectory, StringComparison.Ordinal) ||
@@ -2016,7 +2072,19 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
                 paths.Any(path => ModPaths.SameGamePath(path, race.File.GamePath)))
                 throw new InvalidDataException("Invalid face library target.");
             ValidateLibrary(journal, race);
-            if (!targets.Add(Path.GetFullPath(race.File.Target))) throw new InvalidDataException("Invalid face library target.");
+            // A shared race file maps an earlier race file's file, the one that writes it, as staged for it.
+            if (race.SharedFile)
+            {
+                if (!writers.Any(writer => string.Equals(Path.GetFullPath(writer.File.Target), Path.GetFullPath(race.File.Target), StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(writer.File.RelativePath, race.File.RelativePath, StringComparison.Ordinal) && writer.File.AfterHash == race.File.AfterHash &&
+                        string.Equals(writer.File.Staged, race.File.Staged, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidDataException("Invalid face library target.");
+            }
+            else
+            {
+                if (!targets.Add(Path.GetFullPath(race.File.Target))) throw new InvalidDataException("Invalid face library target.");
+                writers.Add(race);
+            }
             paths.Add(race.File.GamePath);
         }
         if (journal.RaceLibrariesWritten < 0 || journal.RaceLibrariesWritten > journal.RaceLibraries.Count)
@@ -2124,9 +2192,12 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         }
         // As if every race file were written: an undo after a stop checks each, and finds one never written as it was.
         journal.RaceLibrariesWritten = journal.RaceLibraries.Count; store.Save(journal);
-        foreach (var file in journal.RaceLibraries.Select(race => race.File))
+        foreach (var race in journal.RaceLibraries)
         {
+            var file = race.File;
             if (file.RenamedFromRelativePath is { Length: > 0 }) RequireHash(OldTargetPath(file), file.BeforeHash);
+            // A shared file is written once, by the race file it shares.
+            if (race.SharedFile) continue;
             RequireHash(file.Staged, file.AfterHash);
             Directory.CreateDirectory(Path.GetDirectoryName(file.Target)!);
             AnimationJournalStore.WriteAtomic(file.Target, File.ReadAllBytes(file.Staged));
@@ -2318,8 +2389,12 @@ internal sealed class AnimationCommitService(AnimationModService animationMods, 
         }
         ModMetadata.UnmapLibraryFiles(library.ModRoot,
             [.. restoring.Select(file => (file.GamePath, file.RenamedFromRelativePath is { Length: > 0 } from ? from : null, file.RelativePath))]);
-        foreach (var file in restoring)
-            if (File.Exists(file.Target) && HashFile(file.Target) == file.AfterHash) File.Delete(file.Target);
+        // A file several race files share stays while a game path of the library still maps it (one this undo leaves).
+        var shared = journal.RaceLibraries.Where(race => race.SharedFile).Select(race => Path.GetFullPath(race.File.Target)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in restoring.DistinctBy(file => Path.GetFullPath(file.Target), StringComparer.OrdinalIgnoreCase))
+            if (File.Exists(file.Target) && HashFile(file.Target) == file.AfterHash &&
+                !(shared.Contains(Path.GetFullPath(file.Target)) && ModMetadata.MapsFile(library.ModRoot, file.RelativePath)))
+                File.Delete(file.Target);
         return true;
     }
 

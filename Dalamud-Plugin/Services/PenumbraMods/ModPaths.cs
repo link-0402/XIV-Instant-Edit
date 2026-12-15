@@ -196,6 +196,12 @@ internal static class ModPaths
         return IsSafeRelativeModPath(path);
     }
 
+    /// <summary>
+    /// A path Penumbra resolved a game path to: a mod's file as a full path, kept as it is, or the game path a file swap names,
+    /// with forward slashes. Penumbra hands a swap's target back as the mod's meta spells it, often with backslashes.
+    /// </summary>
+    internal static string ResolvedPath(string resolved) => Path.IsPathRooted(resolved) ? resolved : resolved.Replace('\\', '/');
+
     internal static bool SameGamePath(string left, string right)
         => string.Equals(left.Replace('\\', '/'), right.Replace('\\', '/'), StringComparison.OrdinalIgnoreCase);
 

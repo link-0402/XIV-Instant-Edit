@@ -604,6 +604,18 @@ internal static class UiViewModelScenarios
         Require(UnderlayRules.MemberIsBody(true, true, true) && !UnderlayRules.MemberIsBody(false, true, true) &&
                 !UnderlayRules.MemberIsBody(true, false, true) && !UnderlayRules.MemberIsBody(true, true, false),
             "underlay: in the play group a face over the body's build plays on the body's time; a body, a face alone or one out of the group on its own");
+        // ---- Save to Library: All races ----
+        Require(LibrarySaveRules.Tooltip(true, "My Faces", false, "cfxf_grin", true) != LibrarySaveRules.Tooltip(true, "My Faces", false, "cfxf_grin") &&
+                LibrarySaveRules.Tooltip(false, "My Faces", true, "cfxf_grin", true) != LibrarySaveRules.Tooltip(false, "My Faces", true, "cfxf_grin") &&
+                LibrarySaveRules.Tooltip(true, "My Faces", false, "cfxf_grin", true).Contains("cfxf_grin"),
+            "library save: Save's tooltip says when All races is ticked");
+        Require(LibrarySaveRules.Races(null, false) == (null, null) && LibrarySaveRules.Races(null, true) == (null, null),
+            "library save: without All races the message adds nothing");
+        Require(LibrarySaveRules.Races(12, false) is ({ } twelve, null) && LibrarySaveRules.Races(1, false) is ({ } one, null) && twelve != one &&
+                LibrarySaveRules.Races(12, true) is ({ }, { }),
+            "library save: All races says how many other faces got it, and when some races got none");
+        Require(LibrarySaveRules.Races(0, true) is (null, { }) && LibrarySaveRules.Races(0, false) == (null, null),
+            "library save: All races with no other face saved says only that some races got none");
         Require(UnderlayRules.Parks(true, false, true, true) && UnderlayRules.Parks(false, true, false, true) &&
                 !UnderlayRules.Parks(false, true, true, true) && !UnderlayRules.Parks(true, false, true, false) && !UnderlayRules.Parks(false, false, false, true),
             "underlay: an expression opening sets the body clip aside, or swaps a clean face over it; a dirty face or a body clip still asks");
@@ -1187,6 +1199,38 @@ internal static class UiViewModelScenarios
         public bool Remove(SlappyPair pair) => Current.Remove(pair);
 
         public void Clear() => Current.Clear();
+    }
+
+    /// <summary>The actor list's Load as different race menu: its rows, their labels, which one is checked, and the notes a load adds.</summary>
+    public static void RunRaceLoadMenu()
+    {
+        var name = InstantEdit.Studio.Models.RaceInfo.NameOf;
+        var playable = InstantEdit.Studio.Models.RaceInfo.PlayableCodes;
+        var own = RaceLoadMenu.Entries(new RaceLoadState(801, null, true));
+        Require(own[0] is { Race: null, Checked: true } && own.Length == playable.Count - 2 &&
+                own.Skip(1).All(entry => entry.Race is { } race && race != 801 && race is not (1101 or 1201) && !entry.Checked),
+            "race menu: Own race comes first and is checked, then every other race on the actor's side of the Lalafell line");
+        Require(own.Skip(1).All(entry => entry.Label == name(entry.Race!.Value)) && own[0].Label == RaceLoadMenu.Own,
+            "race menu: each race row is named as the game names the race");
+        var chosen = RaceLoadMenu.Entries(new RaceLoadState(801, 201, true));
+        Require(!chosen[0].Checked && chosen.Single(entry => entry.Checked).Race == 201, "race menu: the chosen race is checked, Own race isn't");
+        Require(RaceLoadMenu.Entries(new RaceLoadState(1201, 1101, true)).Select(entry => (entry.Race, entry.Checked))
+                    .SequenceEqual(new (ushort?, bool)[] { (null, false), (1101, true) }),
+            "race menu: a Lalafell actor can load as the other Lalafell only");
+        Require(RaceLoadMenu.Entries(new RaceLoadState(null, null, false)).Length == playable.Count + 1, "race menu: every race is offered while the actor's race is unknown");
+        string[] notes =
+        [
+            RaceLoadMenu.Title, RaceLoadMenu.Own, RaceLoads.Fitted(201, 801), RaceLoads.Saved(201), RaceLoads.SameFile(201), RaceLoads.Missing(201),
+            RaceLoads.Unusable(201), RaceLoads.NoSkeleton(201), RaceLoads.NeedsRebuild, RaceLoads.NoAllRaces,
+            .. new[] { RaceLoads.Plan("", "c0801", 201, true, false, null), RaceLoads.Plan("", null, 201, false, false, null),
+                RaceLoads.Plan("", "c0801", 1101, false, false, null), RaceLoads.Plan("chara/human/c0801/animation/a0001/bt_2ax_emp/x.pap", "c0801", 201, false, false, null),
+                RaceLoads.Plan("chara/human/c0801/animation/a0001/bt_common/x.pap", "c0801", 201, false, true, null),
+                RaceLoads.Plan("chara/human/c0801/animation/a0001/bt_common/x.pap", "c0801", 201, false, false, null) }.Select(plan => plan.Note!),
+        ];
+        Require(notes.All(note => note.Length > 0 && !note.Contains("...", StringComparison.Ordinal) && !note.Contains('…')),
+            "race menu: the menu and its notes have no ellipsis");
+        Require(RaceLoads.Fitted(201, 801).Contains(name(201), StringComparison.Ordinal) && RaceLoads.Fitted(201, 801).Contains(name(801), StringComparison.Ordinal),
+            "race menu: the note names the race the motion came from and the actor's it was fitted to");
     }
 
     /// <summary>The Timeline's Slappy button and popup: hidden, greyed, outside GPose, DPS off, the Add rules and the pair rows.</summary>

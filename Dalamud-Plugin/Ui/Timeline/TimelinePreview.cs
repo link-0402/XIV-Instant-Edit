@@ -604,7 +604,7 @@ internal sealed class TimelinePreview : IPlayGroupMember, IPlaybackHands
     /// repairs the clip onto.
     /// </summary>
     internal string? PreviewWanted(TimelineEditor current, AnimationTimelineSource loaded, SkeletonStandard? repair) =>
-        state.LiveWanted && state.LivePreview == null ? null
+        state.LiveWanted && state.LivePreview == null && !RaceLoads.NeedsPreview(loaded) ? null
             : content.PreviewNeeded(current, loaded, repair, shown: state.Print != null, live: state.LiveWanted);
 
     /// <summary>Why Live can't come on now; null while it is on or can come on.</summary>

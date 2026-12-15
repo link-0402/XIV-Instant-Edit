@@ -32,10 +32,11 @@ internal sealed class TimelineReader : IDisposable
 
     /// <summary>
     /// Reads <paramref name="capture"/>'s clip, or its startup, once <paramref name="modGone"/> (the preview's
-    /// temporary mod going) is done, or the read would get the previewed file. A read still running stops.
+    /// temporary mod going) is done, or the read would get the previewed file. A read still running stops. With <paramref name="asRace"/>
+    /// the clip is read as that race plays it (Load as different race); Edit again reads the file it saved.
     /// </summary>
     public void Start(AnimationEditService service, AnimationCapture capture, bool startup, bool keepView, AnimationEditJournal? editAgain,
-        bool undone, Func<Task> modGone)
+        bool undone, Func<Task> modGone, ushort? asRace = null)
     {
         cancel?.Cancel();
         cancel?.Dispose();
@@ -50,8 +51,8 @@ internal sealed class TimelineReader : IDisposable
         {
             await modGone();
             return editAgain != null ? await service.LoadTimelineAgainAsync(editAgain, capture, token)
-                : undone ? await service.LoadTimelineAfterUndoAsync(capture, startup, token)
-                : await service.LoadTimelineAsync(capture, startup, token);
+                : undone ? await service.LoadTimelineAfterUndoAsync(capture, startup, token, asRace)
+                : await service.LoadTimelineAsync(capture, startup, token, asRace);
         }, token);
     }
 

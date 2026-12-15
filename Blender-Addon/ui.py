@@ -716,6 +716,7 @@ def _draw_readiness(layout, context: Context, props, ref) -> None:
 
     actions = box.row(align=True)
     offers_fix = False
+    mashup_blocked = ""
     show_race, race, race_problem = False, None, ""
     if ref.destination_state != "new_mod_required" and props.variant_target != RACE_TARGET:
         show_race, race, race_problem = race_target_state(context, ref)
@@ -726,7 +727,7 @@ def _draw_readiness(layout, context: Context, props, ref) -> None:
             "xiv_ie.select_variant_target", text=f"Use {race_target_label(race)}", icon="USER",
         ).selection_id = RACE_TARGET
     elif material_coverage_warning and props.variant_target != MASHUP_TARGET:
-        show_mashup, mashup_enabled, _message = mashup_target_state(context, ref)
+        show_mashup, mashup_enabled, mashup_message = mashup_target_state(context, ref)
         if show_mashup:
             offers_fix = True
             fix = actions.row(align=True)
@@ -734,10 +735,20 @@ def _draw_readiness(layout, context: Context, props, ref) -> None:
             fix.operator(
                 "xiv_ie.select_variant_target", text="Use Create Mashup", icon="EXPERIMENTAL",
             ).selection_id = MASHUP_TARGET
+            if not mashup_enabled:
+                mashup_blocked = mashup_message or "Create Mashup is not ready for the current export selection."
     if not offers_fix:
         actions.alignment = "RIGHT"
     actions.operator("xiv_ie.copy_target_status", text="", icon="COPYDOWN").status_message = "\n".join(
-        message for _severity, message in issues)
+        [message for _severity, message in issues] + ([mashup_blocked] if mashup_blocked else []))
+    if mashup_blocked:
+        # Why the button is greyed out.
+        reason = box.column(align=True)
+        reason.active = False
+        first = True
+        for line in _wrap_display_value(mashup_blocked, width) or (mashup_blocked,):
+            reason.label(text=line, icon="INFO" if first else "BLANK1")
+            first = False
 
 
 def _draw_export_button(layout, props, ref, size_names: list[str] | None = None) -> None:

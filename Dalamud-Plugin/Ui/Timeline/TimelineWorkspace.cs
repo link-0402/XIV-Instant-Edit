@@ -307,6 +307,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     private (SkeletonDescription Skeleton, SkeletonResolution? Resolution, Func<TimelineDocument, TimelineDocument, TimelineDocument> Retick)? retick;
     // The open clip came before its skeleton match, so it may be read as another race once the match is in; and that read, with the clip it started on.
     private bool readAsLater;
+    // A clip just opened as another race (Load as different race): a preview is built for it once its rebuild for the actor's race is picked.
+    private bool previewOnLoad;
     private Task<AnimationTimelineSource?>? readAsLate;
     private AnimationTimelineSource? readAsFrom;
     // Stops that read when another clip loads or the workspace closes, as the reader's own reads stop.
@@ -507,6 +509,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         saveFooter.SetExpressionsIntoMod = intoMod =>
         {
             config.ExpressionsIntoMod = intoMod;
+            save();
+        };
+        saveFooter.SilentTwinOn = () => config.SilentTwinOn;
+        saveFooter.SetSilentTwinOn = on =>
+        {
+            config.SilentTwinOn = on;
             save();
         };
         AttachViewSettings(config, save);
@@ -1076,6 +1084,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             pending = PendingAction.Switch;
             pendingOpen = (capture, startup);
             pendingAgain = null;
+            racePending = false;
             return;
         }
         Load(capture, startup, false);
@@ -1123,6 +1132,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             pending = PendingAction.Switch;
             pendingOpen = (capture, edit.Startup);
             pendingAgain = journal;
+            racePending = false;
             return;
         }
         Load(capture, edit.Startup, false, journal);
@@ -1130,11 +1140,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
 
     /// <summary>
     /// Opens the clip of kept edits (a save state's, or an earlier run's) with them as unsaved edits. A base motion from a
-    /// layered save comes back as after an undo to it.
+    /// layered save comes back as after an undo to it. A body clip is read as the race it was loaded as when they were kept.
     /// </summary>
     private void Restore(TimelineAutosave kept)
     {
         host.Show();
+        LoadAsRace = RaceLoads.RestoredRace(LoadAsRace, kept.AsRace, kept.Document.Face == null && !AnimationPresentation.IsExpression(kept.Capture));
         // The kept capture names the character of the run that kept it; the clip is opened on the newest capture of it.
         var capture = animations != null
             ? AnimationEditService.LatestCapture(kept.Capture, kept.Startup, session.History, session.ActorIndex ?? kept.Capture.ActorIndex)
@@ -1502,7 +1513,63 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         }
         // The preview's temporary mod must be gone first, or the read would get the previewed file.
         readStartedUtc = DateTime.UtcNow;
-        reader.Start(service, capture, startup, keepView, again, afterUndo, timelinePreview.ModGone(take: false));
+        racePending = false;
+        reader.Start(service, capture, startup, keepView, again, afterUndo, timelinePreview.ModGone(take: false), LoadAsRace);
+    }
+
+    /// <summary>
+    /// The race whose files this actor's body clips are read from (Load as different race), such as 201 for Midlander (Female); null for its own.
+    /// Kept for the session, until set back to its own race.
+    /// </summary>
+    internal ushort? LoadAsRace { get; private set; }
+
+    // A race picked while the open clip had unsaved edits: it applies once they are discarded.
+    private bool racePending;
+    private ushort? pendingRace;
+
+    /// <summary>What the actor list's Load as different race menu shows for this actor.</summary>
+    internal RaceLoadState RaceLoad => new(ActorRace(), LoadAsRace, !OpenWaits);
+
+    /// <summary>The actor's race (801 for c0801): its GPose character's, else the open clip's character's; null while unknown.</summary>
+    private ushort? ActorRace() =>
+        (session.ActorIndex is { } index ? session.Playback.ActorRace(index) : null) ??
+        (source is { } open ? RaceFit.Code(AnimationEditService.CharacterRace(open)) : null);
+
+    /// <summary>
+    /// Reads this actor's body clips from <paramref name="race"/>'s files from now on, or its own again (null). The open body clip is read again
+    /// with it at once; with unsaved edits it first asks, inline, and the race applies once they are discarded.
+    /// </summary>
+    internal void LoadAs(ushort? race)
+    {
+        if (race == LoadAsRace && !racePending)
+            return;
+        if (animations == null || source is not { Document: { Face: null } } current || current.Standalone)
+        {
+            // Edit face holds the body clip's unsaved edits aside, made on its race's motion: another race reads it afresh, so it asks first.
+            if (animations != null && parkedEdits != null && parkedClip is { } parked)
+            {
+                pending = PendingAction.Switch;
+                pendingOpen = parked;
+                pendingAgain = null;
+                racePending = true;
+                pendingRace = race;
+                return;
+            }
+            LoadAsRace = race;
+            racePending = false;
+            return;
+        }
+        if (HasUnsavedChanges)
+        {
+            pending = PendingAction.Switch;
+            pendingOpen = (current.Capture, current.Startup);
+            pendingAgain = null;
+            racePending = true;
+            pendingRace = race;
+            return;
+        }
+        LoadAsRace = race;
+        Load(current.Capture, current.Startup, false);
     }
 
     // The lip records of the library a clip just opened plays its faces from, read off the framework thread.
@@ -1573,13 +1640,15 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         if (animations is { } carrier && SkeletonChoices.OtherHalfOnReload(keepView, sameClip, again != null, afterUndo, loaded, lastSave) is { } half)
             carrier.Observer.CarryChoice(loaded.Capture, half.Clip, half.Hash);
         // Edit again, or an undo back to a layered edit: the saved layers apply to the motion from before
-        // their edit while this clip stays open.
-        if (again != null || afterUndo)
+        // their edit while this clip stays open. Another race's motion read from its file is no saved edit's base.
+        if ((again != null || afterUndo) && loaded.LoadedAs is not { DonorPath: not null })
             saveFooter.KeepBaseOf(loaded);
         // A clip read again after this window saved bone layers into it keeps editing them on the motion
         // from before: the carried layers come back, and the base stays the motion they apply to.
         loaded = saveFooter.WithMotionBase(loaded);
         source = loaded;
+        // A reload that keeps the view (after a save or an undo) doesn't preview by itself.
+        previewOnLoad = loaded.Document != null && RaceLoads.NeedsPreview(loaded) && !(keepView && sameClip);
         sourceReadUtc = readStartedUtc;
         readAsLater = AnimationEditService.ReadsAsLater(loaded);
         readAsCancel?.Cancel();
@@ -1612,7 +1681,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         // After an undo (or kept edits on a layered save's base) the file is again what an earlier edit saved, whose layers came
         // back: the links are saved as that edit baked them, or not known without one.
         else if (afterUndo)
-            session.SavedPrints = animations != null && AnimationEditService.SavedLayersJournal(animations.Recovery, loaded) is { } back
+            session.SavedPrints = animations != null && loaded.LoadedAs is not { DonorPath: not null } &&
+                                  AnimationEditService.SavedLayersJournal(animations.Recovery, loaded) is { } back
                 ? TimelineSession.SavedPrintsOf(back) : MotionLinks.NoPrints;
         if (restore != null && !(Restoring ? TimelineAutosaver.FitsSaveState(loaded, restore) : TimelineAutosaver.Fits(loaded, restore)))
         {
@@ -1638,7 +1708,9 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             return;
         // A file doesn't keep which sounds a penetration layer placed on its strokes: the journal of the edit that saved it holds their
         // frames (Edit again's, else the one whose layers this file holds, as after a save's own reload or an undo).
-        var hitFrames = (again ?? (animations != null ? AnimationEditService.SavedLayersJournal(animations.Recovery, loaded) : null))?.Request.Timeline?.StrokeHits;
+        // Another race's motion read from its file holds no saved edit's layers.
+        var hitFrames = (again ?? (animations != null && loaded.LoadedAs is not { DonorPath: not null }
+            ? AnimationEditService.SavedLayersJournal(animations.Recovery, loaded) : null))?.Request.Timeline?.StrokeHits;
         // Every document landing here (read, Edit again, after an undo, carried or kept edits): a partner's never holds your measured body,
         // and its layers' stroke sounds are theirs again, so placing them doesn't add a second set.
         TimelineDocument Landing(TimelineDocument document) => StrokeHits.Relink(MotionEdits.ForWorkspace(document, Key.IsSelf), hitFrames);
@@ -1773,6 +1845,12 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             return;
         }
         PollReadAs();
+        // Another race's motion shows only through a preview: built once the rebuild for the actor's race is picked and Preview can start.
+        if (previewOnLoad && session.Rebuild != null && OnTransport && timelinePreview.PreviewBlocked() == null)
+        {
+            previewOnLoad = false;
+            StartPreview();
+        }
         // A pasted expression mix takes this face's changes once they are read, also while the layer panel isn't drawn.
         LayerPanel.FillMixes(editor, session.ReadOnly, () => session.ExpressionFaces(start: true));
         // A new or pasted mouth shapes layer takes this face's bases once they are read, likewise.
@@ -2423,6 +2501,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             pending = PendingAction.None;
             pendingOpen = null;
             pendingAgain = null;
+            racePending = false;
         }
         ImGui.Spacing();
     }
@@ -2434,6 +2513,8 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
             pending = PendingAction.None;
             return;
         }
+        if (racePending)
+            LoadAsRace = pendingRace;
         Load(next.Capture, next.Startup, false, pendingAgain);
     }
 

@@ -84,7 +84,11 @@ internal sealed class PenumbraIpc : IDisposable
     internal GetModList ModListSubscriber => _getModList;
 
     internal PenumbraApiEc ResolvePath(Guid collection, string gamePath, out string? resolved)
-        => new ResolvePath(_pi).Invoke(collection, gamePath, out resolved);
+    {
+        var result = new ResolvePath(_pi).Invoke(collection, gamePath, out resolved);
+        if (resolved != null) resolved = ModPaths.ResolvedPath(resolved);
+        return result;
+    }
 
     // The object GetCollectionTargetAsync last found using each collection, for ResolveThroughObject.
     private readonly ConcurrentDictionary<Guid, int> _collectionObjects = new();
@@ -104,7 +108,7 @@ internal sealed class PenumbraIpc : IDisposable
         if (!valid || id != collection)
             return null;
         var resolved = (_resolveGameObjectPath ??= new ResolveGameObjectPath(_pi)).Invoke(gamePath, index);
-        return string.IsNullOrWhiteSpace(resolved) ? null : resolved;
+        return string.IsNullOrWhiteSpace(resolved) ? null : ModPaths.ResolvedPath(resolved);
     }
 
     internal string GetMetaManipulations(int objectIndex) => new GetMetaManipulations(_pi).Invoke(objectIndex);
@@ -390,7 +394,7 @@ internal sealed class PenumbraIpc : IDisposable
                 var result = resolve.Invoke(collection, gamePath, out var resolved);
                 if (result == PenumbraApiEc.CollectionMissing)
                     return ResolveThroughObject(collection, gamePath);
-                return result == PenumbraApiEc.Success && !string.IsNullOrWhiteSpace(resolved) ? resolved : null;
+                return result == PenumbraApiEc.Success && !string.IsNullOrWhiteSpace(resolved) ? ModPaths.ResolvedPath(resolved) : null;
             }
             catch (Exception e)
             {

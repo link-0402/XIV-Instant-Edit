@@ -982,7 +982,7 @@ internal sealed record FaceOrigin(string EventKey, string Motion, int Start, str
 /// <summary>
 /// A face saved into an expression library from a face session: its motion there, the pack the library plays as, its own length in frames,
 /// the library's name, and whether the event Edit face came from (<see cref="FaceOrigin"/>) plays it now. <paramref name="Expression"/> and
-/// <paramref name="ExpressionError"/> say how Use for went (<see cref="Services.Animations.FaceCopyOutcome.Expression"/>), so Back's status says it too.
+/// <paramref name="ExpressionError"/> say how All races and Use for went (<see cref="Services.Animations.FaceCopyOutcome.Expression"/>), so Back's status says it too.
 /// </summary>
 internal sealed record LibraryFaceUse(string Motion, string Pack, int Frames, string LibraryName, bool OnEvent, string? Expression = null,
     string? ExpressionError = null);

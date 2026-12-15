@@ -86,8 +86,7 @@ def plan(obj: Object) -> Needs:
     hair = info.package == "hair.shpk" and info.confirmed and not info.is_face
     return Needs(uv2=_copies_uv2(info) and len(get_xiv_uv_layers(obj)) < 2,
                  flow=hair and obj.get("xiv_flow", True) is not False and not _usable_flow(obj),
-                 wind=hair and get_settings().hair_wind
-                 and not any(layer.name.lower() == "vc1" for layer in obj.data.color_attributes))
+                 wind=hair and get_settings().hair_wind)
 
 
 def has_hair_groups(obj: Object) -> bool:
@@ -232,16 +231,19 @@ def apply(obj: Object, loop_vertices: NDArray, uvs: list[NDArray], colours: list
         repaired += _repair(values, parts, fills, default, loop_vertices, nearest)
     if repaired:
         lines.append(f"Repaired joined vertex colours on {repaired} part{'s' if repaired > 1 else ''}.")
-    # After the join repair, so the ramp is never taken for fill. A second colour layer under another name
-    # (vc2) already exports as vc1, so it stays.
-    if needs.wind and len(colours) < 2:
+    # After the join repair, so the ramp is never taken for fill. A second colour with wind (R or G above 0, the
+    # only channels the shaders read) stays, whatever its layer name; one with none (an imported mod hair's
+    # vc1 is often 0 everywhere) takes the ramp.
+    if needs.wind and len(colours) >= 2 and np.any(colours[1][:, :2]):
+        lines.append("Hair has its own wind colours: Hair Wind skipped.")
+    elif needs.wind:
         ramp = _wind_ramp(obj, loop_vertices)
         if ramp is None:
             lines.append("No hair bone weights: hair wind skipped.")
         else:
             if not colours:
                 colours = [np.full((len(loop_vertices), 4), 255, np.uint8)]
-            colours.append(ramp)
+            colours[1:2] = [ramp]
             lines.append("Added hair wind.")
 
     if flow is not None and "xiv_flow" in obj.data.color_attributes and obj.get("xiv_flow", True):

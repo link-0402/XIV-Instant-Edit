@@ -46,6 +46,15 @@ internal static class SoundVolumeFixture
         var fullMs = ScdEdits.AudioMilliseconds(ScdModel.Read(adpcm), ScdModel.Read(adpcm).Sounds[0].Entries[0].Audio);
         int WaitOf(byte[] bytes) => ScdModel.Read(bytes) is var m ? ScdEdits.Wait(m, m.Sounds[0].Entries[0].Track) : 0;
         int CutMs(byte[] bytes) => ScdModel.Read(bytes) is var m ? ScdEdits.AudioMilliseconds(m, m.Sounds[0].Entries[0].Audio) : 0;
+        // The Interval between LoopStart and LoopEnd of the first entry's track; null when it has no loop.
+        static int? LoopWait(byte[] bytes)
+        {
+            var m = ScdModel.Read(bytes);
+            var track = m.Tracks[m.Sounds[0].Entries[0].Track].Commands;
+            var at = track.FindIndex(c => c.Type == ScdTrack.LoopStart);
+            return at >= 0 && at + 2 < track.Count && track[at + 1].Type == ScdTrack.Interval && track[at + 2].Type == ScdTrack.LoopEnd
+                ? BinaryPrimitives.ReadInt32LittleEndian(track[at + 1].Payload) : null;
+        }
         var initial = Initial(adpcm);
         var own = TimelineSoundEdits.Apply(adpcm, 0, initial with { PlayTo = .5f }, _ => null).Bytes;
         var matched = TimelineSoundEdits.Apply(adpcm, 0, initial with { PlayTo = .5f, Alternatives = [initial.Alternatives[0] with { WaitMs = fullMs }] }, _ => null).Bytes;
@@ -87,9 +96,56 @@ internal static class SoundVolumeFixture
         var wholeModel = ScdModel.Read(adpcm);
         ScdEdits.SetLoop(wholeModel, 0, true);
         var wholeLoop = wholeModel.Write();
-        var looped = WrittenAudio(TimelineSoundEdits.Apply(wholeLoop, 0, Initial(wholeLoop) with { PlayTo = .5f }, _ => null).Bytes);
+        var cutLoop = TimelineSoundEdits.Apply(wholeLoop, 0, Initial(wholeLoop) with { PlayTo = .5f }, _ => null).Bytes;
+        var looped = WrittenAudio(cutLoop);
         check(SoundTrim.Problem(wholeModel, 0) == null && looped.LoopStart == 0 && looped.LoopEnd == (int)Math.Round(looped.Seconds * looped.SampleRate) &&
               looped.LoopEnd < Played(wholeModel).LoopEnd, "a loop over the whole audio loops the whole cut audio");
+        check(LoopWait(wholeLoop) == fullMs && LoopWait(cutLoop) == CutMs(cutLoop) && CutMs(cutLoop) < fullMs, "a cut looping sound's loop wait follows the cut audio");
+        // Saved with Loop before tracks looped: the mark and loop points, a one-shot track. A cut gives it the loop track.
+        var oldLoopModel = ScdModel.Read(wholeLoop);
+        ScdEdits.UnloopTracks(oldLoopModel, 0);
+        var oldLoop = oldLoopModel.Write();
+        var oldCut = TimelineSoundEdits.Apply(oldLoop, 0, Initial(oldLoop) with { PlayTo = .5f }, _ => null).Bytes;
+        check(LoopWait(oldLoop) == null && LoopWait(oldCut) == CutMs(oldCut), "a cut gives a looping sound with a one-shot track its loop track");
+        var oldInitial = Initial(oldLoop);
+        var oldQuieter = TimelineSoundEdits.Apply(oldLoop, 0, oldInitial with { Alternatives = [oldInitial.Alternatives[0] with { Volume = .5f }] }, _ => null).Bytes;
+        check(LoopWait(oldQuieter) == fullMs, "a track volume change alone gives a looping sound with a one-shot track its loop track");
+        var oldSetModel = ScdModel.Read(ScdModelFixture.RandomSet(2));
+        ScdEdits.SetLoop(oldSetModel, 0, true);
+        ScdEdits.UnloopTracks(oldSetModel, 0);
+        var oldSet = oldSetModel.Write();
+        var setInitial = Initial(oldSet);
+        var reshared = ScdModel.Read(TimelineSoundEdits.Apply(oldSet, 0,
+            setInitial with { Alternatives = [setInitial.Alternatives[0] with { Share = 60 }, setInitial.Alternatives[1] with { Share = 40 }] }, _ => null).Bytes);
+        check(LoopWait(oldSet) == null && reshared.Sounds[0].Entries.All(e => reshared.Tracks[e.Track].Commands is var t &&
+                  t.Exists(c => c.Type == ScdTrack.LoopStart) && !t.Exists(c => c.Type == ScdTrack.KeyOff)),
+            "a chance change alone gives a looping set with one-shot tracks its loop tracks");
+        // Marked to loop without loop points: it plays once, and a dB and a cut add none.
+        var markedOnlyModel = ScdModel.Read(adpcm);
+        markedOnlyModel.Sounds[0].Attributes |= ScdSound.LoopAttribute;
+        var markedOnly = markedOnlyModel.Write();
+        var markedOnlySaved = TimelineSoundEdits.Apply(markedOnly, 0, Initial(markedOnly) with { VolumeDb = 3, PlayTo = .5f }, _ => null).Bytes;
+        var markedOnlyWritten = ScdModel.Read(markedOnlySaved);
+        check(WrittenAudio(markedOnlySaved) is { LoopStart: 0, LoopEnd: 0 } && LoopWait(markedOnlySaved) == null &&
+              markedOnlyWritten.Tracks[markedOnlyWritten.Sounds[0].Entries[0].Track].Commands.Exists(c => c.Type == ScdTrack.KeyOff),
+            "a sound marked to loop without loop points gets none from a dB and a cut, and keeps its one-shot track");
+        // A file already looped takes the dB, Loop on again and Loop off without a refusal.
+        var louderLoop = TimelineSoundEdits.Apply(wholeLoop, 0, Initial(wholeLoop) with { VolumeDb = 3 }, _ => null).Bytes;
+        var relooped = TimelineSoundEdits.Apply(wholeLoop, 0, Initial(wholeLoop) with { Loop = true }, _ => null).Bytes;
+        var unlooped = ScdModel.Read(TimelineSoundEdits.Apply(wholeLoop, 0, Initial(wholeLoop) with { Loop = false }, _ => null).Bytes);
+        check(LoopWait(louderLoop) == fullMs && LoopWait(relooped) == fullMs && LoopWait(unlooped.Write()) == null &&
+              unlooped.Tracks[unlooped.Sounds[0].Entries[0].Track].Commands.Exists(c => c.Type == ScdTrack.KeyOff), "a looped file takes the dB, Loop on and Loop off");
+        // The dB turns Vorbis into MS-ADPCM, whose length can differ: a whole loop's wait follows the new audio. This Vorbis keeps
+        // its length (678 ms), so a stale loop wait stands in for the change.
+        var vorbisLoopModel = ScdModel.Read(vorbis);
+        ScdEdits.SetLoop(vorbisLoopModel, 0, true);
+        var vorbisTrack = vorbisLoopModel.Tracks[vorbisLoopModel.Sounds[0].Entries[0].Track].Commands;
+        var vorbisWait = vorbisTrack.FindIndex(c => c.Type == ScdTrack.LoopStart) + 1;
+        vorbisTrack[vorbisWait] = vorbisTrack[vorbisWait] with { Payload = [1, 0, 0, 0] };
+        var vorbisLoop = vorbisLoopModel.Write();
+        var vorbisLouder = TimelineSoundEdits.Apply(vorbisLoop, 0, Initial(vorbisLoop) with { VolumeDb = 3 }, _ => null).Bytes;
+        check(LoopWait(vorbisLoop) == 1 && WrittenAudio(vorbisLouder).Codec == ScdCodec.MsAdpcm && LoopWait(vorbisLouder) == CutMs(vorbisLouder),
+            "a looping Vorbis given the dB loops its new audio's length");
         var hca = ScdModel.Read(adpcm);
         BinaryPrimitives.WriteInt32LittleEndian(Played(hca).Header.AsSpan(12), (int)ScdCodec.Hca);
         var kind = ScdModel.Read(adpcm);

@@ -690,9 +690,10 @@ internal sealed class TimelineSession
     public AnimationTimelineSource Matched(AnimationTimelineSource current)
     {
         // Matched for the file as loaded (after a save or an undo): the listener's matches are for the file captured.
-        // The capture still gets the clip's match, as below.
+        // The capture still gets the clip's match, as below; never another race's (Load as different race), which is for that race's file.
         if (current.FileMatched)
-            return ReferenceEquals((current.Startup ? current.Capture.Startup : current.Capture.Clip)?.Resolution, current.Clip.Resolution)
+            return current.LoadedAs is { DonorPath: not null } ||
+                   ReferenceEquals((current.Startup ? current.Capture.Startup : current.Capture.Clip)?.Resolution, current.Clip.Resolution)
                 ? current : WithResolution(current, current.Clip.Resolution);
         var resolution = LatestMatch(current.Capture, current.Clip, current.Startup, current.Resource.Hash);
         return ReferenceEquals(resolution, current.Clip.Resolution) ? current : WithResolution(current, resolution);
@@ -769,17 +770,17 @@ internal sealed class TimelineSession
 
     /// <summary>
     /// <paramref name="current"/> with its clip matched to <paramref name="resolution"/>, in its capture too, and in the face
-    /// an expression plays: that face is the expression's clip.
+    /// an expression plays: that face is the expression's clip. Another race's clip (Load as different race) leaves the capture
+    /// as it is: its clip is that race's file's, and saves and reloads send the capture of the actor's own.
     /// </summary>
     internal static AnimationTimelineSource WithResolution(AnimationTimelineSource current, SkeletonResolution? resolution)
     {
         var clip = current.Clip with { Resolution = resolution };
         var face = current.Face is { } played ? played with { Clip = played.Clip with { Resolution = resolution },
             Capture = played.Capture with { Clip = played.Capture.Clip with { Resolution = resolution } } } : null;
-        return current with
-        {
-            Clip = clip, Capture = current.Startup ? current.Capture with { Startup = clip } : current.Capture with { Clip = clip }, Face = face,
-        };
+        var capture = current.LoadedAs is { DonorPath: not null } ? current.Capture
+            : current.Startup ? current.Capture with { Startup = clip } : current.Capture with { Clip = clip };
+        return current with { Clip = clip, Capture = capture, Face = face };
     }
 
     /// <summary> A key for "the same clip", which survives a reload after a save. </summary>

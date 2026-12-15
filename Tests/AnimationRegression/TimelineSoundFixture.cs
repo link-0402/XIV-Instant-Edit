@@ -77,6 +77,9 @@ internal static class TimelineSoundFixture
               whole.Audio.Concat(row.Audio).Where(a => !a.Null).All(a => a.LoopStart == 0 && a.LoopEnd == 0) &&
               !InstantEdit.Ui.TimelineWindowViews.FileLoops(TimelineListen.Whole(loopBytes, 0), 0),
             "listening to a looping sound plays it once: no loop mark, no loop points");
+        static bool OneShot(ScdModel x) => x.Sounds[0].Entries.All(e => x.Tracks[e.Track].Commands is var t &&
+            !t.Exists(c => c.Type is ScdTrack.LoopStart or ScdTrack.LoopEnd) && t.Exists(c => c.Type == ScdTrack.KeyOff));
+        check(!OneShot(ScdModel.Read(loopBytes)) && OneShot(whole) && OneShot(row), "listening to a looping sound plays its tracks once: no LoopStart or LoopEnd, a KeyOff");
     }
 
     private static void Usage(Action<bool, string> check, Action<Action, string> reject)

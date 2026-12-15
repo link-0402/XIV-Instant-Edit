@@ -48,6 +48,7 @@ internal static class FaceLibraryCommitFixture
             RaceFileChangedRefusesUndo(commits, mod, parent, check, reject);
             RaceFilesStopBeforeMapping(commits, store, mod, parent, check, reject);
             RaceFilesSharingOneFile(commits, mod, parent, check, reject);
+            RaceFilesWithSameBytesShareOneFile(commits, store, mod, parent, check, reject);
             CreatedLibraryWithRaceFilesDisablesOnUndo(commits, mod, parent, check, reject);
             RaceFilesRefused(commits, mod, parent, reject);
             ManyRaceFilesStageQuickly(commits, mod, parent, check);
@@ -71,11 +72,11 @@ internal static class FaceLibraryCommitFixture
     }
 
     private static AnimationEditJournal Prepare(AnimationCommitService commits, string mod, AnimationCommitService.LibraryFile? library,
-        IReadOnlyList<AnimationCommitService.LibraryFile>? races = null)
+        IReadOnlyList<AnimationCommitService.LibraryFile>? races = null, bool share = false)
     {
         var (request, manifest) = Save(mod);
         return commits.PrepareAsync(request, manifest, ImmutableDictionary<string, byte[]>.Empty.Add(Pap, [1, 2, 3]), CancellationToken.None,
-            library: library, raceLibraries: races).GetAwaiter().GetResult();
+            library: library, raceLibraries: races, shareSameRaceFiles: share).GetAwaiter().GetResult();
     }
 
     /// <summary>The library's file for another race and face folder.</summary>
@@ -491,6 +492,69 @@ internal static class FaceLibraryCommitFixture
               File.ReadAllBytes(Path.Combine(root, "files", "faces.pap")).SequenceEqual(OldBytes) &&
               File.ReadAllBytes(Path.Combine(root, "files", "shared.pap")).SequenceEqual(shared) && files.All(file => !File.Exists(file.Target)),
             "undo maps every path back to the file it shared, with its bytes, and the save's files go");
+    }
+
+    /// <summary>
+    /// An All races library save's race files with the same bytes: one file written and mapped at each of their game paths, the others a
+    /// file of their own; undo puts every path back and takes the shared file out once nothing maps it, keeping it while another path does.
+    /// </summary>
+    private static void RaceFilesWithSameBytesShareOneFile(AnimationCommitService commits, AnimationJournalStore store, string mod, string parent,
+        Action<bool, string> check, Action<Action, string> reject)
+    {
+        check(AnimationCommitService.SameBytesWriters([[1, 1], [2, 2], [1, 1], [2, 2], [3]]).SequenceEqual([0, 1, 0, 1, 4]) &&
+              AnimationCommitService.SameBytesWriters([[1], [1, 0], [1, 0, 0]]).SequenceEqual([0, 1, 2]) && AnimationCommitService.SameBytesWriters([]).Length == 0,
+            "race files with the same bytes group under the first of them; different bytes stay apart");
+        string[] races = [RacePath("c0201", "f0001"), RacePath("c0301", "f0001"), RacePath("c0401", "f0001")];
+        byte[][] bytes = [[1, 1], [1, 1], [2, 2]];
+        foreach (var otherPath in new[] { false, true })
+        {
+            var root = Library(parent, otherPath ? "Same Kept Faces" : "Same Faces", withFile: true);
+            // The second race had a file of its own from an earlier save.
+            MapFile(root, races[1], "files/roe.pap", OldBytes);
+            var journal = Prepare(commits, mod, Existing(root), [.. races.Select((path, i) => RaceFile(root, path, bytes[i]))], share: true);
+            var written = journal.RaceLibraries;
+            check(!written[0].SharedFile && written[1].SharedFile && !written[2].SharedFile && written[1].File.Target == written[0].File.Target &&
+                  written[1].File.Staged == written[0].File.Staged && written[1].File.RenamedFromRelativePath == "files/roe.pap" &&
+                  written[2].File.Target != written[0].File.Target && store.Load().Single(j => j.Id == journal.Id).RaceLibraries[1].SharedFile,
+                "prepare: race files with the same bytes map one staged file, others stage their own, and the journal reads it back");
+            if (!otherPath)
+            {
+                var unshared = Prepare(commits, mod, Existing(root), [.. races.Select((path, i) => RaceFile(root, path, bytes[i]))]);
+                check(unshared.RaceLibraries.All(race => !race.SharedFile) &&
+                      unshared.RaceLibraries.Select(race => race.File.Target).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 3,
+                    "without sharing (lip sync on every race) each race file keeps a file of its own");
+                var forged = Prepare(commits, mod, Existing(root), [.. races.Select((path, i) => RaceFile(root, path, bytes[i]))], share: true);
+                forged.RaceLibraries[2].SharedFile = true;
+                reject(() => commits.WriteLibrary(forged, null), "a shared race file that names no earlier race file's file is refused before anything is written");
+            }
+
+            commits.WriteLibrary(journal, null);
+            journal.State = "Activated";
+            check(ModMetadata.AnimationMappedFiles(root, races[0]).SequenceEqual([written[0].File.RelativePath]) &&
+                  ModMetadata.AnimationMappedFiles(root, races[1]).SequenceEqual([written[0].File.RelativePath]) &&
+                  ModMetadata.AnimationMappedFiles(root, races[2]).SequenceEqual([written[2].File.RelativePath]) &&
+                  File.ReadAllBytes(written[0].File.Target).SequenceEqual(bytes[0]) && File.ReadAllBytes(written[2].File.Target).SequenceEqual(bytes[2]) &&
+                  !File.Exists(Path.Combine(root, "files", "roe.pap")) && Directory.GetFiles(root, "*.pap", SearchOption.AllDirectories).Length == 3,
+                "commit writes one file for the same bytes, maps both game paths to it, and the old file nothing maps goes");
+            check(HistoryEntries.AnimationSaveOf(journal, "Mod", false, DateTimeOffset.UtcNow) is { Files.Count: 5 } save &&
+                  save.Files.Skip(2).Select(file => file.GamePath).SequenceEqual(races) && save.Files.Skip(1).All(file => file.ModName == "Test Faces"),
+                "the save history lists every race path, the two sharing one file too");
+
+            // Another game path of the library maps the shared file since: it stays when the save is undone.
+            var other = RacePath("c0501", "f0001");
+            if (otherPath)
+                ModMetadata.AddDefaultFileMapping(root, other, written[0].File.RelativePath);
+            var step = commits.CheckLibraryUndo(journal, out var steps);
+            Undo(commits, journal, step, steps);
+            check(step == AnimationCommitService.LibraryUndo.Restore && steps.All(s => s == AnimationCommitService.LibraryUndo.Restore) &&
+                  ModMetadata.AnimationMappedFiles(root, races[0]).Count == 0 && ModMetadata.AnimationMappedFiles(root, races[1]).SequenceEqual(["files/roe.pap"]) &&
+                  ModMetadata.AnimationMappedFiles(root, races[2]).Count == 0 && File.ReadAllBytes(Path.Combine(root, "files", "roe.pap")).SequenceEqual(OldBytes) &&
+                  !File.Exists(written[2].File.Target) && Mapped(root).SequenceEqual(["files/faces.pap"]) &&
+                  File.Exists(written[0].File.Target) == otherPath &&
+                  (!otherPath || ModMetadata.AnimationMappedFiles(root, other).SequenceEqual([written[0].File.RelativePath])),
+                otherPath ? "undo puts every path back and keeps the shared file another game path still maps"
+                    : "undo puts every path back and takes the shared file out once");
+        }
     }
 
     /// <summary>

@@ -11,8 +11,8 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <RootNamespace>InstantEdit</RootNamespace>
     <AssemblyName>InstantEdit</AssemblyName>
-    <Version>3.0.2</Version>
-    <FileVersion>3.0.2</FileVersion>
+    <Version>3.0.3</Version>
+    <FileVersion>3.0.3</FileVersion>
     <!-- The oldest Blender add-on and Painter plugin this build works with. Raise one only when the plugin needs that component's newer code. -->
     <BlenderAddonMinimumVersion>3.0.0</BlenderAddonMinimumVersion>
     <PainterPluginMinimumVersion>3.0.0</PainterPluginMinimumVersion>

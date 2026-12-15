@@ -60,6 +60,7 @@ internal static class SilentTwinCommitFixture
             UndoFirstSaveFirst(Path.Combine(parent, "FirstFirst"), check);
             TimelineOnTwinRefused(Path.Combine(parent, "OffTimeline"), check);
             RebakeOnTwinRefused(Path.Combine(parent, "OffRebake"), check);
+            UnwantedTwinStagesNone(Path.Combine(parent, "NoOption"), check);
             FooterNotesSwitch(check);
         }
         finally
@@ -975,6 +976,24 @@ internal static class SilentTwinCommitFixture
             "the commit places one of them in both, and deletes and drops the other");
         Undo(mod, journal);
         check(Unstamped(mod.Root) == before && staged.All(f => !File.Exists(f.Target)), "undo points both back at the missing twins and takes the new one away");
+    }
+
+    /// <summary>
+    /// A timeline save with the option without sounds off stages no twin; an In place one also takes out the twin the mod maps for the clip,
+    /// when its commit runs, as a clip that lost its sounds does.
+    /// </summary>
+    private static void UnwantedTwinStagesNone(string home, Action<bool, string> check)
+    {
+        var mod = InPlace(home, Quiet(30));
+        var journal = Prepare(mod, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline) with { SilentTwin = false }, Loud());
+        check(journal.Files.Count == 1 && !journal.Files.Any(f => f.Twin), "a timeline save with the option without sounds off stages no twin");
+        var withTwin = InPlace(Path.Combine(home, "Old"), Quiet(30), meta => WithTwin(meta, Path.Combine(home, "Old", "Mod"), Quiet(30)));
+        var old = Path.Combine(withTwin.Root, OldTwin);
+        var saved = Prepare(withTwin, Request(AnimationDestination.InPlace, AnimationOperation.EditTimeline) with { SilentTwin = false }, Loud());
+        check(saved.Files.Count == 1 && !saved.Files.Any(f => f.Twin) && File.Exists(old),
+            "an In place save with the option off stages no twin and leaves the mod's twin for its commit to take out");
+        Commit(withTwin, saved);
+        check(!File.Exists(old), "the commit takes the mod's twin out once nothing maps it");
     }
 
     /// <summary>A batch undo checks an older save's switch up front unless a newer save of the batch changes that mod's switch first.</summary>

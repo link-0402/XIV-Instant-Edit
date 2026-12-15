@@ -112,7 +112,7 @@ internal sealed class FaceAsymmetryCard
             }
         }
         if (_config.AutoFaceAsymmetry)
-            Lu.HintWrapped("Automatically makes each new face asymmetric.");
+            Lu.HintWrapped("Automatically fits new face textures to a face you made asymmetric.");
 
         switch (state)
         {

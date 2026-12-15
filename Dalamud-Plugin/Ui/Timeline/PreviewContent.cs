@@ -401,8 +401,8 @@ internal sealed class PreviewContent
         if (shown && previewDocument != null && session.Preview.Active)
             // Live over the preview shows the links itself; the built file holds them as the preview took them.
             return StillShows(current.Document, fresh, repair, live) ? null : TimelineWindowViews.PreviewStale;
-        // After a save the game plays the saved file, rebuilt or repaired as it was saved.
-        return current.Dirty || fresh.Rebuild != null && fresh.BaseMotion == null ? TimelineWindowViews.PreviewNeeded : null;
+        // After a save the game plays the saved file, rebuilt or repaired as it was saved. Another race's motion plays only through a preview.
+        return current.Dirty || fresh.Rebuild != null && fresh.BaseMotion == null || RaceLoads.NeedsPreview(fresh) ? TimelineWindowViews.PreviewNeeded : null;
     }
 
     /// <summary>

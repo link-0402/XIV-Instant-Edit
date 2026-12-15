@@ -43,14 +43,17 @@ internal static class TimelineListen
     public static byte[] Row(byte[] edited, int sound, int entry) => Once(ScdEdits.KeepOnly(ScdModel.Read(edited), sound, entry)).Write();
 
     /// <summary>
-    /// <paramref name="m"/>'s sound 0 playing one pass: not marked to loop and its audio without loop
-    /// points. Nothing stops a sound the game was asked to play, so a looping one would never end.
+    /// <paramref name="m"/>'s sound 0 playing one pass: not marked to loop, its tracks without loop commands
+    /// and its audio without loop points. Nothing stops a sound the game was asked to play, so a looping one
+    /// would never end.
     /// </summary>
     private static ScdModel Once(ScdModel m)
     {
         var target = m.Sounds[0];
         if ((target.Attributes & ScdSound.LoopAttribute) != 0)
             target.Attributes &= ~ScdSound.LoopAttribute;
+        if (target.Type != ScdSound.Empty)
+            ScdEdits.UnloopTracks(m, 0);
         foreach (var audio in target.Entries.Select(e => e.Audio).Where(a => a >= 0 && a < m.Audio.Count).Distinct().Select(a => m.Audio[a]))
             if (!audio.Null)
                 (audio.LoopStart, audio.LoopEnd) = (0, 0);

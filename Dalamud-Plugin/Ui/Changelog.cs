@@ -18,10 +18,23 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.0.2";
+    public const string CurrentVersion = "3.0.3";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.0.3",
+            Highlight("Animations: the Timeline's Load as different race, on an actor's right-click menu, edits another race's version of an emote for your character."),
+            Entry("Animations: Use for gives a finished moving face to every race and face, not just yours."),
+            Entry("Animations: All races saves a face into your expression library for every race and face at once."),
+            Entry("Animations: emotes that play differently without a target, such as /dote, are listed and saved as a pair."),
+            Entry("Animations: animations from mods that only swap files show up in the Timeline."),
+            Entry("Animations: the save popup's No sounds option tick chooses whether a save also writes a copy without sounds."),
+            Entry("Sounds: sounds saved with Loop keep playing instead of stopping after one pass."),
+            Entry("Make face asymmetric: Automatically only rewrites textures and never splits the face model."),
+            Entry("Make face asymmetric: mirrored face textures no longer show a thin line down the middle."),
+            Entry("Materials: Xaela, Lost, Veena and Au Ra skin materials from mods are found and previewed."),
+            Entry("Blender add-on: Hair Wind works on hair imported from mods."),
+            Entry("Blender add-on: a greyed out Use Create Mashup button says why.")),
         Release("3.0.2",
             Highlight("Mod Browser: an option can have its own model, material, texture or skeleton entry. Select the option to see what it changes."),
             Entry("Mod Browser: the build window has Undo and Redo (Ctrl+Z, Ctrl+Y), and its Files view shows every file Build will write."),

@@ -28,9 +28,12 @@ internal enum ActorActivity : byte { Idle, Playing, Live }
 /// <param name="deleted">A preset was deleted: its Timeline workspace and kept edits go.</param>
 /// <param name="moved">A preset's partner was moved to you, with no draw offset.</param>
 /// <param name="saveState">Draws the Save state and Load state buttons after the + button.</param>
+/// <param name="raceLoad">What an actor's Load as different race menu shows (see <see cref="RaceLoadMenu"/>).</param>
+/// <param name="loadAs">An actor's body clips are read as another race from now on, or as its own (null).</param>
 internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> shown, Action<int> target, Func<WorkspaceKey, ActorActivity> activity,
     Func<WorkspaceKey, ImmutableArray<PropRow>> props, Func<WorkspaceKey, ushort?> shownProp, Action<WorkspaceKey, ushort?> showProp,
-    Func<Guid, bool>? unsaved = null, Action<Guid>? deleted = null, Action<Guid>? moved = null, Action? saveState = null)
+    Func<Guid, bool>? unsaved = null, Action<Guid>? deleted = null, Action<Guid>? moved = null, Action? saveState = null,
+    Func<WorkspaceKey, RaceLoadState>? raceLoad = null, Action<WorkspaceKey, ushort?>? loadAs = null)
 {
     private const string SpawnPopup = "##actor-spawn";
     private const string EditPopup = "##partner-edit";
@@ -120,10 +123,10 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
             Show(key, null, selected, ready, inGPose, index);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(!ready ? TimelineWindowViews.Spawning(name) : own ? $"Editing {name}." : $"Edit {name}.");
-        if (view != null)
+        if (view != null || raceLoad != null)
         {
             using var menu = ImRaii.ContextPopupItem("##actor-menu");
-            if (menu.Success && ImGui.MenuItem("Move to you", false, ready))
+            if (menu.Success && view != null && ImGui.MenuItem("Move to you", false, ready))
             {
                 if (partners.MoveToYou(view.PresetId) is { } problem)
                     refused[view.PresetId] = problem;
@@ -133,11 +136,13 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
                     moved?.Invoke(view.PresetId);
                 }
             }
-            if (menu.Success && ImGui.MenuItem("Despawn"))
+            if (menu.Success && view != null && ImGui.MenuItem("Despawn"))
             {
                 refused.Remove(view.PresetId);
                 partners.Despawn(view.PresetId);
             }
+            if (menu.Success && raceLoad != null)
+                DrawRaceMenu(key, raceLoad(key));
         }
         ImGui.SameLine(left + Theme.Scaled(4));
         DrawActivity(key);
@@ -171,6 +176,21 @@ internal sealed class ActorList(PartnerService partners, Func<WorkspaceKey> show
             ImGui.SameLine(left + Theme.Scaled(42));
             ImGui.AlignTextToFramePadding();
             ImGui.TextUnformatted(row.Name);
+        }
+    }
+
+    /// <summary>The actor's Load as different race submenu: Own race and the races it can load as, the chosen one checked.</summary>
+    private void DrawRaceMenu(WorkspaceKey key, RaceLoadState state)
+    {
+        using var races = ImRaii.Menu(RaceLoadMenu.Title, state.Enabled);
+        if (!races.Success)
+            return;
+        foreach (var entry in RaceLoadMenu.Entries(state))
+        {
+            if (ImGui.MenuItem(entry.Label, string.Empty, entry.Checked) && !entry.Checked)
+                loadAs?.Invoke(key, entry.Race);
+            if (entry.Race == null)
+                ImGui.Separator();
         }
     }
 

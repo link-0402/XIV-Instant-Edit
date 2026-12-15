@@ -452,7 +452,8 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
                 if (workspaces.TryGetValue(key, out var workspace))
                     workspace.ShowProp(set);
             },
-            HasUnsaved, PresetDeleted, PartnerMoved, saveStates.DrawButtons);
+            HasUnsaved, PresetDeleted, PartnerMoved, saveStates.DrawButtons,
+            key => Workspace(key).RaceLoad, (key, race) => Workspace(key).LoadAs(race));
     }
 
     /// <summary>Slappy &amp; Grabby's IPC, for the action bar's Slappy popup.</summary>

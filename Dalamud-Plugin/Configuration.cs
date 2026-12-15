@@ -235,6 +235,9 @@ public sealed class Configuration : IPluginConfiguration
     /// <summary> Copied expressions and lip sync go into the saved mod; false: into <see cref="ExpressionLibrary"/>. </summary>
     public bool ExpressionsIntoMod { get; set; } = true;
 
+    /// <summary> A timeline save adds its clip's option without sounds beside it when the mod's Sounds and effects switch can take it; false adds none. </summary>
+    public bool SilentTwinOn { get; set; } = true;
+
     /// <summary> The physics builder previews every change on your character once you let go of a control. </summary>
     public bool PhysicsAutoPreview { get; set; }
 

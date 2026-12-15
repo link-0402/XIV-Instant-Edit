@@ -79,6 +79,16 @@ internal sealed record AnimationTimelineSource(AnimationCapture Capture, bool St
     public RaceRebuild? Rebuild { get; init; }
 
     /// <summary>
+    /// The race whose motion this clip is (Load as different race). While its <see cref="LoadedAs.DonorPath"/> is set, <see cref="BaseMotion"/> is
+    /// that race's file and <see cref="Clip"/>, <see cref="EntryIndex"/>, <see cref="Tmb"/> and <see cref="FileModel"/> are its; <see cref="Resource"/>
+    /// and <see cref="Pap"/> stay the actor's own file, which a save writes. Null for the actor's own motion.
+    /// </summary>
+    public LoadedAs? LoadedAs { get; init; }
+
+    /// <summary>The Timeline's line about the race the clip was loaded as, or why it couldn't be; null when no other race was chosen.</summary>
+    public string? AsRaceNote { get; init; }
+
+    /// <summary>
     /// The attach overrides the file's mod had for it when loaded (see <see cref="ModMetadata.AttachOverrides"/>): the
     /// document's prop places start from them, and a place put back where the game has it removes them.
     /// </summary>
@@ -202,10 +212,13 @@ internal sealed partial class AnimationEditService
 {
     /// <summary>
     /// Reads the clip's animation file as the player's collection resolves it, and takes its
-    /// timeline apart for editing. Nothing in game changes.
+    /// timeline apart for editing. With <paramref name="asRace"/> (801 for c0801) the clip is read as that race plays it
+    /// (see <see cref="LoadAsRaceAsync"/>). Nothing in game changes.
     /// </summary>
-    public async Task<AnimationTimelineSource> LoadTimelineAsync(AnimationCapture capture, bool startup, CancellationToken token)
+    public async Task<AnimationTimelineSource> LoadTimelineAsync(AnimationCapture capture, bool startup, CancellationToken token, ushort? asRace = null)
     {
+        if (asRace is { } race)
+            return await LoadAsRaceAsync(capture, startup, race, token);
         var clip = startup ? capture.Startup ?? throw new InvalidOperationException("No linked startup animation was found.") : capture.Clip;
         if (!startup && capture.ExpressionTimeline is { } expression)
             return await LoadExpressionTimelineAsync(capture, clip, expression.GamePath, token);
@@ -253,6 +266,66 @@ internal sealed partial class AnimationEditService
             FileFingerprint = fingerprint, FileMatched = matched, FileModel = fileModel, HoldsOthers = holdsOthers,
             ModAttachOverrides = overrides, RaceNote = readAs?.Note, PropBases = propBases,
             PropFileHashes = propBases.ToImmutableDictionary(held => held.Key, held => held.Value.Hash),
+        };
+    }
+
+    /// <summary>
+    /// Reads the clip as <paramref name="race"/> plays it (Load as different race): that race's file as the actor's collection gives it, so a mod
+    /// there counts; its motion as the base the layers apply to and its timeline, matched to the skeleton of the race its header names, so the
+    /// footer rebuilds it for the actor's race (<see cref="AnimationBones.AutomaticRebuild"/>). The actor's own file stays the one a save writes
+    /// (see <see cref="AnimationTimelineSource.LoadedAs"/>). Once a save wrote that race's motion into it, the actor's file is read as saved; the
+    /// actor's own clip comes with a note when that race can't stand in (see <see cref="RaceLoads.Plan"/>). Nothing in game changes.
+    /// </summary>
+    private async Task<AnimationTimelineSource> LoadAsRaceAsync(AnimationCapture capture, bool startup, ushort race, CancellationToken token)
+    {
+        var clip = startup ? capture.Startup ?? throw new InvalidOperationException("No linked startup animation was found.") : capture.Clip;
+        var actor = AnimationSkeletonIndex.ModelFromPath(AnimationCatalog.BaseSkeleton(capture.LoadedResourcePaths));
+        async Task<AnimationTimelineSource> Own(string? note) => (await LoadTimelineAsync(capture, startup, token)) with { AsRaceNote = note };
+        if (!startup && capture.ExpressionTimeline != null || IsFaceCapture(capture))
+            return await Own(RaceLoads.Plan(clip.GamePath, actor, race, true, false, null).Note);
+        var (resource, bytes) = await resources.ReadAsync(capture.CollectionId, clip.GamePath, token);
+        var plan = RaceLoads.Plan(clip.GamePath, actor, race, false, HoldsOthers(new AnimationPap(bytes), clip.BindingIndex), catalog.PapTable);
+        if (plan.DonorPath is not { } path)
+            return await Own(plan.Note);
+        var model = $"c{race:D4}";
+        // A save wrote this race's motion into the actor's file already: read as saved, so its edits aren't dropped for that race's file again.
+        if (RaceLoads.SavedAs(Recovery, capture.CollectionId, startup, resource.GamePath, resource.Hash, model))
+            return (await LoadTimelineAsync(capture, startup, token)) with { LoadedAs = new(model, actor!, null), AsRaceNote = RaceLoads.Saved(race) };
+        AnimationResource donorResource;
+        byte[] donor;
+        try { (donorResource, donor) = await resources.ReadAsync(capture.CollectionId, path, token); }
+        catch (FileNotFoundException) { return await Own(RaceLoads.Missing(race)); }
+        AnimationPap donorPap;
+        try { donorPap = new AnimationPap(donor); }
+        catch (InvalidDataException) { return await Own(RaceLoads.Unusable(race)); }
+        if (RaceLoads.DonorEntry(donorPap, clip.Name, clip.BindingIndex) is not { } entry)
+            return await Own(RaceLoads.Unusable(race));
+        var donorModel = AnimationSkeletonIndex.ModelCode(donorPap.ModelId)!;
+        var (fingerprint, seconds, ownFingerprint) = await framework.RunOnFrameworkThread(() =>
+            (AnimationRuntime.InspectPap(donor).GetValueOrDefault(clip.BindingIndex, string.Empty),
+             AnimationRuntime.InspectPapDurations(donor).TryGetValue(clip.BindingIndex, out var found) ? found : (float?)null,
+             AnimationRuntime.InspectPap(bytes).GetValueOrDefault(clip.BindingIndex, string.Empty)));
+        var donorClip = FileLength(clip, seconds);
+        // Matched afresh as the race its header names: never the skeleton the actor's own file was matched to.
+        if (await FileMatchAsync(capture, donorClip with { Resolution = null }, donor, donorModel, token) is not { State: SkeletonResolutionState.Matched } match)
+            return await Own(RaceLoads.NoSkeleton(race));
+        donorClip = donorClip with { Resolution = match };
+        var tmb = donorPap.TimelineBytes(entry);
+        TimelineDocument document;
+        try { document = TimelineConvert.Read(TmbFile.Parse(tmb), TimelineDocument.MotionFrames(donorClip.Duration)); }
+        catch (InvalidDataException) { return await Own(RaceLoads.Unusable(race)); }
+        // Props are placed and sourced for the actor's file, which a save writes.
+        (document, var overrides) = WithModPlaces(document, resource);
+        document = await WithSlotSourcesAsync(capture.CollectionId, document, resource, token);
+        (document, var propBases) = await WithPropBasesAsync(capture.CollectionId, document, resource, token);
+        return new AnimationTimelineSource(capture, startup, donorClip, resource, bytes, entry, tmb, document, null,
+            await EffectsAsync(capture.CollectionId, document, token))
+        {
+            FileFingerprint = ownFingerprint, FileMatched = true, FileModel = donorModel,
+            BaseMotion = donor, BaseFingerprint = fingerprint, BaseHash = donorResource.Hash,
+            ModAttachOverrides = overrides, PropBases = propBases,
+            PropFileHashes = propBases.ToImmutableDictionary(held => held.Key, held => held.Value.Hash),
+            LoadedAs = new(model, actor!, path), AsRaceNote = RaceLoads.Fitted(race, RaceFit.Code(actor)!.Value),
         };
     }
 
@@ -435,20 +508,24 @@ internal sealed partial class AnimationEditService
     {
         if (EditAgainProblem(journal) is { } problem) throw new InvalidOperationException(problem);
         var loaded = await LoadTimelineAsync(capture, journal.Request.Timeline!.Startup, token);
+        // The edit saved another race's motion: its next save says so too, so the file goes on reading as saved while that race is chosen.
+        if (journal.Request.Timeline.AsRace is { } asRace &&
+            AnimationSkeletonIndex.ModelFromPath(AnimationCatalog.BaseSkeleton(capture.LoadedResourcePaths)) is { } actor)
+            loaded = loaded with { LoadedAs = new(asRace, actor, null), AsRaceNote = RaceFit.Code(asRace) is { } code ? RaceLoads.Saved(code) : null };
         if (loaded.Document == null)
             return loaded;
         return await WithEditAgainAsync(journal, loaded, token);
     }
 
     /// <summary>
-    /// Reads the clip after an undo. When its file is again exactly what an earlier layered edit saved,
-    /// that edit's bone layers come back on the motion from before it, as Edit again brings them;
-    /// otherwise, or when that motion can't be read, the clip comes as it is.
+    /// Reads the clip after an undo, as <paramref name="asRace"/> plays it when set (see <see cref="LoadTimelineAsync"/>). When its file is
+    /// again exactly what an earlier layered edit saved, that edit's bone layers come back on the motion from before it, as Edit again brings them;
+    /// otherwise, or when that motion can't be read, the clip comes as it is. Another race's motion read from its own file takes no layers back.
     /// </summary>
-    public async Task<AnimationTimelineSource> LoadTimelineAfterUndoAsync(AnimationCapture capture, bool startup, CancellationToken token)
+    public async Task<AnimationTimelineSource> LoadTimelineAfterUndoAsync(AnimationCapture capture, bool startup, CancellationToken token, ushort? asRace = null)
     {
-        var loaded = await LoadTimelineAsync(capture, startup, token);
-        if (SavedLayersJournal(Recovery, loaded) is not { } journal)
+        var loaded = await LoadTimelineAsync(capture, startup, token, asRace);
+        if (loaded.LoadedAs is { DonorPath: not null } || SavedLayersJournal(Recovery, loaded) is not { } journal)
             return loaded;
         try { return await WithEditAgainAsync(journal, loaded, token); }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
@@ -932,7 +1009,7 @@ internal sealed partial class AnimationEditService
     /// <see cref="Timeline.PropCopy.Aliases"/>); they are mapped to that one file and go with it.
     /// <paramref name="links"/> are the partner tracks of the document's link layers, taken on the framework thread; null leaves the links out.
     /// With <paramref name="allRaces"/> the save writes a copy for every file the races load, each built for the race in its path (see <see cref="RaceCopies"/>),
-    /// except those of <paramref name="skipRaces"/>.
+    /// except those of <paramref name="skipRaces"/>. An emote's no-target pair gets the saved motion too (<see cref="NoTargetPairAsync"/>).
     /// Faces from several sets (<see cref="MixedFaces"/>) are copied into the automatic library for the character's race and
     /// face folder (<paramref name="faces"/>), in the same journal; the race copies keep the faces as placed. With lips made from sounds, an
     /// All races save puts each file's faces and lips into the library for every race and face that plays it (<see cref="MixRacesAsync"/>).
@@ -955,10 +1032,10 @@ internal sealed partial class AnimationEditService
         bool allRaces = false, IReadOnlySet<ushort>? skipRaces = null, (string Race, string Face)? faces = null,
         IReadOnlyList<TimelineLibraryFile>? libraryFiles = null, AnimationOptionTarget? option = null, Guid? batch = null,
         IReadOnlyDictionary<string, byte[]>? lipSounds = null, bool facesIntoMod = false, IReadOnlySet<string>? ownFiles = null,
-        IReadOnlyList<Guid>? batchCollections = null)
+        IReadOnlyList<Guid>? batchCollections = null, bool silentTwin = true)
     {
         if (Busy) return null;
-        var request = TimelineRequest(source, document, destination, modName.Trim(), repair, cutSounds, links) with { Option = option, Batch = batch };
+        var request = TimelineRequest(source, document, destination, modName.Trim(), repair, cutSounds, links) with { Option = option, Batch = batch, SilentTwin = silentTwin };
         Launch(async token =>
         {
             RequireRecovery();
@@ -970,6 +1047,9 @@ internal sealed partial class AnimationEditService
             if (source.Document == null) throw new InvalidOperationException(source.ReadOnlyReason ?? "This timeline can't be edited.");
             if (replaced is { Count: > 0 } && destination != AnimationDestination.InPlace)
                 throw new InvalidDataException("A mod's sound can only be changed when saving in place.");
+            // The race copies would be built from the actor's own file, not the other race's motion the edit was made on.
+            if (allRaces && source.LoadedAs is { DonorPath: not null })
+                throw new InvalidOperationException(RaceLoads.NoAllRaces);
             // Sounds and effects added from a library go into it: it must still be installed.
             var libraryRoots = libraryFiles is { Count: > 0 } ? LibraryRoots(libraryFiles, await animationMods.FaceLibraryRootsAsync()) : null;
             var capture = request.Capture;
@@ -1140,6 +1220,27 @@ internal sealed partial class AnimationEditService
                     if (RaceOfPath(path) is { } race)
                         racePaps.TryAdd(race, (bytes, new AnimationPap(bytes).Entries[source.EntryIndex].Binding));
             }
+            // The emote's no-target pair (/dote alone plays sp04_no_target.pap): the saved motion goes into it too, beside the edited file in the
+            // same mod and option, its own timeline kept. In place it is written over the option's own file as a race copy is, or added beside.
+            // Only the edited file's pair: the race copies' stay as they are.
+            var (pair, pairNote) = await NoTargetPairAsync(source, document, built, destination,
+                path => outputs.ContainsKey(path) || files.ContainsKey(path), token);
+            if (pair != null)
+            {
+                request = request with { Timeline = request.Timeline! with { NoTargetPair = pair.GamePath } };
+                if (pair.Renames)
+                {
+                    outputs = outputs.SetItem(pair.GamePath, pair.Bytes);
+                    raceOwners = (raceOwners ?? ImmutableDictionary<string, (string GamePath, string File)>.Empty).ToImmutableDictionary()
+                        .SetItem(pair.GamePath, (source.Resource.GamePath, source.Resource.RelativePath!));
+                    manifest = manifest with
+                    {
+                        Resources = [.. manifest.Resources, pair.Current], Files = manifest.Files.SetItem(pair.GamePath, pair.CurrentBytes),
+                    };
+                }
+                else
+                    files = files.Append(KeyValuePair.Create(pair.GamePath, pair.Bytes)).ToDictionary(StringComparer.Ordinal);
+            }
             // Bending props: the slot files go beside the animation, the IMC edit with the attach overrides. In place, the slots the clip
             // was opened with lose an earlier save's files (written again, or gone with the prop) and, gone, the IMC edit.
             var gear = await GearPropFilesAsync(source, document, destination, racePaps, token);
@@ -1285,7 +1386,7 @@ internal sealed partial class AnimationEditService
                 : racePlan != null ? SavedForEveryRace + unkeptNote
                 : FaceChanged(document) ? source.Face != null && timelineChanged ? "Expression saved." : "Face saved."
                 : document.Face == null && AnimationBakeRules.NewMotion(document, request.RepairTarget) ? "Animation saved." : "Timeline saved.")
-                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note;
+                + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note + pairNote;
             journals.Save(journal); Status = journal.Message;
         }, request.Id, source.Clip);
         return request.Id;
@@ -1315,6 +1416,7 @@ internal sealed partial class AnimationEditService
                 LinkPrints = source.Standalone || MotionLinks.Prints(document.Motion, links) is not { Count: > 0 } prints ? null : prints,
                 PropMotion = source.Standalone || !document.PropsLayered ? null : document.PropMotion,
                 StrokeHits = source.Standalone || !document.MotionChanged ? null : StrokeHitFrames(document),
+                AsRace = source.Standalone ? null : source.LoadedAs?.Race,
             },
             RepairModel: source.Standalone ? null : source.Rebuild?.Model);
 
@@ -1478,8 +1580,9 @@ internal sealed partial class AnimationEditService
               face.AfterFingerprint.Length > 0 && target.FileFingerprint == face.AfterFingerprint
                 ? null : "The face was changed after this edit."
         : journal.Request.Timeline is not { } edit || loaded.Standalone || loaded.EntryIndex != edit.EntryIndex ||
-        // A copy an All races save wrote is another race's: the kept motion and layers are the edited file's.
+        // A copy an All races save wrote is another race's, and a no-target pair it wrote another clip: the kept motion and layers are the edited file's.
         edit.RaceCopies.Contains(loaded.Resource.GamePath, StringComparer.OrdinalIgnoreCase) ||
+        string.Equals(edit.NoTargetPair, loaded.Resource.GamePath, StringComparison.OrdinalIgnoreCase) ||
         !journal.Files.Any(f => f.AddedFor == null && !f.Twin && f.GamePath == loaded.Resource.GamePath && f.AfterHash == loaded.Resource.Hash) ||
         // An edit of prop layers alone left the clip's file as it was: the prop files it wrote must still be the mod's too.
         edit.PropFileHashes is { } slotFiles && slotFiles.Any(slot => loaded.PropFileHashes.GetValueOrDefault(slot.Key) != slot.Value)
@@ -1534,6 +1637,9 @@ internal sealed partial class AnimationEditService
         // A face opened on its own is its own clip: only the face is written.
         if (document.Face != null && !source.Standalone)
             return await BuildFaceAsync(request, source, pap, document, workDirectory, token);
+        // A save only (placeProps): a preview plays the other race's motion as the game would convert it.
+        if (placeProps && RaceLoads.SaveProblem(source, request.RepairModel) is { } unrebuilt)
+            throw new InvalidOperationException(unrebuilt);
         var manipulations = placeProps ? AttachOverrides(source, document, request.RepairModel) : [];
         document = TimelinePropPlaces.ApplyStates(document, source.Document);
         // A bending prop plays the clip of the race this file is for, the one its weapon.pap gets: none for a race without a row.
@@ -1578,7 +1684,7 @@ internal sealed partial class AnimationEditService
         // With a base (the file before the window saved layers into it) the motion comes from the base:
         // a bake applies the layers to it again, and with nothing to bake its own motion comes back. It names the file's race,
         // which a save that set the header to the motion's race changed since.
-        var baseMotion = AnimationBakeRules.BaseWithHeader(source.BaseMotion, pap, document.Replacement != null);
+        var baseMotion = AnimationBakeRules.BaseWithHeader(source.BaseMotion, pap, KeepsBaseHeader(source, document));
         var motion = baseMotion ?? pap;
         var baked = AnimationBakeRules.ChangesMotion(document, request.RepairTarget);
         // A save (placeProps) of a character's motion that still tracks n_root bakes it, so the track goes, and so does a body motion that
@@ -1625,7 +1731,7 @@ internal sealed partial class AnimationEditService
         }
         var result = new AnimationPap(motion).WithTimeline(source.EntryIndex, timeline);
         // A replacement motion may have been written for another race (an instant startup's), and then names it in its header.
-        CheckTimelineOutput(pap, result, source.EntryIndex, timeline, !baked && source.BaseMotion == null, model);
+        CheckTimelineOutput(OutputCheckedAgainst(source, pap), result, source.EntryIndex, timeline, !baked && source.BaseMotion == null, model);
         // Unbaked, the motion is the file's own: what the game plays once it loads the file.
         var fingerprint = baked || source.BaseMotion != null
             ? await framework.RunOnFrameworkThread(() => AnimationRuntime.InspectPap(result).GetValueOrDefault(clip.BindingIndex, ""))
@@ -1757,6 +1863,20 @@ internal sealed partial class AnimationEditService
     /// <summary>The game's own attach table of a race (vanilla: a placed prop's deltas are against it), read once.</summary>
     private AtchTable AtchTableOf(ushort race) => atchTables.GetOrAdd(race, r =>
         AtchTable.Parse(data.GetFile(AtchTable.GamePath(r))?.Data ?? throw new InvalidDataException($"The game has no attach table for c{r:D4}.")));
+
+    /// <summary>
+    /// Whether a save of <paramref name="document"/> bakes <paramref name="source"/>'s base motion with the header it has, not the file's: a motion
+    /// from Blender, and another race's motion (Load as different race), whose header names the race it was made for.
+    /// </summary>
+    internal static bool KeepsBaseHeader(AnimationTimelineSource source, TimelineDocument document) =>
+        document.Replacement != null || source.LoadedAs is { DonorPath: not null };
+
+    /// <summary>
+    /// The file a save's output is checked against (see <see cref="CheckTimelineOutput"/>): <paramref name="file"/>, the one it replaces, else for
+    /// another race's motion that race's file, whose entries and other timelines the output takes.
+    /// </summary>
+    internal static byte[] OutputCheckedAgainst(AnimationTimelineSource source, byte[] file) =>
+        source.LoadedAs is { DonorPath: not null } && source.BaseMotion is { } donor ? donor : file;
 
     /// <summary>
     /// The edited file must differ from the original only in the edited timeline, and in the

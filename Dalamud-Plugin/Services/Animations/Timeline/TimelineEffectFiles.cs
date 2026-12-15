@@ -387,12 +387,17 @@ internal static class TimelineEffectFiles
     public static double? UnloopedSeconds(byte[] scd, double minSeconds) =>
         Unlooped(ScdFile.Read(scd), minSeconds).Select(a => (double?)a.Seconds).Max();
 
-    /// <summary>The sound file with loop points over the whole of each audio <see cref="UnloopedSeconds"/> counts.</summary>
+    /// <summary>
+    /// The sound file with loop points over the whole of each audio <see cref="UnloopedSeconds"/> counts, and the sounds that play
+    /// them given a loop track (<see cref="ScdEdits.LoopTracks"/>): a one-shot track ends after one pass. A file
+    /// <see cref="ScdModel"/> can't read keeps its tracks.
+    /// </summary>
     public static byte[] WithLoopPoints(byte[] scd, double minSeconds)
     {
         var file = ScdFile.Read(scd);
         var output = (byte[])scd.Clone();
-        foreach (var audio in Unlooped(file, minSeconds))
+        var unlooped = Unlooped(file, minSeconds).ToList();
+        foreach (var audio in unlooped)
         {
             // Vorbis loops by byte offsets into the stream, MS-ADPCM by sample (VFXEditor's ScdVorbis, ScdAdpcm).
             var end = audio.Codec == ScdCodec.Vorbis ? audio.DataLength : checked((int)Math.Round(audio.Seconds * audio.SampleRate));
@@ -400,7 +405,24 @@ internal static class TimelineEffectFiles
             BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(audio.Offset + 20), end);
         }
         if (UnloopedSeconds(output, minSeconds) != null) throw new InvalidDataException("The sound still doesn't loop.");
-        return output;
+        var offsets = unlooped.Select(a => a.Offset).ToHashSet();
+        var sounds = Enumerable.Range(0, file.Sounds.Length)
+            .Where(s => file.Sounds[s].Loops && file.Sounds[s].Tracks.Any(t => t.Audio >= 0 && t.Audio < file.Audio.Length && offsets.Contains(file.Audio[t.Audio].Offset)))
+            .ToList();
+        if (sounds.Count == 0)
+            return output;
+        try
+        {
+            var m = ScdModel.Read(output);
+            foreach (var sound in sounds)
+                ScdEdits.LoopTracks(m, sound, pointedOnly: true);
+            var tracked = m.Write();
+            return UnloopedSeconds(tracked, minSeconds) == null ? tracked : output;
+        }
+        catch (InvalidDataException)
+        {
+            return output;
+        }
     }
 
     /// <summary>

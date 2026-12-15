@@ -153,7 +153,7 @@ internal sealed class TimelineAutosaver(TimelineSession session, Func<bool> earl
         RaceRebuild? rebuild = null, bool keepOwn = false) =>
         new(source.Capture, source.Startup, source.Resource.Hash, source.MotionTarget.BaseHash, PropMotions.RequireWhole(doc),
             [.. doc.SoundEdits.Select(p => (p.Key, p.Value))], [.. imports], DateTime.UtcNow, TimelineAutosave.PlacesFormat, source.Face?.Resource.Hash,
-            rebuild?.Target.Standard, rebuild?.Model, rebuild == null && keepOwn, PropBaseHashes(source, doc));
+            rebuild?.Target.Standard, rebuild?.Model, rebuild == null && keepOwn, PropBaseHashes(source, doc), source.LoadedAs?.Race);
 
     /// <summary>The hash of the saved prop motion each As saved prop of <paramref name="doc"/> starts from, by slot set; null when there are none.</summary>
     internal static ImmutableDictionary<ushort, string>? PropBaseHashes(AnimationTimelineSource source, TimelineDocument doc)
