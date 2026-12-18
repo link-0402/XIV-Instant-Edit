@@ -223,10 +223,27 @@ def assert_export_vertex_count(addon) -> None:
         rig.pose.bones["Bone"].rotation_euler.x = 0.5
         bpy.context.view_layer.update()
         posed_stale = key in ui._stale_vertex_counts
+        # Picking another bone or painting weights in Weight Paint leaves the count alone too.
+        obj.vertex_groups.new(name="Other")
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
+        try:
+            bpy.context.view_layer.update()
+            ui._stale_vertex_counts.clear()
+            obj.vertex_groups.active_index = 0
+            bpy.context.view_layer.update()
+            obj.vertex_groups["Bone"].add([0], 0.5, "REPLACE")
+            obj.data.update()
+            bpy.context.view_layer.update()
+            painted_stale = key in ui._stale_vertex_counts
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
         bpy.data.objects.remove(rig, do_unlink=True)
         bpy.data.armatures.remove(rig_data)
         if posed_stale:
             raise AssertionError("Posing the armature marked the vertex count stale")
+        if painted_stale:
+            raise AssertionError("Switching the active group or painting weights marked the vertex count stale")
         print(
             f"[PASS] Export vertex count matches the exporter: {len(obj.data.vertices)} Blender vertices "
             f"export as {count}, counted in {elapsed:.2f}s for {len(obj.data.polygons)} faces"
