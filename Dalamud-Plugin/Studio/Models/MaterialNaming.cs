@@ -175,6 +175,18 @@ public static class MaterialNaming
     private static readonly Regex SkinName = new(@"^mt_c\d{4}b(?<body>\d{4})_(?<suffix>.+)\.mtrl$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
 
+    /// <summary>
+    /// Whether a material name a model references is a body skin material (mt_c0101b0001_b), which gear hands to the
+    /// wearer's skin. With or without the leading slash and ".mtrl".
+    /// </summary>
+    public static bool IsSkinMaterial(string referencedName)
+    {
+        var name = referencedName.Replace('\\', '/').Trim().TrimStart('/');
+        if (!name.EndsWith(".mtrl", StringComparison.OrdinalIgnoreCase))
+            name += ".mtrl";
+        return SkinName.IsMatch(name);
+    }
+
     private static readonly Regex HairName = new(@"c(?<race>\d{4})h(?<id>\d{4})", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     private static readonly Regex TailId = new(@"t(?<id>\d{4})", RegexOptions.Compiled | RegexOptions.CultureInvariant);

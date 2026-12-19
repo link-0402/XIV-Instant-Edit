@@ -62,8 +62,8 @@ internal sealed record CharacterSendModel(ResourceNode Node, CharacterModelRole 
     public string FileName => CharacterSendPlan.FileName(Node.GamePath);
 }
 
-/// <summary> What a send reads of the character in game: its name, home world, and where its weapons hang. </summary>
-internal sealed record CharacterSnapshot(string Name, uint HomeWorld, IReadOnlyList<CharacterWeaponPlacement> Weapons);
+/// <summary> What a send reads of the character in game: the key Blender knows its sends by (<see cref="CharacterSendPlan.Key"/>), and where its weapons hang. </summary>
+internal sealed record CharacterSnapshot(string Key, IReadOnlyList<CharacterWeaponPlacement> Weapons);
 
 /// <summary> A model that reached Blender: its file, what its send warned about, and whether it was racially scaled. </summary>
 internal sealed record CharacterSentModel(string FileName, IReadOnlyList<string> Notes, bool Scaled);
@@ -73,7 +73,7 @@ internal sealed record CharacterSentModel(string FileName, IReadOnlyList<string>
 /// <param name="PoseResult">What Blender did with the pose or animation, when it got one.</param>
 /// <param name="PoseError">Why the pose or animation was not keyed.</param>
 /// <param name="RecordingWarning">What a current-pose recording carries that it shouldn't, such as Customize+.</param>
-internal sealed record CharacterSendOutcome(string Name, CharacterPose Pose, IReadOnlyList<CharacterSentModel> Sent,
+internal sealed record CharacterSendOutcome(CharacterPose Pose, IReadOnlyList<CharacterSentModel> Sent,
     IReadOnlyList<string> Failed, string? PoseResult, string? PoseError, string? RecordingWarning,
     IReadOnlyList<string> WeaponNotes, IReadOnlyList<string> SkeletonWarnings)
 {
@@ -172,8 +172,15 @@ internal static class CharacterSendPlan
             ? (set, (ushort)key.Set)
             : null;
 
-    /// <summary> How Blender recognizes this character's earlier sends: its name and home world. </summary>
-    public static string Key(string name, uint homeWorld) => homeWorld == 0 ? name.Trim() : $"{name.Trim()}@{homeWorld}";
+    /// <summary>
+    /// How Blender recognizes this character's earlier sends: a hash of its name and home world, the same for every send
+    /// of one character, so the name itself never reaches Blender.
+    /// </summary>
+    public static string Key(string name, uint homeWorld)
+    {
+        var text = homeWorld == 0 ? name.Trim() : $"{name.Trim()}@{homeWorld}";
+        return Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)))[..16];
+    }
 
     /// <summary>
     /// The name the send's armature gets: the armature animations are sent to, so later animations find
@@ -209,7 +216,7 @@ internal static class CharacterSendPlan
         var count = outcome.Sent.Count;
         var parts = new List<string>
         {
-            $"Sent {count} model{(count == 1 ? "" : "s")} of {outcome.Name} to Blender on one armature" +
+            $"Sent {count} model{(count == 1 ? "" : "s")} of your character to Blender on one armature" +
             (outcome.Pose == CharacterPose.Rest ? ", in its rest pose." : "."),
         };
         var warned = false;

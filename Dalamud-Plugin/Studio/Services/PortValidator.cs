@@ -9,8 +9,11 @@ namespace InstantEdit.Studio.Services;
 
 internal enum Severity { Info, Warning, Error }
 
-/// <summary>One problem with the current set-up, pointing at the object that has it, and the fix it offers when its remedy is clear.</summary>
-internal readonly record struct PortIssue(Severity Severity, Target Target, string Message, PortFix? Fix = null);
+/// <summary>
+/// One problem with the current set-up, pointing at the object that has it, and the fix it offers when its remedy is clear.
+/// <paramref name="Summary"/> is said once for every issue of an item that shares it (the same problem on each race model).
+/// </summary>
+internal readonly record struct PortIssue(Severity Severity, Target Target, string Message, PortFix? Fix = null, string? Summary = null);
 
 /// <summary>A problem's one-click remedy: what the Fix button's tooltip says it does, and doing it.</summary>
 internal sealed record PortFix(string Tip, Action Apply);
@@ -237,40 +240,46 @@ internal static class PortValidator
         var subject = item.Subject;
         // Hair ported to a race that has no vanilla hair of this id: the game may never ask for it.
         var native = subject.Kind == SubjectKind.Hair ? gameData.GetNativeRaces(subject) : null;
+        var itemPlace = session.PlaceOf(item);
 
         for (int i = 0; i < item.Models.Count; i++)
         {
             var model = item.Models[i];
             var target = new Target(TargetKind.Model, item.Key, i);
-            var who = subject.HasRaces ? $"{subject.DisplayName} / {model.RaceGender.DisplayName}" : subject.DisplayName;
+            // A copy in an option is named with its option, so it reads apart from the item's own model.
+            var place = session.PlaceOf(item, model);
+            var name = subject.HasRaces ? $"{subject.DisplayName} / {model.RaceGender.DisplayName}" : subject.DisplayName;
+            var who = place == itemPlace ? name : $"{name} in {session.Label(place)}";
+            // Said the same for every model, so the item's copies can be told once.
+            PortIssue Issue(Severity severity, string rest) => new(severity, target, $"{who}: {rest}", Summary: $"{subject.DisplayName}: {rest}");
 
             if (native != null && !native.Contains(model.RaceGender))
-                issues.Add(new(Severity.Warning, target,
-                    $"{who}: no vanilla {subject.KindLabel.ToLowerInvariant()} {((FeatureSubject)subject).Id}, so the game may not load this model — check in game."));
+                issues.Add(Issue(Severity.Warning,
+                    $"no vanilla {subject.KindLabel.ToLowerInvariant()} {((FeatureSubject)subject).Id}, so the game may not load this model — check in game."));
 
             if (model.UseDummy)
             {
                 if (item.Materials.Count == 0)
-                    issues.Add(new(Severity.Error, target,
-                        $"{who}: set to generate a model, but the item has no materials (each material becomes a mesh part)."));
+                    issues.Add(Issue(Severity.Error,
+                        "set to generate a model, but the item has no materials (each material becomes a mesh part)."));
                 else
-                    issues.Add(new(Severity.Info, target,
-                        $"{who}: the build will generate this model ({item.Materials.Count} empty mesh part(s)) — model it in Blender before release."));
+                    issues.Add(Issue(Severity.Info,
+                        $"the build will generate this model ({item.Materials.Count} empty mesh part(s)) — model it in Blender before release."));
             }
             else if (model.UseVariants)
                 ValidateModelVariants(session, item, model, gameData, models, target, who, issues);
             else if (string.IsNullOrWhiteSpace(model.SourcePath) && !subject.MultiRace)
-                issues.Add(new(Severity.Warning, target, $"{who}: no model file set — only materials and textures will be replaced."));
+                issues.Add(Issue(Severity.Warning, "no model file set — only materials and textures will be replaced."));
             else if (string.IsNullOrWhiteSpace(model.SourcePath))
-                issues.Add(new(Severity.Warning, target, $"{who}: no model file set — this race will be skipped."));
+                issues.Add(Issue(Severity.Warning, "no model file set — this race will be skipped."));
             else if (!File.Exists(model.SourcePath))
-                issues.Add(new(Severity.Error, target, $"{who}: model file not found."));
+                issues.Add(Issue(Severity.Error, "model file not found."));
             else if (!model.SourcePath.EndsWith(".mdl", StringComparison.OrdinalIgnoreCase))
-                issues.Add(new(Severity.Warning, target, $"{who}: source is not a .mdl file."));
+                issues.Add(Issue(Severity.Warning, "source is not a .mdl file."));
             else
             {
                 if (model.IsVanillaDummy)
-                    issues.Add(new(Severity.Info, target, $"{who}: still using the empty dummy model — model it in Blender before release."));
+                    issues.Add(Issue(Severity.Info, "still using the empty dummy model — model it in Blender before release."));
                 ValidateModelMaterials(session, item, model, model.SourcePath, -1, gameData, models, target, who, issues);
             }
         }
@@ -301,11 +310,13 @@ internal static class PortValidator
             return;
 
         var kept = new List<string>();
+        var keptNames = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
         var gone = new List<string>();
         for (int slot = 0; slot < facts.Materials.Count; slot++)
         {
             var referenced = facts.Materials[slot];
-            if (ModelMaterialLinks.Stored(links, slot) == ModelMaterialLinks.Shared)
+            var stored = ModelMaterialLinks.Stored(links, slot);
+            if (stored == ModelMaterialLinks.Shared)
             {
                 // Set to another item's material: the build writes a copy of it, if that material is still in the pack.
                 if (model.SharedLink(variant, slot) is not { } shared || session.FindShared(item, shared.Item, shared.Material) == null)
@@ -314,22 +325,29 @@ internal static class PortValidator
             }
             if (written.Count == 0)
                 continue;
-            if (ModelMaterialLinks.IsSharedFeature(referenced))
-                continue;   // a shared body material (bibo / bibopube / piercings, etc.) — not this item's to assign
+            if (ModelMaterialLinks.LeftOnPurpose(stored, referenced))
+                continue;   // picked Keep, a shared body material (bibo, piercings) or the wearer's skin: not this item's to assign
 
-            if (ModelMaterialLinks.Resolve(ModelMaterialLinks.Stored(links, slot), slot, facts.Materials, written) < 0
+            if (ModelMaterialLinks.Resolve(stored, slot, facts.Materials, written) < 0
                 && ModelMaterialLinks.IndexOfName(written, referenced) < 0)
+            {
                 kept.Add($"{slot} ({referenced.TrimStart('/')})");
+                keptNames.Add(referenced.TrimStart('/'));
+            }
         }
 
+        var name = item.Subject.DisplayName;
         if (kept.Count > 0)
             issues.Add(new(Severity.Warning, target,
                 $"{who}: mesh(es) {string.Join(", ", kept)} of \"{file}\" use a material this mod doesn't write, " +
-                "so the game loads its own. Assign one of this item's materials."));
+                "so the game loads its own. Assign one of this item's materials.",
+                Summary: $"{name}: meshes on {string.Join(", ", keptNames)} use a material this mod doesn't write, " +
+                         "so the game loads its own. Assign one of this item's materials."));
         if (gone.Count > 0)
             issues.Add(new(Severity.Warning, target,
                 $"{who}: mesh(es) {string.Join(", ", gone)} of \"{file}\" use a material from another item that " +
-                "is no longer in the pack. Pick a new material for them."));
+                "is no longer in the pack. Pick a new material for them.",
+                Summary: $"{name}: some meshes use a material from another item that is no longer in the pack. Pick a new material for them."));
     }
 
     /// <summary>The metadata overrides: EST skeletons per race. EQP and EST entries are meant to differ
@@ -413,7 +431,8 @@ internal static class PortValidator
     {
         if (model.VariantPaths.Count == 0)
         {
-            issues.Add(new(Severity.Warning, target, $"{who}: no variant files set — this race will be skipped."));
+            issues.Add(new(Severity.Warning, target, $"{who}: no variant files set — this race will be skipped.",
+                Summary: $"{item.Subject.DisplayName}: no variant files set — this race will be skipped."));
             return;
         }
 
@@ -635,24 +654,6 @@ internal static class PortValidator
     {
         var subject = item.Subject;
         var races = gameData.MaterialRaces(subject, item.Models);
-
-        // Materials are rarely looked up under the race wearing them: gear shares them per gender,
-        // and a feature shares them across a group of races. The path is surprising enough to say
-        // out loud, since it is also what any other mod touching that race group would replace.
-        var shared = item.Models
-            .Select(m => (Model: m.RaceGender, Material: gameData.MaterialRaceFor(subject, m.RaceGender)))
-            .Where(x => x.Material != x.Model)
-            .ToList();
-        if (shared.Count > 0 && item.Materials.Count > 0)
-        {
-            var under = string.Join(", ", shared.Select(x => x.Material.DisplayName).Distinct());
-            var forWhom = shared.Count > 3
-                ? $"{shared.Count} of its races"
-                : string.Join(", ", shared.Select(x => x.Model.DisplayName));
-            issues.Add(new(Severity.Info, new Target(TargetKind.Item, item.Key),
-                $"{subject.DisplayName}: materials are written under {under} (where the game looks them up for " +
-                $"{forWhom}), so every race sharing them will see this mod."));
-        }
         var byPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         for (int m = 0; m < item.Materials.Count; m++)
         {
@@ -790,9 +791,55 @@ internal static class PortValidator
     /// <summary>The file name of a subject's model, as its IMC rows go with it.</summary>
     private static string ModelName(PortSubject subject) => Path.GetFileName(subject.ModelGamePath(RaceInfo.BaseFor(PlayerGender.Male)));
 
-    /// <summary>Counts issues of a severity whose target lives on a stage.</summary>
+    /// <summary>Counts the lines (see <see cref="Lines"/>) of a severity whose target lives on a stage.</summary>
     public static int Count(IReadOnlyList<PortIssue> issues, StageId stage, Severity severity)
-        => issues.Count(i => i.Target.Stage == stage && i.Severity == severity);
+        => Lines(issues.Where(i => i.Target.Stage == stage && i.Severity == severity)).Count;
+
+    /// <summary>Counts the lines of a severity, as the issue list shows them.</summary>
+    public static int Count(IEnumerable<PortIssue> issues, Severity severity)
+        => Lines(issues.Where(i => i.Severity == severity)).Count;
+
+    /// <summary>
+    /// The issues as lines to show, in order: issues of one severity sharing a summary (or, without one, a message) are said
+    /// once, with how many models have it. An issue with a fix stays its own line, so its Fix button stays.
+    /// </summary>
+    public static List<(PortIssue First, string Text, int Count)> Lines(IEnumerable<PortIssue> issues)
+    {
+        var groups = new List<List<PortIssue>>();
+        var at = new Dictionary<(Severity, string), int>();
+        foreach (var issue in issues)
+        {
+            var key = (issue.Severity, issue.Summary ?? issue.Message);
+            if (issue.Fix == null && at.TryGetValue(key, out var index))
+            {
+                groups[index].Add(issue);
+                continue;
+            }
+            if (issue.Fix == null)
+                at[key] = groups.Count;
+            groups.Add([issue]);
+        }
+        return groups.Select(g => (g[0], TextOf(g), g.Count)).ToList();
+    }
+
+    /// <summary>A line's text: the issue's own message when it is alone, else its summary with how many models have it.</summary>
+    private static string TextOf(List<PortIssue> group)
+    {
+        var first = group[0];
+        if (group.Count == 1 || first.Summary is not { } summary)
+            return first.Message;
+        // A model's variant files each say it on the same model.
+        int models = group.Select(i => i.Target).Distinct().Count();
+        return models > 1 ? $"{summary} ({models} models)" : summary;
+    }
+
+    /// <summary>The lines of <paramref name="issues"/> as one tooltip, at most <paramref name="max"/> of them.</summary>
+    public static string Describe(IEnumerable<PortIssue> issues, int max = 12)
+    {
+        var lines = Lines(issues);
+        var text = string.Join("\n", lines.Take(max).Select(l => l.Text));
+        return lines.Count > max ? $"{text}\nAnd {lines.Count - max} more." : text;
+    }
 
     /// <summary>
     /// A shared texture only points at a game path; something in the pack must still write it,

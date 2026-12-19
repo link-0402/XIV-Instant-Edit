@@ -4,6 +4,7 @@ using Dalamud.Interface.Components;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
 using InstantEdit.Models;
+using InstantEdit.Services.Actors;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Motion;
 using InstantEdit.Services.Animations.Preview;
@@ -239,7 +240,7 @@ internal sealed class PoseSourcePanel(TimelineSession session, MotionDecode deco
             case AnimationTake take:
                 staged.Take = take;
                 if (take.Source.TryGetValue("character", out var character) && character.Length > 0)
-                    staged.Name = $"{character}'s pose";
+                    staged.Name = ActorLabels.PoseName(character);
                 break;
             case MotionClip clip:
                 staged.Clip = clip;

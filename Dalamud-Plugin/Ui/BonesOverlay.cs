@@ -37,7 +37,8 @@ internal sealed class BonesOverlay : Window
         // A drag the overlay no longer draws ends here, even while the Timeline window doesn't draw.
         timeline.CheckGizmo();
         timeline.CheckEffectGizmo();
-        return timeline.OverlayWanted || timeline.EffectGizmoWanted;
+        timeline.CheckPropGizmo();
+        return timeline.OverlayWanted || timeline.EffectGizmoWanted || timeline.PropGizmoWanted;
     }
 
     public override void PreDraw()
@@ -46,7 +47,7 @@ internal sealed class BonesOverlay : Window
         ImGui.SetNextWindowPos(viewport.Pos);
         ImGui.SetNextWindowSize(viewport.Size);
         // While the gizmo is dragged the window takes the mouse, so the game's camera stays put.
-        Flags = timeline.OverlayDragging || timeline.EffectGizmoHeld ? Still & ~ImGuiWindowFlags.NoInputs : Still;
+        Flags = timeline.OverlayDragging || timeline.EffectGizmoHeld || timeline.PropGizmoHeld ? Still & ~ImGuiWindowFlags.NoInputs : Still;
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
     }
@@ -57,9 +58,11 @@ internal sealed class BonesOverlay : Window
     {
         // Behind every other window, the Bones window included.
         ImGuiP.BringWindowToDisplayBack(ImGuiP.GetCurrentWindow());
-        // A selected VFX event's gizmo shows in place of the bones.
+        // A selected VFX event's or prop's gizmo shows in place of the bones.
         if (timeline.EffectGizmoWanted)
             timeline.DrawEffectGizmo();
+        else if (timeline.PropGizmoWanted)
+            timeline.DrawPropGizmo();
         else
             timeline.DrawBonesOverlay();
     }

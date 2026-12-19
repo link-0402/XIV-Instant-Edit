@@ -127,8 +127,6 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     private string? libraryChoice;
     private string newLibraryName = string.Empty;
     private string faceStem = string.Empty;
-    // All races: the face goes into the library for every race and face too; off again for each new face.
-    private bool libraryAllRaces;
     // A new library's name and why it can't be one, for the libraries read: the check looks at every race's face folders.
     private (string Name, ImmutableArray<InstantEditLibrary> Libraries, string? Problem)? newLibraryCheck;
     // The game's faces for the character's face, by the catalog they were read from.
@@ -371,7 +369,6 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                 ? (TimelineSession.ClipKey(loaded), animations.HasRaceCopiesAsync(loaded.Resource)) : null;
             // A face starts with its own name, so a copy matches it where a timeline plays it.
             faceStem = loaded.Document?.Face != null ? LibrarySaveRules.Stem(loaded.MotionTarget.Clip.Name) : string.Empty;
-            libraryAllRaces = false;
             if (libraryAsk != null && InBatch)
                 saveError = "The clip changed.";
             libraryAsk = null;
@@ -417,8 +414,17 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     internal static bool AddsSwitch(TimelineDocument doc, bool standalone, AnimationDestination place) =>
         !standalone && place != AnimationDestination.Library && doc.Events.Any(e => SilentTwin.Magics.Contains(e.Magic));
 
-    /// <summary>All races for the open clip (see <see cref="AllRacesApplies"/>); off without one.</summary>
-    private bool AllRacesOn => session.Source is { } open && session.Editor?.Document is { } doc && AllRacesApplies(settings.AllRaces, AllRacesWhy(open, doc));
+    /// <summary>All races for the open clip's body (see <see cref="AllRacesApplies"/>); off without one, and for a face session (<see cref="FaceRacesOn"/>).</summary>
+    private bool AllRacesOn => session.Source is { } open && session.Editor?.Document is { Face: null } doc && AllRacesApplies(settings.AllRaces, AllRacesWhy(open, doc));
+
+    /// <summary>
+    /// All races for a face session: the shared switch, for every Save to choice, Library too (<see cref="LibrarySaveRules.FaceRacesWhy"/>). Its own
+    /// save (every face folder), never the body's plan, race list or rebuild.
+    /// </summary>
+    private bool FaceRacesOn => session.Source is { } open && session.Editor?.Document is { Face: not null } && AllRacesApplies(settings.AllRaces, FaceRacesWhy(open));
+
+    /// <summary>Why a face session's All races is greyed (<see cref="LibrarySaveRules.FaceRacesWhy"/>), or null.</summary>
+    private static string? FaceRacesWhy(AnimationTimelineSource loaded) => LibrarySaveRules.FaceRacesWhy(loaded.LoadedAs is { DonorPath: not null });
 
     /// <summary>All races is on and its plan, read and current, adds a race copy no earlier save made: an unedited clip can be saved for it.</summary>
     private bool RacesAddCopies => AllRacesOn && racePlanKey != null && racePlanTask == null &&
@@ -670,7 +676,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var column = ImGui.GetCursorPosX() + Theme.Scaled(110);
         DrawDestination(loaded, doc.Face != null, column);
         if (settings.Destination == AnimationDestination.Library)
-            DrawLibrary(column, loaded);
+            DrawLibrary(column, loaded, doc);
         else
         {
             DrawAllRaces(loaded, doc, showRaces);
@@ -936,7 +942,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// Save to Library's own lines: Library (your expression libraries, then New library with a name field), Face name and All races; Use on this event
     /// for a face opened from one, and Use for with its expression.
     /// </summary>
-    private void DrawLibrary(float column, AnimationTimelineSource loaded)
+    private void DrawLibrary(float column, AnimationTimelineSource loaded, TimelineDocument doc)
     {
         var list = libraries ?? [];
         var chosen = LibrarySaveRules.Choice([.. list.Select(l => l.ModDirectory)], libraryChoice);
@@ -973,10 +979,8 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         ImGui.InputTextWithHint("##timeline-face-name", "Name", ref faceStem, 32);
         if (ImGui.IsItemHovered())
             ImGui.SetTooltip(LibrarySaveRules.Motion(faceStem) is { } motion ? $"The face's name in the library: {motion}." : "The face's name in the library.");
-        ImGui.AlignTextToFramePadding();
-        ImGui.Checkbox("All races##timeline-library-all-races", ref libraryAllRaces);
-        if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Saves this face for every race and face.");
+        // The same All races as every other Save to choice's.
+        DrawAllRaces(loaded, doc, false);
         // A face opened from an animation's face event (Edit face): that event can play the saved face.
         if (EditedFrom?.Invoke() is { } origin)
         {
@@ -1037,7 +1041,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         if (session.Editor?.Document is not { Face: not null } doc)
             return null;
         var (library, name) = ChosenLibrary();
-        return LibrarySaveRules.Tooltip(AnimationEditService.FaceChanged(doc), name, library == null, LibrarySaveRules.Motion(faceStem) ?? faceStem, libraryAllRaces);
+        return LibrarySaveRules.Tooltip(AnimationEditService.FaceChanged(doc), name, library == null, LibrarySaveRules.Motion(faceStem) ?? faceStem, FaceRacesOn);
     }
 
     /// <summary>
@@ -1078,7 +1082,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// Ends the preview, then saves the face into the chosen library: an edited face under its new name, an unedited one
     /// copied. The open clip stays as it is; only the library's file is written.
     /// </summary>
-    private void StartLibrarySave(TimelineEditor current, AnimationTimelineSource loaded)
+    private void StartLibrarySave(TimelineEditor current, AnimationTimelineSource loaded, bool races)
     {
         var (library, name) = ChosenLibrary();
         if (LibrarySaveRules.Motion(faceStem) is not { } motion)
@@ -1090,7 +1094,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         // Use for goes with the save, also through a yes to replace a face of the same name.
         var expression = useFor && ChosenExpression(session.ExpressionChoices(), loaded) is { } use ? new ExpressionUseTarget(use.Key, use.Name) : null;
         var save = new FaceLibrarySave(session.Fresh(loaded), current.Document, new FaceCopyTarget(library, library == null ? name : null), motion,
-            GameFaceNames() ?? new HashSet<string>(StringComparer.Ordinal), false, expression, libraryAllRaces);
+            GameFaceNames() ?? new HashSet<string>(StringComparer.Ordinal), false, expression, AllRacesApplies(races, FaceRacesWhy(loaded)));
         saveError = null;
         saveMessage = null;
         KeepLive(loaded);
@@ -1332,9 +1336,9 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             return problem;
         if (SaveWaits(current) is { } waits)
             return waits;
-        // An unedited face can go into a library: it is copied there as it is.
+        // An unedited face can go into a library: it is copied there as it is; with All races on, into a mod for every race and face too.
         if (!library && batchPlace is not (AnimationDestination.NewMod or AnimationDestination.NewOption) &&
-            !current.Dirty && !session.LinksUnsaved && RepairTarget == null && !RacesAddCopies)
+            !LibrarySaveRules.HasChange(current.Dirty, session.LinksUnsaved, RepairTarget != null, RacesAddCopies, FaceRacesOn))
             return "Nothing changed since the last save.";
         if ((batchPlace ?? settings.Destination) == AnimationDestination.NewMod && !ModPaths.IsSafeNewModName(settings.ModName.Trim()))
             return "Enter a valid mod name.";
@@ -1424,7 +1428,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             ? doc.Face != null ? LibraryMissing(doc, loaded) : null
             : effectLooks.LookMissing(doc) ?? soundFiles.SoundMissing(doc) ?? soundFiles.SoundCutMissing(doc));
         return new(key, name, clipName, mod, mod == null ? null : resource.ModName ?? mod, loaded.Capture.CollectionId,
-            current.Dirty || session.LinksUnsaved || RepairTarget != null || RacesAddCopies, loading() || PlanReading(races, racePlanTask), problem, paths, doc.Face != null,
+            LibrarySaveRules.HasChange(current.Dirty, session.LinksUnsaved, RepairTarget != null, RacesAddCopies, FaceRacesOn), loading() || PlanReading(races, racePlanTask), problem, paths, doc.Face != null,
             optionPaths, settings.Destination == AnimationDestination.NewOption && AddsAttachOverrides(loaded, doc), resource.GamePath, resource.RelativePath);
     }
 
@@ -1516,7 +1520,8 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         batchTurn = new(batch, target, BatchStep.Running);
         if (target.Place == AnimationDestination.Library)
         {
-            StartLibrarySave(current, loaded);
+            // All races as it was when the batch's Save was pressed.
+            StartLibrarySave(current, loaded, target.AllRaces);
             return null;
         }
         // All races as it was when the batch's Save was pressed, for every actor.
@@ -1648,8 +1653,10 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var target = session.Fresh(loaded);
         var (place, name, races) = saveChoice;
         var repair = target.Standalone || document.Face != null ? null : RepairTarget;
-        // The shared All races, switched on for another actor's clip, leaves out a clip that can't be saved for every race.
-        races = AllRacesApplies(races, AllRacesWhy(loaded, document));
+        // The shared All races, switched on for another actor's clip, leaves out a clip that can't be saved for every race. A face's is its own:
+        // every face folder, none of the body's race copies.
+        var faceRaces = document.Face != null && AllRacesApplies(races, FaceRacesWhy(loaded));
+        races = document.Face == null && AllRacesApplies(races, AllRacesWhy(loaded, document));
         var skip = races ? skippedRaces.ToHashSet() : null;
         // A single actor's new mod holds one option, named after the actor; Save every actor names each clip's option itself. A batch's
         // only turn is journaled as a save on its own (SaveBatchRun.Alone).
@@ -1773,7 +1780,7 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
             {
                 timelinePreview.StopClip();
                 return new SaveStart(ownJobs.Took(service.Job, service.EditTimeline(target, toSave, place, name, files, beside, motionFrames, repair, rebuild,
-                    replaced.IsEmpty ? null : replaced, copied.IsEmpty ? null : copied, cutSounds, aliases.IsEmpty ? null : aliases, links, races, skip, faces: faces,
+                    replaced.IsEmpty ? null : replaced, copied.IsEmpty ? null : copied, cutSounds, aliases.IsEmpty ? null : aliases, links, races || faceRaces, skip, faces: faces,
                     libraryFiles: library.IsEmpty ? null : library, option: option, batch: batch is { Target.Alone: false } ? batch.Batch : null,
                     lipSounds: lips.IsEmpty ? null : lips, facesIntoMod: facesIntoMod, ownFiles: withCopies.Owned,
                     batchCollections: batch is { Target.Alone: false } ? batch.Target.Collections : null, silentTwin: silentTwin), service.Job), null);
@@ -1996,6 +2003,9 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
         var head = note == null ? message : message[..^note.Length].TrimEnd();
         var line = head == AnimationEditService.SavedSkeletonTooSmall || head.StartsWith(AnimationEditService.SavedForEveryRace, StringComparison.Ordinal) ? head
             : newMod ? "Saved into a new mod." : newOption && intoOption ? "Saved into the option." : newOption ? "Saved into a new option." : "Saved.";
+        // A face saved for every race whose other faces all got none says so.
+        if (line != head && head.Contains(ExpressionUse.FacelessText, StringComparison.Ordinal))
+            line += " " + ExpressionUse.FacelessText;
         return note == null ? line : line + " " + note;
     }
 
@@ -2439,10 +2449,12 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     /// <summary>
     /// The All races switch, greyed with its reason when the clip can't be saved for every race, and once it's on, with
     /// <paramref name="showRaces"/>, the race list (<see cref="DrawRaceButton"/>). Greyed, it shows off for this clip and leaves the shared switch as it is.
+    /// A face session's has no race list: it saves the face for every player race and face (<see cref="FaceRacesOn"/>).
     /// </summary>
     private void DrawAllRaces(AnimationTimelineSource loaded, TimelineDocument doc, bool showRaces)
     {
-        var why = AllRacesWhy(loaded, doc);
+        var face = doc.Face != null;
+        var why = face ? FaceRacesWhy(loaded) : AllRacesWhy(loaded, doc);
         var on = AllRacesApplies(settings.AllRaces, why);
         ImGui.AlignTextToFramePadding();
         using (ImRaii.Disabled(why != null || session.ReadOnly))
@@ -2451,8 +2463,8 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
                 SetAllRaces(on);
         }
         if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-            ImGui.SetTooltip(why ?? AllRacesTooltip());
-        if (!showRaces || ShownRacePlan() == null)
+            ImGui.SetTooltip(why ?? (face ? LibrarySaveRules.FaceRacesTooltip : AllRacesTooltip()));
+        if (!LibrarySaveRules.ShowsRaceList(face, showRaces) || ShownRacePlan() == null)
             return;
         ImGui.SameLine(0, Theme.Gap);
         DrawRaceButton();
@@ -2522,12 +2534,11 @@ internal sealed class SaveFooter(TimelineSession session, TimelinePreview timeli
     {
         if (loaded.LoadedAs is { DonorPath: not null })
             return RaceLoads.NoAllRaces;
-        var face = loaded.Standalone || doc.Face != null;
         var newMotion = doc.Replacement != null;
-        var key = $"{loaded.Resource.GamePath}|{face}|{loaded.HoldsOthers}|{newMotion}|{session.Animations?.PapTable != null}";
+        var key = $"{loaded.Resource.GamePath}|{loaded.HoldsOthers}|{newMotion}|{session.Animations?.PapTable != null}";
         if (allRacesWhy is { } known && known.Key == key)
             return known.Why;
-        var why = session.Animations?.RaceCopiesUnavailable(loaded.Resource, face, loaded.HoldsOthers, newMotion);
+        var why = session.Animations?.RaceCopiesUnavailable(loaded.Resource, loaded.HoldsOthers, newMotion);
         allRacesWhy = (key, why);
         return why;
     }

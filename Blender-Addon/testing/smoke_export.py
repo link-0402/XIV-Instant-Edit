@@ -223,10 +223,48 @@ def assert_export_vertex_count(addon) -> None:
         rig.pose.bones["Bone"].rotation_euler.x = 0.5
         bpy.context.view_layer.update()
         posed_stale = key in ui._stale_vertex_counts
+        # Picking another bone or painting weights in Weight Paint leaves the count alone too.
+        obj.vertex_groups.new(name="Other")
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
+        try:
+            bpy.context.view_layer.update()
+            ui._stale_vertex_counts.clear()
+            obj.vertex_groups.active_index = 0
+            bpy.context.view_layer.update()
+            obj.vertex_groups["Bone"].add([0], 0.5, "REPLACE")
+            obj.data.update()
+            bpy.context.view_layer.update()
+            painted_stale = key in ui._stale_vertex_counts
+            # An edit counts once Edit Mode is left, also when it is left straight for Weight Paint.
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.mesh.subdivide()
+            bpy.context.view_layer.update()
+            ui.count_stale_vertices()
+            if bpy.app.timers.is_registered(ui.count_stale_vertices):
+                bpy.app.timers.unregister(ui.count_stale_vertices)
+            bpy.ops.object.mode_set(mode="WEIGHT_PAINT")
+            bpy.context.view_layer.update()
+            recount_scheduled = bpy.app.timers.is_registered(ui.count_stale_vertices)
+            ui.count_stale_vertices()
+            shown_edited = ui._vertex_count([obj])
+            evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+            try:
+                edited = constructor.export_vertex_count([evaluated])[0]
+            finally:
+                evaluated.data.free_tangents()
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
         bpy.data.objects.remove(rig, do_unlink=True)
         bpy.data.armatures.remove(rig_data)
         if posed_stale:
             raise AssertionError("Posing the armature marked the vertex count stale")
+        if painted_stale:
+            raise AssertionError("Switching the active group or painting weights marked the vertex count stale")
+        if not recount_scheduled or shown_edited != edited:
+            raise AssertionError(f"After Edit Mode, Weight Paint shows {shown_edited} (recount scheduled: "
+                                 f"{recount_scheduled}), the edited mesh exports {edited}")
         print(
             f"[PASS] Export vertex count matches the exporter: {len(obj.data.vertices)} Blender vertices "
             f"export as {count}, counted in {elapsed:.2f}s for {len(obj.data.polygons)} faces"
@@ -3526,12 +3564,10 @@ def run() -> None:
                 active_assignments[key] = alias
         for item in (obj, second, added_group, mashup_obj):
             source_material = original_material_properties[item.as_pointer()][0]
-            source_context = context_module.context_id_for_object(item)
-            expected_alias = active_assignments[(source_context, source_material.casefold())]
-            if item.get("xiv_material") != expected_alias or \
-                    item.get("instant_edit_xiv_material") != expected_alias or \
-                    item.get(instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY) != source_material:
-                raise AssertionError("Successful active-mod mashup did not persist aliases and source materials")
+            if item.get("xiv_material") != source_material or \
+                    item.get("instant_edit_xiv_material") != source_material or \
+                    instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY in item:
+                raise AssertionError("Successful active-mod mashup mutated source mesh material properties")
         if instant_props.variant_target != "smoke-mashup-option" or \
                 instant_props.variant_targets_context_id != context_id:
             raise AssertionError("Active-mod mashup did not select the newly-created Penumbra option")
@@ -3553,22 +3589,18 @@ def run() -> None:
             instant_ops.export_result = original_mashup_export_result
         for item in (obj, second, added_group, mashup_obj):
             source_material = original_material_properties[item.as_pointer()][0]
-            source_context = context_module.context_id_for_object(item)
-            expected_alias = active_assignments[(source_context, source_material.casefold())]
-            if item.get("xiv_material") != expected_alias or \
-                    item.get("instant_edit_xiv_material") != expected_alias or \
-                    item.get(instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY) != source_material:
-                    raise AssertionError("Failed mashup export did not preserve the prior active-mod assignments")
+            if item.get("xiv_material") != source_material or \
+                    item.get("instant_edit_xiv_material") != source_material or \
+                    instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY in item:
+                raise AssertionError("Failed mashup export did not preserve original source materials")
         variant_target_failure = True
         try:
             instant_ops.perform_mashup_export(bpy.context, "ACTIVE_MOD", "Refresh Warning Mashup")
         finally:
             variant_target_failure = False
-        if obj.get("xiv_material") != active_assignments[
-                (context_id, original_material_properties[obj.as_pointer()][0].casefold())] or \
-                obj.get(instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY) != original_material_properties[
-                    obj.as_pointer()][0]:
-            raise AssertionError("Failed target refresh did not preserve active-mod mashup assignments")
+        if obj.get("xiv_material") != original_material_properties[obj.as_pointer()][0] or \
+                instant_ops.MASHUP_SOURCE_MATERIAL_PROPERTY in obj:
+            raise AssertionError("Failed target refresh did not preserve original source materials")
         print("[PASS] Create Mashup eligibility, attribution, aliases, and restoration")
 
         mashup_obj.hide_set(True)

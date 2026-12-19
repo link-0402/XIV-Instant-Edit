@@ -228,10 +228,17 @@ internal static class MashupPlanning
         var ordered = contributors
             .OrderBy(item => string.Equals(item.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal) ? 0 : 1)
             .ToArray();
+        var participantDirectories = ordered
+            .Select(item => item.Context.SourceModDirectory)
+            .Where(IsSafeModName)
+            .Select(item => item!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var resolved = new List<(MashupContributor Contributor, string ModelMaterial, MaterialDependency Dependency)>();
-        var passThrough = new List<(MashupContributor Contributor, string ModelMaterial)>();
+        var passThrough = new List<(MashupContributor Contributor, string ModelMaterial, string? GamePath)>();
         foreach (var contributor in ordered)
         {
+            var isActiveContributor = string.Equals(
+                contributor.Context.ContextId, activeContext.ContextId, StringComparison.Ordinal);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var requested in contributor.Materials)
             {
@@ -244,11 +251,9 @@ internal static class MashupPlanning
                 // A shared body material (bibo, pubes, piercings) the game didn't load at import comes
                 // from the wearer's body mod; the model keeps naming it and nothing is copied. Only a b0001
                 // name resolves to the body folder: a gear material named "piercing" is the item's own.
-                if (dependency is null && IsSafeModelMaterialAlias(normalized) &&
-                    Regex.IsMatch(normalized, @"^/mt_c\d{4}b0001(?:_[a-z0-9_]+)?\.mtrl$",
-                        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                if (dependency is null && IsSharedBodyMaterialAlias(normalized))
                 {
-                    passThrough.Add((contributor, normalized));
+                    passThrough.Add((contributor, normalized, null));
                     continue;
                 }
                 if (dependency is null)
@@ -259,6 +264,20 @@ internal static class MashupPlanning
                         NormalizeGamePath(dependency.Resource.GamePath), StringComparison.OrdinalIgnoreCase))
                     return MashupPlanFailure(ResultCode.MashupReimportRequired,
                         $"Material {normalized} has invalid source data. Re-import that model.");
+                // Penumbra FileSwaps do not chain through another mod's redirections, so an external
+                // modded material on an incoming contributor must keep its own alias instead of being
+                // renamed and swapped (unless bundled when eligible).
+                var isModSource = string.Equals(
+                    dependency.Resource.Kind, InstantEditImportContext.ModSource, StringComparison.OrdinalIgnoreCase);
+                var ownedByParticipant = isModSource &&
+                    IsSafeModName(dependency.Resource.SourceModDirectory) &&
+                    participantDirectories.Contains(dependency.Resource.SourceModDirectory!);
+                if (!isActiveContributor && !ownedByParticipant &&
+                    (IsSharedBodyMaterialAlias(normalized) || (isModSource && !bundleExternalDependencies)))
+                {
+                    passThrough.Add((contributor, normalized, NormalizeGamePath(dependency.GamePath)));
+                    continue;
+                }
                 resolved.Add((contributor, normalized, dependency));
             }
         }
@@ -270,6 +289,7 @@ internal static class MashupPlanning
         var assignments = new List<MashupMaterialAssignment>(resolved.Count);
         var usedAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pathByAlias = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var item in activeMaterials)
         {
             var gamePath = NormalizeGamePath(item.Dependency.GamePath);
@@ -290,8 +310,26 @@ internal static class MashupPlanning
             if (!usedPaths.Add(gamePath))
                 return MashupPlanFailure(ResultCode.MashupMaterialPathConflict,
                     $"Active materials conflict at {gamePath}.");
+            pathByAlias[alias] = gamePath;
             assignments.Add(new MashupMaterialAssignment(
                 item.Contributor.Context.ContextId, item.ModelMaterial, alias, gamePath, slot));
+        }
+
+        // Reject external pass-through materials that would collide with another material's alias
+        // pointing at a different game path; bundling external dependencies resolves the collision.
+        foreach (var item in passThrough)
+        {
+            if (item.GamePath is not null)
+            {
+                if (pathByAlias.TryGetValue(item.ModelMaterial, out var existingPath) &&
+                    !string.Equals(existingPath, item.GamePath, StringComparison.OrdinalIgnoreCase))
+                    return MashupPlanFailure(ResultCode.MashupMaterialAliasConflict,
+                        $"External material {item.ModelMaterial} conflicts with another material at {existingPath}. Enable Bundle Dependencies to include it.");
+                pathByAlias[item.ModelMaterial] = item.GamePath;
+            }
+            usedAliases.Add(item.ModelMaterial);
+            if (item.GamePath is not null)
+                usedPaths.Add(item.GamePath);
         }
 
         var incomingMaterials = resolved.Where(item => !string.Equals(
@@ -461,6 +499,11 @@ internal static class MashupPlanning
             .Where(segment => !Regex.IsMatch(segment, @"^c\d{4}$",
                 RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)));
     }
+
+    internal static bool IsSharedBodyMaterialAlias(string alias)
+        => IsSafeModelMaterialAlias(alias) &&
+           Regex.IsMatch(alias, @"^/mt_c\d{4}b0001(?:_[a-z0-9_]+)?\.mtrl$",
+               RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static bool IsSafeModelMaterialAlias(string alias)
         => alias.Length is > 1 and <= 260 &&
@@ -706,7 +749,15 @@ internal static class MashupPlanning
             .Where(name => !string.IsNullOrWhiteSpace(name))
             .Select(name => name!.Replace("\"", "'", StringComparison.Ordinal))
             .ToArray();
-        var description = $"Mashup created by XIV Instant Edit from {string.Join(" and ", names.Select(name => $"\"{name}\""))}.";
+        var quoted = names.Select(name => $"\"{name}\"").ToArray();
+        var joined = quoted.Length switch
+        {
+            0 => string.Empty,
+            1 => quoted[0],
+            2 => $"{quoted[0]} and {quoted[1]}",
+            _ => $"{string.Join(", ", quoted[..^1])}, and {quoted[^1]}",
+        };
+        var description = $"Mashup created by XIV Instant Edit from {joined}.";
         return requiredExternalMods is { Count: > 0 }
             ? $"{description}\n\nRequires external mods: {string.Join(", ", requiredExternalMods)}."
             : description;

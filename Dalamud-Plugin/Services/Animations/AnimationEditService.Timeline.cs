@@ -1009,7 +1009,8 @@ internal sealed partial class AnimationEditService
     /// <see cref="Timeline.PropCopy.Aliases"/>); they are mapped to that one file and go with it.
     /// <paramref name="links"/> are the partner tracks of the document's link layers, taken on the framework thread; null leaves the links out.
     /// With <paramref name="allRaces"/> the save writes a copy for every file the races load, each built for the race in its path (see <see cref="RaceCopies"/>),
-    /// except those of <paramref name="skipRaces"/>. An emote's no-target pair gets the saved motion too (<see cref="NoTargetPairAsync"/>).
+    /// except those of <paramref name="skipRaces"/>; a face session's goes into every other player race and face folder instead (<see cref="FaceRaceCopiesAsync"/>).
+    /// An emote's no-target pair gets the saved motion too (<see cref="NoTargetPairAsync"/>).
     /// Faces from several sets (<see cref="MixedFaces"/>) are copied into the automatic library for the character's race and
     /// face folder (<paramref name="faces"/>), in the same journal; the race copies keep the faces as placed. With lips made from sounds, an
     /// All races save puts each file's faces and lips into the library for every race and face that plays it (<see cref="MixRacesAsync"/>).
@@ -1062,6 +1063,8 @@ internal sealed partial class AnimationEditService
             var faceFile = source.Face?.Resource.GamePath;
             // All races: the files the races load are written too. With lips made from sounds, each race's are made below with its faces.
             var everyRace = allRaces && !source.Standalone && document.Face == null && destination != AnimationDestination.Library;
+            // A face session's All races is its own: the face goes into every other player race and face folder (FaceRaceCopiesAsync).
+            var everyFace = allRaces && document.Face != null && destination != AnimationDestination.Library;
             var raceLips = everyRace && faces != null && !document.Events.IsDefault && document.Events.Any(ev => ev.LipsOf != null);
             // Lips made from sounds, from the audio the save writes (lipSounds), for the character's face alone.
             var lips = faces is { } lipFolder && document.Face == null && !raceLips
@@ -1220,6 +1223,42 @@ internal sealed partial class AnimationEditService
                     if (RaceOfPath(path) is { } race)
                         racePaps.TryAdd(race, (bytes, new AnimationPap(bytes).Entries[source.EntryIndex].Binding));
             }
+            // All races for a face: the face as this save writes it, else as loaded, goes to every other player race and face folder at the same
+            // path there, written and undone as race copies are (each in the request's copies, an in-place one renamed in its option only).
+            FaceRaceCopies? faceRaces = null;
+            if (everyFace)
+            {
+                var face = source.MotionTarget;
+                var facePath = face.Resource.GamePath;
+                var faceAsLoaded = manifest.Files[facePath];
+                var faceEdited = FaceChanged(document);
+                // The face as this save writes it when edited, else the session's face file as loaded.
+                faceRaces = await FaceRaceCopiesAsync(source, document, destination, faceEdited ? outputs.GetValueOrDefault(facePath) ?? faceAsLoaded : faceAsLoaded,
+                    face.BaseMotion ?? faceAsLoaded, faceEdited, Path.Combine(journals.DirectoryFor(request.Id), "races"), token);
+                if (faceRaces.Paths.Any(path => outputs.ContainsKey(path) || files.ContainsKey(path)))
+                    throw new InvalidDataException("A face copy for another race shares a file with this save.");
+                // In place, a file this save would write unchanged (a face saved for every race as it is) stays as it is, unless files go
+                // beside it: those are mapped where its rename puts it.
+                if (destination == AnimationDestination.InPlace && files.Count == 0 && faceRaces.Added.IsEmpty)
+                    outputs = outputs.RemoveRange([.. outputs.Where(o => manifest.Files.TryGetValue(o.Key, out var was) && was.AsSpan().SequenceEqual(o.Value)).Select(o => o.Key)]);
+                outputs = outputs.SetItems(faceRaces.Outputs);
+                raceOwners = (raceOwners ?? ImmutableDictionary<string, (string GamePath, string File)>.Empty).ToImmutableDictionary().SetItems(faceRaces.Owners);
+                files = files.Concat(faceRaces.Added).ToDictionary(StringComparer.Ordinal);
+                var read = faceRaces.Read.Where(file => !manifest.Resources.Any(r => r.GamePath == file.Resource.GamePath)).ToList();
+                manifest = manifest with
+                {
+                    Resources = [.. manifest.Resources, .. read.Select(file => file.Resource)],
+                    Files = manifest.Files.SetItems(read.Select(file => KeyValuePair.Create(file.Resource.GamePath, file.Bytes))),
+                };
+                request = request with { Timeline = request.Timeline! with { RaceCopies = [.. request.Timeline.RaceCopies, .. faceRaces.Paths] } };
+                // An expression's face copies are mapped beside the face's own file, in its mod and option, changed or not: it is written too.
+                if (!faceRaces.Added.IsEmpty && faceFile != null && !outputs.ContainsKey(faceFile))
+                    outputs = outputs.SetItem(faceFile, faceAsLoaded);
+            }
+            // Added files go beside the file the save writes: an expression's face when only the face is written or its copies are added,
+            // else the edited file.
+            var addedFor = faceFile != null && outputs.ContainsKey(faceFile) && (!outputs.ContainsKey(edited) || faceRaces is { Added.IsEmpty: false })
+                ? faceFile : edited;
             // The emote's no-target pair (/dote alone plays sp04_no_target.pap): the saved motion goes into it too, beside the edited file in the
             // same mod and option, its own timeline kept. In place it is written over the option's own file as a race copy is, or added beside.
             // Only the edited file's pair: the race copies' stay as they are.
@@ -1308,8 +1347,11 @@ internal sealed partial class AnimationEditService
             }
             // The bake has used the partner tracks: the journal kept in Recovery doesn't hold on to them.
             var journaled = request with { Timeline = timelineEdit with { Links = null } };
+            // A face saved for every race that every folder has already, with nothing else to write.
+            if (faceRaces != null && outputs.IsEmpty && files.Count == 0 && imc.IsEmpty && attachOverrides.IsEmpty)
+                throw new InvalidDataException("Nothing changed.");
             var journal = await commits.PrepareAsync(journaled, manifest, outputs, token,
-                files.Count > 0 ? (edited, files, owners, copies, kept) : null,
+                files.Count > 0 ? (addedFor, files, owners, copies, kept) : null,
                 attachOverrides.IsEmpty && imc.IsEmpty ? null : (built.GamePath, attachOverrides), mixed?.Library, libraryRoots, imc, dropSlots,
                 raceLibraries: raceBuild?.Files, raceOwners: raceOwners, facePacks: facePacks.Count > 0 ? facePacks : null, facePacksFor: edited,
                 ownFiles: ownFiles, besideOwnFile: retimed.Added.IsEmpty ? null : retimed.Added.Keys.ToHashSet(StringComparer.Ordinal));
@@ -1382,10 +1424,14 @@ internal sealed partial class AnimationEditService
             if (option != null)
                 batchSources?.TurnedOn(capture.CollectionId, journal.ModDirectory, option.Group, option.Option);
             journal.State = "Completed";
-            journal.Message = (tooSmall ? SavedSkeletonTooSmall
+            var savedLine = tooSmall ? SavedSkeletonTooSmall
                 : racePlan != null ? SavedForEveryRace + unkeptNote
                 : FaceChanged(document) ? source.Face != null && timelineChanged ? "Expression saved." : "Face saved."
-                : document.Face == null && AnimationBakeRules.NewMotion(document, request.RepairTarget) ? "Animation saved." : "Timeline saved.")
+                : document.Face == null && AnimationBakeRules.NewMotion(document, request.RepairTarget) ? "Animation saved." : "Timeline saved.";
+            // A face for every race says so only when another face folder got it, then whether some races play none.
+            if (faceRaces != null && !tooSmall)
+                savedLine = ExpressionUse.RacesMessage(savedLine, SavedForEveryRace, faceRaces.Others, faceRaces.Problem);
+            journal.Message = savedLine
                 + (mixed == null ? "" : MixedMessage(mixed)) + (raceBuild?.Note ?? "") + (built.Note == null ? "" : " " + built.Note) + retimed.Note + pairNote;
             journals.Save(journal); Status = journal.Message;
         }, request.Id, source.Clip);

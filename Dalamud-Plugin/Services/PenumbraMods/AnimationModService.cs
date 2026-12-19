@@ -67,7 +67,7 @@ internal sealed class AnimationModService
             if (code != PenumbraApiEc.Success)
                 throw new IOException($"Penumbra could not read the settings of {modDirectory} ({code}).");
             return settings is { } found
-                ? found.Item3.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase)
+                ? found.Item3.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<string>)pair.Value.ToArray(), StringComparer.Ordinal)
                 : (IReadOnlyDictionary<string, IReadOnlyList<string>>?)null;
         });
 

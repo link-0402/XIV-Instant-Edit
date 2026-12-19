@@ -157,8 +157,12 @@ internal class PreviewModStore<TPreview> : IPreviewModRegistry where TPreview : 
         get { lock (_lock) return _previews.ToArray(); }
     }
 
+    /// <summary>
+    /// The newest preview for the actor On Screen names <paramref name="actorName"/>. Previews from before your character was
+    /// called You hold its real name; the tools that keep them run on your character only, so for You every preview counts.
+    /// </summary>
     public TPreview? PreviewFor(string actorName)
-        => Previews.LastOrDefault(p => string.Equals(p.ActorName, actorName, StringComparison.Ordinal));
+        => Previews.LastOrDefault(p => string.Equals(p.ActorName, actorName, StringComparison.Ordinal) || actorName == Actors.ActorLabels.You);
 
     public bool HoldsMod(string modDirectory)
         => Previews.Any(p => string.Equals(p.ModDirectory, modDirectory, StringComparison.OrdinalIgnoreCase));

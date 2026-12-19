@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using InstantEdit.Models;
 using InstantEdit.Ui.Timeline;
 
 namespace InstantEdit.Services.Animations.Timeline;
@@ -134,41 +135,115 @@ internal static class ExpressionUse
 
     /// <summary>
     /// One way a face folder gets the face (<see cref="FolderAttempts"/>): face <paramref name="Motion"/> in <paramref name="Path"/>, baked with the
-    /// edit's layers or as it is; <paramref name="Fallback"/> when it is the expression's own face rather than the one the edit was made from;
-    /// <paramref name="Transfer"/> when the saved face's motion is carried onto it, the game's own (<see cref="FaceTransfer"/>).
+    /// edit's layers on the game's own copy (<paramref name="Bake"/>) or as the collection gives it; <paramref name="Fallback"/> when it is the
+    /// expression's own face rather than the one the edit was made from; <paramref name="Transfer"/> when the saved face's motion is carried onto
+    /// it, the game's own (<see cref="FaceTransfer"/>).
     /// </summary>
     internal sealed record FolderAttempt(string Path, string Motion, bool Bake, bool Fallback = false, bool Transfer = false);
 
     /// <summary>
-    /// The ways a face folder other than the saving character's gets the face, tried in order until one works: for a face not
-    /// <paramref name="edited"/> that differs from the game's face it was made from, its motion carried onto that face as the game has it there
-    /// (<paramref name="transfer"/>); its own copy of the face the edit was made from (<paramref name="sourcePath"/>, <paramref name="editMotion"/>),
-    /// baked with the edit's layers when the face was <paramref name="edited"/>; else the face the expression's game timeline plays there
-    /// (<paramref name="expressionPath"/>, <paramref name="expressionMotion"/>) as it is, so the folder keeps a face. An own copy from the same mod
-    /// or library as the saved face (<paramref name="ownFromSaved"/>) is that face made for the folder, so it goes before the carried one; the
-    /// game's file or another mod's version there is not the saved face, so the carried one goes first. A path the folder has none of (null) is
-    /// left out, and so is the expression's face when it is the copy as it is. None: the folder gets no file. Without <paramref name="fallback"/>
-    /// (a library entry, which must be the saved face) the expression's own face is never tried, and a face not edited takes the folder's own
-    /// copy only when it comes from where the saved face does (<paramref name="ownFromSaved"/>): another's version is another face.
+    /// The ways a face folder other than the saving character's gets the face, tried in order until one works. An <paramref name="edited"/> face
+    /// made on the game's own file (<paramref name="gameBake"/>, the game's copy of it in this folder) is baked with the edit's layers on that copy,
+    /// then carried (<paramref name="transfer"/>); one made on another file is only carried: the folder's copy as the collection gives it may be
+    /// this mod's earlier save, which would take the edit twice. A face not edited is carried onto the game's face there, and its own copy
+    /// (<paramref name="sourcePath"/>, <paramref name="editMotion"/>) taken as it is: a copy from the same mod or library as the saved face
+    /// (<paramref name="ownFromSaved"/>) is that face made for the folder, so it goes first; the game's file or another mod's version there is not
+    /// the saved face, so the carried one goes first. Last, with <paramref name="fallback"/> (Use for), the face the expression's game timeline
+    /// plays there (<paramref name="expressionPath"/>, <paramref name="expressionMotion"/>) as it is, so the folder keeps a face. A path the folder
+    /// has none of (null) is left out, and so is the expression's face when it is the copy as it is. None: the folder gets no file. Without
+    /// <paramref name="fallback"/> (a library entry or a mod save, which must be the saved face) a face not edited takes the folder's own copy
+    /// only when it comes from where the saved face does: another's version is another face.
     /// </summary>
     public static ImmutableArray<FolderAttempt> FolderAttempts(string? sourcePath, string editMotion, bool edited, string? expressionPath, string? expressionMotion,
-        (string Path, string Motion)? transfer = null, bool ownFromSaved = false, bool fallback = true)
+        (string Path, string Motion)? transfer = null, bool ownFromSaved = false, bool fallback = true, string? gameBake = null)
     {
         var attempts = ImmutableArray.CreateBuilder<FolderAttempt>(3);
-        var carried = transfer is { } onto && !edited ? new FolderAttempt(onto.Path, onto.Motion, false, Transfer: true) : null;
-        if (!fallback && !edited && !ownFromSaved)
-            sourcePath = null;
-        var ownFirst = ownFromSaved && sourcePath != null;
-        if (carried != null && !ownFirst)
-            attempts.Add(carried);
-        if (sourcePath != null)
-            attempts.Add(new FolderAttempt(sourcePath, editMotion, edited));
-        if (carried != null && ownFirst)
-            attempts.Add(carried);
+        var carried = transfer is { } onto ? new FolderAttempt(onto.Path, onto.Motion, false, Transfer: true) : null;
+        if (edited)
+        {
+            if (gameBake != null)
+                attempts.Add(new FolderAttempt(gameBake, editMotion, true));
+            if (carried != null)
+                attempts.Add(carried);
+        }
+        else
+        {
+            if (!fallback && !ownFromSaved)
+                sourcePath = null;
+            var ownFirst = ownFromSaved && sourcePath != null;
+            if (carried != null && !ownFirst)
+                attempts.Add(carried);
+            if (sourcePath != null)
+                attempts.Add(new FolderAttempt(sourcePath, editMotion, false));
+            if (carried != null && ownFirst)
+                attempts.Add(carried);
+        }
         if (fallback && expressionPath != null && expressionMotion != null && !attempts.Contains(new FolderAttempt(expressionPath, expressionMotion, false)))
             attempts.Add(new FolderAttempt(expressionPath, expressionMotion, false, true));
         return attempts.ToImmutable();
     }
+
+    /// <summary>
+    /// <paramref name="gamePath"/>, a face file of one face folder (<c>chara/human/cRRRR/animation/fFFFF/...</c>), as <paramref name="race"/>'s
+    /// face folder <paramref name="face"/> has it; null for a path outside a human face folder.
+    /// </summary>
+    public static string? FolderPath(string gamePath, ushort race, string face)
+    {
+        var parts = gamePath.Replace('\\', '/').Split('/');
+        if (parts.Length < 6 || !parts[0].Equals("chara", StringComparison.OrdinalIgnoreCase) || !parts[1].Equals("human", StringComparison.OrdinalIgnoreCase) ||
+            parts[2].Length != 5 || parts[2][0] is not ('c' or 'C') || !parts[3].Equals("animation", StringComparison.OrdinalIgnoreCase) ||
+            parts[4].Length != 5 || parts[4][0] is not ('f' or 'F'))
+            return null;
+        parts[2] = $"c{race:D4}";
+        parts[4] = face;
+        return string.Join('/', parts);
+    }
+
+    /// <summary>
+    /// Whether the file <paramref name="used"/> made is the folder's own face file at the saved face's path (<paramref name="folderPath"/>, see
+    /// <see cref="FolderPath"/>), its <paramref name="motion"/> entry replaced and every other entry kept: read or built at that path for that
+    /// motion. Else (carried onto another face, the expression's own face) a mod gets the face alone under its own motion name in a file of its own.
+    /// </summary>
+    public static bool WholeFile(FolderAttempt used, string? folderPath, string motion) =>
+        !used.Fallback && folderPath != null && string.Equals(used.Path, folderPath, StringComparison.OrdinalIgnoreCase) && used.Motion == motion;
+
+    /// <summary>Which file a folder's face goes into at the saved face's path there (<see cref="FolderFileBase"/>).</summary>
+    internal enum FolderBase { AsMade, IntoCollection, Alone, Skip }
+
+    /// <summary>
+    /// Which file a folder's face goes into at the saved face's path there, so the file keeps every other face it holds: the file the
+    /// collection gives there now, whatever gives it (<paramref name="collectionIsGame"/>; null when nothing does). A whole file
+    /// (<paramref name="whole"/>, <see cref="WholeFile"/>) made from that file (<paramref name="copied"/>) or from the game's when the collection
+    /// gives the game's is that file already; made on the game's while something else gives the path, its motion goes into that file; with no
+    /// file there it is left out. The face alone goes only where neither the collection nor the game has a file (<paramref name="gameHasFile"/>).
+    /// </summary>
+    public static FolderBase FolderFileBase(bool whole, bool copied, bool? collectionIsGame, bool gameHasFile) =>
+        !whole ? collectionIsGame == null && !gameHasFile ? FolderBase.Alone : FolderBase.Skip
+        : collectionIsGame == null ? FolderBase.Skip
+        : copied || collectionIsGame == true ? FolderBase.AsMade
+        : FolderBase.IntoCollection;
+
+    /// <summary>Where an All races face save puts one other face folder's file (<see cref="FolderRoute"/>).</summary>
+    internal enum FolderRouting { Added, Output, Skip }
+
+    /// <summary>
+    /// Where a face save for every race puts another face folder's file: in place, written over the edited option's own file when the collection
+    /// gives the path from it (<paramref name="optionGives"/>; the file is built into that one, <see cref="FolderFileBase"/>), left out when that
+    /// option maps the path but something else plays there (<paramref name="optionMaps"/>), else added beside the edited file; a new mod or option
+    /// adds every one.
+    /// </summary>
+    public static FolderRouting FolderRoute(AnimationDestination destination, bool optionMaps, bool optionGives) =>
+        destination != AnimationDestination.InPlace ? FolderRouting.Added
+        : optionGives ? FolderRouting.Output
+        : optionMaps ? FolderRouting.Skip
+        : FolderRouting.Added;
+
+    /// <summary>
+    /// The message of a face saved into a mod for every race: <paramref name="saved"/> (its own folder's line) unless <paramref name="others"/>
+    /// other face folders got it too, which says so; then why some races play no face with it (<paramref name="problem"/>).
+    /// </summary>
+    public static string RacesMessage(string saved, string everyRace, int others, string? problem) =>
+        (others > 0 ? everyRace : saved) + (problem == null ? "" : " " + problem);
 
     /// <summary>What a Use for save says when some face folders play no face with its mod (<see cref="FacelessProblem"/>).</summary>
     public const string FacelessText = "Some races play no face with it.";

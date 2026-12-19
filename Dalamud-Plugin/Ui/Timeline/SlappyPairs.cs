@@ -1,4 +1,5 @@
 using InstantEdit.Services;
+using InstantEdit.Services.Actors;
 
 namespace InstantEdit.Ui.Timeline;
 
@@ -35,7 +36,7 @@ internal sealed record SlappyPopup(SlappyStage Stage, bool DpsOff, IReadOnlyList
 /// </summary>
 /// <param name="inGPose">Whether GPose is on.</param>
 /// <param name="actors">The actors on offer: You, then each spawned, shown partner.</param>
-/// <param name="objectName">The game object's name at an index, for a pair with an actor not on offer; null when there is none.</param>
+/// <param name="objectName">The game object's name at an index (<see cref="ActorLabels.You"/> for your character), for a pair with an actor not on offer; null when there is none.</param>
 internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IReadOnlyList<SlappyActor>> actors, Func<int, string?> objectName)
 {
     /// <summary>Slappy keeps at most this many pairs.</summary>
@@ -161,8 +162,10 @@ internal sealed class SlappyPairs(ISlappy slappy, Func<bool> inGPose, Func<IRead
                 you = actor.You;
                 return actor.Name;
             }
-        you = false;
-        return objectName(index) is { Length: > 0 } name ? name : $"Actor {index}";
+        var name = objectName(index);
+        // Your character's other copy (the one outside GPose) is named You too.
+        you = name == ActorLabels.You;
+        return name is { Length: > 0 } ? name : $"Actor {index}";
     }
 
     private static SlappyActor? Find(IReadOnlyList<SlappyActor> offered, int? index)

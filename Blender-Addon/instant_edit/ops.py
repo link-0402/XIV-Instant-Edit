@@ -2235,6 +2235,10 @@ class MashupDestination(Operator):
         except Exception as error:
             self.report({"ERROR"}, str(error))
             return {"CANCELLED"}
+        errors = [message for severity, message in export_target_issues(context) if severity == "ERROR"]
+        if errors:
+            self.report({"ERROR"}, errors[0])
+            return {"CANCELLED"}
         self._dropped_shape_keys = quick_export_dropped_shape_keys(context)
         return context.window_manager.invoke_props_dialog(
             self, width=460, title="Create Mashup", confirm_text="Create Mashup")
@@ -3072,11 +3076,13 @@ def perform_mashup_export(
         [obj for obj in export_objects if not _mashup_alias(obj, kept_aliases)], object_contexts, assignments)
         if kept_aliases is not None else {})
     saved_materials = []
-    persist_active_assignments = False
-    try:
+
+    def _apply_and_export_mdl(active_assignments):
+        _restore_object_materials(saved_materials)
+        saved_materials.clear()
         for obj in export_objects:
             context_id, material = object_contexts[obj.as_pointer()]
-            alias = assignments[(context_id, material.casefold())]
+            alias = active_assignments[(context_id, material.casefold())]
             properties = []
             for property_name in ("xiv_material", "instant_edit_xiv_material"):
                 existed = property_name in obj
@@ -3084,13 +3090,15 @@ def perform_mashup_export(
                 if property_name == "xiv_material" or existed:
                     obj[property_name] = alias
             saved_materials.append((obj, properties))
-
         with _exporting_as_mdl():
             export_result(mdl_path.with_suffix(""), "MDL", export_objects=export_objects)
         if not mdl_path.is_file():
             raise ValueError("Mashup export did not produce an .mdl file.")
-        data = mdl_path.read_bytes()
-        digest = hashlib.sha256(data).hexdigest()
+        exported_data = mdl_path.read_bytes()
+        return len(exported_data), hashlib.sha256(exported_data).hexdigest()
+
+    try:
+        export_size, digest = _apply_and_export_mdl(assignments)
         payload = {
             "schema": "instant-edit.mashup-export",
             "version": 2,
@@ -3099,7 +3107,7 @@ def perform_mashup_export(
             "exportId": export_id,
             "capability": ref.capability,
             "filePath": str(mdl_path),
-            "size": len(data),
+            "size": export_size,
             "sha256": digest,
             "destination": plugin_destination,
             "bundleExternalDependencies": bool(bundle_external_dependencies),
@@ -3131,11 +3139,28 @@ def perform_mashup_export(
                     f"plugin returned HTTP {error.status} ({error.code}); failed to reconnect the mashup Context"
                 ) from error
             ref = export_destination_context(context)
-            _objects, refs, materials, _object_contexts = mashup_export_selection(
+            export_objects, refs, materials, object_contexts = mashup_export_selection(
                 context, ref, minimum_contexts=minimum_contexts)
+            contributors = _mashup_contributor_payload(refs, materials)
+            plan = _send_plugin_mashup_plan(
+                ref, contributors, plugin_destination, bundle_external_dependencies)
+            replanned_assignments = _mashup_assignment_map(plan, materials)
+            if replanned_assignments != assignments:
+                assignments = replanned_assignments
+                output_aliases = (_mashup_output_alias_map(export_objects, object_contexts, assignments)
+                                  if destination == "NEW_MOD" else {})
+                kept_aliases = _mashup_output_aliases(ref.context_id) if destination == "ACTIVE_MOD" else None
+                added_aliases = (_mashup_output_alias_map(
+                    [obj for obj in export_objects if not _mashup_alias(obj, kept_aliases)],
+                    object_contexts, assignments)
+                    if kept_aliases is not None else {})
+                export_size, digest = _apply_and_export_mdl(assignments)
+                payload["size"] = export_size
+                payload["sha256"] = digest
             payload["pluginInstanceId"] = ref.plugin_instance_id
             payload["capability"] = ref.capability
-            payload["contributors"] = _mashup_contributor_payload(refs, materials)
+            payload["contributors"] = contributors
+            payload["planFingerprint"] = plan["planFingerprint"]
             result = _send_plugin_export_to(
                 ref, payload, "/mashup/export", receipt_wait=EXPORT_RECEIPT_WAIT_MAIN_THREAD_SECONDS)
         warnings = ([est_issue] if est_issue else []) + list(result.get("warnings", []))
@@ -3146,8 +3171,6 @@ def perform_mashup_export(
             if kept_aliases is not None:
                 # Its aliases stay as they were; the meshes keep their own materials.
                 _store_mashup_aliases(ref.context_id, {**added_aliases, **kept_aliases})
-            else:
-                persist_active_assignments = True
             try:
                 refresh_variant_targets(
                     context,
@@ -3210,16 +3233,7 @@ def perform_mashup_export(
         reset_material_coverage_state()
         return mdl_path
     finally:
-        for obj, properties in reversed(saved_materials):
-            if obj.name not in bpy.data.objects:
-                continue
-            for property_name, existed, previous in properties:
-                if existed:
-                    obj[property_name] = previous
-                else:
-                    obj.pop(property_name, None)
-        if persist_active_assignments:
-            _persist_mashup_assignments(export_objects, object_contexts, assignments, ref.context_id)
+        _restore_object_materials(saved_materials)
         try:
             finish_job(temp_dir)
         except OSError as error:

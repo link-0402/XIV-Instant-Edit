@@ -364,16 +364,15 @@ internal static class RaceCopiesFixture
     {
         var table = Table();
         ushort[] races = [101, 201, 801, 1101];
-        string? Why(string path, bool face = false, bool others = false, bool motion = false, PapLoadTable? with = null, ushort[]? who = null) =>
-            RaceCopies.Unavailable(path, face, others, motion, with ?? table, who ?? races);
+        string? Why(string path, bool others = false, bool motion = false, PapLoadTable? with = null, ushort[]? who = null) =>
+            RaceCopies.Unavailable(path, others, motion, with ?? table, who ?? races);
         check(Why(Path(101)) == null, "an emote many races load can be saved for every race");
-        check(Why(Path(101), face: true) != null, "a face can't");
         check(Why("chara/human/c0101/animation/a0001/bt_2ax_emp/emote/lent.pap") != null, "a weapon folder's file can't");
         check(Why("chara/human/c0101/animation/f0002/nonresident/smile.pap") != null, "a face folder's file can't");
         check(Why("chara/monster/m0001/animation/a0001/bt_common/emote/lent.pap") != null, "a monster's file can't");
         check(Why(Path(101), others: true) != null, "a file holding other animations can't");
         check(Why(Path(101), motion: true) != null, "a motion from Blender can't");
-        check(RaceCopies.Unavailable(Path(101), false, false, false, null, races) != null, "without the load table it can't");
+        check(RaceCopies.Unavailable(Path(101), false, false, null, races) != null, "without the load table it can't");
         check(Why(Path(101), who: [101, 801]) != null, "a file every race plays can't");
         check(RaceCopies.InCommonFolder(Path(101, "resident/idle")) && RaceCopies.InCommonFolder(Path(101, "emote_sp/sp10_loop")), "idles and special emotes are in the common folder");
         check(RaceCopies.IsCopy("instant_edit/races/x.pap") && RaceCopies.IsCopy(@"Instant_Edit\Races\x.pap") && !RaceCopies.IsCopy("files/x.pap") && !RaceCopies.IsCopy(null), "copies are found by their folder");

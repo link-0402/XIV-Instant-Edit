@@ -455,8 +455,9 @@ internal static class NeckSeamAnalyzer
     }
 
     /// <summary>
-    /// The loaded material for a mesh's material name: by file name, then with the racial remapping the material preview uses,
-    /// then with the face or body id shifted by hundreds (second-clan faces and Au Ra's b0101 skin).
+    /// The loaded material for a mesh's material name: by file name, then with the racial remapping and
+    /// face/shifted-id matching that <see cref="MaterialPreviewBundleBuilder.ResolveMaterialPath"/> applies
+    /// (covering multi-face sculpts and second-clan faces), then with the face or body id shifted by hundreds.
     /// </summary>
     internal static NeckSeamMaterialInput? MaterialFor(NeckSeamModelInput model, string meshMaterial)
     {

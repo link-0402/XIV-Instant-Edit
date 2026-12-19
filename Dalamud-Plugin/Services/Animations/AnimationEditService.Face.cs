@@ -40,6 +40,36 @@ internal sealed partial class AnimationEditService
         return await LoadTimelineAsync(capture, false, token);
     }
 
+    /// <summary>
+    /// <see cref="LoadFaceAsync"/> of the game's own file at <paramref name="gamePath"/>, whatever mods change it: what a face save for every
+    /// race bakes the edit's layers on in each other face folder (the collection may give this mod's earlier copy, which holds the edit already).
+    /// Its skeleton is matched as the collection gives it. Ends off the game thread.
+    /// </summary>
+    private async Task<AnimationTimelineSource> LoadGameFaceAsync(AnimationCapture owner, string gamePath, string motion, CancellationToken token)
+    {
+        var bytes = await resources.ReadGameAsync(gamePath, token) ?? throw new FileNotFoundException($"The game has no {gamePath}.");
+        var pap = new AnimationPap(bytes);
+        if (FaceEntryProblem(pap, motion) is { } problem)
+            throw new InvalidDataException(problem);
+        var binding = pap.Entries.Single(e => e.Name == motion && e.Type == FaceEntryType).Binding;
+        var (fingerprint, seconds) = await framework.RunOnFrameworkThread(() =>
+            (AnimationRuntime.InspectPap(bytes).GetValueOrDefault(binding, string.Empty),
+             AnimationRuntime.InspectPapDurations(bytes).TryGetValue(binding, out var found) ? found : 0f));
+        var clip = FaceClip(gamePath, motion, pap, seconds, fingerprint);
+        clip = clip with { Resolution = await skeletons.ResolveAsync(owner.CollectionId, clip, bytes, owner.LoadedResourcePaths, null, null, token) };
+        var resource = new AnimationResource(gamePath, gamePath, AnimationPap.Hash(bytes));
+        var capture = owner with
+        {
+            Id = FaceCaptureId(owner.Id, gamePath, motion), DisplayName = TimelineCatalogBuilder.Readable(motion), Clip = clip, Startup = null,
+            ExpressionTimeline = null, Sources = [resource], FamilyPaths = [gamePath],
+        };
+        var entry = pap.EntryIndex(motion, binding);
+        var tmb = pap.TimelineBytes(entry);
+        var frames = TimelineDocument.MotionFrames(clip.Duration);
+        var document = TimelineFace.OpenOwn(TimelineConvert.Read(TmbFile.Parse(tmb), frames), motion, frames ?? 1, TimelineDocument.ExpressionLength);
+        return await Task.Run(() => new AnimationTimelineSource(capture, false, clip, resource, bytes, entry, tmb, document, null) { FileFingerprint = fingerprint }, token);
+    }
+
     /// <summary>Whether <paramref name="capture"/> is a face opened on its own (<see cref="FaceCaptureId"/>).</summary>
     internal static bool IsFaceCapture(AnimationCapture capture) => capture.Id.Contains("|face|", StringComparison.Ordinal);
 

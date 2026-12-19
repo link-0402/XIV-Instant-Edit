@@ -5,6 +5,7 @@ using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
 using InstantEdit.Models;
 using InstantEdit.Services;
+using InstantEdit.Services.Actors;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.CharacterSend;
 using InstantEdit.Services.Painter;
@@ -288,7 +289,7 @@ internal sealed class SendCharacterCard
             var previewResources = await _models.ResolvePreviewResourcesAsync(actor).ConfigureAwait(false);
             var collection = await _penumbra.GetCollectionTargetAsync(character.ObjectIndex).ConfigureAwait(false);
             var sendId = Guid.NewGuid().ToString("N");
-            var key = CharacterSendPlan.Key(snapshot.Name, snapshot.HomeWorld);
+            var key = snapshot.Key;
             var armatureName = CharacterSendPlan.ArmatureName(_config.AnimationArmatureName);
             var sent = new List<CharacterSentModel>();
             var failed = new List<string>();
@@ -319,7 +320,7 @@ internal sealed class SendCharacterCard
                         }
                         hidden = turnedOff;
                     }
-                    var entry = new CharacterImportEntry(sendId, key, snapshot.Name,
+                    var entry = new CharacterImportEntry(sendId, key, ActorLabels.Character,
                         weapon ? CharacterImportEntry.WeaponRole : CharacterImportEntry.BodyRole, armatureName,
                         weapon ? WeaponAttach(item, snapshot.Weapons, weaponNotes) : null,
                         drawn.AttributeMasks.Count > 0 ? drawn.AttributeMasks : null, drawn.Shapes);
@@ -360,14 +361,14 @@ internal sealed class SendCharacterCard
                     poseError = e.Message;
                 }
             }
-            var summary = CharacterSendPlan.Summary(new CharacterSendOutcome(snapshot.Name, request.Pose, sent, failed,
+            var summary = CharacterSendPlan.Summary(new CharacterSendOutcome(request.Pose, sent, failed,
                 poseResult, poseError, request.Pose == CharacterPose.Current && take is not null ? _recorder.RecordingWarning(take) : null,
                 weaponNotes, skeleton.Warnings)
             {
                 LeftOut = leftOut, HiddenParts = hiddenParts, Missing = plan.Missing, External = plan.External, DrawStateKnown = plan.Known,
             });
             ReportCharacterSend(summary.Text, summary.Warned ? FeedbackSeverity.Warning : FeedbackSeverity.Success);
-            _chat.Print($"XIV Instant Edit: Sent {sent.Count} models for {snapshot.Name} to Blender.");
+            _chat.Print($"XIV Instant Edit: Sent {sent.Count} models of your character to Blender.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {

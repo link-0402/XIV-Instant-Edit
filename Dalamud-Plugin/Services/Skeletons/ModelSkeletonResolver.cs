@@ -154,8 +154,8 @@ internal sealed class ModelSkeletonResolver(PenumbraIpc penumbra, AnimationModSe
     }
 
     /// <summary>
-    /// The character at <paramref name="objectIndex"/> as a character send needs it: its name, home
-    /// world and, with <paramref name="weapons"/>, where its weapons hang on its skeleton. Null when
+    /// The character at <paramref name="objectIndex"/> as a character send needs it: the key of its name and
+    /// home world and, with <paramref name="weapons"/>, where its weapons hang on its skeleton. Null when
     /// the object changed or isn't a character.
     /// </summary>
     public Task<CharacterSnapshot?> CharacterSnapshotAsync(int objectIndex, nint characterAddress, bool weapons)
@@ -165,7 +165,8 @@ internal sealed class ModelSkeletonResolver(PenumbraIpc penumbra, AnimationModSe
                 character.Address != characterAddress || characterAddress == 0)
                 return null;
             var world = character is IPlayerCharacter player ? player.HomeWorld.RowId : 0;
-            return new CharacterSnapshot(character.Name.TextValue, world,
+            // Only the key's hash leaves here: the name stays in the game.
+            return new CharacterSnapshot(CharacterSendPlan.Key(character.Name.TextValue, world),
                 weapons ? CharacterWeaponReader.Read(characterAddress) : []);
         });
 

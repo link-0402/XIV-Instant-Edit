@@ -560,15 +560,17 @@ internal sealed class ModelInspector
 
                 ImGui.TableNextColumn();
                 ImGui.AlignTextToFramePadding();
-                bool sharedFeature = ModelMaterialLinks.IsSharedFeature(referenced);
-                bool kept = resolved < 0 && sharedChoice < 0 && !sharedFeature;
+                // As the checklist: Keep picked, a shared body material or the wearer's skin is meant to keep its own.
+                bool onPurpose = link != ModelMaterialLinks.Shared && ModelMaterialLinks.LeftOnPurpose(link, referenced);
+                bool bodyMaterial = ModelMaterialLinks.IsSharedFeature(referenced);
+                bool kept = resolved < 0 && sharedChoice < 0 && !onPurpose;
                 bool warn = kept && (written.Count > 0 || sharedGone);
                 ImGui.TextColored(Theme.Faint, $"{slot}");
                 ImGui.SameLine();
                 ImGui.TextColored(warn ? Theme.Warn : Theme.Muted, Short(referenced));
                 Lu.Tooltip($"Mesh {slot} references {referenced}."
                          + (warn ? "\n\nLeft as it is, so this mod does not supply its material."
-                          : sharedFeature ? "\n\nA shared body material (bibo, bibopube, piercings): left alone on purpose."
+                          : bodyMaterial && resolved < 0 && sharedChoice < 0 ? "\n\nA shared body material (skin, bibo, piercings): left alone on purpose."
                           : string.Empty));
 
                 // The options read as what happens, so "Automatic" says which material it lands on.

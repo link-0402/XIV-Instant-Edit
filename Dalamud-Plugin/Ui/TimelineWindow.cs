@@ -159,7 +159,7 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     // Shown is set once the first workspace is made, so it can be null while that one is built.
     bool ITimelineHost.IsShown(WorkspaceKey key) => Shown?.Key == key;
     bool ITimelineHost.KeptRead(WorkspaceKey key) => kept?.MayKeep(key.Preset) ?? true;
-    string? ITimelineHost.OptionActorName(WorkspaceKey key) => key.IsSelf ? objects.LocalPlayer?.Name.TextValue : NameOf(key);
+    string? ITimelineHost.OptionActorName(WorkspaceKey key) => key.IsSelf ? ActorLabels.You : NameOf(key);
     ITimelineTransport ITimelineHost.Transport => this;
     BonesWindow ITimelineHost.Bones => bonesWindow;
     PoseBrowserWindow ITimelineHost.Poses => poseBrowserWindow;
@@ -459,7 +459,9 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
     /// <summary>Slappy &amp; Grabby's IPC, for the action bar's Slappy popup.</summary>
     internal void AttachSlappy(Services.ISlappy ipc) =>
         slappy = new SlappyPairs(ipc, () => clientState.IsGPosing, SlappyActors,
-            index => index >= 0 && index < objects.Length && objects[index] is { Address: not 0 } actor ? actor.Name.TextValue : null);
+            index => index >= 0 && index < objects.Length && objects[index] is { Address: not 0 } actor
+                ? ActorLabels.Label(actor.Name.TextValue, objects.LocalPlayer?.Name.TextValue)
+                : null);
 
     /// <summary>
     /// The actors the Slappy popup offers: You, the actor your workspace plays on in GPose (<see cref="WorkspaceChoice.SelfIndex"/>),
@@ -809,6 +811,18 @@ public sealed class TimelineWindow : LinkUi.ToolWindow, IDisposable, ITimelineHo
 
     /// <summary>Ends an effect gizmo drag the overlay no longer draws; called every frame by the overlay.</summary>
     internal void CheckEffectGizmo() => Shown.CheckEffectGizmo();
+
+    /// <summary>Whether the selected prop's gizmo shows on the shown workspace's character now, in place of the bones.</summary>
+    internal bool PropGizmoWanted => Shown.PropGizmoWanted;
+
+    /// <summary>The prop gizmo is dragged or under the mouse: the overlay takes the mouse.</summary>
+    internal bool PropGizmoHeld => Shown.PropGizmoHeld;
+
+    /// <summary>The prop gizmo; called from the overlay's draw.</summary>
+    internal void DrawPropGizmo() => Shown.DrawPropGizmo();
+
+    /// <summary>Ends a prop gizmo drag the overlay no longer draws; called every frame by the overlay.</summary>
+    internal void CheckPropGizmo() => Shown.CheckPropGizmo();
 
     /// <summary>The settings the pose browser keeps its folders in.</summary>
     internal void AttachPoseFolders(Configuration config, Action save)

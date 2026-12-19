@@ -72,6 +72,18 @@ internal static class RaceCopyCommitFixture
         check(AnimationCommitService.AddedRelative(request, "chara/sound.scd") == "instant_edit/chara/sound.scd" &&
               AnimationCommitService.AddedRelative(Request(AnimationDestination.NewMod), "chara/sound.scd") == "files/chara/sound.scd",
             "any other added file stays where it went");
+        // A face for every race: two face folders of one race, resident and not, each listed, each in a file of its own.
+        const string faceOne = "chara/human/c0801/animation/f0001/resident/face.pap", faceTwo = "chara/human/c0801/animation/f0002/resident/face.pap";
+        const string packOne = "chara/human/c0801/animation/f0001/nonresident/emot/joy.pap";
+        var faces = Request(AnimationDestination.NewMod, faceOne, faceTwo, packOne);
+        string[] relatives = [.. new[] { faceOne, faceTwo, packOne }.Select(path => AnimationCommitService.AddedRelative(faces, path))];
+        check(new[] { faceOne, faceTwo, packOne }.All(path => AnimationCommitService.AddedGamePath(path, faces)) &&
+              relatives.Distinct(StringComparer.OrdinalIgnoreCase).Count() == 3 && relatives[0].Contains("/f0001/resident/", StringComparison.Ordinal) &&
+              relatives[1].Contains("/f0002/resident/", StringComparison.Ordinal) && relatives.Zip([faceOne, faceTwo, packOne]).All(p => AnimationResources.SafeModRelativePath(p.First, p.Second)),
+            "a face's copies for one race's face folders are each added, in files of their own");
+        check(AnimationCommitService.RaceCopyRelative(faceOne) != AnimationCommitService.RaceCopyRelative(faceTwo) &&
+              AnimationCommitService.RaceCopyRelative(faceTwo).Contains("/f0002/", StringComparison.Ordinal),
+            "a face's copy written over in place lands in its own face folder's file");
     }
 
     private static void OldJournals(Action<bool, string> check)

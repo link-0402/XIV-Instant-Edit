@@ -31,6 +31,8 @@ internal sealed class FaceAsymmetryService : IDisposable
 {
     private const string PreviewName = "IE - Face Asymmetry Preview";
     internal const string FixModName = "IE - Face Asymmetry";
+    // Without the character's name: the tool runs on your character only.
+    private const string FixModDescription = "Face asymmetry made by XIV Instant Edit for game files your character uses.";
     /// <summary> What Apply and Discard answer while another step runs. </summary>
     public const string BusyMessage = "Wait for face asymmetry to finish.";
     private const string Recheck = "Make the face asymmetric again";
@@ -152,7 +154,7 @@ internal sealed class FaceAsymmetryService : IDisposable
         try
         {
             _busyText = "Applying the preview";
-            var result = await _previews.ApplyAsync(preview, FixModName, "Face asymmetry made by XIV Instant Edit for game files " + preview.ActorName + " uses.",
+            var result = await _previews.ApplyAsync(preview, FixModName, FixModDescription,
                 FixModName, Recheck, new HistoryNote(HistorySource.FaceAsymmetry, "Face asymmetry fix")).ConfigureAwait(false);
             Store.Remove(preview.Id);
             lock (_lock)
@@ -389,7 +391,7 @@ internal sealed class FaceAsymmetryService : IDisposable
         List<PreviewModEntry> entries = [PreviewModEntry.At(plan.ModelPath, plan.Model),
             .. plan.Textures.Select(job => PreviewModEntry.At(job.GamePath, encoded[job.GamePath]))];
         _busyText = "Making the preview mod";
-        var description = "Face asymmetry preview made by XIV Instant Edit for " + actor.Name + ":\n" + string.Join("\n", plan.Changes) +
+        var description = "Face asymmetry preview made by XIV Instant Edit for your character:\n" + string.Join("\n", plan.Changes) +
                           "\n\nApply or discard it from Make face asymmetric on XIV Instant Edit's Quick Actions tab.";
         var mod = await _previews.CreateAsync(PreviewName, description, entries, actor.ObjectIndex, PreviewName, token).ConfigureAwait(false);
         var preview = new PreviewMod
@@ -442,7 +444,7 @@ internal sealed class FaceAsymmetryService : IDisposable
         if (await _framework.RunOnFrameworkThread(Occupied).ConfigureAwait(false))
             return null;
         _busyText = "Writing the face";
-        var result = await _previews.WriteAsync(writes, actor.ObjectIndex, FixModName, "Face asymmetry made by XIV Instant Edit for game files " + actor.Name + " uses.",
+        var result = await _previews.WriteAsync(writes, actor.ObjectIndex, FixModName, FixModDescription,
             FixModName, Recheck, new HistoryNote(HistorySource.FaceAsymmetry, "Face asymmetry fix")).ConfigureAwait(false);
         var model = records[0].Source;
         return Status(result.Describe("Made automatically"),
@@ -705,9 +707,9 @@ internal sealed class FaceAsymmetryService : IDisposable
             return;
         if (!_settingChanges.IsEmpty)
         {
-            var name = player.Name.TextValue ?? "Unknown";
+            // The local player's preview, by the name On Screen gives it.
             if (Interlocked.CompareExchange(ref _busy, 1, 0) == 0)
-                _ = Task.Run(() => SettingsChangedAsync(name));
+                _ = Task.Run(() => SettingsChangedAsync(Actors.ActorLabels.You));
             return;
         }
         var due = Volatile.Read(ref _dueAt);

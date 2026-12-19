@@ -202,7 +202,7 @@ public sealed class OnScreenService : IDisposable
         if (NamedTrees(index) is not [{ } tree])
             return null;
         var paths = _penumbra.GetResourcePaths(index);
-        return new JoinedTree(localPlayer.ObjectIndex, localPlayer.Address, localPlayer.Name.TextValue ?? "Unknown",
+        return new JoinedTree(localPlayer.ObjectIndex, localPlayer.Address, Actors.ActorLabels.You,
             ActorPresentationCategory.Player, tree, paths.Length > 0 ? paths[0] : null, HiddenGearOf(localPlayer),
             SlotSkinMaterialsOf(localPlayer));
     }
@@ -270,7 +270,9 @@ public sealed class OnScreenService : IDisposable
                 if (!TryClassifyCandidate(candidate, localPlayer, out var category))
                     continue;
 
-                joined.Add(new JoinedTree(index, candidate.Address, candidate.Name.TextValue ?? "Unknown", category, tree, paths,
+                // Your character is You; a minion, mount or summon keeps its game name.
+                var name = category == ActorPresentationCategory.Player ? Actors.ActorLabels.You : candidate.Name.TextValue ?? "Unknown";
+                joined.Add(new JoinedTree(index, candidate.Address, name, category, tree, paths,
                     HiddenGearOf(candidate), SlotSkinMaterialsOf(candidate)));
             }
             catch (Exception e)

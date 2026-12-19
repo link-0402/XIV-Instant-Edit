@@ -2,6 +2,7 @@ using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
 using Dalamud.Plugin.Services;
+using InstantEdit.Services.Actors;
 using InstantEdit.Services.Animations;
 
 namespace InstantEdit.Ui.Main;
@@ -102,7 +103,7 @@ internal sealed class RecorderPanel
                 ImGui.ProgressBar(0, new Vector2(width, 0), $"Recording starts in {Math.Max(0, Math.Ceiling(-running.Elapsed)):0} s");
             else
                 ImGui.ProgressBar((float)Math.Clamp(running.Elapsed / running.Duration, 0, 1), new Vector2(width, 0),
-                    $"Recording {running.Character}: {running.Elapsed:0.0} / {running.Duration:0.0} s");
+                    $"Recording {ActorLabels.Object(running.Character)}: {running.Elapsed:0.0} / {running.Duration:0.0} s");
             ImGui.SameLine();
             if (ImGui.Button("Stop")) active.Stop();
             if (ImGui.IsItemHovered()) ImGui.SetTooltip("Stop recording now and send what was recorded.");

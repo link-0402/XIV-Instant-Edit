@@ -372,7 +372,8 @@ internal sealed class ModelSender
                     ? await _sourceMods.CaptureEffectiveManipulationsAsync(
                         collection.Id,
                         source.SourceModDirectory,
-                        source.SourceModRootPath).ConfigureAwait(false)
+                        source.SourceModRootPath,
+                        model.GamePath).ConfigureAwait(false)
                     : null;
                 if (manipulations is null)
                 {

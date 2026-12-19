@@ -270,6 +270,7 @@ try
     Scenarios.Run(() => DdsAlphaScenarios.Run(testRoot));
     Scenarios.Run(() => ModCleanupMemoryScenarios.Run(testRoot));
     Scenarios.Run(() => MashupLegacyAtrScenarios.Run(testRoot));
+    Scenarios.Run(() => ModelManipulationScenarios.Run(testRoot));
     Scenarios.Run(() => MashupSharedGroupScenarios.Run(testRoot));
     Scenarios.Run(ImporterRobustnessScenarios.Run);
     Scenarios.Run(SeamSpaceScenarios.Run);
@@ -338,6 +339,7 @@ try
     Scenarios.Run(() => RacialScalingScenarios.Run(testRoot));
     Scenarios.Run(HeelsOffsetScenarios.Run);
     Scenarios.Run(CharacterSendScenarios.Run);
+    Scenarios.Run(() => ActorLabelScenarios.Run(testRoot));
     Scenarios.Run(() => PhysicsScenarios.Run(testRoot));
     Scenarios.Run(() => HeadTrackingScenarios.Run(testRoot));
     Scenarios.Run(() => TextureCopyScenarios.Run(testRoot));
@@ -960,6 +962,33 @@ static async Task CheckExportContextsAsync(string testRoot)
             faceModel, "/mt_c1401f0001_fac_teeth.mtrl", clanFaceResources, shiftedWarnings) == baseFaceTeeth &&
             shiftedWarnings.Count == 0,
         "dependency capture prefers a loaded material of the same name over a shifted face id");
+    const string sculptFaceModel = "chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl";
+    const string sculptF2Skin = "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl";
+    var sculptFaceResources = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+    {
+        [sculptF2Skin] = [@"D:\Mods\Face Mod\mt_c0801f0002_fac_a.mtrl"],
+    };
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            sculptFaceModel, "/mt_c0801f0001_fac_a.mtrl", sculptFaceResources, shiftedWarnings) == sculptF2Skin &&
+            shiftedWarnings.Count == 0,
+        "dependency capture resolves a multi-face sculpt's f0001 material name to the loaded f0002 material");
+    const string sculptF102Skin = "chara/human/c0801/obj/face/f0102/material/mt_c0801f0102_fac_a.mtrl";
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            "chara/human/c0801/obj/face/f0102/model/c0801f0102_fac.mdl",
+            "/mt_c0801f0001_fac_a.mtrl",
+            new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                [sculptF102Skin] = [@"D:\Mods\Face Mod\mt_c0801f0102_fac_a.mtrl"],
+            },
+            shiftedWarnings) == sculptF102Skin && shiftedWarnings.Count == 0,
+        "dependency capture resolves an f0001 material name to a loaded f0102 face material");
+    Require(MaterialPreviewBundleBuilder.ResolveMaterialPath(
+            sculptFaceModel,
+            "/mt_c0801f0001_fac_b.mtrl",
+            sculptFaceResources,
+            shiftedWarnings) == "chara/human/c0801/obj/face/f0001/material/mt_c0801f0001_fac_b.mtrl" &&
+            shiftedWarnings.Count == 0,
+        "dependency capture does not match a face material with a different suffix");
     Require(MaterialPreviewBundleBuilder.ReadModelMaterials(MinimalModel(
             "/mt_c0801h0154_hir_b_c0801.mtrl")).SequenceEqual(
             ["/mt_c0801h0154_hir_b_c0801.mtrl"]),
@@ -1608,15 +1637,18 @@ static async Task CheckExportContextsAsync(string testRoot)
     Require(urgfActivePlan.Success &&
             urgfActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
                 urgfManifest.Materials.Select(item => item.GamePath)) &&
-            urgfActivePlan.Assignments.Skip(3).Select(item => item.Alias).SequenceEqual(
+            urgfActivePlan.Assignments.Single(item => item.ContextId == microkiniContext.ContextId && !item.PassThrough) is
+            {
+                ModelMaterial: "/mt_c0201e6166_dwn_wundies.mtrl",
+                Alias: "/mt_c0201e6106_top_b.mtrl",
+            } incomingWundies &&
+            incomingWundies.GamePath.StartsWith(urgfMaterialDirectory + "/", StringComparison.Ordinal) &&
+            urgfActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
             [
-                "/mt_c0201e6106_top_b.mtrl",
-                "/mt_c0201e6106_top_c.mtrl",
-                "/mt_c0201e6106_top_d.mtrl",
-            ]) &&
-            urgfActivePlan.Assignments.Skip(3).All(item =>
-                item.GamePath.StartsWith(urgfMaterialDirectory + "/", StringComparison.Ordinal)),
-        "URGF preserves body and equipment material paths while Microkini uses the URGF local namespace");
+                "/mt_c0201b0001_bibo.mtrl",
+                "/mt_c0201b0001_bibopube.mtrl",
+            ]),
+        "URGF preserves active materials, passes incoming external body materials through unchanged, and allocates Microkini gear into slot b");
     var microkiniActivePlan = MashupPlanning.BuildMashupPlan(microkiniContext,
     [
         new MashupContributor(microkiniContext,
@@ -1626,15 +1658,134 @@ static async Task CheckExportContextsAsync(string testRoot)
     Require(microkiniActivePlan.Success &&
             microkiniActivePlan.Assignments.Take(3).Select(item => item.GamePath).SequenceEqual(
                 microkiniManifest.Materials.Select(item => item.GamePath)) &&
-            microkiniActivePlan.Assignments.Skip(3).Select(item => item.Alias).SequenceEqual(
+            microkiniActivePlan.Assignments.Single(item => item.ContextId == urgfContext.ContextId && !item.PassThrough) is
+            {
+                ModelMaterial: "/mt_c0201e6106_top_crop.mtrl",
+                Alias: "/mt_c0201e6166_dwn_b.mtrl",
+            } incomingCrop &&
+            incomingCrop.GamePath.StartsWith(microkiniMaterialDirectory + "/", StringComparison.Ordinal) &&
+            microkiniActivePlan.Assignments.Where(item => item.PassThrough).Select(item => item.Alias).SequenceEqual(
             [
-                "/mt_c0201e6166_dwn_b.mtrl",
-                "/mt_c0201e6166_dwn_c.mtrl",
-                "/mt_c0201e6166_dwn_d.mtrl",
-            ]) &&
-            microkiniActivePlan.Assignments.Skip(3).All(item =>
-                item.GamePath.StartsWith(microkiniMaterialDirectory + "/", StringComparison.Ordinal)),
-        "Microkini preserves body and equipment material paths while URGF uses the Microkini local namespace");
+                "/mt_c0201b0001_bibo.mtrl",
+                "/mt_c0201b0001_piercings.mtrl",
+            ]),
+        "Microkini preserves active materials, passes incoming external body materials through unchanged, and allocates URGF gear into slot b");
+    var ownedBodyManifest = new ResourceDependencyManifest
+    {
+        Materials =
+        [
+            CapturedModMaterial("/mt_c0201b0001_bibo.mtrl",
+                $"{bodyMaterialDirectory}/mt_c0201b0001_bibo.mtrl", "microkini-mod", "Files/bibo.mtrl", '8'),
+            CapturedModMaterial("/mt_c0201b0001_bibopube.mtrl",
+                $"{bodyMaterialDirectory}/mt_c0201b0001_bibopube.mtrl", "external-body-mod", "Files/bibopube.mtrl", '9'),
+        ],
+    };
+    var ownedBodyContext = microkiniContext with { ResourceManifest = ownedBodyManifest };
+    var ownedBodyPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(ownedBodyContext,
+            ["/mt_c0201b0001_bibo.mtrl", "/mt_c0201b0001_bibopube.mtrl"]),
+    ]);
+    Require(ownedBodyPlan.Success &&
+            ownedBodyPlan.Assignments.Single(item => item.ContextId == ownedBodyContext.ContextId && !item.PassThrough) is
+            {
+                ModelMaterial: "/mt_c0201b0001_bibo.mtrl",
+                Alias: "/mt_c0201e6106_top_b.mtrl",
+            } &&
+            ownedBodyPlan.Assignments.Single(item => item.PassThrough) is
+            {
+                ModelMaterial: "/mt_c0201b0001_bibopube.mtrl",
+                Alias: "/mt_c0201b0001_bibopube.mtrl",
+            },
+        "an incoming contributor's own b0001 material is bundled while an external body mod's b0001 material passes through");
+    var activeExistingPaths = new HashSet<string>(StringComparer.Ordinal)
+    {
+        "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl",
+    };
+    var activeOwnedLocator = new SourceResourceLocator
+    {
+        Kind = InstantEditImportContext.ModSource,
+        GamePath = "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl",
+        SourceModDirectory = "urgf-mod",
+        SourceRelativePath = "Files/crop.mtrl",
+        Sha256 = new string('a', 64),
+    };
+    Require(MashupService.ShouldReuseActiveModFile("urgf-mod", activeExistingPaths, activeOwnedLocator,
+                "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
+            !MashupService.ShouldReuseActiveModFile(null, activeExistingPaths, activeOwnedLocator,
+                "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
+            !MashupService.ShouldReuseActiveModFile("other-mod", activeExistingPaths, activeOwnedLocator,
+                "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl") &&
+            !MashupService.ShouldReuseActiveModFile("urgf-mod", activeExistingPaths, activeOwnedLocator,
+                "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_b.mtrl") &&
+            !MashupService.ShouldReuseActiveModFile("urgf-mod", new HashSet<string>(StringComparer.Ordinal),
+                activeOwnedLocator, "chara/equipment/e6106/material/v0001/mt_c0201e6106_top_crop.mtrl"),
+        "active-mod mashups reuse only the target mod's own files already mapped at the same path");
+    var externalGearManifest = new ResourceDependencyManifest
+    {
+        Materials =
+        [
+            CapturedModMaterial("/mt_ext_gear.mtrl",
+                "chara/equipment/e7000/material/v0001/mt_ext_gear.mtrl", "third-party-gear", "Files/ext.mtrl", 'c'),
+        ],
+    };
+    var externalGearContext = microkiniContext with { ResourceManifest = externalGearManifest };
+    var unbundledExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(externalGearContext, ["/mt_ext_gear.mtrl"]),
+    ], bundleExternalDependencies: false);
+    Require(unbundledExternalPlan.Success &&
+            unbundledExternalPlan.Assignments.Single(item => item.ModelMaterial == "/mt_ext_gear.mtrl") is
+            { PassThrough: true, Alias: "/mt_ext_gear.mtrl" },
+        "unbundled external modded materials on incoming contributors pass through instead of emitting broken FileSwaps");
+    var bundledExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(externalGearContext, ["/mt_ext_gear.mtrl"]),
+    ], bundleExternalDependencies: true);
+    Require(bundledExternalPlan.Success &&
+            bundledExternalPlan.Assignments.Single(item => item.ModelMaterial == "/mt_ext_gear.mtrl") is
+            { PassThrough: false, Alias: "/mt_c0201e6106_top_b.mtrl" },
+        "bundling external dependencies allocates a local slot for incoming external gear materials");
+    var collidingExternalContext = microkiniContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedModMaterial("/mt_c0201e6106_top_crop.mtrl",
+                    "chara/equipment/e7001/material/v0001/mt_c0201e6106_top_crop.mtrl", "other-gear", "Files/other.mtrl", 'd'),
+            ],
+        },
+    };
+    var collidingExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(collidingExternalContext, ["/mt_c0201e6106_top_crop.mtrl"]),
+    ], bundleExternalDependencies: false);
+    Require(!collidingExternalPlan.Success && collidingExternalPlan.Code == ResultCode.MashupMaterialAliasConflict,
+        "an unbundled external material colliding with a different path at the same alias is refused until Bundle Dependencies is enabled");
+    var sharedExternalContext = microkiniContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials =
+            [
+                CapturedModMaterial("/mt_c0201e6106_top_crop.mtrl",
+                    $"{urgfMaterialDirectory}/mt_c0201e6106_top_crop.mtrl", "other-gear", "Files/same.mtrl", 'e'),
+            ],
+        },
+    };
+    var sharedExternalPlan = MashupPlanning.BuildMashupPlan(urgfContext,
+    [
+        new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
+        new MashupContributor(sharedExternalContext, ["/mt_c0201e6106_top_crop.mtrl"]),
+    ], bundleExternalDependencies: false);
+    Require(sharedExternalPlan.Success &&
+            sharedExternalPlan.Assignments.Single(item => item.ContextId == sharedExternalContext.ContextId).PassThrough,
+        "an unbundled external material sharing both alias and game path passes through without conflict");
     var urgfSingleContextPlan = MashupPlanning.BuildMashupPlan(urgfContext,
     [
         new MashupContributor(urgfContext, urgfManifest.Materials.Select(item => item.ModelMaterial).ToArray()),
@@ -1914,6 +2065,30 @@ static async Task CheckExportContextsAsync(string testRoot)
         []);
     Require(gameDataCoverage.Available && gameDataCoverage.Covered,
         "material coverage ignores game-data material dependencies");
+    var uncapturedBodyCoverage = await ModResourceScanner.EvaluateMaterialCoverageAsync(
+        customTopContext,
+        [new MashupContributor(gameDataCoverageContext, ["/mt_c0201b0001_bibopube.mtrl"])],
+        []);
+    Require(uncapturedBodyCoverage.Available && uncapturedBodyCoverage.Covered,
+        "material coverage ignores uncaptured shared body materials like mashup planning");
+    var externalBodyCoverageContext = coverageContext with
+    {
+        ResourceManifest = new ResourceDependencyManifest
+        {
+            Materials = [ModCoverageMaterial(
+                "/mt_c0201b0001_bibo.mtrl",
+                $"{bodyMaterialDirectory}/mt_c0201b0001_bibo.mtrl",
+                "external-body-mod",
+                "Files/bibo.mtrl",
+                new string('1', 64))],
+        },
+    };
+    var externalBodyCoverage = await ModResourceScanner.EvaluateMaterialCoverageAsync(
+        customTopContext,
+        [new MashupContributor(externalBodyCoverageContext, ["/mt_c0201b0001_bibo.mtrl"])],
+        []);
+    Require(externalBodyCoverage.Available && externalBodyCoverage.Covered,
+        "material coverage ignores external shared body materials");
     Require(MashupPlanning.IsValidMashupContributorCount("new_mod", 1) &&
             !MashupPlanning.IsValidMashupContributorCount("active_mod", 1) &&
             MashupPlanning.IsValidMashupContributorCount("active_mod", 2),
@@ -2311,6 +2486,83 @@ static async Task CheckExportContextsAsync(string testRoot)
             copiedDefault["FileSwaps"]!.AsObject().Count == mashupFileSwaps.Count,
         "new-mod default data preserves active manipulations and pass-through FileSwaps");
 
+    // ---- groups whose names differ only in case keep their own selections ----
+    var caseTwinRoot = Path.Combine(testRoot, "CaseTwinGroups");
+    Directory.CreateDirectory(caseTwinRoot);
+    JsonObject CaseTwinOption(string name, string attribute, string gamePath, string file) => new()
+    {
+        ["Id"] = Guid.NewGuid(),
+        ["Name"] = name,
+        ["Files"] = new JsonObject { [gamePath] = file },
+        ["Manipulations"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["Type"] = "Atr",
+                ["Manipulation"] = new JsonObject { ["Attribute"] = attribute, ["Entry"] = true },
+            },
+        },
+    };
+    foreach (var caseTwinFile in new[] { "upper_a/part.tex", "upper_b/part.tex", "lower_a/part.tex", "lower_b/part.tex" })
+    {
+        Directory.CreateDirectory(Path.Combine(caseTwinRoot, Path.GetDirectoryName(caseTwinFile)!));
+        File.WriteAllText(Path.Combine(caseTwinRoot, caseTwinFile), caseTwinFile);
+    }
+    File.WriteAllText(Path.Combine(caseTwinRoot, "meta.json"), new JsonObject
+    {
+        ["FileVersion"] = 4,
+        ["Identifier"] = Guid.NewGuid(),
+        ["LastWrite"] = DateTime.UtcNow,
+        ["Name"] = "Case Twin Groups",
+        ["DefaultData"] = new JsonObject(),
+        ["Groups"] = new JsonArray
+        {
+            new JsonObject
+            {
+                ["Id"] = Guid.NewGuid(),
+                ["Type"] = "Single",
+                ["Name"] = "TOP",
+                ["Priority"] = 1,
+                ["DefaultSettings"] = 1,
+                ["Options"] = new JsonArray(
+                    CaseTwinOption("A", "atr_upper_a", "chara/x/upper_a.tex", "upper_a/part.tex"),
+                    CaseTwinOption("B", "atr_upper_b", "chara/x/upper_b.tex", "upper_b/part.tex")),
+            },
+            new JsonObject
+            {
+                ["Id"] = Guid.NewGuid(),
+                ["Type"] = "Single",
+                ["Name"] = "Top",
+                ["Priority"] = 1,
+                ["DefaultSettings"] = 1,
+                ["Options"] = new JsonArray(
+                    CaseTwinOption("A", "atr_lower_a", "chara/x/lower_a.tex", "lower_a/part.tex"),
+                    CaseTwinOption("B", "atr_lower_b", "chara/x/lower_b.tex", "lower_b/part.tex")),
+            },
+        },
+    }.ToJsonString());
+    var caseTwinPicks = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal)
+    {
+        ["TOP"] = ["A"],
+        ["Top"] = ["B"],
+    };
+    var caseTwinAttributes = ModOptionGroups.CaptureEffectiveManipulations(caseTwinRoot, caseTwinPicks)
+        .Select(item => item!["Manipulation"]!["Attribute"]!.GetValue<string>())
+        .OrderBy(name => name, StringComparer.Ordinal)
+        .ToArray();
+    Require(caseTwinAttributes.SequenceEqual(["atr_lower_b", "atr_upper_a"]),
+        $"manipulation capture keeps groups whose names differ only in case apart: {string.Join(", ", caseTwinAttributes)}");
+    var caseTwinSelection = ModOptionGroups.Selection(caseTwinRoot,
+        new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal) { ["TOP"] = ["A"] });
+    Require(caseTwinSelection.Count == 2 &&
+            caseTwinSelection.TryGetValue("TOP", out var upperPicks) && upperPicks.SequenceEqual(["A"]) &&
+            caseTwinSelection.TryGetValue("Top", out var lowerPicks) && lowerPicks.SequenceEqual(["B"]),
+        "a group left out of the settings gets its default although a group differing only in case is set");
+    var caseTwinFiles = ModOptionGroups.EffectiveFiles(caseTwinRoot, caseTwinPicks);
+    Require(caseTwinFiles.Keys.OrderBy(path => path, StringComparer.Ordinal)
+                .SequenceEqual(["chara/x/lower_b.tex", "chara/x/upper_a.tex"]),
+        $"effective files keep groups whose names differ only in case apart: {string.Join(", ", caseTwinFiles.Keys)}");
+
     // ---- v4 mashup group creation and metadata preservation ----
     var v4Root = Path.Combine(testRoot, "MashupV4");
     Directory.CreateDirectory(v4Root);
@@ -2624,6 +2876,26 @@ static async Task CheckExportContextsAsync(string testRoot)
     ]);
     Require(sourceDescription == "Mashup created by XIV Instant Edit from \"Hair Mod\" and \"[178] Shield (Swapped)\".",
         "mashup descriptions list source mods in contributor order");
+    var threeSourceDescription = MashupPlanning.FormatMashupDescription(
+    [
+        new MashupContributor(hairContext with { SourceModName = "A" }, []),
+        new MashupContributor(shieldContext with { SourceModName = "B" }, []),
+        new MashupContributor(incomingTopContext with { SourceModName = "C" }, []),
+    ]);
+    Require(threeSourceDescription == "Mashup created by XIV Instant Edit from \"A\", \"B\", and \"C\".",
+        "mashup descriptions use commas and Oxford 'and' for three or more source mods");
+    var unsafeNameCleanupRoot = Path.Combine(testRoot, "UnsafeNameCleanup");
+    Directory.CreateDirectory(Path.Combine(unsafeNameCleanupRoot, "Files", "xiv-instant-edit"));
+    File.WriteAllBytes(Path.Combine(unsafeNameCleanupRoot, "Files", "xiv-instant-edit", "model.mdl"), [1, 2, 3]);
+    File.WriteAllText(Path.Combine(unsafeNameCleanupRoot, "meta.json"),
+        ModMetadata.CreateV4ModMetadata("Unsafe", "Author", "Parent", "1.0", new JsonObject()).ToJsonString());
+    Require(MashupPlanning.WriteMashupGroup(unsafeNameCleanupRoot, "Skirt / Alt",
+                new Dictionary<string, string> { ["chara/equipment/e0001/model/a.mdl"] = "Files/xiv-instant-edit/model.mdl" }) is null,
+        "mashup group creation accepts names containing slash");
+    var unsafeCleanup = ModCleanup.NormalizeAndDeduplicateModForRegression(unsafeNameCleanupRoot, "Unsafe", "Skirt / Alt");
+    Require(unsafeCleanup.Warnings.Count == 0 && unsafeCleanup.PathRemap is not null &&
+            File.Exists(Path.Combine(unsafeNameCleanupRoot, "Files", "Skirt _ Alt", "Skirt _ Alt", "chara", "equipment", "e0001", "model", "a.mdl")),
+        "cleanup sanitizes path-unsafe mashup group names instead of failing with a warning");
     var externalDescription = MashupPlanning.FormatMashupDescription(
         [new MashupContributor(hairContext with { SourceModName = "Hair Mod" }, [])],
         ["External Skin", "External Hair"]);

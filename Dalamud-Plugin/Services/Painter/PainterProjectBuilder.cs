@@ -329,7 +329,7 @@ internal sealed class PainterProjectBuilder
         if (leftOut.Count > 0)
             warnings.Add($"Only skin is sent to Painter; other smallclothes materials are left out: {string.Join(", ", leftOut)}.");
 
-        var title = request.ActorName.Length > 0 ? $"{request.ActorName}'s skin" : "Skin";
+        var title = request.ActorName.Length > 0 ? $"{Actors.ActorLabels.Possessive(request.ActorName)} skin" : "Skin";
         return new PainterDraft
         {
             Request = request, Main = models[0], Siblings = models.Skip(1).ToList(), Sets = sets, Warnings = warnings.Distinct().ToList(),

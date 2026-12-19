@@ -620,10 +620,17 @@ internal static class ModOptionGroups
         return (resolution.Locator?.Membership, resolution.Error);
     }
 
+    /// <summary>
+    /// The mod's enabled Eqp, Eqdp, Imc, Est and Atr manipulations. With a <paramref name="modelGamePath"/> that names
+    /// a model, only the entries about that model (<see cref="ModelManipulations.TargetsModel"/>), so a mod that
+    /// changes a whole character's gear stays under the size cap; without one, every entry.
+    /// </summary>
     internal static JsonArray CaptureEffectiveManipulations(
         string modFolder,
-        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions)
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions,
+        string? modelGamePath = null)
     {
+        var model = modelGamePath is null ? null : Studio.Models.ModelNaming.Parse(modelGamePath);
         var meta = LoadV4ModMetadata(modFolder);
         var groups = ReadAllVariantGroups(modFolder)
             .Select((group, index) => (Group: group, Index: index))
@@ -666,6 +673,8 @@ internal static class ModOptionGroups
                 var type = JsonString(entry["Type"]);
                 if (type is not ("Eqp" or "Eqdp" or "Imc" or "Est" or "Atr"))
                     continue;
+                if (model is not null && !ModelManipulations.TargetsModel(entry, model))
+                    continue;
                 if (!identities.Add(Identity(entry)))
                     continue;
                 var clone = entry.DeepClone();
@@ -676,12 +685,10 @@ internal static class ModOptionGroups
             }
         }
 
+        var groupNames = GroupNames(groups.Select(item => item.Group));
         foreach (var (group, _index) in groups)
         {
-            var groupName = JsonString(group["Name"]);
-            var selection = enabledOptions.FirstOrDefault(pair =>
-                string.Equals(pair.Key, groupName, StringComparison.OrdinalIgnoreCase));
-            var selected = selection.Value;
+            var selected = GroupPicks(enabledOptions, JsonString(group["Name"]), groupNames);
             if (selected is null)
                 continue;
 
@@ -717,22 +724,25 @@ internal static class ModOptionGroups
 
     /// <summary>
     /// A selection for every group of the mod, for <see cref="EffectiveFiles"/>: the group's entry in
-    /// <paramref name="settings"/> (Penumbra's current settings, group names in any case) when it has one, else the
-    /// group's DefaultSettings from meta.json (a Single the option at that index, a Multi or Combining the options
+    /// <paramref name="settings"/> (Penumbra's current settings, matched as <see cref="GroupPicks"/> does) when it has one,
+    /// else the group's DefaultSettings from meta.json (a Single the option at that index, a Multi or Combining the options
     /// whose bit is set). Null <paramref name="settings"/>, for a mod Penumbra has no settings for, gives every
-    /// group its default.
+    /// group its default. Groups whose names differ only in case keep their own entries.
     /// </summary>
     internal static IReadOnlyDictionary<string, IReadOnlyList<string>> Selection(
         string modFolder,
         IReadOnlyDictionary<string, IReadOnlyList<string>>? settings)
     {
-        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.OrdinalIgnoreCase);
+        var result = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
         if (settings is not null)
             foreach (var (group, options) in settings)
                 result[group] = options;
-        foreach (var group in ReadAllVariantGroups(modFolder))
+        var groups = ReadAllVariantGroups(modFolder);
+        var groupNames = GroupNames(groups);
+        foreach (var group in groups)
         {
-            if (JsonString(group["Name"]) is not { } name || result.ContainsKey(name))
+            if (JsonString(group["Name"]) is not { } name ||
+                (settings is not null && GroupPicks(settings, name, groupNames) is not null))
                 continue;
             var options = (group["Options"] as JsonArray ?? []).OfType<JsonObject>()
                 .Select(option => JsonString(option["Name"]) ?? "").ToArray();
@@ -744,6 +754,30 @@ internal static class ModOptionGroups
         }
         return result;
     }
+
+    /// <summary>
+    /// <paramref name="groupName"/>'s picked options in <paramref name="enabledOptions"/>: the entry of that exact name, else
+    /// one whose name differs only in case and isn't the exact name of another of the mod's <paramref name="groupNames"/>
+    /// (Penumbra keeps groups like "TOP" and "Top" apart). Null without either.
+    /// </summary>
+    private static IReadOnlyList<string>? GroupPicks(
+        IReadOnlyDictionary<string, IReadOnlyList<string>> enabledOptions, string? groupName, IReadOnlySet<string> groupNames)
+    {
+        if (groupName is null)
+            return null;
+        IReadOnlyList<string>? loose = null;
+        foreach (var (key, picks) in enabledOptions)
+        {
+            if (string.Equals(key, groupName, StringComparison.Ordinal))
+                return picks;
+            if (loose is null && string.Equals(key, groupName, StringComparison.OrdinalIgnoreCase) && !groupNames.Contains(key))
+                loose = picks;
+        }
+        return loose;
+    }
+
+    private static HashSet<string> GroupNames(IEnumerable<JsonObject> groups)
+        => groups.Select(group => JsonString(group["Name"])).OfType<string>().ToHashSet(StringComparer.Ordinal);
 
     private static ulong DefaultSetting(JsonNode? node)
         => node is not JsonValue value ? 0
@@ -836,15 +870,15 @@ internal static class ModOptionGroups
                         taken.Add(gamePath);
         }
 
-        var groups = ReadAllVariantGroups(modFolder)
+        var allGroups = ReadAllVariantGroups(modFolder);
+        var groupNames = GroupNames(allGroups);
+        var groups = allGroups
             .Select((group, index) => (Group: group, Index: index))
             .OrderByDescending(item => JsonInt(item.Group["Priority"]))
             .ThenByDescending(item => item.Index);
         foreach (var (group, _) in groups)
         {
-            var groupName = JsonString(group["Name"]);
-            var selected = enabledOptions.FirstOrDefault(pair =>
-                string.Equals(pair.Key, groupName, StringComparison.OrdinalIgnoreCase)).Value;
+            var selected = GroupPicks(enabledOptions, JsonString(group["Name"]), groupNames);
             if (selected is null || group["Options"] is not JsonArray options)
                 continue;
             bool Picked(JsonObject option)

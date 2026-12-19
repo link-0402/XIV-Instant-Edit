@@ -37,7 +37,7 @@ internal sealed record NeckSeamOutcome(string Message, IReadOnlyList<string> War
 /// </summary>
 internal sealed class NeckSeamService
 {
-    /// <summary> The mod name used when a character's name can't name a folder. </summary>
+    /// <summary> The name of the mod applying puts game files in. </summary>
     private const string FixModFallback = "Skin Seam Fix";
     private const string Recheck = "Measure the seams again";
     private readonly ITextureEditBackend _textureBackend;
@@ -66,8 +66,7 @@ internal sealed class NeckSeamService
 
     public NeckSeamPreviewStore Store { get; }
 
-    public NeckSeamPreview? PreviewFor(string actorName)
-        => Store.Previews.LastOrDefault(p => string.Equals(p.ActorName, actorName, StringComparison.Ordinal));
+    public NeckSeamPreview? PreviewFor(string actorName) => Store.PreviewFor(actorName);
 
     public async Task<NeckSeamAnalysis> AnalyzeAsync(OnScreenObject actor, CancellationToken token)
     {
@@ -282,9 +281,10 @@ internal sealed class NeckSeamService
             records.Add(Record(model.Kind, model.GamePath, model.GamePath, model.Bytes));
         }
 
-        var description = "Skin seam preview made by XIV Instant Edit for " + analysis.ActorName + ":\n" + string.Join("\n", fix.Changes) +
+        // Named without the character: the check runs on your character only.
+        var description = "Skin seam preview made by XIV Instant Edit for your character:\n" + string.Join("\n", fix.Changes) +
                           "\n\nApply or discard it from the skin seam check in Quick Actions.";
-        var mod = await _previews.CreateAsync($"Skin Seam Preview - {analysis.ActorName}", description,
+        var mod = await _previews.CreateAsync("Skin Seam Preview", description,
             files.Select(file => PreviewModEntry.At(file.GamePath, file.Bytes)).ToList(), analysis.ObjectIndex, FixModFallback, token).ConfigureAwait(false);
         var preview = new NeckSeamPreview
         {
@@ -352,8 +352,8 @@ internal sealed class NeckSeamService
     /// </summary>
     public async Task<NeckSeamOutcome> ApplyAsync(NeckSeamPreview preview)
     {
-        var result = await _previews.ApplyAsync(Shared(preview), $"Skin Seam Fix - {preview.ActorName}",
-            "Skin seam fix made by XIV Instant Edit for game files " + preview.ActorName + " uses.", FixModFallback, Recheck,
+        var result = await _previews.ApplyAsync(Shared(preview), FixModFallback,
+            "Skin seam fix made by XIV Instant Edit for game files your character uses.", FixModFallback, Recheck,
             new HistoryNote(HistorySource.SkinSeam, "Skin seam fix")).ConfigureAwait(false);
         Store.Remove(preview.Id);
         return new NeckSeamOutcome(result.Describe("Skin seam fix applied"), result.Warnings);

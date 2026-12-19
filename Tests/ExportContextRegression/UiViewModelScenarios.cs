@@ -616,6 +616,15 @@ internal static class UiViewModelScenarios
             "library save: All races says how many other faces got it, and when some races got none");
         Require(LibrarySaveRules.Races(0, true) is (null, { }) && LibrarySaveRules.Races(0, false) == (null, null),
             "library save: All races with no other face saved says only that some races got none");
+        Require(LibrarySaveRules.FaceRacesWhy(false) == null && LibrarySaveRules.FaceRacesWhy(true) is { Length: > 0 },
+            "face save: one All races for every Save to choice, greyed only for a face loaded as another race's");
+        Require(LibrarySaveRules.ShowsRaceList(false, true) && !LibrarySaveRules.ShowsRaceList(true, true) && !LibrarySaveRules.ShowsRaceList(false, false),
+            "face save: All races never shows the body's race list for a face");
+        Require(LibrarySaveRules.HasChange(false, false, false, false, true) && !LibrarySaveRules.HasChange(false, false, false, false, false) &&
+                LibrarySaveRules.HasChange(true, false, false, false, false) && LibrarySaveRules.HasChange(false, false, false, true, false),
+            "face save: an unedited face with All races on can be saved for every race; with nothing else to write, nothing changed");
+        Require(!LibrarySaveRules.FaceRacesTooltip.Contains("...") && !LibrarySaveRules.FaceRacesTooltip.Contains('…'),
+            "face save: the All races tooltip has no ellipsis");
         Require(UnderlayRules.Parks(true, false, true, true) && UnderlayRules.Parks(false, true, false, true) &&
                 !UnderlayRules.Parks(false, true, true, true) && !UnderlayRules.Parks(true, false, true, false) && !UnderlayRules.Parks(false, false, false, true),
             "underlay: an expression opening sets the body clip aside, or swaps a clean face over it; a dirty face or a body clip still asks");

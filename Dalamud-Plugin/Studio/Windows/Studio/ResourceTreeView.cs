@@ -872,7 +872,7 @@ internal sealed partial class ResourceTreeView
     }
 
     private string IssuesText(Func<PortIssue, bool> about)
-        => string.Join("\n", _session.Issues.Where(about).Select(i => i.Message));
+        => PortValidator.Describe(_session.Issues.Where(about));
 
     /// <summary>
     /// The worst issue about a file of the mod. Matched by the file, not by the entry it is listed

@@ -70,9 +70,16 @@ The plugin builds against the `LinkUi` submodule. A fresh clone or worktree need
 3. Commit the rewritten `Blender-Addon/blender_repo/index.json` and `Dalamud-Plugin/repo.json`.
 4. Push the tag before main, so the asset exists before the index that names it ships:
    `git tag <ver>` then `git push origin <ver>`.
-5. Create the release:
+5. Create the release from the clone that ran `prepare-release.ps1`, after the tag is pushed:
    `gh release create <ver> --verify-tag --title "XIV Instant Edit v<ver>" --notes-file <notes> dist/release/XIV-Instant-Edit.zip dist/release/XIV-Instant-Edit-Blender.zip`
    Leave the Blender ZIP out when the script skipped it.
+   - The notes file is Markdown made from the version's `Ui/Changelog.cs` entry: a `## New` list
+     (the Highlight line first, in bold) and a `## Fixes` list, the changelog lines as they are.
+     When the add-on ships, end with
+     `The Blender add-on updates to <ver> (Check for Updates in Blender's Get Extensions).`
+   - After an HTTP 500, check `gh release view <ver> --json isDraft,assets` before retrying: it
+     can leave a draft without assets (`gh release upload <ver> <zips> --clobber`, then
+     `gh release edit <ver> --draft=false --latest`).
 6. Check the published asset: `./scripts/verify-blender-repository.ps1 -RepositoryPath Blender-Addon/blender_repo`.
 7. Push main, then bump DalamudPlugins (AssemblyVersion, LastUpdate, changelog).
 

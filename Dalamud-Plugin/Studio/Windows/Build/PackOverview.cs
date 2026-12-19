@@ -184,7 +184,7 @@ internal sealed class PackOverview
             DrawThumb = icon != 0 ? side => GameIcons.Draw(icon, side) : null,
             Badges    = badges,
             Issue     = worst,
-            IssueText = worst != null ? string.Join("\n", _session.Issues.Where(i => i.Target.IsWithin(target)).Select(i => i.Message)) : null,
+            IssueText = worst != null ? PortValidator.Describe(_session.Issues.Where(i => i.Target.IsWithin(target))) : null,
             Tooltip   = "Click to set it up.",
         }, size);
 

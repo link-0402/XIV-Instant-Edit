@@ -385,6 +385,12 @@ internal static class RaceFitFixture
               SaveFooter.SavedLine("Animation saved. " + note, false, true) == "Saved into a new option. " + note &&
               SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace, false, true) == AnimationEditService.SavedForEveryRace,
             "a save into a new option says so");
+        var faceless = ExpressionUse.FacelessText;
+        check(SaveFooter.SavedLine("Face saved. " + faceless, true) == "Saved into a new mod. " + faceless &&
+              SaveFooter.SavedLine("Face saved. " + faceless, false) == "Saved. " + faceless &&
+              SaveFooter.SavedLine(AnimationEditService.SavedForEveryRace + " " + faceless, false) == AnimationEditService.SavedForEveryRace + " " + faceless &&
+              SaveFooter.SavedLine("Face saved.", false) == "Saved.",
+            "a face saved for every race that no other face got says some races play none");
         check(RaceFit.NoteIn("Timeline saved.") == null && RaceFit.NoteIn("Repaired animation activated. " + note) == note, "the note is found at the end of a save's message");
         check(new[] { note, RaceFit.Deforms, RaceFit.HeaderNote(1401), RaceFit.ReadAsNote(1401) }.All(text => !text.Contains("...") && !text.Contains('…')), "no ellipsis in the new lines");
     }

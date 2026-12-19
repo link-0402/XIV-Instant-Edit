@@ -46,7 +46,7 @@ internal static class ItemTile
             Actions     = actions,
             Selected    = selected,
             Issue       = worst,
-            IssueText   = worst != null ? string.Join("\n", session.Issues.Where(i => i.Target.IsWithin(target)).Select(i => i.Message)) : null,
+            IssueText   = worst != null ? PortValidator.Describe(session.Issues.Where(i => i.Target.IsWithin(target))) : null,
             AfterButton = afterButton,
         }, size);
     }

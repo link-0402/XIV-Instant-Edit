@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "xiv_instant_edit"
-version = "3.0.3"
+version = "3.0.4"
 name = "XIV Instant Edit"
 tagline = "Instant FFXIV model editing and focused model export"
 maintainer = "Luci_xiv"

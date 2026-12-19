@@ -18,10 +18,22 @@ internal sealed record ChangelogRelease(
 
 internal static class ChangelogCatalog
 {
-    public const string CurrentVersion = "3.0.3";
+    public const string CurrentVersion = "3.0.4";
 
     public static IReadOnlyList<ChangelogRelease> Releases { get; } =
     [
+        Release("3.0.4",
+            Highlight("Your character's name is never shown, saved or sent: it shows as You, and as Character in Blender."),
+            Entry("Animations: a face's All races tick also works for New mod, New option and In place, and Use for follows it."),
+            Entry("Animations: face saves for every race and lip sync no longer skip faces a skeleton mod also ships."),
+            Entry("Timeline: models with a single bone can be props, placed with a Move and Rotate gizmo and a searchable bone list."),
+            Entry("Mod Browser: Create Mashup accepts mods with thousands of meta entries and groups whose names differ only in case."),
+            Entry("Mod Browser: mashups keep other mods' body skin materials and leave the active mod's own options in control."),
+            Entry("Mod Browser: meshes on your skin stay on your skin and no longer warn in the build checks."),
+            Entry("Mod Browser: a problem repeated across an item's models shows once."),
+            Entry("Mod windows: the option list scrolls freely after you pick an option."),
+            Entry("Make face asymmetric: materials match across face numbers, and textures that are already asymmetric are left as they are."),
+            Entry("Blender add-on: Weight Paint no longer lags after you pick another bone.")),
         Release("3.0.3",
             Highlight("Animations: the Timeline's Load as different race, on an actor's right-click menu, edits another race's version of an emote for your character."),
             Entry("Animations: Use for gives a finished moving face to every race and face, not just yours."),

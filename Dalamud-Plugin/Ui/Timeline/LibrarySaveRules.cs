@@ -84,6 +84,26 @@ internal static class LibrarySaveRules
         return allRaces ? tip + ", for every race and face." : tip + ".";
     }
 
+    /// <summary>A face session's All races tooltip, for every Save to choice.</summary>
+    public const string FaceRacesTooltip = "Saves this face for every race and face.";
+
+    /// <summary>
+    /// Why a face session's All races is greyed, or null: the one All races tick works the same for every Save to choice, Library included, and
+    /// only a face loaded as another race's (<paramref name="loadedAsOther"/>) can't take it (<see cref="RaceLoads.NoAllRaces"/>).
+    /// </summary>
+    public static string? FaceRacesWhy(bool loadedAsOther) => loadedAsOther ? RaceLoads.NoAllRaces : null;
+
+    /// <summary>
+    /// Whether a save writes something new, so "Nothing changed" doesn't hold it: an edit (<paramref name="dirty"/>), unsaved partner links,
+    /// a repair, a body's All races copies no earlier save made (<paramref name="racesAddCopies"/>), or a face's All races on
+    /// (<paramref name="faceRaces"/>), which gives the face as it is to every other race and face.
+    /// </summary>
+    public static bool HasChange(bool dirty, bool linksUnsaved, bool repair, bool racesAddCopies, bool faceRaces) =>
+        dirty || linksUnsaved || repair || racesAddCopies || faceRaces;
+
+    /// <summary>Whether All races shows its race list beside it: a body clip's where the row has room (<paramref name="showRaces"/>), never a face's.</summary>
+    public static bool ShowsRaceList(bool face, bool showRaces) => showRaces && !face;
+
     /// <summary>
     /// What an All races library save adds to its message: how many other faces got the face (<paramref name="faces"/>, null without All
     /// races), and, when <paramref name="missing"/>, that some races got none.

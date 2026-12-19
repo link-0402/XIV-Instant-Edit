@@ -17,10 +17,11 @@ internal sealed partial class AnimationEditService
     /// <summary>
     /// After <paramref name="save"/>'s face went into its library: a new mod in which <paramref name="target"/>'s expression plays it, kept and
     /// looping (<see cref="ExpressionUse.Build"/>), with its own copy of the face (<paramref name="copy"/>, under the save's name) in a pack of its
-    /// own for <paramref name="race"/>'s face folder <paramref name="face"/>, and for every other player race and face folder the collection has
-    /// (<see cref="FolderFacesAsync"/>), so it plays without the library and on every character: an All races save's faces (<paramref name="made"/>)
-    /// are taken as made. Made as a New mod save is, above the mods that change that expression, with its own undo. The mod's name once made,
-    /// and why its face doesn't play when it doesn't, else whether some races play no face with it.
+    /// own for <paramref name="race"/>'s face folder <paramref name="face"/>, so it plays without the library; with All races
+    /// (<see cref="FaceLibrarySave.AllRaces"/>) also for every other player race and face folder the collection has (<see cref="FolderFacesAsync"/>),
+    /// so it plays on every character: the library save's faces (<paramref name="made"/>) are taken as made. Made as a New mod save is, above the
+    /// mods that change that expression, with its own undo. The mod's name once made, and why its face doesn't play when it doesn't, else whether
+    /// some races play no face with it.
     /// </summary>
     private async Task<(string Mod, string? Problem)> UseForExpressionAsync(FaceLibrarySave save, ExpressionUseTarget target, FaceCopySource copy, string race, string face,
         CancellationToken token, FolderFaces? made = null)
@@ -45,10 +46,18 @@ internal sealed partial class AnimationEditService
         var pack = ModFacePackMeta.NewPack(p => taken.Contains(p) || GamePackAnywhere(p), () => (uint)Random.Shared.NextInt64(1L << 32));
         var played = ExpressionUse.PlayedFace(vanilla);
         var tmb = ExpressionUse.Build(vanilla, save.Name, pack, save.Document.Face!.Frames);
-        // Every other race and face gets the face too: the expression names the pack for all of them, and one without it plays no face.
-        var faces = await FolderFacesAsync(save, $"Making {target.Name}'s faces", $"Use for {target.Name}", copy, pap, (modelId, face), played, true, made,
-            journals.DirectoryFor(id), token);
-        var (others, faceless) = (faces.Packs, faces.Problem);
+        // The expression names the pack for every race and face, and one without it plays no face. All races: every other race and face gets
+        // the face too. Off, every other folder gets the face the expression plays there as it is, so it keeps a face.
+        var others = new List<((ushort Race, string Face) Folder, byte[] Pack)>();
+        var work = journals.DirectoryFor(id);
+        var faces = await FolderFacesAsync(save.Source.Capture, save.Document, save.Name, $"Making {target.Name}'s faces", $"Use for {target.Name}", copy,
+            pap, (modelId, face), played, true, save.AllRaces ? made : null, work, token, expressionOnly: !save.AllRaces);
+        foreach (var other in faces.Faces)
+        {
+            Status = $"Making {target.Name}'s faces ({others.Count + 1} of {faces.Faces.Count})";
+            others.Add((other.Folder, await FolderPackAsync(faces, other, save.Name, work, token)));
+        }
+        var faceless = faces.Problem;
         var files = ExpressionUse.Files(target.Key, pack, [(modelId, face), .. others.Select(other => other.Folder)]);
         var packPath = files[1];
         var packs = files.Skip(1).Zip([facePap, .. others.Select(other => other.Pack)]).ToList();
@@ -81,43 +90,64 @@ internal sealed partial class AnimationEditService
 
     /// <summary>
     /// The faces <see cref="FolderFacesAsync"/> made: every face folder it looked at (the saving character's first), with its players' face
-    /// folders by race; each other folder's pack (the face alone under the save's name), with its length in seconds and how it got it; the
-    /// folders that got none; and why some races got no face (<see cref="ExpressionUse.FacelessProblem"/>), or null.
+    /// folders by race; each other folder's face (<see cref="FolderFace"/>); the folders that got none; and why some races got no face
+    /// (<see cref="ExpressionUse.FacelessProblem"/>), or null.
     /// </summary>
     private sealed record FolderFaces(ImmutableArray<(ushort Race, string Face)> Folders, IReadOnlyDictionary<ushort, IReadOnlySet<ushort>?> Players,
-        List<((ushort Race, string Face) Folder, byte[] Pack, float Seconds, FolderMade Made)> Packs, List<string> None, string? Problem);
+        List<FolderFace> Faces, List<string> None, string? Problem)
+    {
+        /// <summary>Each face's pack once built (<see cref="FolderPackAsync"/>), by folder and name: Use for takes a library save's as built.</summary>
+        public Dictionary<((ushort Race, string Face) Folder, string Name), byte[]> Packs { get; } = [];
+    }
+
+    /// <summary>
+    /// The face made for one other face folder: the file it is in (<paramref name="Pap"/>, at entry <paramref name="Entry"/>), how long it is in
+    /// seconds and how it was made; <paramref name="Whole"/> when that file is the folder's own face file at the saved face's path, its entry
+    /// replaced and every other one kept (<see cref="ExpressionUse.WholeFile"/>).
+    /// </summary>
+    private sealed record FolderFace((ushort Race, string Face) Folder, byte[] Pap, int Entry, float Seconds, FolderMade Made, bool Whole);
 
     /// <summary>How a face folder got the face (<see cref="ExpressionUse.FolderAttempt"/>).</summary>
     private enum FolderMade { Transferred, Baked, Copied, Expression }
 
     /// <summary>
-    /// The face <paramref name="save"/> made for every player race and face folder the collection has (<see cref="ExpressionUse.Folders"/>) but
-    /// the saving character's (<paramref name="own"/>), each as a pack holding it alone: a face not edited that only exists baked
-    /// (<paramref name="saved"/>, its file's bytes) has its motion carried onto each folder's own game face (<see cref="MovedFaceAsync"/>; for a
-    /// library entry without <paramref name="played"/>, the still expression face closest to it when the game lacks its own), after the folder's own copy when the mod or library that gives the saved face gives that one too; else each
-    /// folder's own copy of the face the edit was made from (<paramref name="copy"/>), baked with the edit's layers when it was edited, else, with
-    /// <paramref name="fallback"/> (Use for), the face the expression's game timeline plays there (<paramref name="played"/>), under the save's
-    /// name (<see cref="ExpressionUse.FolderAttempts"/>). A library entry has no <paramref name="fallback"/>: a folder that can't get the saved face
-    /// gets none. The folders <paramref name="made"/> holds a face for (an All races save's) take it as it is. A folder with none gets no file.
-    /// One folder after another, each one's Havok work on the framework thread as the face builders do it; <paramref name="status"/> says how far.
-    /// Logs what each got, as <paramref name="logName"/>.
+    /// The face a face save (<paramref name="document"/>'s, named <paramref name="name"/>) made for every player race and face folder the collection
+    /// has (<see cref="ExpressionUse.Folders"/>) but the saving character's (<paramref name="own"/>), one folder after another
+    /// (<see cref="ExpressionUse.FolderAttempts"/>): an edit made on the game's own file (<see cref="FaceCopyBuilt.Loaded"/>) is baked with its
+    /// layers on each folder's game copy, else, and when that fails, the face as the save writes it (<paramref name="saved"/>, its file's bytes) has
+    /// its motion carried onto each folder's own game face (<see cref="MovedFaceAsync"/>; without <paramref name="played"/>, the still expression
+    /// face closest to it when the game lacks its own). A face not edited takes a folder's own copy first when the mod or library that gives the
+    /// saved face gives that one too. With <paramref name="fallback"/> (Use for) a folder may take the face the expression's game timeline plays
+    /// there (<paramref name="played"/>); without (a library entry, a mod save) a folder that can't get the saved face gets none. The folders
+    /// <paramref name="made"/> holds a face for (an All races library save's) take it as it is. Each one's Havok work on the framework thread as
+    /// the face builders do it; <paramref name="status"/> says how far. Logs what each got, as <paramref name="logName"/>. With
+    /// <paramref name="expressionOnly"/> (Use for without All races) each folder takes the expression's own face as it is, nothing else.
     /// </summary>
-    private async Task<FolderFaces> FolderFacesAsync(FaceLibrarySave save, string status, string logName, FaceCopySource copy, byte[] saved,
-        (ushort Race, string Face) own, (string Motion, string? Pack)? played, bool fallback, FolderFaces? made, string workDirectory, CancellationToken token)
+    private async Task<FolderFaces> FolderFacesAsync(AnimationCapture capture, TimelineDocument document, string name, string status, string logName,
+        FaceCopySource copy, byte[] saved, (ushort Race, string Face) own, (string Motion, string? Pack)? played, bool fallback, FolderFaces? made,
+        string workDirectory, CancellationToken token, bool expressionOnly = false)
     {
-        var collection = save.Source.Capture.CollectionId;
+        var collection = capture.CollectionId;
         var clock = Stopwatch.StartNew();
         var (folders, players, _, _, _) = made ?? await FaceFoldersAsync(collection, own, token);
-        var taken = made?.Packs.ToDictionary(pack => pack.Folder) ?? new Dictionary<(ushort Race, string Face), ((ushort Race, string Face) Folder, byte[] Pack, float Seconds, FolderMade Made)>();
+        var taken = made?.Faces.ToDictionary(face => face.Folder) ?? new Dictionary<(ushort Race, string Face), FolderFace>();
 
         var sourcePack = ExpressionUse.SourcePack(copy.GamePath);
-        var edited = copy.Built != null;
-        var frames = save.Document.Face!.Frames;
+        var edited = copy.Built != null && !expressionOnly;
+        var frames = document.Face!.Frames;
         // Each folder still to make: its resident faces and own copy of the face, as the collection gives them.
         var pending = Enumerable.Range(1, folders.Length - 1).Where(i => !taken.ContainsKey(folders[i])).ToList();
-        var moved = edited || pending.Count == 0 ? null
-            : await MovedFaceAsync(save.Source.Capture, copy, saved, own, played, fallback ? null : save.Name, Path.Combine(workDirectory, "transfer"), token);
-        var packs = new List<((ushort Race, string Face) Folder, byte[] Pack, float Seconds, FolderMade Made)>(folders.Length - 1);
+        // Layers on the game's own face: each folder's game copy takes them, never the collection's, which may hold them already.
+        var fromGame = false;
+        if (edited && pending.Count > 0 && copy.Built!.Loaded is { } loaded)
+            try { fromGame = await resources.ReadGameAsync(copy.GamePath, token) is { } game && game.AsSpan().SequenceEqual(loaded); }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                log.Debug(e, $"{logName}: the game's {copy.GamePath} couldn't be read, so the edit is carried to other faces.");
+            }
+        var moved = pending.Count == 0 || expressionOnly ? null
+            : await MovedFaceAsync(capture, copy, saved, own, played, fallback ? null : name, Path.Combine(workDirectory, "transfer"), token);
+        var faces = new List<FolderFace>(folders.Length - 1);
         var (none, lengths) = (new List<string>(), new List<string>());
         var residents = new IReadOnlySet<string>[folders.Length];
         var sourcePaths = new string?[folders.Length];
@@ -135,16 +165,15 @@ internal sealed partial class AnimationEditService
         }
         // Which of those copies the mod or library that gives the saved face gives too, read in one call: that one is the face made for its
         // folder and goes before a carried one. Another mod's version of the face, or the game's, is not the saved face. Without the fallback (a
-        // library entry) a face not edited takes no other copy, so it is asked also with nothing to carry; there a face the game gives counts as
-        // its own copy in each folder the game gives too.
+        // library entry, a mod save) a face not edited takes no other copy, so it is asked also with nothing to carry; there a face the game gives
+        // counts as its own copy in each folder the game gives too. An edited face never takes a folder's copy as it is.
         var fromSaved = new bool[folders.Length];
-        var ownCopies = !fallback && !edited;
-        if (moved != null || ownCopies && pending.Count > 0)
+        if (!expressionOnly && !edited && (moved != null || !fallback && pending.Count > 0))
         {
             var asked = pending.Where(i => sourcePaths[i] != null).ToList();
             try
             {
-                var gameFace = ownCopies && await resources.ReadGameAsync(copy.GamePath, token) is { } vanilla && vanilla.AsSpan().SequenceEqual(saved);
+                var gameFace = !fallback && await resources.ReadGameAsync(copy.GamePath, token) is { } vanilla && vanilla.AsSpan().SequenceEqual(saved);
                 var mods = await resources.ModNamesAsync(collection, [copy.GamePath, .. asked.Select(i => sourcePaths[i]!)]);
                 for (var at = 0; at < asked.Count; at++)
                     fromSaved[asked[at]] = mods[0] != null ? string.Equals(mods[at + 1], mods[0], StringComparison.OrdinalIgnoreCase)
@@ -161,62 +190,249 @@ internal sealed partial class AnimationEditService
         {
             token.ThrowIfCancellationRequested();
             var (race, face) = folders[i];
-            var name = $"c{race:D4} {face}";
+            var folderName = $"c{race:D4} {face}";
             Status = $"{status} ({i} of {folders.Length - 1})";
             if (taken.TryGetValue(folders[i], out var ready))
             {
-                packs.Add(ready);
+                faces.Add(ready);
                 continue;
             }
             var resident = residents[i];
             var key = new TimelineCatalogKey(race, face);
-            // The base face as the game has it there, which the saved face's motion is carried onto: never a mod's.
-            (string Path, string Motion)? transfer = null;
-            if (moved != null)
-                try
-                {
-                    if (TimelineFace.FacePath(key, moved.Motion, moved.Pack, await GameResidentMotionsAsync(race, face, token)) is { } onto)
-                        transfer = (onto, moved.Motion);
-                }
+            // The faces as the game has them there, which the edit is baked on or the saved face's motion carried onto: never a mod's.
+            IReadOnlySet<string>? gameResident = null;
+            if (moved != null || fromGame)
+                try { gameResident = await GameResidentMotionsAsync(race, face, token); }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    log.Debug(e, $"{logName}: {name}'s game faces couldn't be read.");
+                    log.Debug(e, $"{logName}: {folderName}'s game faces couldn't be read.");
                 }
-            var attempts = ExpressionUse.FolderAttempts(sourcePaths[i], copy.Motion, edited,
-                played is { } game ? TimelineFace.FacePath(key, game.Motion, game.Pack, resident) : null, played?.Motion, transfer, fromSaved[i], fallback);
+            (string Path, string Motion)? transfer = moved != null && gameResident != null &&
+                TimelineFace.FacePath(key, moved.Motion, moved.Pack, gameResident) is { } onto ? (onto, moved.Motion) : null;
+            var gameBake = fromGame && gameResident != null ? TimelineFace.FacePath(key, copy.Motion, sourcePack, gameResident) : null;
+            var attempts = ExpressionUse.FolderAttempts(expressionOnly ? null : sourcePaths[i], copy.Motion, edited,
+                played is { } game ? TimelineFace.FacePath(key, game.Motion, game.Pack, resident) : null, played?.Motion, transfer, fromSaved[i], fallback,
+                gameBake);
+            var folderPath = ExpressionUse.FolderPath(copy.GamePath, race, face);
+            var work = Path.Combine(workDirectory, $"c{race:D4}{face}");
             var done = false;
             foreach (var attempt in attempts)
             {
                 try
                 {
-                    var (bytes, seconds) = await FolderFaceAsync(save, race, face, attempt, moved, Path.Combine(workDirectory, $"c{race:D4}{face}"), token);
-                    packs.Add(((race, face), bytes, seconds,
-                        attempt.Transfer ? FolderMade.Transferred : attempt.Bake ? FolderMade.Baked : attempt.Fallback ? FolderMade.Expression : FolderMade.Copied));
+                    var (pap, entry, seconds) = await FolderFaceAsync(capture, document, race, face, attempt, moved, work, token);
+                    faces.Add(new FolderFace((race, face), pap, entry, seconds,
+                        attempt.Transfer ? FolderMade.Transferred : attempt.Bake ? FolderMade.Baked : attempt.Fallback ? FolderMade.Expression : FolderMade.Copied,
+                        ExpressionUse.WholeFile(attempt, folderPath, copy.Motion)));
                     done = true;
                     break;
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
-                    log.Debug(e, $"{logName}: {name} couldn't take {attempt.Motion} from {attempt.Path}.");
+                    log.Debug(e, $"{logName}: {folderName} couldn't take {attempt.Motion} from {attempt.Path}.");
                 }
             }
+            try { if (Directory.Exists(work)) Directory.Delete(work, true); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log.Debug(e, $"{logName}: could not remove {folderName}'s work folder."); }
             if (!done)
-                none.Add(name);
+                none.Add(folderName);
         }
-        foreach (var (folder, _, seconds, _) in packs)
-            if (TimelineDocument.MotionFrames(seconds) is { } length && length != frames)
-                lengths.Add($"c{folder.Race:D4} {folder.Face} {length}");
-        string List(FolderMade how) => Names(packs.Where(pack => pack.Made == how).Select(pack => $"c{pack.Folder.Race:D4} {pack.Folder.Face}").ToList());
+        foreach (var face in faces)
+            if (TimelineDocument.MotionFrames(face.Seconds) is { } length && length != frames)
+                lengths.Add($"c{face.Folder.Race:D4} {face.Folder.Face} {length}");
+        string List(FolderMade how) => Names(faces.Where(face => face.Made == how).Select(face => $"c{face.Folder.Race:D4} {face.Folder.Face}").ToList());
         static string Names(List<string> names) => names.Count == 0 ? "0" : $"{names.Count} ({string.Join(", ", names)})";
         var unknown = RaceInfo.PlayableCodes.Where(race => players[race] == null).Select(race => $"c{race:D4}").ToList();
-        log.Information($"{logName} {save.Name}: {folders.Length} face folders in {clock.Elapsed.TotalSeconds:0.0} s; yours, transferred {List(FolderMade.Transferred)}, " +
-                        $"baked {List(FolderMade.Baked)}, copied {List(FolderMade.Copied)}, the expression's own face {List(FolderMade.Expression)}, none {Names(none)}; " +
+        log.Information($"{logName} {name}: {folders.Length} face folders in {clock.Elapsed.TotalSeconds:0.0} s; yours, transferred {List(FolderMade.Transferred)}, " +
+                        $"baked {List(FolderMade.Baked)}{(fromGame ? " (on the game's copies)" : "")}, copied {List(FolderMade.Copied)}, " +
+                        $"the expression's own face {List(FolderMade.Expression)}, none {Names(none)}; " +
                         $"another length than {frames} frames: {Names(lengths)}; player faces unknown {Names(unknown)}" +
                         (taken.Count == 0 ? "." : $"; {taken.Count} taken from the library save."));
         // A race whose player faces are unknown got no folder: the game's own face folders say whether it has any besides the saver's.
         var problem = ExpressionUse.FacelessProblem(none.Count, RaceInfo.PlayableCodes, race => players[race], race => GameFaceFolders.Any(face =>
             !(race == own.Race && string.Equals(face, own.Face, StringComparison.OrdinalIgnoreCase)) && resources.GameFileExists(ExpressionUse.ResidentPath(race, face))));
-        return new FolderFaces(folders, players, packs, none, problem);
+        var result = new FolderFaces(folders, players, faces, none, problem);
+        // The packs a library save built already, which Use for takes as they are.
+        foreach (var (at, pack) in made?.Packs ?? [])
+            result.Packs[at] = pack;
+        return result;
+    }
+
+    /// <summary>
+    /// The pack holding <paramref name="made"/>'s face alone under <paramref name="name"/> (a library entry, a Use for mod's pack), built once per
+    /// folder and name and kept in <paramref name="faces"/>. Ends off the game thread.
+    /// </summary>
+    private async Task<byte[]> FolderPackAsync(FolderFaces faces, FolderFace made, string name, string workDirectory, CancellationToken token)
+    {
+        if (faces.Packs.TryGetValue((made.Folder, name), out var pack))
+            return pack;
+        var (race, face) = made.Folder;
+        pack = await BuildFacesAsync(race, [(made.Pap, made.Entry, name)], Path.Combine(workDirectory, $"c{race:D4}{face}", "pack"), token);
+        faces.Packs[(made.Folder, name)] = pack;
+        // The next folder starts off the game thread.
+        return await Task.Run(() => pack, token);
+    }
+
+    /// <summary>
+    /// What a face save into a mod for every race writes besides its own folder's face (<see cref="FaceRaceCopiesAsync"/>): files written over the
+    /// edited option's own (<paramref name="Outputs"/>, each with its option's file in <paramref name="Owners"/> and its current file and bytes in
+    /// <paramref name="Read"/>), files added beside the edited file (<paramref name="Added"/>), how many other face folders got the face, and why
+    /// some races play none with it, or null.
+    /// </summary>
+    private sealed record FaceRaceCopies(ImmutableDictionary<string, byte[]> Outputs, ImmutableDictionary<string, byte[]> Added,
+        ImmutableDictionary<string, (string GamePath, string File)> Owners, ImmutableArray<(AnimationResource Resource, byte[] Bytes)> Read, int Others,
+        string? Problem)
+    {
+        public static readonly FaceRaceCopies None = new(ImmutableDictionary<string, byte[]>.Empty, ImmutableDictionary<string, byte[]>.Empty,
+            ImmutableDictionary<string, (string, string)>.Empty, [], 0, null);
+
+        /// <summary>Every game path these files go to.</summary>
+        public IEnumerable<string> Paths => Outputs.Keys.Concat(Added.Keys);
+    }
+
+    /// <summary>
+    /// A face session's save into a mod (New mod, New option, In place) with All races: the face of <paramref name="source"/> as this save writes
+    /// it (<paramref name="final"/>, <paramref name="edited"/> or not; <paramref name="loaded"/> is the file its edit was baked on) made for every
+    /// other player race and face folder (<see cref="FolderFacesAsync"/>, never the expression's own face), each at the saved face's path in that
+    /// folder (<see cref="ExpressionUse.FolderPath"/>): the file the collection gives there with the face put in, every other face kept, when it was
+    /// made at that path, else the face alone under its motion's name where nothing has a file (<see cref="ExpressionUse.FolderFileBase"/>). Where each goes is <see cref="ExpressionUse.FolderRoute"/>'s, the face's own option judged as a race
+    /// copy's is. A face not edited that is the game's own file needs nothing: every folder has it already. Nothing is written. The save goes on
+    /// on the thread it was on.
+    /// </summary>
+    private async Task<FaceRaceCopies> FaceRaceCopiesAsync(AnimationTimelineSource source, TimelineDocument document, AnimationDestination destination,
+        byte[] final, byte[] loaded, bool edited, string workDirectory, CancellationToken token)
+    {
+        var onFramework = framework.IsInFrameworkUpdateThread;
+        var copies = await FaceRaceCopiesCoreAsync(source, document, destination, final, loaded, edited, workDirectory, token);
+        if (onFramework)
+            await framework.RunOnFrameworkThread(() => { });
+        return copies;
+    }
+
+    private async Task<FaceRaceCopies> FaceRaceCopiesCoreAsync(AnimationTimelineSource source, TimelineDocument document, AnimationDestination destination,
+        byte[] final, byte[] loaded, bool edited, string workDirectory, CancellationToken token)
+    {
+        var capture = source.Capture;
+        var face = source.MotionTarget;
+        var gamePath = face.Resource.GamePath;
+        var motion = face.Clip.Name;
+        var parts = gamePath.Replace('\\', '/').ToLowerInvariant().Split('/');
+        if (parts.Length < 6 || parts[0] != "chara" || parts[1] != "human" || parts[3] != "animation" || !parts[4].StartsWith('f') ||
+            !ushort.TryParse(parts[2].AsSpan(1), out var ownRace))
+            throw new InvalidDataException("This face is not in a face folder.");
+        if (!edited && await resources.ReadGameAsync(gamePath, token) is { } vanilla && vanilla.AsSpan().SequenceEqual(final))
+        {
+            log.Information($"All races {motion}: the face is the game's own file, which every face folder has already.");
+            return FaceRaceCopies.None;
+        }
+        var copy = new FaceCopySource(gamePath, motion, motion, edited ? new FaceCopyBuilt(final, face.Resource, loaded) : null);
+        var faces = await FolderFacesAsync(capture, document, motion, "Saving the face for every race", "All races", copy, final, (ownRace, parts[4]), null,
+            false, null, workDirectory, token);
+        var outputs = ImmutableDictionary<string, byte[]>.Empty;
+        var added = ImmutableDictionary<string, byte[]>.Empty;
+        var owners = ImmutableDictionary<string, (string GamePath, string File)>.Empty;
+        var read = ImmutableArray.CreateBuilder<(AnimationResource Resource, byte[] Bytes)>();
+        var (whole, already, skipped) = (0, 0, new List<string>());
+        var step = 0;
+        foreach (var made in faces.Faces)
+        {
+            token.ThrowIfCancellationRequested();
+            var (race, folder) = made.Folder;
+            Status = $"Saving the face for every race ({++step} of {faces.Faces.Count})";
+            if (ExpressionUse.FolderPath(gamePath, race, folder) is not { } path || !AnimationDependencies.SafeGamePath(path))
+            {
+                skipped.Add($"c{race:D4} {folder}");
+                continue;
+            }
+            // The file the collection gives there now, whatever gives it: the face goes into it, so every other face it holds stays.
+            AnimationResource? given = null;
+            byte[]? givenBytes = null;
+            try { (given, givenBytes) = await resources.ReadAsync(capture.CollectionId, path, token); }
+            catch (FileNotFoundException) { }
+            bool? collectionIsGame = givenBytes == null ? null
+                : !made.Whole || made.Made == FolderMade.Copied || await resources.ReadGameAsync(path, token) is { } gameFile && gameFile.AsSpan().SequenceEqual(givenBytes);
+            byte[] bytes;
+            switch (ExpressionUse.FolderFileBase(made.Whole, made.Made == FolderMade.Copied, collectionIsGame, resources.GameFileExists(path)))
+            {
+                case ExpressionUse.FolderBase.AsMade:
+                    bytes = made.Pap;
+                    break;
+                case ExpressionUse.FolderBase.IntoCollection:
+                    try { bytes = await IntoFolderFileAsync(capture, path, motion, givenBytes!, made, Path.Combine(workDirectory, $"c{race:D4}{folder}", "into"), token); }
+                    catch (Exception e) when (e is not OperationCanceledException)
+                    {
+                        log.Debug(e, $"All races {motion}: c{race:D4} {folder}'s file at {path} couldn't take the face.");
+                        skipped.Add($"c{race:D4} {folder}");
+                        continue;
+                    }
+                    break;
+                case ExpressionUse.FolderBase.Alone:
+                    // The face alone, as a pack holds it, under its own name, where nothing has a file.
+                    bytes = await BuildFacesAsync(race, [(made.Pap, made.Entry, motion)], Path.Combine(workDirectory, $"c{race:D4}{folder}", "alone"), token);
+                    break;
+                default:
+                    skipped.Add($"c{race:D4} {folder}");
+                    continue;
+            }
+            if (made.Whole)
+                whole++;
+            var route = ExpressionUse.FolderRouting.Added;
+            if (destination == AnimationDestination.InPlace)
+            {
+                var option = OptionMappedFiles(face.Resource, path);
+                var gives = given is { ModDirectory: { } mod, RelativePath: { } relative } && mod == face.Resource.ModDirectory &&
+                            option.Contains(relative.Replace('\\', '/').TrimStart('/'), StringComparer.OrdinalIgnoreCase);
+                route = ExpressionUse.FolderRoute(destination, option.Count > 0, gives);
+                // One the same as the option's own needs no write: that folder has the face.
+                if (route == ExpressionUse.FolderRouting.Output && bytes.AsSpan().SequenceEqual(givenBytes))
+                {
+                    already++;
+                    continue;
+                }
+            }
+            switch (route)
+            {
+                case ExpressionUse.FolderRouting.Output:
+                    outputs = outputs.SetItem(path, bytes);
+                    owners = owners.SetItem(path, (face.Resource.GamePath, face.Resource.RelativePath!));
+                    read.Add((given!, givenBytes!));
+                    break;
+                case ExpressionUse.FolderRouting.Added:
+                    added = added.SetItem(path, bytes);
+                    break;
+                default:
+                    // The face's option maps the path there, but another mod plays it.
+                    skipped.Add($"c{race:D4} {folder}");
+                    break;
+            }
+        }
+        log.Information($"All races {motion} into a mod: {outputs.Count} written over the option's own, {added.Count} added, {already} the same already, {whole} whole files; " +
+                        $"left out {(skipped.Count == 0 ? "0" : $"{skipped.Count} ({string.Join(", ", skipped)})")}.");
+        return new FaceRaceCopies(outputs, added, owners, read.ToImmutable(), outputs.Count + added.Count + already,
+            faces.Problem ?? (skipped.Count > 0 ? ExpressionUse.FacelessText : null));
+    }
+
+    /// <summary>
+    /// <paramref name="into"/>, the file the collection gives at <paramref name="path"/>, with face <paramref name="motion"/> replaced by
+    /// <paramref name="made"/>'s (made on the game's file there) and every other entry kept: both decoded on the folder's face skeleton, the motion
+    /// rebuilt into that file and its timeline taken as made. Throws when that file lacks the motion or the two don't match one face skeleton.
+    /// Ends off the game thread.
+    /// </summary>
+    private async Task<byte[]> IntoFolderFileAsync(AnimationCapture capture, string path, string motion, byte[] into, FolderFace made, string workDirectory,
+        CancellationToken token)
+    {
+        Directory.CreateDirectory(workDirectory);
+        var face = (await DecodeFaceFileAsync(capture, path, motion, made.Pap, workDirectory, token)).Motion;
+        var (clip, skeleton, current) = await DecodeFaceFileAsync(capture, path, motion, into, workDirectory, token);
+        if (face.Skeleton.Fingerprint != current.Skeleton.Fingerprint)
+            throw new InvalidDataException($"{path} plays {motion} on another face skeleton.");
+        var replaced = (await baker.ReplaceAsync(into, skeleton, clip, capture, face, workDirectory, _ => { }, token)).Bytes;
+        // Off the game thread the build may have ended on.
+        return await Task.Run(() =>
+        {
+            var file = new AnimationPap(replaced);
+            return file.WithTimeline(file.EntryIndex(motion, clip.BindingIndex), new AnimationPap(made.Pap).TimelineBytes(made.Entry));
+        }, token);
     }
 
     /// <summary>
@@ -248,15 +464,14 @@ internal sealed partial class AnimationEditService
     }
 
     /// <summary>
-    /// One face folder's pack for a Use for mod (<see cref="ExpressionFacesAsync"/>): <paramref name="attempt"/>'s face in that folder, baked with
-    /// <paramref name="save"/>'s layers on the folder's own face skeleton (<see cref="BuildFaceAsync"/>), with <paramref name="moved"/>'s motion
-    /// carried onto it (<see cref="FaceTransfer"/>) or as it is, alone under the save's name; with its length in seconds. Throws when the folder
-    /// can't give it.
+    /// One face folder's face (<see cref="FolderFacesAsync"/>): <paramref name="attempt"/>'s face in that folder, its file as the game has it baked
+    /// with <paramref name="document"/>'s layers on the folder's own face skeleton (<see cref="BuildFaceAsync"/>), or with <paramref name="moved"/>'s
+    /// motion carried onto it (<see cref="FaceTransfer"/>), or as the collection gives it; the file, its entry there and its length in seconds.
+    /// Throws when the folder can't give it. Ends off the game thread.
     /// </summary>
-    private async Task<(byte[] Pack, float Seconds)> FolderFaceAsync(FaceLibrarySave save, ushort race, string face, ExpressionUse.FolderAttempt attempt,
-        MovedFace? moved, string workDirectory, CancellationToken token)
+    private async Task<(byte[] Pap, int Entry, float Seconds)> FolderFaceAsync(AnimationCapture capture, TimelineDocument document, ushort race, string face,
+        ExpressionUse.FolderAttempt attempt, MovedFace? moved, string workDirectory, CancellationToken token)
     {
-        var capture = save.Source.Capture;
         byte[] pap;
         if (attempt.Transfer)
         {
@@ -270,7 +485,7 @@ internal sealed partial class AnimationEditService
             var replaced = (await baker.ReplaceAsync(game, skeleton, clip, capture, motion, workDirectory, _ => { }, token)).Bytes;
             // The face's own timeline lasts as long as its motion now: one still at a pose's length holds the first frame in game. Off the game
             // thread the build may have ended on.
-            var frames = save.Document.Face!.Frames;
+            var frames = document.Face!.Frames;
             pap = await Task.Run(() =>
             {
                 var file = new AnimationPap(replaced);
@@ -280,40 +495,39 @@ internal sealed partial class AnimationEditService
         }
         else if (attempt.Bake)
         {
-            // The folder's own face, read and matched to its face skeleton as Edit face opens one, baked as the library save baked the edit.
-            var source = await LoadFaceAsync(capture, attempt.Path, attempt.Motion, token);
-            var session = save.Document.Face!;
+            // The folder's own face as the game has it, read and matched to its face skeleton as Edit face opens one, baked as the save baked the edit.
+            var source = await LoadGameFaceAsync(capture, attempt.Path, attempt.Motion, token);
+            var session = document.Face!;
             if (source.Document?.Face is { } folder && folder.SourceFrames != session.SourceFrames)
                 throw new InvalidDataException($"{attempt.Motion} is {folder.SourceFrames} frames long there, not {session.SourceFrames}.");
-            var request = TimelineRequest(source, save.Document, AnimationDestination.Library, "");
+            var request = TimelineRequest(source, document, AnimationDestination.Library, "");
             CheckBones(request, source);
-            pap = (await BuildFaceAsync(request, source.MotionTarget, source.MotionTarget.Pap, save.Document, Path.Combine(workDirectory, "bake"), token)).Bytes;
+            pap = (await BuildFaceAsync(request, source, source.Pap, document, Path.Combine(workDirectory, "bake"), token)).Bytes;
         }
         else
             pap = (await resources.ReadAsync(capture.CollectionId, attempt.Path, token)).Bytes;
         // The PAPs are parsed off the game thread a bake or a read may have ended on, as the lip sync's folders are.
-        var found = await Task.Run(() =>
+        var (found, binding) = await Task.Run(() =>
         {
             var entries = new AnimationPap(pap).Entries;
-            return Enumerable.Range(0, entries.Length).Where(i => entries[i].Name == attempt.Motion && entries[i].Type is 17 or 18 or 19).ToArray();
+            var at = Enumerable.Range(0, entries.Length).Where(i => entries[i].Name == attempt.Motion && entries[i].Type is 17 or 18 or 19).ToArray();
+            return at.Length == 1 ? (at[0], (int)entries[at[0]].Binding) : (-1, -1);
         }, token);
-        if (found.Length != 1) throw new InvalidDataException($"{attempt.Motion} is not in that file once.");
-        var built = await BuildFacesAsync(race, [(pap, found[0], save.Name)], workDirectory, token);
-        var binding = new AnimationPap(built).Entries[0].Binding;
-        var seconds = await framework.RunOnFrameworkThread(() => AnimationRuntime.InspectPapDurations(built).TryGetValue(binding, out var length) ? length : 0f);
+        if (found < 0) throw new InvalidDataException($"{attempt.Motion} is not in that file once.");
+        var seconds = await framework.RunOnFrameworkThread(() => AnimationRuntime.InspectPapDurations(pap).TryGetValue(binding, out var length) ? length : 0f);
         // The next folder starts off the game thread.
-        return await Task.Run(() => (built, seconds), token);
+        return await Task.Run(() => (pap, found, seconds), token);
     }
 
     /// <summary>
-    /// A face not edited carried to other face folders (<see cref="MovedFaceAsync"/>): <paramref name="Face"/> made from <paramref name="Base"/>,
+    /// A saved face carried to other face folders (<see cref="MovedFaceAsync"/>): <paramref name="Face"/> made from <paramref name="Base"/>,
     /// both on the saver's face skeleton; <paramref name="Base"/> is face <paramref name="Motion"/> as the game has it, from the pack
     /// <paramref name="Pack"/> unless resident, and each other folder's game copy of it takes the motion.
     /// </summary>
     private sealed record MovedFace(MotionClip Face, MotionClip Base, string Motion, string? Pack);
 
     /// <summary>
-    /// For Use for or an All races library save of a face not edited (<paramref name="copy"/>, its file's bytes <paramref name="saved"/>): its motion and the face it was made
+    /// For Use for or an All races save of a face (<paramref name="copy"/>, its file's bytes as the save writes it <paramref name="saved"/>): its motion and the face it was made
     /// from in the saver's folder <paramref name="own"/> as the game has it, both decoded on that folder's face skeleton, to carry onto the other
     /// folders' own (<see cref="FaceTransfer"/>). That face is the game's copy of the saved face's own motion when the game has one, else the one
     /// the expression plays (<paramref name="played"/>, none without Use for), else, for an All races save (<paramref name="closestFor"/>, its

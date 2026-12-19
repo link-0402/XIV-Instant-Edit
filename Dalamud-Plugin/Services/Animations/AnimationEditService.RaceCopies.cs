@@ -12,8 +12,8 @@ internal sealed partial class AnimationEditService
     internal const string SavedForEveryRace = "Saved for every race.";
 
     /// <summary>Why <paramref name="edited"/> can't be saved for every race, or null when it can (see <see cref="RaceCopies.Unavailable"/>).</summary>
-    internal string? RaceCopiesUnavailable(AnimationResource edited, bool face, bool holdsOthers, bool newMotion) =>
-        RaceCopies.Unavailable(edited.GamePath, face, holdsOthers, newMotion, catalog.PapTable, RaceCopies.Races);
+    internal string? RaceCopiesUnavailable(AnimationResource edited, bool holdsOthers, bool newMotion) =>
+        RaceCopies.Unavailable(edited.GamePath, holdsOthers, newMotion, catalog.PapTable, RaceCopies.Races);
 
     /// <summary>
     /// Whether an earlier All races save left copies of <paramref name="edited"/>: its option maps a file of the copies' folder at

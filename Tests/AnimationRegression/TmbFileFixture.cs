@@ -2,6 +2,7 @@
 using System.Collections.Immutable;
 using System.Text;
 using System.Text.Json;
+using InstantEdit.Models;
 using InstantEdit.Services.Audio;
 using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
@@ -232,17 +233,22 @@ internal static partial class TmbFileFixture
         const string own = "chara/human/c0101/animation/f0001/nonresident/emot/joy.pap";
         const string game = "chara/human/c0101/animation/f0001/resident/face.pap";
         check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")
+                .SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: an edited face never takes the folder's copy as the collection gives it, which may hold the edit already");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", gameBake: own)
                 .SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
-            "use for: an edited face is baked on the folder's own copy, else the folder takes the expression's own face");
+            "use for: an edit made on the game's own file is baked on the folder's game copy, else the folder takes the expression's own face");
         check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile")
                 .SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", false), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
             "use for: a face not edited is the folder's own copy as it is, else the expression's own face");
         check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, "cfxf_smile").SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
             "use for: a folder without the face the edit was made from takes the expression's own face");
         check(ExpressionUse.FolderAttempts(game, "cfxf_smile", false, game, "cfxf_smile").SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false)]) &&
-              ExpressionUse.FolderAttempts(game, "cfxf_smile", true, game, "cfxf_smile")
+              ExpressionUse.FolderAttempts(game, "cfxf_smile", true, game, "cfxf_smile", gameBake: game)
                   .SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
             "use for: the expression's own face is tried once when it is the face as it is, after the bake when edited");
+        check(ExpressionUse.FolderAttempts(null, "cfxf_joy", false, game, "cfxf_smile").SequenceEqual([new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for without All races: a folder takes only the expression's own face as it is");
         check(ExpressionUse.FolderAttempts(null, "cfxf_joy", true, null, null).IsEmpty && ExpressionUse.FolderAttempts(null, "cfxf_joy", true, game, null).IsEmpty,
             "use for: a folder with neither face gets no file");
         const string vanilla = "chara/human/c0101/animation/f0001/nonresident/emot/smile.pap";
@@ -260,18 +266,22 @@ internal static partial class TmbFileFixture
             "use for: a folder whose own copy comes from the same mod or library as the saved face takes that copy first, then the carried face, then the expression's face");
         check(ExpressionUse.FolderAttempts(null, "cfxf_joy", false, game, "cfxf_smile", onSmile, ownFromSaved: true).SequenceEqual([
                 new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]) &&
-              ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile, ownFromSaved: true)
-                .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")),
-            "use for: without an own copy the carried face goes first; an edited face keeps today's attempts whoever gives its copy");
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile, ownFromSaved: true).SequenceEqual([
+                  new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: without an own copy the carried face goes first; an edit made on another file is only carried, whoever gives its copy");
         check(ExpressionUse.FolderAttempts(game, "cfxf_smile", false, game, "cfxf_smile", (game, "cfxf_smile")).SequenceEqual([
                 new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, Transfer: true), new ExpressionUse.FolderAttempt(game, "cfxf_smile", false)]),
             "use for: a carried face on the expression's own face keeps the copy as it is after it, once");
-        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile)
-                .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile")) &&
-              ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", null)
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile, gameBake: own).SequenceEqual([
+                new ExpressionUse.FolderAttempt(own, "cfxf_joy", true), new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true),
+                new ExpressionUse.FolderAttempt(game, "cfxf_smile", false, true)]),
+            "use for: an edit made on the game's own file is baked on the game's copy first, then carried, then the expression's face");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", null)
                 .SequenceEqual(ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile")),
-            "use for: an edited face, and one the same as its base (nothing to carry), keep today's attempts");
-        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", fallback: false).SequenceEqual([new ExpressionUse.FolderAttempt(own, "cfxf_joy", true)]) &&
+            "use for: a face the same as its base (nothing to carry) keeps today's attempts");
+        check(ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", fallback: false).IsEmpty &&
+              ExpressionUse.FolderAttempts(own, "cfxf_joy", true, game, "cfxf_smile", onSmile, fallback: false, gameBake: own).SequenceEqual([
+                  new ExpressionUse.FolderAttempt(own, "cfxf_joy", true), new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true)]) &&
               ExpressionUse.FolderAttempts(own, "cfxf_joy", false, game, "cfxf_smile", onSmile, ownFromSaved: true, fallback: false).SequenceEqual([
                   new ExpressionUse.FolderAttempt(own, "cfxf_joy", false), new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true)]),
             "all races: a library entry never falls back to the expression's own face");
@@ -288,6 +298,47 @@ internal static partial class TmbFileFixture
 
         check(ExpressionUse.SourcePack(own) == "emot/joy" && ExpressionUse.SourcePack(game) == null && ExpressionUse.SourcePack("chara/human/c0101/animation/f0001/nonresident/ie_0a1b2c3d.pap") == "ie_0a1b2c3d",
             "use for: the pack of the face the edit was made from, none for a resident face");
+
+        // All races into a mod: each other face folder's file goes at the saved face's path there.
+        check(ExpressionUse.FolderPath(own, 801, "f0101") == "chara/human/c0801/animation/f0101/nonresident/emot/joy.pap" &&
+              ExpressionUse.FolderPath(game, 1401, "f0002") == "chara/human/c1401/animation/f0002/resident/face.pap" &&
+              ExpressionUse.FolderPath("chara/human/c0101/animation/a0001/bt_common/emote/joy.pap", 801, "f0101") == null &&
+              ExpressionUse.FolderPath("chara/action/facial/pose/smile.tmb", 801, "f0101") == null,
+            "all races: the saved face's path in another race's face folder, resident or not; none outside a face folder");
+        var there = ExpressionUse.FolderPath(own, 801, "f0101")!;
+        check(ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there, "cfxf_joy", true), there, "cfxf_joy") &&
+              ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there, "cfxf_joy", false, Transfer: true), there, "cfxf_joy") &&
+              ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there.ToUpperInvariant(), "cfxf_joy", false), there, "cfxf_joy"),
+            "all races: a face baked, carried or copied at the saved face's path is that folder's whole file");
+        check(!ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(vanilla, "cfxf_smile", false, Transfer: true), there, "cfxf_joy") &&
+              !ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there, "cfxf_smile", false), there, "cfxf_joy") &&
+              !ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there, "cfxf_joy", false, true), there, "cfxf_joy") &&
+              !ExpressionUse.WholeFile(new ExpressionUse.FolderAttempt(there, "cfxf_joy", false), null, "cfxf_joy"),
+            "all races: a face carried onto another motion or file, or the expression's face, goes alone in a file of its own");
+        check(ExpressionUse.FolderFileBase(true, false, false, true) == ExpressionUse.FolderBase.IntoCollection &&
+              ExpressionUse.FolderFileBase(true, false, true, true) == ExpressionUse.FolderBase.AsMade &&
+              ExpressionUse.FolderFileBase(true, true, false, true) == ExpressionUse.FolderBase.AsMade,
+            "all races: a whole file made on the game's goes into the file another mod or an earlier copy gives there; made from that file, or the game's given, it is that file");
+        check(ExpressionUse.FolderFileBase(true, false, null, true) == ExpressionUse.FolderBase.Skip &&
+              ExpressionUse.FolderFileBase(true, true, null, false) == ExpressionUse.FolderBase.Skip,
+            "all races: a whole file with no file there to go into is left out");
+        check(ExpressionUse.FolderFileBase(false, false, null, false) == ExpressionUse.FolderBase.Alone &&
+              ExpressionUse.FolderFileBase(false, false, null, true) == ExpressionUse.FolderBase.Skip &&
+              ExpressionUse.FolderFileBase(false, false, false, false) == ExpressionUse.FolderBase.Skip &&
+              ExpressionUse.FolderFileBase(false, false, true, true) == ExpressionUse.FolderBase.Skip,
+            "all races: the face alone goes only where neither the collection nor the game has a file");
+        check(ExpressionUse.FolderRoute(AnimationDestination.NewMod, true, true) == ExpressionUse.FolderRouting.Added &&
+              ExpressionUse.FolderRoute(AnimationDestination.NewOption, true, true) == ExpressionUse.FolderRouting.Added,
+            "all races: a new mod or option adds every folder's file");
+        check(ExpressionUse.FolderRoute(AnimationDestination.InPlace, true, true) == ExpressionUse.FolderRouting.Output &&
+              ExpressionUse.FolderRoute(AnimationDestination.InPlace, true, false) == ExpressionUse.FolderRouting.Skip &&
+              ExpressionUse.FolderRoute(AnimationDestination.InPlace, false, false) == ExpressionUse.FolderRouting.Added,
+            "all races: in place, a path the option gives is written over, one it maps but something else plays is left out, the rest added");
+        check(ExpressionUse.RacesMessage("Face saved.", "Every race", 3, null) == "Every race" &&
+              ExpressionUse.RacesMessage("Face saved.", "Every race", 0, null) == "Face saved." &&
+              ExpressionUse.RacesMessage("Face saved.", "Every race", 2, ExpressionUse.FacelessText) == "Every race " + ExpressionUse.FacelessText &&
+              ExpressionUse.RacesMessage("Face saved.", "Every race", 0, ExpressionUse.FacelessText) == "Face saved. " + ExpressionUse.FacelessText,
+            "all races: the save says every race only when another face folder got the face, and whether some races play none");
         var files = ExpressionUse.Files("facial/pose/smile", "ie_0a1b2c3d", folders);
         check(files.SequenceEqual([
                 "chara/action/facial/pose/smile.tmb",

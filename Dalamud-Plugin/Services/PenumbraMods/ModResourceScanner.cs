@@ -86,6 +86,11 @@ internal sealed class ModResourceScanner
             !IsSafeModName(activeContext.SourceModDirectory) || contributors.Count is < 1 or > 16)
             return MaterialCoverageUnavailable();
 
+        var participantDirectories = contributors
+            .Select(item => item.Context.SourceModDirectory)
+            .Where(IsSafeModName)
+            .Select(item => item!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var required = new List<(
             MashupContributor Contributor,
             string ResourceType,
@@ -109,11 +114,20 @@ internal sealed class ModResourceScanner
                 var dependency = contributor.Context.ResourceManifest.Materials.FirstOrDefault(material =>
                     string.Equals(NormalizeModelMaterial(material.ModelMaterial), normalizedMaterial,
                         StringComparison.OrdinalIgnoreCase));
+                if (dependency is null && IsSharedBodyMaterialAlias(normalizedMaterial))
+                    continue;
                 if (dependency is null)
                     return MaterialCoverageUnavailable();
 
                 if (!IsValidMashupLocator(dependency.Resource, ".mtrl"))
                     return MaterialCoverageUnavailable();
+
+                if (IsSharedBodyMaterialAlias(normalizedMaterial) &&
+                    (!string.Equals(dependency.Resource.Kind, InstantEditImportContext.ModSource,
+                         StringComparison.OrdinalIgnoreCase) ||
+                     !IsSafeModName(dependency.Resource.SourceModDirectory) ||
+                     !participantDirectories.Contains(dependency.Resource.SourceModDirectory!)))
+                    continue;
 
                 if (string.Equals(dependency.Resource.Kind, InstantEditImportContext.ModSource,
                         StringComparison.OrdinalIgnoreCase) &&

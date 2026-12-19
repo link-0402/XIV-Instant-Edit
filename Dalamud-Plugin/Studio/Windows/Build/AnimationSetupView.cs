@@ -93,7 +93,7 @@ internal sealed class AnimationSetupView
             Large     = true,
             Selected  = _session.Selection == target,
             Issue     = worst,
-            IssueText = worst != null ? string.Join("\n", _session.Issues.Where(i => i.Target == target).Select(i => i.Message)) : null,
+            IssueText = worst != null ? PortValidator.Describe(_session.Issues.Where(i => i.Target == target)) : null,
         }, new Vector2(ImGui.GetContentRegionAvail().X, Tile.Height(large: true)));
         if (result.Clicked)
             _session.Selection = target;

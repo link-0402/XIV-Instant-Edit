@@ -61,10 +61,171 @@ internal static class FaceAsymmetryScenarios
         BrowsShareOneExtent();
         RecordsFollowTheModel();
         SharedTexturesRefusePart();
+        CrossFaceIdMaterialNames();
+        MirroredModelWithAsymmetricTextures();
         AutomationRunsEachFaceOnce();
         AutomationWriteMarksPerCollection();
         AutomationRelevantChanges();
         AutomationHashMatchesPreview();
+    }
+
+    private static void CrossFaceIdMaterialNames()
+    {
+        // A multi-face sculpt or second-clan face names f0001 materials in the .mdl while the game loads f0002 or f0102.
+        const string f1SkinMaterial = "/mt_c0801f0001_fac_a.mtrl";
+        const string f1BrowsMaterial = "/mt_c0801f0001_etc_a.mtrl";
+        var mirroredModel = FaceModelBuilder.Build(new FaceModelSpec(
+            [new FaceLodSpec([StripSpec(f1SkinMaterial, MirroredU, 1.60f), StripSpec(f1BrowsMaterial, MirroredU, 1.70f)])],
+            FaceData: false));
+        var (captured, sources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
+        var face = captured with { Bytes = mirroredModel };
+        var check = CheckParts(face, sources, FaceParts.Skin | FaceParts.Brows);
+        Require(check.Kind == FaceCheckKind.Ready && check.Plan is not null,
+            $"a face model naming f0001 materials while loading f0002 splits both skin and brows (got {check.Kind}: {check.Reason})");
+        if (check.Plan is { } plan)
+        {
+            Require(plan.Textures.Count == 5 &&
+                    plan.Textures.Take(3).All(j => j.MaterialPath == FaceMaterialPath) &&
+                    plan.Textures.Skip(3).All(j => j.MaterialPath == BrowsMaterialPath) &&
+                    Near(UOf(plan.Model, f1SkinMaterial, V(1, 1, 2)), 0.05f) &&
+                    Near(UOf(plan.Model, f1BrowsMaterial, V(1, 1, 2)), 0.05f),
+                "cross-face-id split updates both meshes and keeps the loaded f0002 material paths");
+        }
+
+        // Cross-race and second-clan internal name (c0201 f0001) on a c0801 f0102 face.
+        const string clanSkinPath = "chara/human/c0801/obj/face/f0102/material/mt_c0801f0102_fac_a.mtrl";
+        var crossRaceModel = FaceModelBuilder.Build(new FaceModelSpec(
+            [new FaceLodSpec([StripSpec("/mt_c0201f0001_fac_a.mtrl", MirroredU, 1.60f)])],
+            FaceData: false));
+        var clanFace = new NeckSeamModelInput("chara/human/c0801/obj/face/f0102/model/c0801f0102_fac.mdl", crossRaceModel,
+            [captured.Materials[0] with { GamePath = clanSkinPath }]);
+        var clanSources = new Dictionary<string, NeckSeamSource>(sources, StringComparer.OrdinalIgnoreCase)
+        {
+            [clanFace.GamePath] = ModSource(clanFace.GamePath, "Face Mod"),
+            [clanSkinPath] = ModSource(clanSkinPath, "Face Mod"),
+        };
+        var clanCheck = CheckParts(clanFace, clanSources, FaceParts.Skin);
+        Require(clanCheck.Kind == FaceCheckKind.Ready && clanCheck.Plan is { Textures.Count: 3 } clanPlan &&
+                clanPlan.Textures.All(j => j.MaterialPath == clanSkinPath),
+            $"a face model naming another race and face id matches the loaded second-clan material (got {clanCheck.Kind}: {clanCheck.Reason})");
+
+        // TexturesStillOneSide on an already split model whose internal material is f0001 while loaded as f0002.
+        var splitStrip = Strip(SplitU, 1.60f);
+        var splitF1Model = FaceModelBuilder.Build(new FaceModelSpec(
+            [new FaceLodSpec([new FaceMeshSpec(f1SkinMaterial, splitStrip.Positions.Select((p, v) => new FaceVertex(p, splitStrip.Uv1[v], Vector2.Zero, splitStrip.RightHanded[v])).ToArray(), splitStrip.Indices, [])])],
+            FaceData: false));
+        var oneSideTex = ColumnTexture(OneSide);
+        var splitFace = new NeckSeamModelInput(FaceModelPath, splitF1Model,
+            [captured.Materials[0] with { Textures = FaceTextures.ToDictionary(p => p, _ => oneSideTex, StringComparer.OrdinalIgnoreCase) }]);
+        Require(FaceAsymmetryPlanner.TexturesStillOneSide(splitFace),
+            "TexturesStillOneSide matches an f0001 mesh material to the loaded f0002 material");
+
+        // A mismatched suffix still refuses with NoMeshReason.
+        var wrongSuffixModel = FaceModelBuilder.Build(new FaceModelSpec(
+            [new FaceLodSpec([StripSpec("/mt_c0801f0001_fac_b.mtrl", MirroredU, 1.60f)])],
+            FaceData: false));
+        var wrongSuffixCheck = CheckParts(captured with { Bytes = wrongSuffixModel }, sources, FaceParts.Skin);
+        Require(wrongSuffixCheck.Kind == FaceCheckKind.Unsupported && wrongSuffixCheck.Reason == FaceUvLayout.NoMeshReason,
+            $"a different material suffix still has no face mesh (got {wrongSuffixCheck.Kind}: {wrongSuffixCheck.Reason})");
+    }
+
+    private static void MirroredModelWithAsymmetricTextures()
+    {
+        var (baseFace, baseSources) = Captured();
+        Func<int, int> splitColour16 = x => 20 + 20 * Math.Min(x, 15 - x);
+        Func<int, int> splitNormal16 = x => x >= 8 ? 40 + 20 * (x - 8) : 255 - (40 + 20 * (7 - x));
+        NeckSeamModelInput WithSkinTextures(byte[] diffuse, byte[] normal, byte[] mask)
+            => baseFace with
+            {
+                Materials =
+                [
+                    baseFace.Materials[0] with
+                    {
+                        Textures = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+                        {
+                            [FaceTextures[0]] = diffuse,
+                            [FaceTextures[1]] = normal,
+                            [FaceTextures[2]] = mask,
+                        },
+                    },
+                ],
+            };
+
+        // 1. Mirrored model + already-asymmetric 16x16 skin textures: splits the model only and leaves textures alone.
+        var splitSkin = WithSkinTextures(ColumnTexture(splitColour16, 16, 16), ColumnTexture(splitNormal16, 16, 16), ColumnTexture(splitColour16, 16, 16));
+        if (Plan(splitSkin, baseSources, "a mirrored model with asymmetric 16x16 skin textures is ready") is { } skinPlan)
+        {
+            Require(skinPlan.Textures.Count == 0, $"already-asymmetric skin textures are skipped (got {skinPlan.Textures.Count})");
+            Require(FaceUvLayout.Analyze(SkinModel.Read(skinPlan.Model).MeshesOf(FaceMaterial)).Kind == FaceLayoutKind.Asymmetric,
+                "the plan's model is split");
+            Require(skinPlan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: already asymmetric", "Duplicated 2 centre vertices"]),
+                $"changes report split model and already-asymmetric textures (got {string.Join(" | ", skinPlan.Changes)})");
+
+            var skinSources = new Dictionary<string, NeckSeamSource>(baseSources, StringComparer.OrdinalIgnoreCase);
+            foreach (var path in FaceTextures)
+                skinSources[path] = ModSource(path, "Makeup Mod");
+            var records = FaceAsymmetryPlanner.Records(skinPlan, new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase), skinSources);
+            Require(records.Count == 1 && records[0].Kind == FaceAsymmetryPlanner.ModelKind &&
+                    FaceAsymmetryPlanner.Warnings(records[0].Source, records.Skip(1).Select(r => r.Source)).Count == 0,
+                "only the model record is written and the texture mod is untouched with no cross-mod warnings");
+        }
+
+        // 2. Heavily painted 16x16 square texture and 4096x4096 header square texture are both skipped before MaxWidth/Decode.
+        Func<int, int> painted = x => 20 + x * x;
+        var paintedSquare = ColumnTexture(painted, 16, 16);
+        var hugeSquare = ColumnTexture(splitColour16, 16, 16).ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeSquare.AsSpan(8), 4096);
+        BinaryPrimitives.WriteUInt16LittleEndian(hugeSquare.AsSpan(10), 4096);
+        var squareCheck = FaceAsymmetryPlanner.Check(WithSkinTextures(paintedSquare, hugeSquare, paintedSquare), new HashSet<string>(), baseSources);
+        Require(squareCheck.Kind == FaceCheckKind.Ready && squareCheck.Plan is { Textures.Count: 0 },
+            $"painted 1:1 and 4096x4096 square skin textures are skipped without failing TooWideReason (got {squareCheck.Kind}: {squareCheck.Reason})");
+
+        // 3. Mixed skin textures: 16x16 split diffuse skipped, 8x16 one-side normal and 8x16 flat mask both widened.
+        var mixed = WithSkinTextures(ColumnTexture(splitColour16, 16, 16), ColumnTexture(OneSide, 8, 16), ColumnTexture(_ => 128, 8, 16));
+        if (Plan(mixed, baseSources, "mixed split diffuse and one-side normal/mask is ready") is { } mixedPlan)
+        {
+            Require(mixedPlan.Textures.Select(j => j.Sampler).SequenceEqual([SkinMaterial.NormalSampler, SkinMaterial.MaskSampler]) &&
+                    mixedPlan.Textures.All(j => j.Image.Width == 16 && j.Image.Height == 16),
+                "already-split 1:1 diffuse is skipped while one-side normal and flat mask widen to 16x16");
+        }
+
+        // 4. Mirrored model + already-asymmetric 8x16 (1:2) skin textures: scored asymmetric and skipped.
+        var split12 = WithSkinTextures(ColumnTexture(SplitColour, 8, 16), ColumnTexture(SplitNormal, 8, 16), ColumnTexture(SplitColour, 8, 16));
+        if (Plan(split12, baseSources, "already-asymmetric 1:2 skin textures are ready") is { } split12Plan)
+            Require(split12Plan.Textures.Count == 0, "already-asymmetric 1:2 skin textures are also skipped");
+
+        // 5-7. Mirrored brows: already-asymmetric 16x16, one-side 8x8 (1:1), and already-widened 16x8 (2:1) brow textures.
+        var (browsBase, browsSources) = BrowsCaptured(MirroredU, (BrowsMaterial, MirroredU));
+        NeckSeamModelInput WithBrowTextures(byte[] norm, byte[] mask) => browsBase with
+        {
+            Materials =
+            [
+                browsBase.Materials[0],
+                browsBase.Materials[1] with
+                {
+                    Textures = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        [BrowsTextures[0]] = norm,
+                        [BrowsTextures[1]] = mask,
+                    },
+                },
+            ],
+        };
+
+        var splitBrows = CheckParts(WithBrowTextures(ColumnTexture(splitNormal16, 16, 16), ColumnTexture(splitColour16, 16, 16)), browsSources, FaceParts.Brows);
+        Require(splitBrows.Kind == FaceCheckKind.Ready && splitBrows.Plan is { Textures.Count: 0 } splitBrowsPlan &&
+                FaceUvLayout.Analyze(SkinModel.Read(splitBrowsPlan.Model).MeshesOf(BrowsMaterial)).Kind == FaceLayoutKind.Asymmetric &&
+                splitBrowsPlan.Changes.SequenceEqual(["Brows and lashes: UVs split down the middle", "Brow textures: already asymmetric"]),
+            $"mirrored brows with asymmetric 16x16 textures split UVs only (got {splitBrows.Kind}: {string.Join(" | ", splitBrows.Plan?.Changes ?? [splitBrows.Reason])})");
+
+        var oneSideBrows = CheckParts(WithBrowTextures(ColumnTexture(OneSide, 8, 8), ColumnTexture(OneSide, 8, 8)), browsSources, FaceParts.Brows);
+        Require(oneSideBrows.Kind == FaceCheckKind.Ready && oneSideBrows.Plan is { Textures.Count: 2 } oneSideBrowsPlan &&
+                oneSideBrowsPlan.Textures.All(j => j.Image.Width == 16 && j.Image.Height == 8),
+            "mirrored brows with 1:1 one-side textures still widen both to 16x8");
+
+        var already2To1Brows = CheckParts(WithBrowTextures(ColumnTexture(painted, 16, 8), ColumnTexture(painted, 16, 8)), browsSources, FaceParts.Brows);
+        Require(already2To1Brows.Kind == FaceCheckKind.Ready && already2To1Brows.Plan is { Textures.Count: 0 },
+            "mirrored brows with 2:1 textures are treated as already split and skipped");
     }
 
     // ---- Automation -----------------------------------------------------------------------------------
@@ -168,7 +329,7 @@ internal static class FaceAsymmetryScenarios
     /// <summary>
     /// A captured face: <paramref name="model"/> (the split model by default), a fac_a material whose
     /// diffuse, normal and mask samplers read <paramref name="textures"/> (texture flags <paramref name="flags"/>),
-    /// 8x8 textures with red 40, 80 and 120, and every file from Face Mod.
+    /// 8x16 one-side textures with red 40, 80 and 120, and every file from Face Mod.
     /// </summary>
     private static (NeckSeamModelInput Face, Dictionary<string, NeckSeamSource> Sources) Captured(string[]? textures = null, ushort[]? flags = null, byte[]? model = null)
     {
@@ -179,7 +340,7 @@ internal static class FaceAsymmetryScenarios
         {
             var flag = flags?[i] ?? 0;
             BinaryPrimitives.WriteUInt16LittleEndian(material.AsSpan(18 + i * 4), flag);
-            files.TryAdd(PathRules.Dx11TexturePath(textures[i], flag), NeckSeamScenarios.Texture((byte)(40 * (i + 1)), 50, 60, 255, 8));
+            files.TryAdd(PathRules.Dx11TexturePath(textures[i], flag), ColumnTexture(_ => 40 * (i + 1), 8, 16));
         }
         var face = new NeckSeamModelInput(FaceModelPath, model ?? FaceModelBuilder.Build(SplitModel(faceData: false)),
             [new NeckSeamMaterialInput(FaceMaterialPath, material, files)]);
@@ -217,22 +378,23 @@ internal static class FaceAsymmetryScenarios
         if (Plan(face, sources, "a mirrored face with a fac_a material is ready") is not { } plan)
             return;
         Require(plan.ModelPath == FaceModelPath, "the plan names the face model");
-        Require(plan.Textures.Count == 3 && plan.Textures.All(j => j.Image.Width == 16 && j.Image.Height == 8 && j.MaterialPath == FaceMaterialPath) &&
+        Require(plan.Textures.Count == 3 && plan.Textures.All(j => j.Image.Width == 16 && j.Image.Height == 16 && j.MaterialPath == FaceMaterialPath) &&
                 plan.Textures.Select(j => j.GamePath).SequenceEqual(FaceTextures) &&
                 plan.Textures.Select(j => j.Kind).SequenceEqual(["face diffuse texture", "face normal texture", "face mask texture"]),
             "each texture becomes a job twice as wide, at its own path");
-        bool Red(FaceTextureJob job, Func<int, byte> expected) => Enumerable.Range(0, 8).All(y => Enumerable.Range(0, 16).All(x => job.Image.Rgba[(y * 16 + x) * 4] == expected(x)));
+        bool Red(FaceTextureJob job, Func<int, byte> expected) => Enumerable.Range(0, 16).All(y => Enumerable.Range(0, 16).All(x => job.Image.Rgba[(y * 16 + x) * 4] == expected(x)));
         var normal = plan.Textures.FirstOrDefault(j => j.Sampler == SkinMaterial.NormalSampler);
         var diffuse = plan.Textures.FirstOrDefault(j => j.Sampler == SkinMaterial.DiffuseSampler);
         Require(normal is not null && Red(normal, x => (byte)(x < 8 ? 255 - 80 : 80)), "the normal map's left half has red inverted");
         Require(diffuse is not null && Red(diffuse, _ => 40), "the diffuse texture's left half is a plain copy");
         Require(SkinModel.Read(plan.Model).MeshesOf(FaceMaterial).Select(m => m.Positions.Length).SequenceEqual([7, 4]), "the plan's model is the split model");
-        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 8 to 16 x 8 (base, normal, mask)", "Duplicated 2 centre vertices"]),
+        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 16 to 16 x 16 (base, normal, mask)", "Duplicated 2 centre vertices"]),
             $"the change lines name the model, the textures' sizes and the duplicates (got {string.Join(" | ", plan.Changes)})");
 
         var wide = new Dictionary<string, byte[]>(face.Materials[0].Textures, StringComparer.OrdinalIgnoreCase);
         var texture = wide[FaceTextures[1]].ToArray();
         BinaryPrimitives.WriteUInt16LittleEndian(texture.AsSpan(8), 3000);
+        BinaryPrimitives.WriteUInt16LittleEndian(texture.AsSpan(10), 6000);
         wide[FaceTextures[1]] = texture;
         var refused = FaceAsymmetryPlanner.Check(face with { Materials = [face.Materials[0] with { Textures = wide }] }, new HashSet<string>(), sources);
         Require(refused.Kind == FaceCheckKind.Unsupported && refused.Reason == "The face textures would be wider than 4096.",
@@ -482,7 +644,7 @@ internal static class FaceAsymmetryScenarios
         Require(Near(UOf(plan.Model, BrowsMaterial, V(0, 1, 2)), 0.95f) && Near(UOf(plan.Model, BrowsMaterial, V(1, 1, 2)), 0.05f) &&
                 Near(UOf(plan.Model, FaceMaterial, V(1, 1, 2)), 0.05f),
             "the brows' and the skin's sides each move to their own half");
-        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 8 to 16 x 8 (base, normal, mask)",
+        Require(plan.Changes.SequenceEqual(["Face model: UVs split down the middle", "Face textures: 8 x 16 to 16 x 16 (base, normal, mask)",
                 "Brows and lashes: UVs split down the middle", "Brow textures: 8 x 8 to 16 x 8 (normal, mask)"]),
             $"the change lines name each part (got {string.Join(" | ", plan.Changes)})");
 

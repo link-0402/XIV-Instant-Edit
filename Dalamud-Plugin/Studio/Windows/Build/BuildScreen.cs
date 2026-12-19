@@ -196,12 +196,9 @@ internal sealed class BuildScreen
 
         // Issues
         ImGui.SameLine(0, Theme.S(18));
-        int errors = 0, warnings = 0;
-        foreach (var issue in _page.Issues)
-        {
-            if (issue.Severity == Severity.Error) errors++;
-            else if (issue.Severity == Severity.Warning) warnings++;
-        }
+        // Counted as the list shows them: one problem on many models is one line.
+        int errors   = PortValidator.Count(_page.Issues, Severity.Error);
+        int warnings = PortValidator.Count(_page.Issues, Severity.Warning);
 
         var issueColor = errors > 0 ? Theme.Bad : warnings > 0 ? Theme.Warn : Theme.Good;
         var issueIcon  = errors > 0 ? FontAwesomeIcon.TimesCircle : warnings > 0 ? FontAwesomeIcon.ExclamationTriangle : FontAwesomeIcon.CheckCircle;

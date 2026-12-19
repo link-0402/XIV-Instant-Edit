@@ -482,7 +482,7 @@ internal sealed class SetupNodes
             : null;
         var accent = card.Origin == NodeOrigin.Here ? Theme.Accent : (System.Numerics.Vector4?)null;
         var worst = card.Origin is not (NodeOrigin.Elsewhere or NodeOrigin.Beneath) ? PortValidator.WorstUnder(_session.Issues, target) : null;
-        var issueText = worst != null ? string.Join("\n", _session.Issues.Where(issue => issue.Target.IsWithin(target)).Select(issue => issue.Message)) : null;
+        var issueText = worst != null ? PortValidator.Describe(_session.Issues.Where(issue => issue.Target.IsWithin(target))) : null;
         var variantFile = SetupSceneBuilder.VariantFileOf(card, _session);
         // In an option the first node of an item that goes where the item goes drags the whole item to another option.
         Action? drag = item == null && card.Origin == NodeOrigin.Here && variantFile == null && scene.Tops.Contains(card.Id)

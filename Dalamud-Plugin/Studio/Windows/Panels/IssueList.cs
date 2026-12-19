@@ -31,16 +31,18 @@ internal static class IssueList
         }
 
         bool clicked = false;
-        for (int i = 0; i < shown.Count; i++)
+        // One row per line: the same problem on many models is said once, and goes to the first of them.
+        var lines = PortValidator.Lines(shown);
+        for (int i = 0; i < lines.Count; i++)
         {
-            var issue = shown[i];
+            var (issue, text, count) = lines[i];
             ImGui.PushID(i);
 
             Lu.Icon(IconFor(issue.Severity), LocalWidgets.SeverityColor(issue.Severity));
             ImGui.SameLine();
 
             // A problem with a clear remedy offers it before its text, so the row stays one click target.
-            if (issue.Fix is { } fix)
+            if (count == 1 && issue.Fix is { } fix)
             {
                 if (ImGui.SmallButton("Fix"))
                     fix.Apply();
@@ -48,7 +50,7 @@ internal static class IssueList
                 ImGui.SameLine();
             }
 
-            if (ImGui.Selectable($"{issue.Message}##issue", false, ImGuiSelectableFlags.None))
+            if (ImGui.Selectable($"{text}##issue", false, ImGuiSelectableFlags.None))
             {
                 focus(issue.Target);
                 clicked = true;
@@ -97,7 +99,6 @@ internal static class IssueList
         }
 
         Lu.Icon(IconFor(worst.Value.Severity), LocalWidgets.SeverityColor(worst.Value.Severity));
-        var all = issues.Where(i => i.Target == target).Select(i => i.Message);
-        Lu.Tooltip(string.Join("\n", all));
+        Lu.Tooltip(PortValidator.Describe(issues.Where(i => i.Target == target)));
     }
 }

@@ -646,7 +646,10 @@ internal sealed class LivePage : IScreenPage
     {
         var view = (StudioView)id;
         if (view == StudioView.Resources)
-            DrawBadge(_session.Issues.Where(i => i.Target.Kind == TargetKind.Resource).Select(i => i.Severity));
+        {
+            var resources = _session.Issues.Where(i => i.Target.Kind == TargetKind.Resource).ToList();
+            BuildScreen.DrawCountBadge(PortValidator.Count(resources, Severity.Error), PortValidator.Count(resources, Severity.Warning));
+        }
         else if (view == StudioView.Check && _editor.Check is { Report: { } report, IsStale: false })
             DrawBadge(report.Findings.Select(f => f.Severity));
     }

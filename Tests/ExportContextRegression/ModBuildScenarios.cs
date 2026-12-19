@@ -40,6 +40,8 @@ internal static class ModBuildScenarios
         StashRowsAreMarkedByKind();
         SamePathInAnotherOptionIsNoConflict();      // models-3
         DuplicateGroupAndOptionNames();
+        SkinAndKeptMaterialsAreLeftOnPurpose();
+        RepeatedIssuesAreSaidOnce();
         ConfirmationsFollowTheirMaterial();
         FolderNamesWindowsCanStore();               // writers-7
         VanillaModelsCanBeSwitchedOff();
@@ -1909,6 +1911,63 @@ internal static class ModBuildScenarios
 
         Require(PortValidator.NameTaken(colour.Options.Select(o => o.Name), "red ") && !PortValidator.NameTaken(colour.Options.Select(o => o.Name), "Green"),
             "a rename to a taken name is refused in any case and with spaces around it");
+    }
+
+    /// <summary>Gear meshes on the wearer's skin, and meshes the user set to Keep, keep their own material without a warning.</summary>
+    private static void SkinAndKeptMaterialsAreLeftOnPurpose()
+    {
+        Require(MaterialNaming.IsSkinMaterial("/mt_c0101b0001_b.mtrl") && MaterialNaming.IsSkinMaterial("mt_c1401b0001_bibo.mtrl")
+                && MaterialNaming.IsSkinMaterial("mt_c0201b0001_a"),
+            "body skin material names are skin, with or without the slash and .mtrl");
+        Require(!MaterialNaming.IsSkinMaterial("/mt_c0101e0666_top_a.mtrl"), "a gear material name is not skin");
+
+        Require(ModelMaterialLinks.LeftOnPurpose(ModelMaterialLinks.Auto, "/mt_c0101b0001_b.mtrl"), "a mesh on the wearer's skin is left on purpose");
+        Require(ModelMaterialLinks.LeftOnPurpose(ModelMaterialLinks.Keep, "/mt_c0101e0666_top_a.mtrl"), "a mesh set to Keep is left on purpose");
+        Require(!ModelMaterialLinks.LeftOnPurpose(ModelMaterialLinks.Auto, "/mt_c0101e0666_top_a.mtrl"),
+            "a mesh left on another item's material on Automatic is not");
+
+        // Automatic never puts a skin mesh on one of the item's materials, and skin takes no position from the meshes after it.
+        string[] meshes = ["/mt_c0101b0001_b.mtrl", "/mt_c0101e0666_top_x.mtrl", "/mt_c0101b0001_a.mtrl", "/mt_c0101e0666_top_y.mtrl"];
+        string[] written = ["/mt_c0101e6000_top_a.mtrl", "/mt_c0101e6000_top_b.mtrl"];
+        Require(ModelMaterialLinks.Plan(meshes, null, written) is [null, "/mt_c0101e6000_top_a.mtrl", null, "/mt_c0101e6000_top_b.mtrl"],
+            $"skin meshes keep the skin on Automatic ({string.Join(", ", ModelMaterialLinks.Plan(meshes, null, written))})");
+        Require(ModelMaterialLinks.Plan(["/mt_c0101b0001_a.mtrl"], null, ["/mt_c0101b0001_a.mtrl"]) is ["/mt_c0101b0001_a.mtrl"],
+            "an item material named like the skin still takes it by name");
+        Require(InstantEdit.Studio.Services.Stash.MaterialFit.NeededNames(meshes).SequenceEqual(["/mt_c0101e0666_top_x.mtrl", "/mt_c0101e0666_top_y.mtrl"]),
+            "fitting materials to a model makes none for its skin");
+    }
+
+    /// <summary>The same problem on many models is one line in the lists and tooltips; a problem with a fix keeps its own.</summary>
+    private static void RepeatedIssuesAreSaidOnce()
+    {
+        var item = new PortItem(new GearSubject(new GameDataService.GameItem { RowId = 1, Name = "Top", ModelId = 6000, Slot = EquipSlot.Body }));
+        Target Model(int i) => new(TargetKind.Model, item.Key, i);
+
+        var lines = PortValidator.Lines([
+            new(Severity.Warning, Model(0), "Top / Midlander (Male): mesh 1 of a.mdl", Summary: "Top: meshes on a material"),
+            new(Severity.Warning, Model(1), "Top / Elezen (Male): mesh 1 of b.mdl", Summary: "Top: meshes on a material"),
+        ]);
+        Require(lines.Count == 1 && lines[0].Count == 2 && lines[0].Text.EndsWith("(2 models)") && lines[0].First.Target == Model(0),
+            "two models with one summary are one line that goes to the first");
+
+        lines = PortValidator.Lines([new(Severity.Info, Model(0), "Same."), new(Severity.Info, Model(1), "Same.")]);
+        Require(lines.Count == 1 && lines[0].Text == "Same.", "an identical message is said once");
+
+        Require(PortValidator.Lines([new(Severity.Warning, Model(0), "Only one.", Summary: "Top: one")])[0].Text == "Only one.",
+            "a lone issue keeps its own message");
+
+        var fix = new PortFix("Fix it.", () => { });
+        lines = PortValidator.Lines([new(Severity.Warning, Model(0), "Fixable.", fix), new(Severity.Warning, Model(1), "Fixable.", fix)]);
+        Require(lines.Count == 2 && lines.All(l => l.Count == 1), "issues with a fix never merge");
+
+        Require(PortValidator.Lines([new(Severity.Warning, Model(0), "Same."), new(Severity.Error, Model(0), "Same.")]).Count == 2,
+            "issues of different severities stay apart");
+
+        var many = Enumerable.Range(0, 15).Select(i => new PortIssue(Severity.Warning, Model(i), $"Problem {i}.")).ToList();
+        var text = PortValidator.Describe(many, max: 12);
+        Require(text.Split('\n').Length == 13 && text.EndsWith("And 3 more.") && !text.Contains("..."),
+            "a long tooltip shows the first lines and says how many more");
+        Require(PortValidator.Count(many.Concat(many), Severity.Warning) == 15, "counts follow the lines");
     }
 
     /// <summary>Remove, preset and paste confirmations find their material again by reference when confirmed.</summary>

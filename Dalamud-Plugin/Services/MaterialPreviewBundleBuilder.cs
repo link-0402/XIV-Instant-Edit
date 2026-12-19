@@ -63,6 +63,12 @@ public sealed partial class MaterialPreviewBundleBuilder
     private static readonly Regex ShiftedSkinMaterialName = new(
         @"^mt_c\d{4}(?<kind>[fb])\d{2}(?<id>\d{2})(?<rest>.*\.mtrl)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex FaceModelPath = new(
+        @"^chara/human/c\d{4}/obj/face/f\d{4}/",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex FaceMaterialName = new(
+        @"^mt_c\d{4}f\d{4}(?<rest>_.+\.mtrl)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private readonly IDataManager _data;
     private readonly IPluginLog _log;
@@ -794,6 +800,17 @@ public sealed partial class MaterialPreviewBundleBuilder
                 return shiftedCandidates[0];
         }
 
+        // FFXIV's face slot overwrites race and face id digits, so a multi-face sculpt or second-clan
+        // face can load under any face id while keeping the material's suffix (_fac_a.mtrl, _etc_a.mtrl).
+        if (FaceModelPath.IsMatch(NormaliseGamePath(modelGamePath)) && FaceMaterialSuffix(fileName) is { } faceSuffix)
+        {
+            var faceCandidates = resources.Keys
+                .Where(path => string.Equals(FaceMaterialSuffix(FileName(path)), faceSuffix, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            if (faceCandidates.Length == 1 && resources[faceCandidates[0]].Count == 1)
+                return faceCandidates[0];
+        }
+
         var fallback = DeriveMaterialPath(modelGamePath, modelMaterial);
         if (!IsSafeGameResourcePath(fallback, ".mtrl"))
             return null;
@@ -815,6 +832,12 @@ public sealed partial class MaterialPreviewBundleBuilder
     {
         var match = ShiftedSkinMaterialName.Match(fileName);
         return match.Success ? match.Groups["kind"].Value + match.Groups["id"].Value + match.Groups["rest"].Value : null;
+    }
+
+    private static string? FaceMaterialSuffix(string fileName)
+    {
+        var match = FaceMaterialName.Match(fileName);
+        return match.Success ? match.Groups["rest"].Value : null;
     }
 
     private async Task<byte[]?> ReadResourceAsync(

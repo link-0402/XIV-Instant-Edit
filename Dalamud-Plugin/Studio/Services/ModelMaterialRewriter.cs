@@ -229,22 +229,76 @@ public static class ModelMaterialRewriter
     }
 
     /// <summary>
+    /// Returns the file with each bone name mapped through <paramref name="rename"/> (null or equal leaves it alone).
+    /// Returns the input unchanged when nothing needs rewriting.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The file is not a model this can read.</exception>
+    public static byte[] RewriteBones(byte[] data, Func<string, string?> rename)
+    {
+        var mdl = Parse(data);
+
+        var bones = (string[])mdl.Bones.Clone();
+        bool changed = false;
+        for (int i = 0; i < bones.Length; i++)
+        {
+            var name = rename(bones[i]);
+            if (string.IsNullOrEmpty(name) || string.Equals(name, bones[i], StringComparison.Ordinal))
+                continue;
+            bones[i] = name;
+            changed = true;
+        }
+
+        var elementParents = (string[])mdl.ElementParentBones.Clone();
+        for (int i = 0; i < elementParents.Length; i++)
+        {
+            var name = rename(elementParents[i]);
+            if (string.IsNullOrEmpty(name) || string.Equals(name, elementParents[i], StringComparison.Ordinal))
+                continue;
+            elementParents[i] = name;
+            changed = true;
+        }
+
+        return changed ? Write(data, mdl, mdl.Materials, mdl.MeshMaterials, bones, elementParents) : data;
+    }
+
+    /// <summary>
     /// Writes the file with <paramref name="materials"/> as its material slots (the same count, or
     /// more — new slots go at the end of the table) and <paramref name="meshMaterials"/> as each
     /// mesh's slot.
     /// </summary>
-    private static byte[] Write(byte[] data, ModelLayout mdl, string[] materials, ushort[] meshMaterials)
+    private static byte[] Write(byte[] data, ModelLayout mdl, string[] materials, ushort[] meshMaterials,
+        string[]? bones = null, string[]? elementParents = null)
     {
         if (materials.Length < mdl.Materials.Length || materials.Length > ushort.MaxValue)
             throw new InvalidDataException("cannot rewrite model to that many material slots");
 
+        bones ??= mdl.Bones;
+        elementParents ??= mdl.ElementParentBones;
+
         // ── The string block, laid out the way the game's own files are ──────
         var blob = new List<byte>();
         var attributeOffsets = Append(blob, mdl.Attributes);
-        var boneOffsets      = Append(blob, mdl.Bones);
+        var boneOffsets      = Append(blob, bones);
         var materialOffsets  = Append(blob, materials);
         var shapeOffsets     = Append(blob, mdl.ShapeNames);
-        int stringCount = mdl.Attributes.Length + mdl.Bones.Length + materials.Length + mdl.ShapeNames.Length;
+        int stringCount = mdl.Attributes.Length + bones.Length + materials.Length + mdl.ShapeNames.Length;
+
+        var elementParentOffsets = new uint[elementParents.Length];
+        for (int i = 0; i < elementParents.Length; i++)
+        {
+            int match = Array.IndexOf(bones, elementParents[i]);
+            if (match >= 0)
+            {
+                elementParentOffsets[i] = boneOffsets[match];
+            }
+            else
+            {
+                elementParentOffsets[i] = (uint)blob.Count;
+                blob.AddRange(Encoding.UTF8.GetBytes(elementParents[i]));
+                blob.Add(0);
+                stringCount++;
+            }
+        }
 
         // New slots each add an entry to the material offset table, which sits inside the model data.
         int grown = (materials.Length - mdl.Materials.Length) * 4;
@@ -290,6 +344,9 @@ public static class ModelMaterialRewriter
             Shift(result, at + LodIndexDataOffset, delta);
         }
 
+        for (int i = 0; i < elementParentOffsets.Length; i++)
+            WriteU32(result, mdl.ElementIdsPos + head + i * ElementIdStructSize + 4, elementParentOffsets[i]);
+
         for (int m = 0; m < meshMaterials.Length; m++)
             WriteU16(result, mdl.MeshesPos + head + m * MeshStructSize + MeshMaterialIndex, meshMaterials[m]);
 
@@ -327,6 +384,7 @@ public static class ModelMaterialRewriter
         public int  StringCount;
         public byte[] StringData = Array.Empty<byte>();
         public long ModelDataPos;
+        public long ElementIdsPos;
         public long LodsPos;
         public long AttributeOffsetsPos;
         public long MaterialOffsetsPos;
@@ -350,8 +408,9 @@ public static class ModelMaterialRewriter
         /// <summary>The raw offsets the material table holds, for resolving them as the game does.</summary>
         public uint[] MaterialOffsets = Array.Empty<uint>();
 
-        public string[] Bones      = Array.Empty<string>();
-        public string[] ShapeNames = Array.Empty<string>();
+        public string[] Bones              = Array.Empty<string>();
+        public string[] ElementParentBones = Array.Empty<string>();
+        public string[] ShapeNames         = Array.Empty<string>();
     }
 
     private static ModelLayout Parse(byte[] data)
@@ -410,7 +469,14 @@ public static class ModelMaterialRewriter
             br.ReadBytes(4);                    // Unknown8/9
             br.ReadBytes(6);                    // Padding
 
-            ms.Position += elementIdCount * (long)ElementIdStructSize;
+            long elementIdsPos = ms.Position;
+            var elementParentBones = new string[elementIdCount];
+            for (int i = 0; i < elementIdCount; i++)
+            {
+                ms.Position = elementIdsPos + i * (long)ElementIdStructSize + 4;
+                elementParentBones[i] = ReadCString(strings, br.ReadUInt32());
+            }
+            ms.Position = elementIdsPos + elementIdCount * (long)ElementIdStructSize;
             long lodsPos = ms.Position;
             ushort lod0MeshIndex = br.ReadUInt16();
             ushort lod0MeshCount = br.ReadUInt16();
@@ -472,6 +538,7 @@ public static class ModelMaterialRewriter
                 StringCount         = stringCount,
                 StringData          = strings,
                 ModelDataPos        = modelDataPos,
+                ElementIdsPos       = elementIdsPos,
                 LodsPos             = lodsPos,
                 AttributeOffsetsPos = attributeOffsetsPos,
                 MaterialOffsetsPos  = materialOffsetsPos,
@@ -486,6 +553,7 @@ public static class ModelMaterialRewriter
                 Materials           = materials,
                 MaterialOffsets     = materialOffsets,
                 Bones               = bones,
+                ElementParentBones  = elementParentBones,
                 ShapeNames          = shapeNames,
             };
         }

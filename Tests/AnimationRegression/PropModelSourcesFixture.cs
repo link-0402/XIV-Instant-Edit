@@ -284,6 +284,20 @@ internal static partial class PropModelSourcesFixture
             "a gear model skinned to n_root alone is a single-bone prop");
         check(PropModelSources.Classify(ring, bending, hand) == PropModelKind.Bends,
             "a model whose bones the actor all has bends");
+        var minion = Mdl(["n_body_a"], "/mt_m8058b0001_b.mtrl");
+        check(PropModelSources.Classify("chara/monster/m8058/obj/body/b0001/model/m8058b0001.mdl", minion, hand) == PropModelKind.SingleBone &&
+              PropModelSources.Qualifies("chara/monster/m8058/obj/body/b0001/model/m8058b0001.mdl", minion),
+            "a single-bone model whose lone bone the actor lacks is a single-bone prop");
+        check(PropModelSources.Classify(ring, Mdl(["nf_handprop_a_l"]), hand) == PropModelKind.Bends,
+            "a single-bone model whose lone bone the actor has still bends");
+        check(PropModelSources.Classify(ring, Mdl(["n_root", "n_body_a"]), hand) == PropModelKind.Unusable,
+            "a multi-bone model with a bone the actor lacks stays unusable");
+        var rerooted = PropModelSources.RerootSingleBone(minion);
+        check(PropModelSources.ModelBones(rerooted).SequenceEqual(["n_root"]) &&
+              ModelMaterialRewriter.ReadMaterialsStrict(rerooted).SequenceEqual(["/mt_m8058b0001_b.mtrl"]) &&
+              ReferenceEquals(PropModelSources.RerootSingleBone(rooted), rooted) &&
+              ReferenceEquals(PropModelSources.RerootSingleBone(bending), bending),
+            "RerootSingleBone renames a lone non-root bone to n_root without losing materials, and leaves rooted or multi-bone models untouched");
         check(PropModelSources.Classify(ring, bending, ImmutableHashSet.Create("nf_handprop_a_l")) == PropModelKind.Unusable &&
               PropModelSources.Classify(ring, bending, none) == PropModelKind.Unusable &&
               !PropModelSources.Qualifies(ring, bending),
@@ -336,6 +350,7 @@ internal static partial class PropModelSourcesFixture
         BitConverter.TryWriteBytes(header.AsSpan(12, 2), (ushort)names.Length);
         BitConverter.TryWriteBytes(header.AsSpan(14, 2), (ushort)1);
         header[22] = (byte)lods;
+        BitConverter.TryWriteBytes(header.AsSpan(44, 2), (ushort)bones.Length);
         writer.Write(header);
         writer.Write(new byte[3 * 60]);
         writer.Write(new byte[meshes * 36]);
@@ -623,6 +638,19 @@ internal static partial class PropModelSourcesFixture
                   copy.Aliases.All(pair => flat[pair.Key].SequenceEqual(copy.Files[pair.Value])) &&
                   copy.Files.All(pair => flat[pair.Key].SequenceEqual(pair.Value)),
                 "Flatten has the files and each alias with its target's bytes");
+
+            var minionMdl = Mdl(["n_body_a"], "/mt_a.mtrl");
+            var minionCopy = PropCopies.Build(source, path => path.EndsWith(".mdl", StringComparison.Ordinal) ? minionMdl : game(path));
+            check(PropModelSources.ModelBones(minionCopy.Files[CopyRoot + "model/w9001b9000.mdl"]).SequenceEqual(["n_root"]),
+                "PropCopies.Build reroots a single-bone non-weapon model onto n_root");
+            var slotSource = source with { Slot = new GearPropSlot(1912, 1, "test") };
+            var slotCopy = PropCopies.Build(slotSource, path => path.EndsWith(".mdl", StringComparison.Ordinal) ? minionMdl : game(path));
+            check(PropModelSources.ModelBones(slotCopy.Files[CopyRoot + "model/w9001b9000.mdl"]).SequenceEqual(["n_body_a"]),
+                "PropCopies.Build does not reroot a bending prop on a game prop slot");
+            var weaponSource = source with { SourceModel = "chara/weapon/w0528/obj/body/b0016/model/w0528b0016.mdl" };
+            var weaponCopy = PropCopies.Build(weaponSource, path => path.EndsWith(".mdl", StringComparison.Ordinal) ? minionMdl : game(path));
+            check(PropModelSources.ModelBones(weaponCopy.Files[CopyRoot + "model/w9001b9000.mdl"]).SequenceEqual(["n_body_a"]),
+                "PropCopies.Build does not reroot a weapon model");
 
             var gone = source with { Files = files.SetItem(CopyRoot + "texture/same.tex", "file:" + Path.Combine(dir, "deleted.tex")) };
             try

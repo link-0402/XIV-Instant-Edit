@@ -177,15 +177,25 @@ internal static class ModelMaterialLinks
     /// </summary>
     private static readonly string[] SharedFeatureNameParts = { "bibo", "pube", "pierc" };
 
-    /// <summary>Whether a mesh part's own material name names one of the shared groups above.</summary>
+    /// <summary>
+    /// Whether a mesh part's own material name names one of the shared groups above, or the wearer's skin
+    /// (mt_c0101b0001_a), which the game hands to whoever wears the model.
+    /// </summary>
     public static bool IsSharedFeature(string referenced)
     {
         var name = Normalize(referenced);
         foreach (var part in SharedFeatureNameParts)
             if (name.Contains(part, StringComparison.OrdinalIgnoreCase))
                 return true;
-        return false;
+        return MaterialNaming.IsSkinMaterial(name);
     }
+
+    /// <summary>
+    /// Whether a mesh part keeping its own material is meant to: the user picked Keep (the mod reader stores it for
+    /// materials the mod doesn't carry), or it names a shared body group or the wearer's skin.
+    /// </summary>
+    public static bool LeftOnPurpose(int stored, string referenced)
+        => stored == Keep || IsSharedFeature(referenced);
 
     /// <summary>
     /// The material a slot ends up on: an index into the item's materials, or <see cref="Keep"/>.

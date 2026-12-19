@@ -133,6 +133,7 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
         Selection = target;
         GoToView(target.View);
         _reveal = target;
+        RevealRequest++;
     }
 
     /// <summary>
@@ -181,7 +182,10 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
             return;
         Selection = resolved;
         if (_reveal == pending)
+        {
             _reveal = resolved;
+            RevealRequest++;
+        }
     }
 
     /// <summary>The resource graph of the open mod, as last built (kept current every frame).</summary>
@@ -189,6 +193,9 @@ internal sealed class ModSession : ISetUpSession, IItemShelf
 
     /// <summary>The target a focus request asked to bring into view, until a view takes it.</summary>
     public Target? PendingReveal => _reveal;
+
+    /// <summary>Goes up with every reveal asked for, so a list that scrolls to it without taking it scrolls once per request.</summary>
+    public int RevealRequest { get; private set; }
 
     /// <summary>True once for the row that <see cref="Focus"/> asked to bring into view.</summary>
     public bool TakeScrollRequest(Target row)

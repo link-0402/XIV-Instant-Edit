@@ -64,10 +64,15 @@ internal static class BodySeamScenarios
                 "/mt_c1301f0001_fac_a.mtrl") is null,
             "skin seams: two shifted ids match neither");
         Require(NeckSeamAnalyzer.MaterialFor(Model(faceModel, "chara/human/c1301/obj/face/f0102/material/mt_c1301f0102_fac_a.mtrl"),
-                "/mt_c1301f0001_fac_a.mtrl") is null &&
+                "/mt_c1301f0001_fac_a.mtrl")?.GamePath == "chara/human/c1301/obj/face/f0102/material/mt_c1301f0102_fac_a.mtrl" &&
+                NeckSeamAnalyzer.MaterialFor(Model("chara/human/c0801/obj/face/f0002/model/c0801f0002_fac.mdl",
+                    "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl"),
+                    "/mt_c0801f0001_fac_a.mtrl")?.GamePath == "chara/human/c0801/obj/face/f0002/material/mt_c0801f0002_fac_a.mtrl" &&
                 NeckSeamAnalyzer.MaterialFor(Model(faceModel, "chara/human/c1301/obj/face/f0101/material/mt_c1301f0101_fac_b.mtrl"),
-                "/mt_c1301f0001_fac_a.mtrl") is null,
-            "skin seams: a shifted id still needs the same face number and suffix");
+                "/mt_c1301f0001_fac_a.mtrl") is null &&
+                NeckSeamAnalyzer.MaterialFor(Model(TopPath, "chara/human/c1301/obj/body/b0102/material/v0001/mt_c1301b0102_b.mtrl"),
+                "/mt_c0101b0001_b.mtrl") is null,
+            "skin seams: a face model matches any single loaded face material with the same suffix, while a body model still requires matching last two digits");
     }
 
     // ---- Textures ------------------------------------------------------------------------------------

@@ -113,7 +113,7 @@ internal sealed class MashupService
 
             var modelBytes = await File.ReadAllBytesAsync(exportedFile).ConfigureAwait(false);
             var prepared = await PrepareMashupAsync(
-                activeContext, contributors, plan, modelBytes, exportId, bundleExternalDependencies)
+                activeContext, contributors, plan, modelBytes, exportId, bundleExternalDependencies, activeTarget)
                 .ConfigureAwait(false);
             if (prepared.Error is not null)
                 return new ExportResult(false, prepared.Code, prepared.Error);
@@ -312,8 +312,14 @@ internal sealed class MashupService
         MashupPlanResult plan,
         byte[] modelBytes,
         string exportId,
-        bool bundleExternalDependencies)
+        bool bundleExternalDependencies,
+        SourceModTarget? activeTarget = null)
     {
+        var existingActivePaths = activeTarget is not null
+            ? ModOptionGroups.AllGamePaths(activeTarget.Folder)
+            : new HashSet<string>(StringComparer.Ordinal);
+        bool ReusedFromActiveMod(SourceResourceLocator locator, string targetGamePath)
+            => ShouldReuseActiveModFile(activeTarget?.Directory, existingActivePaths, locator, targetGamePath);
         var expectedAliases = plan.Assignments
             .Select(item => NormalizeModelMaterial(item.Alias))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -335,10 +341,22 @@ internal sealed class MashupService
 
         foreach (var assignment in plan.Assignments)
         {
-            if (assignment.PassThrough)
-                continue;   // a shared body material the wearer's body mod provides
             var contributor = contributors.FirstOrDefault(item =>
                 string.Equals(item.Context.ContextId, assignment.ContextId, StringComparison.Ordinal));
+            if (assignment.PassThrough)
+            {
+                // Keep external pass-through mods listed in RequiredExternalMods / descriptions.
+                var passThroughDependency = contributor?.Context.ResourceManifest?.Materials.FirstOrDefault(material =>
+                    string.Equals(NormalizeModelMaterial(material.ModelMaterial), assignment.ModelMaterial,
+                        StringComparison.OrdinalIgnoreCase));
+                if (passThroughDependency is not null)
+                {
+                    AddExternalMashupDirectory(passThroughDependency.Resource, participantDirectories, externalDirectories);
+                    foreach (var texture in passThroughDependency.Textures)
+                        AddExternalMashupDirectory(texture.Resource, participantDirectories, externalDirectories);
+                }
+                continue;
+            }
             if (contributor is null)
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupPlanMismatch,
                     "The material plan references an unknown model.");
@@ -381,13 +399,21 @@ internal sealed class MashupService
         var texturePhysicalByHash = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var textureHashByGamePath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         // Unbundled textures stay at their game paths (vanilla or external files the
-        // materials keep loading), so a retargeted texture must not claim those paths.
+        // materials keep loading), and active-mod textures already mapped in the target
+        // mod stay under the target mod's existing options, so a retargeted texture must
+        // not claim those paths.
         foreach (var entry in materialEntries)
             foreach (var texture in entry.Material.Textures)
                 if (!ShouldBundleMashupDependency(
-                        participantDirectories, texture.Resource, entry.BundleExternalDependencies))
+                        participantDirectories, texture.Resource, entry.BundleExternalDependencies) ||
+                    ReusedFromActiveMod(texture.Resource, texture.EffectiveGamePath))
                     textureHashByGamePath.TryAdd(
                         NormalizeGamePath(texture.EffectiveGamePath), texture.Resource.Sha256.ToLowerInvariant());
+        // Reserve every other path already mapped by the active mod (alternate options, color groups, etc.)
+        // so retargeted incoming textures cannot silently shadow files outside the active manifest.
+        foreach (var activePath in existingActivePaths)
+            if (activePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase))
+                textureHashByGamePath.TryAdd(activePath, "<active-mod>");
 
         async Task<string?> BundleTextureAtOriginalPathAsync(TextureDependency texture)
         {
@@ -449,6 +475,25 @@ internal sealed class MashupService
                 continue;
             }
 
+            // When saving into the active mod, keep the mod's own material and textures under
+            // its existing options (such as color groups) instead of re-mapping copies at higher
+            // priority in the new mashup group.
+            if (ReusedFromActiveMod(entry.Material.Resource, entry.Assignment.GamePath) &&
+                entry.Material.Textures.All(texture =>
+                    !ShouldBundleMashupDependency(
+                        participantDirectories, texture.Resource, entry.BundleExternalDependencies) ||
+                    ReusedFromActiveMod(texture.Resource, texture.EffectiveGamePath)))
+            {
+                preparedEntries.Add(new PreparedMashupEntry(
+                    entry.Contributor,
+                    entry.Material,
+                    entry.Assignment,
+                    entry.BundleExternalDependencies,
+                    null,
+                    new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)));
+                continue;
+            }
+
             var materialBytes = await ReadManifestResourceAsync(entry.Material.Resource).ConfigureAwait(false);
             if (materialBytes is null)
                 return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [], ResultCode.MashupSourceChanged,
@@ -465,10 +510,15 @@ internal sealed class MashupService
                     .Where(item => ShouldBundleMashupDependency(
                         participantDirectories, item.Texture.Resource, entry.BundleExternalDependencies))
                     .ToArray();
+                if (owned.Length > 0 && owned.Length == storedGroup.Count() &&
+                    owned.All(item => ReusedFromActiveMod(item.Texture.Resource, item.Texture.EffectiveGamePath)))
+                    continue;
                 if (owned.Length != storedGroup.Count())
                 {
                     foreach (var item in owned)
                     {
+                        if (ReusedFromActiveMod(item.Texture.Resource, item.Texture.EffectiveGamePath))
+                            continue;
                         var textureError = await BundleTextureAtOriginalPathAsync(item.Texture).ConfigureAwait(false);
                         if (textureError is not null)
                             return new PreparedMashup(modelBytes, files, mappings, fileSwaps, [],
@@ -603,6 +653,22 @@ internal sealed class MashupService
             externalDirectories.Add(locator.SourceModDirectory!);
     }
 
+    internal static bool ShouldReuseActiveModFile(
+        string? activeModDirectory,
+        IReadOnlySet<string> existingActivePaths,
+        SourceResourceLocator locator,
+        string targetGamePath)
+    {
+        if (string.IsNullOrWhiteSpace(activeModDirectory) ||
+            !string.Equals(locator.Kind, InstantEditImportContext.ModSource, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(locator.SourceModDirectory, activeModDirectory, StringComparison.OrdinalIgnoreCase))
+            return false;
+        var normalizedTarget = NormalizeGamePath(targetGamePath);
+        return string.Equals(NormalizeGamePath(locator.GamePath), normalizedTarget,
+                   StringComparison.OrdinalIgnoreCase) &&
+               existingActivePaths.Contains(normalizedTarget.ToLowerInvariant());
+    }
+
     internal static bool ShouldBundleMashupDependency(
         IReadOnlySet<string> participantDirectories,
         SourceResourceLocator locator,
@@ -727,7 +793,7 @@ internal sealed class MashupService
                 actualName,
                 prepared.Mappings,
                 description,
-                activeContext.ResourceManifest?.Manipulations,
+                outputManipulations,
                 prepared.FileSwaps);
             if (groupError is not null)
                 throw new InvalidDataException(groupError);

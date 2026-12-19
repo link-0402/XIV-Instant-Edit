@@ -122,5 +122,5 @@ internal sealed class ItemSetupView
     }
 
     private string IssuesText(Target target)
-        => string.Join("\n", _session.Issues.Where(i => i.Target.IsWithin(target)).Select(i => i.Message));
+        => PortValidator.Describe(_session.Issues.Where(i => i.Target.IsWithin(target)));
 }

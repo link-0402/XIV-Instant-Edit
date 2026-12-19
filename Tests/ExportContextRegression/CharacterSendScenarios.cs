@@ -197,8 +197,9 @@ internal static class CharacterSendScenarios
 
     private static void CheckNames()
     {
-        Require(CharacterSendPlan.Key("Firstname Lastname", 73) == "Firstname Lastname@73" &&
-                CharacterSendPlan.Key(" Firstname Lastname ", 0) == "Firstname Lastname",
+        Require(CharacterSendPlan.Key("Firstname Lastname", 73) == CharacterSendPlan.Key(" Firstname Lastname ", 73) &&
+                CharacterSendPlan.Key("Firstname Lastname", 73) != CharacterSendPlan.Key("Firstname Lastname", 74) &&
+                CharacterSendPlan.Key("Firstname Lastname", 73) != CharacterSendPlan.Key("Firstname Otherone", 73),
             "Blender tells a character's sends apart by its name and home world");
         Require(CharacterSendPlan.ArmatureName(null) == "Skeleton" && CharacterSendPlan.ArmatureName("  Rig  ") == "Rig" &&
                 CharacterSendPlan.ArmatureName(new string('x', 70)).Length == CharacterSendPlan.MaximumArmatureName &&
@@ -300,10 +301,10 @@ internal static class CharacterSendScenarios
         CharacterSentModel Sent(string file, bool scaled = false, params string[] notes) => new(file, notes, scaled);
         CharacterSendOutcome Outcome(IReadOnlyList<CharacterSentModel> sent, CharacterPose pose = CharacterPose.Rest,
             IReadOnlyList<string>? failed = null, string? poseResult = null, string? poseError = null, IReadOnlyList<string>? weapons = null)
-            => new("Name", pose, sent, failed ?? [], poseResult, poseError, null, weapons ?? [], []);
+            => new(pose, sent, failed ?? [], poseResult, poseError, null, weapons ?? [], []);
 
         var clean = CharacterSendPlan.Summary(Outcome([Sent("a.mdl"), Sent("b.mdl"), Sent("c.mdl")]));
-        Require(!clean.Warned && clean.Text.Contains("3 models", StringComparison.Ordinal) && clean.Text.Contains("Name", StringComparison.Ordinal),
+        Require(!clean.Warned && clean.Text.Contains("3 models", StringComparison.Ordinal),
             "a clean send reports its models without a warning");
         Require(!CharacterSendPlan.Summary(Outcome([Sent("a.mdl", scaled: true)])).Warned,
             "racially scaled models are mentioned without a warning, as for single sends");

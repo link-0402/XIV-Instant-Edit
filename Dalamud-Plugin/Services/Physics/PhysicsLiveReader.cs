@@ -8,7 +8,7 @@ using InstantEdit.Services.Animations;
 namespace InstantEdit.Services.Physics;
 
 /// <summary>
-/// The local player as the physics builder needs it: name, race, body skeleton with rest poses, the
+/// The local player as the physics builder needs it: its label (You), race, body skeleton with rest poses, the
 /// bones of its other skeletons and the body skeleton file the game loaded. <paramref name="PhysicsFiles"/>
 /// are the physics files of its body, face, hair, headgear and top skeletons by <see cref="PhysicsSlot"/>
 /// (a mod's file by its path on disk, the game's by its game path, empty for none), and
@@ -228,7 +228,7 @@ internal static unsafe class PhysicsLiveReader
             for (var slot = 0; slot < PhysicsSlots.Count; slot++)
                 if (module->BonePhysicsResourceHandles[slot].Value is var handle && handle != null)
                     physics[slot] = handle->FileName.Utf8();
-        return (new PhysicsCharacter(local.ObjectIndex, local.Name.TextValue, race, PhysicsSkeleton.From(body.Description!, others: others),
+        return (new PhysicsCharacter(local.ObjectIndex, Actors.ActorLabels.You, race, PhysicsSkeleton.From(body.Description!, others: others),
             body.File, physics, partialBones, player.ObjectIndex), null);
     }
 

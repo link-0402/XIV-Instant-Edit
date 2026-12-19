@@ -40,11 +40,15 @@ internal sealed class SourceMods
         _getCurrentModSettings = ipc.GetCurrentModSettings;
     }
 
-    /// <summary>Capture the effective source-mod manipulations for one collection.</summary>
+    /// <summary>
+    /// Capture the effective source-mod manipulations for one collection: those about the model at
+    /// <paramref name="modelGamePath"/> when it names one.
+    /// </summary>
     public async Task<JsonArray?> CaptureEffectiveManipulationsAsync(
         Guid collectionId,
         string modDirectory,
-        string modRoot)
+        string modRoot,
+        string? modelGamePath = null)
     {
         if (collectionId == Guid.Empty || !IsSafeModName(modDirectory) ||
             string.IsNullOrWhiteSpace(modRoot) || !Directory.Exists(modRoot))
@@ -60,12 +64,12 @@ internal sealed class SourceMods
                 return result.Item2.Value.Item3.ToDictionary(
                     pair => pair.Key,
                     pair => (IReadOnlyList<string>)pair.Value.ToArray(),
-                    StringComparer.OrdinalIgnoreCase);
+                    StringComparer.Ordinal);
             }).ConfigureAwait(false);
             await LeaveFrameworkThread();
             return selections is null
                 ? null
-                : CaptureEffectiveManipulations(modRoot, selections);
+                : CaptureEffectiveManipulations(modRoot, selections, modelGamePath);
         }
         catch (Exception e)
         {
@@ -333,7 +337,7 @@ internal sealed class SourceMods
                     var result = _getCurrentModSettings.Invoke(activeCollection, sourceModDirectory, string.Empty, false);
                     return result.Item1 is PenumbraApiEc.Success && result.Item2 is not null
                         ? result.Item2.Value.Item3.ToDictionary(pair => pair.Key,
-                            pair => (IReadOnlyList<string>)pair.Value.ToArray(), StringComparer.OrdinalIgnoreCase)
+                            pair => (IReadOnlyList<string>)pair.Value.ToArray(), StringComparer.Ordinal)
                         : null;
                 }).ConfigureAwait(false);
                 await LeaveFrameworkThread();

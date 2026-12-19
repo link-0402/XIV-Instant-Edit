@@ -213,6 +213,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
     private readonly MotionDecode decode;
     private readonly EffectLookEditor effectLooks;
     private readonly EffectPlaceEditor effectPlace;
+    private readonly PropPlaceEditor propPlace;
     private readonly SoundFiles soundFiles;
     private readonly TimelinePickers pickers;
     private readonly LinkPicker linkPicker;
@@ -336,6 +337,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         cutPanel = new CutPanel(session, decode, clipBand);
         effectLooks = new EffectLookEditor(session);
         effectPlace = new EffectPlaceEditor(session, effectLooks);
+        propPlace = new PropPlaceEditor(session);
         soundFiles = new SoundFiles(session);
         pickers = new TimelinePickers(session, soundFiles, services.SoundTools);
         soundInspector = new SoundInspector(session, soundFiles, pickers, soundPlayer);
@@ -364,7 +366,7 @@ internal sealed partial class TimelineWorkspace : IBonesOverlay, IDisposable
         layerPanel = new LayerPanel(session, decode, posing, bonesWindow);
         canvas = new TimelineCanvas(session, posing, clipBand, pickers, soundFiles, texts, keys, layerMenu);
         curveView = new CurveView(session, decode, posing, host.Layout);
-        properties = new PropertiesPanel(session, effectPlace, new PropPlaceEditor(session), effectLooks, soundInspector, cutPanel, layerPanel, texts, pickers)
+        properties = new PropertiesPanel(session, effectPlace, propPlace, effectLooks, soundInspector, cutPanel, layerPanel, texts, pickers)
             { OpenFace = OpenFace };
         soundSave = new SoundSaveCheck(session, soundFiles);
         saveFooter = new SaveFooter(session, timelinePreview, decode, effectLooks, soundFiles, soundSave, texts, () => reader.Busy,

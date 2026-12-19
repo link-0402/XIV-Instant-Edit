@@ -12,6 +12,7 @@ namespace InstantEdit.Services.Animations;
 internal enum RecordingSubject { Self, Target }
 
 /// <summary>Where a recording stands, for the UI.</summary>
+/// <param name="Character">Who it records: <see cref="Actors.ActorLabels.You"/>, or the target's name.</param>
 internal sealed record RecordingProgress(bool Active, bool Waiting, double Elapsed, double Duration, int Frames, string Character);
 
 /// <summary>
@@ -312,11 +313,14 @@ internal sealed class AnimationRecorder : IDisposable
                 {
                     var subjectObject = owner.Resolve(subject) ?? throw new InvalidOperationException(subject == RecordingSubject.Target
                         ? "Target a character to record." : "Your character is not available.");
+                    // You, or the target's name (a partner's is its preset name): your character's real name never reaches the take.
+                    Character = subject == RecordingSubject.Self
+                        ? Actors.ActorLabels.You
+                        : Actors.ActorLabels.Label(subjectObject.Name.TextValue, owner.objects.LocalPlayer?.Name.TextValue);
                     var skeleton = SkeletonOf(subjectObject);
-                    if (skeleton == null) throw new InvalidOperationException($"{subjectObject.Name.TextValue} has no skeleton to record.");
+                    if (skeleton == null) throw new InvalidOperationException($"{Actors.ActorLabels.Subject(Character)} has no skeleton to record.");
                     layout = Describe(skeleton);
                     gameObjectId = subjectObject.GameObjectId; address = subjectObject.Address; objectIndex = subjectObject.ObjectIndex;
-                    Character = subjectObject.Name.TextValue;
                     string? problem = null;
                     // A partner's preset profile comes off first; the pause then handles any profile C+ gives its name.
                     var partner = owner.Partners?.Lift(objectIndex) == true;
@@ -345,11 +349,11 @@ internal sealed class AnimationRecorder : IDisposable
             }
             var current = owner.objects[objectIndex];
             if (current == null || current.Address != address || current.GameObjectId != gameObjectId)
-                throw new InvalidOperationException($"{Character} left or was redrawn during the recording.");
+                throw new InvalidOperationException($"{Actors.ActorLabels.Subject(Character)} left or was redrawn during the recording.");
             var frame = new float[layout!.Bones.Length * AnimationTake.Stride];
             var live = SkeletonOf(current);
             if (live == null || !Capture(live, layout, frame))
-                throw new InvalidOperationException($"{Character}'s skeleton changed during the recording, for example after a gear or appearance change.");
+                throw new InvalidOperationException($"{Actors.ActorLabels.Subject(Character)}'s skeleton changed during the recording, for example after a gear or appearance change.");
             var time = now - started;
             var done = stopRequested || time >= seconds;
             // Frames closer together than half a sample add nothing to the resampled take

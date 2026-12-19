@@ -210,8 +210,8 @@ internal sealed class DraftContentsActions : IContentsActions
         if (_session.Groups.Count > 0)
             badges.Add(new Badge($"{_session.Groups.Count} group(s)", Theme.Muted, string.Join("\n", _session.Groups.Select(g => $"{g.Name} ({g.Options.Count} options)"))));
 
-        int errors   = _session.Issues.Count(i => i.Severity == Severity.Error);
-        int warnings = _session.Issues.Count(i => i.Severity == Severity.Warning);
+        int errors   = PortValidator.Count(_session.Issues, Severity.Error);
+        int warnings = PortValidator.Count(_session.Issues, Severity.Warning);
         var result = Tile.Draw(new TileSpec
         {
             Id         = "mod",
@@ -541,8 +541,8 @@ internal sealed class DraftContentsActions : IContentsActions
         PackOverview.Row(FontAwesomeIcon.Palette, $"{materials} material(s), {textures} texture(s)");
         PackOverview.Row(FontAwesomeIcon.ListUl,  _session.Groups.Count == 0 ? "No option groups: all in the default files" : $"{_session.Groups.Count} option group(s), {_session.Groups.Sum(g => g.Options.Count)} option(s)");
 
-        int errors   = _session.Issues.Count(i => i.Severity == Severity.Error);
-        int warnings = _session.Issues.Count(i => i.Severity == Severity.Warning);
+        int errors   = PortValidator.Count(_session.Issues, Severity.Error);
+        int warnings = PortValidator.Count(_session.Issues, Severity.Warning);
         if (errors + warnings > 0)
         {
             ImGui.Spacing();

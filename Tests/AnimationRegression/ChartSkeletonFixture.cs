@@ -86,6 +86,40 @@ internal static class ChartSkeletonFixture
         check(facial.Selected?.Source.Resource.GamePath == faceTarget,
             "facial skeleton resolution remains exact to the live race path");
 
+        // A skeleton mod's copy and a library file at the face path tie with the game's own face skeleton.
+        SkeletonCandidate At(SkeletonSourceKind kind, string path, string resolved, string fingerprint) =>
+            new(new(kind, new(path, resolved, fingerprint)), Skeleton(fingerprint), 0, "");
+        var faceTie = AnimationSkeletonIndex.Rank(channels, [
+            At(SkeletonSourceKind.Collection, faceTarget, "Skeleton Mod/face/skl_c0801f0001.sklb", "face-mod"),
+            At(SkeletonSourceKind.Mod, faceTarget, "Skeleton Library/face/skl_c0801f0001.sklb", "face-library"),
+            At(SkeletonSourceKind.Game, faceTarget, faceTarget, "face-game"),
+        ], Skeleton("face-game"), faceTarget);
+        check(faceTie is { State: SkeletonResolutionState.Matched, Selected.Source.Kind: SkeletonSourceKind.Game } &&
+              faceTie.Selected.Source.Resource.GamePath == faceTarget,
+            "a face clip tied between the game's face skeleton and modded copies plays on the game's own");
+        // A collection that doesn't replace the face skeleton gives the game's bytes: that copy may stand for the game's after grouping.
+        var faceTwin = AnimationSkeletonIndex.Rank(channels, [
+            At(SkeletonSourceKind.Collection, faceTarget, "Skeleton Cache/face/skl_c0801f0001.sklb", "face-game"),
+            At(SkeletonSourceKind.Mod, faceTarget, "Skeleton Library/face/skl_c0801f0001.sklb", "face-library"),
+        ], Skeleton("face-game"), faceTarget);
+        check(faceTwin is { State: SkeletonResolutionState.Matched } && faceTwin.Selected!.Skeleton.Fingerprint == "face-game",
+            "a face tie picks the game's face skeleton by its bytes, whichever source carries them");
+        var bodyTie = AnimationSkeletonIndex.Rank(channels, [
+            At(SkeletonSourceKind.Collection, target, "Skeleton Mod/base/skl_c0801b0001.sklb", "body-mod"),
+            At(SkeletonSourceKind.Mod, target, "Skeleton Library/base/skl_c0801b0001.sklb", "body-library"),
+            At(SkeletonSourceKind.Game, target, target, "body-game"),
+        ], Skeleton("body-game"), target);
+        check(bodyTie is { State: SkeletonResolutionState.Ambiguous, Selected: null },
+            "a body clip tied with the game's skeleton still asks which source skeleton to use");
+        var modsOnly = AnimationSkeletonIndex.Rank(channels, [
+            At(SkeletonSourceKind.Collection, faceTarget, "Skeleton Mod/face/skl_c0801f0001.sklb", "face-mod"),
+            At(SkeletonSourceKind.Mod, faceTarget, "Skeleton Library/face/skl_c0801f0001.sklb", "face-library"),
+        ], null, faceTarget);
+        check(modsOnly.State == SkeletonResolutionState.Ambiguous &&
+              AnimationSkeletonIndex.Rank(channels, [.. modsOnly.Candidates, At(SkeletonSourceKind.Game, faceTarget, faceTarget, "face-game")], Skeleton("face-game"), faceTarget,
+                  AnimationSkeletonIndex.SelectionId(modsOnly.Candidates[1])).Selected?.Skeleton.Fingerprint == modsOnly.Candidates[1].Skeleton.Fingerprint,
+            "a face tie without the game's skeleton still asks, and a chosen face skeleton wins over the game's");
+
         var unlistedTarget = "chara/human/c1601/skeleton/base/b0001/skl_c1601b0001.sklb";
         var unlisted = AnimationSkeletonIndex.Rank(channels, [Candidate("c0101", Skeleton("midlander")), Candidate("c1601", Skeleton("hrothgar"))],
             null, unlistedTarget, sourceIdentity: AnimationSkeletonIndex.SourceIdentity([], "c1601"));

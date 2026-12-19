@@ -118,7 +118,7 @@ internal sealed class BuildView
             return;
         }
 
-        int errors = _session.Issues.Count(i => i.Severity == Severity.Error);
+        int errors = PortValidator.Count(_session.Issues, Severity.Error);
         if (errors > 0)
         {
             ImGui.SameLine();
@@ -284,8 +284,8 @@ internal sealed class BuildView
         Lu.SectionHeader("Checklist");
         Lu.Tooltip("Checked against your set-up and the files on disk. Click a line to go to it.");
 
-        int errors   = _session.Issues.Count(i => i.Severity == Severity.Error);
-        int warnings = _session.Issues.Count(i => i.Severity == Severity.Warning);
+        int errors   = PortValidator.Count(_session.Issues, Severity.Error);
+        int warnings = PortValidator.Count(_session.Issues, Severity.Warning);
         if (errors + warnings > 0)
         {
             ImGui.TextColored(errors > 0 ? Theme.Bad : Theme.Warn, $"{errors} error(s), {warnings} warning(s)");

@@ -41,7 +41,10 @@ internal static class PropCopies
             var at = path.IndexOf(MaterialMarker, StringComparison.Ordinal);
             if (at < 0 || !path.EndsWith(".mtrl", StringComparison.Ordinal))
             {
-                files[path] = bytes;
+                files[path] = path.EndsWith(".mdl", StringComparison.Ordinal) && source.Slot == null &&
+                              !source.SourceModel.StartsWith("chara/weapon/", StringComparison.OrdinalIgnoreCase)
+                    ? PropModelSources.RerootSingleBone(bytes)
+                    : bytes;
                 continue;
             }
             files[path] = Rewritten(bytes, source.Textures);

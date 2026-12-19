@@ -80,7 +80,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
             var obj = request.ObjectIndex is { } i ? _objects[i] : null;
             if (request.ObjectIndex.HasValue && (obj is null || obj.Address.ToInt64() != request.ActorAddress))
                 throw new IOException("The selected character changed. Refresh the character list.");
-            return (Id: obj?.GameObjectId ?? 0UL, Name: obj?.Name.ToString() ?? "");
+            return (Id: obj?.GameObjectId ?? 0UL, Name: obj is null ? "" : ActorLabel(obj));
         }).ConfigureAwait(false);
         byte[] bytes;
         var modRoot = request.ModRoot;
@@ -138,7 +138,7 @@ internal sealed class TextureModBackend : ITextureEditBackend
             var obj = request.ObjectIndex is { } i ? _objects[i] : null;
             if (obj is null || obj.Address.ToInt64() != request.ActorAddress)
                 throw new IOException("The selected character changed. Refresh the character list.");
-            return (Id: obj.GameObjectId, Name: obj.Name.ToString());
+            return (Id: obj.GameObjectId, Name: ActorLabel(obj));
         }).ConfigureAwait(false);
         byte[] bytes;
         string source;
@@ -216,11 +216,16 @@ internal sealed class TextureModBackend : ITextureEditBackend
             throw new TextureConflictException("The texture's mod is missing or moved. Reopen the texture from On Screen or its mod window.");
     }
 
+    /// <summary> The actor as a session keeps it: You for your character, else its name. Call on the framework thread. </summary>
+    private string ActorLabel(Dalamud.Game.ClientState.Objects.Types.IGameObject obj)
+        => Actors.ActorLabels.Label(obj.Name.ToString(), _objects.LocalPlayer?.Name.ToString());
+
+    /// <remarks> Sessions saved before your character was called You hold its real name, which still matches. </remarks>
     private bool MatchesTextureActor(TextureEditSession session)
     {
         var obj = session.ObjectIndex is { } i ? _objects[i] : null;
         return obj is not null && obj.Address.ToInt64() == session.ActorAddress && obj.GameObjectId == session.ActorId &&
-            obj.Name.ToString() == session.ActorName;
+            (ActorLabel(obj) == session.ActorName || obj.Name.ToString() == session.ActorName);
     }
 
     /// <summary>

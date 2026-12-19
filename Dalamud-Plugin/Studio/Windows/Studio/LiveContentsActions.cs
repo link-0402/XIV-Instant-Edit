@@ -119,9 +119,13 @@ internal sealed class LiveContentsActions : IContentsActions
 
     // ── Picking ──────────────────────────────────────────────────────────────
 
+    // The reveal request the list last scrolled for. A reveal stays pending until a centre view takes it, and some (an
+    // option's set-up) never do: the list scrolls once per request, or it would pull itself back on every frame.
+    private int _scrolledFor = -1;
+
     public int RevealIndex(IReadOnlyList<ContentsRow> rows)
     {
-        if (_session.PendingReveal is not { } wanted)
+        if (_session.PendingReveal is not { } wanted || _scrolledFor == _session.RevealRequest)
             return -1;
         var wantedOption = ByOption ? OptionOf(wanted) : null;
         var wantedGroup  = ByOption ? ResourceGraph.GroupOf(wanted.Root) : null;
@@ -131,7 +135,10 @@ internal sealed class LiveContentsActions : IContentsActions
             if (row.Kind == ContentsRowKind.Root && Contains(row.Root!, wanted)
                 || row.Kind == ContentsRowKind.Place && wantedGroup == null && wantedOption == row.Place!.Option
                 || row.Kind == ContentsRowKind.Group && wantedGroup != null && string.Equals(row.Group!.Key, wantedGroup, StringComparison.OrdinalIgnoreCase))
+            {
+                _scrolledFor = _session.RevealRequest;
                 return i;
+            }
         }
         return -1;
     }
@@ -357,7 +364,7 @@ internal sealed class LiveContentsActions : IContentsActions
             Badges    = badges,
             Selected  = picked,
             Issue     = worst,
-            IssueText = worst != null ? string.Join("\n", _session.Issues.Where(i => i.Target.IsWithin(root.Target)).Select(i => i.Message)) : null,
+            IssueText = worst != null ? PortValidator.Describe(_session.Issues.Where(i => i.Target.IsWithin(root.Target))) : null,
             Drop      = new FileDropRule(FileDrop.RejectForAdding, _ => { }),
             Tooltip   = $"{root.Title}\n{root.Subtitle}\n{root.FileCount} file(s)",
         }, size);
@@ -477,7 +484,7 @@ internal sealed class LiveContentsActions : IContentsActions
             Badges    = badges,
             Selected  = picked,
             Issue     = worst,
-            IssueText = worst != null ? string.Join("\n", IssuesIn(new[] { option }).Select(i => i.Message)) : null,
+            IssueText = worst != null ? PortValidator.Describe(IssuesIn(new[] { option })) : null,
             Drop      = new FileDropRule(FileDrop.RejectForAdding, _ => { }),
             MoveReject = e => _move.Reject(e, moveTo),
             MoveHint   = e => _move.Hint(e, moveTo),

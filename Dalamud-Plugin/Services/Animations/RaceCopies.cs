@@ -58,10 +58,10 @@ internal static class RaceCopies
     /// <summary>
     /// Why this clip can't be saved for every race, or null when it can: the plain reason for the greyed switch.
     /// Only <c>bt_common</c> files: in weapon folders a race's request can move to another folder, so a copy could change another animation.
+    /// A face session's All races is its own (every face folder, see <see cref="Timeline.ExpressionUse.Folders"/>): it never asks here.
     /// </summary>
-    public static string? Unavailable(string gamePath, bool face, bool holdsOthers, bool newMotion, PapLoadTable? table, IEnumerable<ushort> races)
+    public static string? Unavailable(string gamePath, bool holdsOthers, bool newMotion, PapLoadTable? table, IEnumerable<ushort> races)
     {
-        if (face) return "Face animations only save for their own race.";
         if (!InCommonFolder(gamePath)) return "Only available for unarmed emotes and idles.";
         if (holdsOthers) return "This file contains other animations.";
         if (newMotion) return "Motion from Blender can't be rebuilt for other races yet.";

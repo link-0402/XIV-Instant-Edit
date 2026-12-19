@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Utility.Raii;
+using InstantEdit.Services.Animations;
 using InstantEdit.Services.Animations.Timeline;
 
 namespace InstantEdit.Ui.Timeline;
@@ -83,6 +84,10 @@ internal sealed class PropPlaceEditor(TimelineSession session)
 
     // The textures a prop from a mod lacks (or why its copy can't be built), read on a task when the prop is selected.
     private (string Key, ushort Set, ushort Body, TimelinePropSource Source, Task<(ImmutableArray<string> Missing, string? Error)> Result)? missing;
+    private string boneSearch = string.Empty;
+
+    /// <summary> Whether the viewport prop gizmo rotates (true) or moves (false). </summary>
+    public bool RotateGizmo { get; set; }
 
     public void Draw(TimelineEditor current, TimelineEvent ev, bool editable)
     {
@@ -189,20 +194,40 @@ internal sealed class PropPlaceEditor(TimelineSession session)
         }
     }
 
-    /// <summary> Bone, Move (metres), Turn (degrees, kept in radians) and Size (a factor); each drag is one undo step. </summary>
+    /// <summary> Gizmo mode, Bone (searchable), Move (metres), Turn (degrees, kept in radians) and Size (a factor); each drag is one undo step. </summary>
     private void DrawPlaceRows(TimelineEditor current, TimelineEvent summon, TimelinePropPlace place)
     {
+        TimelineUi.Fact("Gizmo");
+        if (ImGui.RadioButton("Move##prop-gizmo-move", !RotateGizmo))
+            RotateGizmo = false;
+        ImGui.SameLine(0, Theme.Gap);
+        if (ImGui.RadioButton("Rotate##prop-gizmo-rotate", RotateGizmo))
+            RotateGizmo = true;
+
         TimelineUi.Fact("Bone");
         ImGui.SetNextItemWidth(-1);
-        using (var combo = ImRaii.Combo("##prop-bone", place.Bone ?? "Vanilla"))
+        using (var combo = ImRaii.Combo("##prop-bone", place.Bone ?? "Vanilla", ImGuiComboFlags.HeightLarge))
         {
             if (combo.Success)
             {
-                if (ImGui.Selectable("Vanilla", place.Bone == null) && place.Bone != null)
-                    current.Replace(Placed(current, summon, place with { Bone = null }));
+                if (ImGui.IsWindowAppearing())
+                {
+                    boneSearch = string.Empty;
+                    ImGui.SetKeyboardFocusHere();
+                }
+                Lu.SearchBox("##prop-bone-search", ref boneSearch, "Search bones");
+                if (boneSearch.Length == 0 || "Vanilla".Contains(boneSearch, StringComparison.OrdinalIgnoreCase))
+                    if (ImGui.Selectable("Vanilla", place.Bone == null) && place.Bone != null)
+                        current.Replace(Placed(current, summon, place with { Bone = null }));
                 foreach (var bone in Bones())
+                {
+                    if (boneSearch.Length > 0 &&
+                        !bone.Contains(boneSearch, StringComparison.OrdinalIgnoreCase) &&
+                        !AnimationPresentation.BoneName(bone).Contains(boneSearch, StringComparison.OrdinalIgnoreCase))
+                        continue;
                     if (ImGui.Selectable(bone, bone == place.Bone) && bone != place.Bone)
                         current.Replace(Placed(current, summon, place with { Bone = bone }));
+                }
             }
         }
 

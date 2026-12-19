@@ -971,10 +971,13 @@ def forget_vertex_counts(_scene, depsgraph) -> None:
                if update.is_updated_geometry and isinstance(update.id, bpy.types.Object)]
     # A pose change re-deforms the meshes its armature moves, which leaves their export vertices as they were.
     posed = {obj for obj in updated if obj.type == "ARMATURE"}
+    # Weight Paint lists the mesh's geometry on every dab and every switch of the active group or bone, but
+    # weights are per vertex and split none: recounting there stalled Blender after each bone picked.
     changed = {
         obj.session_uid
         for obj in updated
-        if not any(modifier.type == "ARMATURE" and modifier.object in posed for modifier in getattr(obj, "modifiers", ()))
+        if obj.mode != "WEIGHT_PAINT"
+        and not any(modifier.type == "ARMATURE" and modifier.object in posed for modifier in getattr(obj, "modifiers", ()))
     }
     stale = {key for key in _vertex_parts if changed.intersection(key)}
     if stale:

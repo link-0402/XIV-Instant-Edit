@@ -279,16 +279,9 @@ internal static class ModCleanup
     }
 
     private static string? SafeModPathSegment(string? value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-            return null;
-        var trimmed = value.Trim();
-        if (trimmed is "." or ".." || trimmed.EndsWith(".", StringComparison.Ordinal) ||
-            trimmed.EndsWith(" ", StringComparison.Ordinal) || trimmed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
-            trimmed.Any(char.IsControl) || trimmed.Contains('/') || trimmed.Contains('\\'))
-            throw new InvalidDataException($"The Penumbra group or option name can't be used as a folder name: {value}");
-        return trimmed;
-    }
+        => string.IsNullOrWhiteSpace(value)
+            ? null
+            : Studio.Services.Project.PathNormalizer.SafeSegment(value);
 
     private static string BuildCanonicalModPath(string? group, string? option, string gamePath)
     {

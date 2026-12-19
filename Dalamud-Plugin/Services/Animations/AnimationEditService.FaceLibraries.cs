@@ -19,8 +19,11 @@ internal sealed record FaceCopyTarget(InstantEditLibrary? Library, string? NewNa
 /// </summary>
 internal sealed record FaceCopySource(string GamePath, string Motion, string Name, FaceCopyBuilt? Built = null);
 
-/// <summary>A face's file with a face session's edit baked in, and the file as the collection gave it.</summary>
-internal sealed record FaceCopyBuilt(byte[] Pap, AnimationResource Resource);
+/// <summary>
+/// A face's file with a face session's edit baked in, and the file as the collection gave it; <paramref name="Loaded"/> is the file the edit was
+/// baked on (its motion from before an earlier save, else the file as read), which an All races save compares with the game's.
+/// </summary>
+internal sealed record FaceCopyBuilt(byte[] Pap, AnimationResource Resource, byte[]? Loaded = null);
 
 /// <summary>
 /// Copying <paramref name="Faces"/> into <paramref name="Target"/>'s file for <paramref name="Race"/>'s face folder
@@ -204,7 +207,7 @@ internal sealed partial class AnimationEditService
             var request = TimelineRequest(source, save.Document, AnimationDestination.Library, "") with { Id = id };
             CheckBones(request, source);
             var built = await BuildFaceAsync(request, face, bytes, save.Document, Path.Combine(journals.DirectoryFor(id), "bake"), token);
-            copy = new FaceCopySource(gamePath, face.Clip.Name, save.Name, new FaceCopyBuilt(built.Bytes, resource));
+            copy = new FaceCopySource(gamePath, face.Clip.Name, save.Name, new FaceCopyBuilt(built.Bytes, resource, face.BaseMotion ?? bytes));
         }
         else
             copy = new FaceCopySource(gamePath, face.Clip.Name, save.Name);
@@ -386,19 +389,23 @@ internal sealed partial class AnimationEditService
             }
         }
         var saved = copy.Built?.Pap ?? (await resources.ReadAsync(capture.CollectionId, copy.GamePath, token)).Bytes;
-        var faces = await FolderFacesAsync(save, "Making the faces", "All races", copy, saved, own, played, false, plan, workDirectory, token);
+        var faces = await FolderFacesAsync(capture, save.Document, save.Name, "Making the faces", "All races", copy, saved, own, played, false, plan,
+            workDirectory, token);
         var files = new List<AnimationCommitService.LibraryFile>();
         var (holding, already, step, asked) = (0, 0, 0, false);
         none.AddRange(faces.None.Where(name => !none.Contains(name)));
-        foreach (var ((race, face), pack, _, _) in faces.Packs)
+        foreach (var made in faces.Faces)
         {
             token.ThrowIfCancellationRequested();
+            var (race, face) = made.Folder;
             var name = $"c{race:D4} {face}";
-            Status = $"Adding the faces to the library ({++step} of {faces.Packs.Count})";
+            Status = $"Adding the faces to the library ({++step} of {faces.Faces.Count})";
             if (!currents.TryGetValue((race, face), out var current))
                 continue;
             try
             {
+                // The face alone under the save's name, as the library holds it.
+                var pack = await FolderPackAsync(faces, made, save.Name, workDirectory, token);
                 var resident = await ResidentMotionsAsync(capture.CollectionId, ExpressionUse.ResidentPath(race, face), token);
                 byte[][] paps = current.Bytes == null ? [pack] : [pack, current.Bytes];
                 var prints = await framework.RunOnFrameworkThread(() =>

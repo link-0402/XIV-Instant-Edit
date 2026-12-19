@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Text.RegularExpressions;
 using InstantEdit.Models;
 using InstantEdit.Services.NeckSeam;
 using InstantEdit.Services.PenumbraMods;
@@ -52,6 +53,8 @@ internal static class FaceAsymmetryPlanner
     public const string BrowsMaterialKind = "brows material";
     private const string HairShader = "hair.shpk";
     private const int MaxWidth = 4096;
+    private static readonly Regex FaceMaterialName = new(@"^mt_c\d{4}f\d{4}(?<rest>_.+\.mtrl)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     public static bool IsMaterialKind(string kind) => kind is MaterialKind or BrowsMaterialKind;
 
@@ -224,10 +227,10 @@ internal static class FaceAsymmetryPlanner
         if (layout.Kind == FaceLayoutKind.Unsupported)
             return SkinRefused(layout.Reason);
         var jobs = new List<FaceTextureJob>();
-        if (Widen(main, material, layout.Extent, TextureKind, jobs) is { } refusal)
+        if (Widen(main, material, layout.Extent, maxAspectRatio: 1, defaultIfAllEven: true, TextureKind, jobs) is { } refusal)
             return SkinRefused(refusal);
         return new Part(FaceCheckKind.Ready, "", "", layout.Edits, [main.GamePath], jobs,
-            ["Face model: UVs split down the middle", .. TextureChanges("Face textures", jobs)]);
+            ["Face model: UVs split down the middle", .. jobs.Count > 0 ? TextureChanges("Face textures", jobs) : ["Face textures: already asymmetric"]]);
     }
 
     /// <summary>
@@ -259,11 +262,11 @@ internal static class FaceAsymmetryPlanner
         foreach (var (input, material, meshes, layout) in mirrored)
         {
             edits.AddRange((layout.Extent == extent ? layout : FaceUvLayout.Analyze(meshes, extent)).Edits);
-            if (Widen(input, material, extent, BrowsTextureKind, jobs) is { } refusal)
+            if (Widen(input, material, extent, maxAspectRatio: 2, defaultIfAllEven: true, BrowsTextureKind, jobs) is { } refusal)
                 return BrowsRefused(refusal);
         }
         return new Part(FaceCheckKind.Ready, "", "", edits, mirrored.Select(m => m.Input.GamePath).ToList(), jobs,
-            ["Brows and lashes: UVs split down the middle", .. TextureChanges("Brow textures", jobs), .. refused.Select(r => HairLeftAlone(r.GamePath, r.Reason))]);
+            ["Brows and lashes: UVs split down the middle", .. jobs.Count > 0 ? TextureChanges("Brow textures", jobs) : ["Brow textures: already asymmetric"], .. refused.Select(r => HairLeftAlone(r.GamePath, r.Reason))]);
     }
 
     /// <summary> "Brows and lashes: etc_e left alone, its UVs reach outside the texture.": a hair material that can't be split beside ones that are. </summary>
@@ -282,25 +285,23 @@ internal static class FaceAsymmetryPlanner
     }
 
     /// <summary>
-    /// Widens the material's UV set 1 textures at <paramref name="extent"/>, each at its own path. One job per file: samplers,
+    /// Widens the material's UV set 1 textures that are still in the one-side layout at <paramref name="extent"/>,
+    /// each at its own path; already-asymmetric textures are left as they are. One job per file: samplers,
     /// and materials of the same part, naming the same texture share it. The reason when a texture can't be read or would
     /// be too wide, else null.
     /// </summary>
-    private static string? Widen(NeckSeamMaterialInput input, SkinMaterial material, float extent, Func<uint, string> kind, List<FaceTextureJob> jobs)
+    private static string? Widen(NeckSeamMaterialInput input, SkinMaterial material, float extent, int maxAspectRatio,
+        bool defaultIfAllEven, Func<uint, string> kind, List<FaceTextureJob> jobs)
     {
-        foreach (var sampler in TextureSamplers)
+        var (textures, refusal) = OneSideTextures(input, material, extent, maxAspectRatio, defaultIfAllEven);
+        if (refusal is not null)
+            return refusal;
+        foreach (var (sampler, requested, original, image) in textures!)
         {
-            if (!material.Samplers.TryGetValue(sampler, out var index))
-                continue;
-            var requested = PathRules.Dx11TexturePath(material.Textures[index], material.TextureFlags[index]);
             if (jobs.Any(j => string.Equals(j.GamePath, requested, StringComparison.OrdinalIgnoreCase)))
                 continue;
-            if (!input.Textures.TryGetValue(requested, out var original) || original.Length < 10)
-                return MissingTextureReason;
-            if (2 * BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(8)) * extent > MaxWidth)
-                return TooWideReason;
-            var image = FaceTextureMirror.Build(SeamTextures.Decode(original), extent, sampler == SkinMaterial.NormalSampler);
-            jobs.Add(new FaceTextureJob(kind(sampler), sampler, requested, original, image, PathRules.NormalizeGamePath(input.GamePath)));
+            var widened = FaceTextureMirror.Build(image, extent, sampler == SkinMaterial.NormalSampler);
+            jobs.Add(new FaceTextureJob(kind(sampler), sampler, requested, original, widened, PathRules.NormalizeGamePath(input.GamePath)));
         }
         return null;
     }
@@ -312,16 +313,13 @@ internal static class FaceAsymmetryPlanner
     /// </summary>
     private static Part TexturesOnly(NeckSeamMaterialInput main, SkinMaterial material, float extent)
     {
-        if (OneSideTextures(main, material, extent) is not { } textures)
-            return SkinRefused(MissingTextureReason);
+        var (textures, refusal) = OneSideTextures(main, material, extent, maxAspectRatio: 1, defaultIfAllEven: false);
+        if (refusal is not null)
+            return SkinRefused(refusal);
         var jobs = new List<FaceTextureJob>();
-        foreach (var (sampler, _, requested, original, image) in textures)
-        {
-            if (2 * BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(8)) * extent > MaxWidth)
-                return SkinRefused(TooWideReason);
+        foreach (var (sampler, requested, original, image) in textures!)
             jobs.Add(new FaceTextureJob(TextureKind(sampler), sampler, requested, original,
                 FaceTextureMirror.Build(image, extent, sampler == SkinMaterial.NormalSampler), PathRules.NormalizeGamePath(main.GamePath)));
-        }
         if (jobs.Count == 0)
             return Part.Done;
         return new Part(FaceCheckKind.Ready, "", "", [], [main.GamePath], jobs,
@@ -340,8 +338,10 @@ internal static class FaceAsymmetryPlanner
         try
         {
             var meshes = MeshesOf(SkinModel.Read(face.Bytes), main.GamePath);
-            return FaceUvLayout.Analyze(meshes).Kind == FaceLayoutKind.Asymmetric && FaceUvLayout.MirrorsAtCentre(meshes)
-                   && OneSideTextures(main, material, oneSideExtent) is { Count: > 0 };
+            if (FaceUvLayout.Analyze(meshes).Kind != FaceLayoutKind.Asymmetric || !FaceUvLayout.MirrorsAtCentre(meshes))
+                return false;
+            var (textures, refusal) = OneSideTextures(main, material, oneSideExtent, maxAspectRatio: 1, defaultIfAllEven: false);
+            return refusal is null && textures is { Count: > 0 };
         }
         catch (Exception e) when (e is NotSupportedException or InvalidDataException or ArgumentException or IndexOutOfRangeException)
         {
@@ -350,42 +350,66 @@ internal static class FaceAsymmetryPlanner
     }
 
     /// <summary>
-    /// The main material's textures in the one-side layout (<see cref="FaceTextureLayout"/>) that mirroring keeps no wider
-    /// than tall; a texture too even to tell follows the diffuse's verdict, else the others'. Null when one can't be read.
+    /// The material's textures in the one-side layout (<see cref="FaceTextureLayout"/>) whose widened width does not
+    /// exceed <paramref name="maxAspectRatio"/> times their height and <see cref="MaxWidth"/>; a texture too even to
+    /// tell follows the diffuse's verdict, else the others', else <paramref name="defaultIfAllEven"/>.
     /// </summary>
-    private static List<(uint Sampler, int Index, string Requested, byte[] Original, SeamImage Image)>? OneSideTextures(NeckSeamMaterialInput main,
-        SkinMaterial material, float extent)
+    private static (List<(uint Sampler, string Requested, byte[] Original, SeamImage Image)>? Textures, string? Refusal) OneSideTextures(
+        NeckSeamMaterialInput input, SkinMaterial material, float extent, int maxAspectRatio, bool defaultIfAllEven)
     {
-        var textures = new List<(uint Sampler, int Index, string Requested, byte[] Original, SeamImage Image, bool? OneSide)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var eligible = new List<(uint Sampler, string Requested, byte[] Original, SeamImage Image, bool? OneSide)>();
         foreach (var sampler in TextureSamplers)
         {
             if (!material.Samplers.TryGetValue(sampler, out var index))
                 continue;
             var requested = PathRules.Dx11TexturePath(material.Textures[index], material.TextureFlags[index]);
-            if (textures.Any(t => string.Equals(t.Requested, requested, StringComparison.OrdinalIgnoreCase)))
+            if (!seen.Add(requested))
                 continue;
-            if (!main.Textures.TryGetValue(requested, out var original) || original.Length < 10)
-                return null;
+            if (!input.Textures.TryGetValue(requested, out var original) || original.Length < 10)
+                return (null, MissingTextureReason);
+            var width = BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(8));
+            var height = BinaryPrimitives.ReadUInt16LittleEndian(original.AsSpan(10));
+            // One-side skin textures are 1:2 (or 1:1 at extent 0.5) so mirroring keeps width <= height; brows can be 1:1.
+            // A texture past that ratio (e.g. a square split makeup repainted on one side) is already split.
+            if (2 * width * extent > height * maxAspectRatio)
+                continue;
+            if (2 * width * extent > MaxWidth)
+                return (null, TooWideReason);
             var image = SeamTextures.Decode(original);
             var score = FaceTextureLayout.Score(image, sampler == SkinMaterial.NormalSampler);
-            textures.Add((sampler, index, requested, original, image, score is { } value ? value >= FaceTextureLayout.OneSideScore : null));
+            eligible.Add((sampler, requested, original, image, score is { } value ? value >= FaceTextureLayout.OneSideScore : null));
         }
-        var fallback = textures.FirstOrDefault(t => t.Sampler == SkinMaterial.DiffuseSampler).OneSide ?? textures.Select(t => t.OneSide).FirstOrDefault(v => v is not null) ?? false;
-        // One-side face textures are twice as tall as wide, or square with half the width used, so mirroring never
-        // makes them wider than tall. A split texture repainted on one side can score as one-side; this keeps it.
-        return textures.Where(t => (t.OneSide ?? fallback) &&
-                                   2 * BinaryPrimitives.ReadUInt16LittleEndian(t.Original.AsSpan(8)) * extent <= BinaryPrimitives.ReadUInt16LittleEndian(t.Original.AsSpan(10)))
-            .Select(t => (t.Sampler, t.Index, t.Requested, t.Original, t.Image)).ToList();
+        var fallback = eligible.FirstOrDefault(t => t.Sampler == SkinMaterial.DiffuseSampler).OneSide
+                       ?? eligible.Select(t => t.OneSide).FirstOrDefault(v => v is not null)
+                       ?? defaultIfAllEven;
+        return (eligible.Where(t => t.OneSide ?? fallback).Select(t => (t.Sampler, t.Requested, t.Original, t.Image)).ToList(), null);
     }
 
     /// <summary> The meshes of the face model that use the material at <paramref name="materialPath"/>. </summary>
     private static IReadOnlyList<FaceMesh> MeshesOf(SkinModel model, string materialPath)
     {
-        // The model names its materials by file ("/mt_c0801f0002_fac_a.mtrl"), the capture by game path.
+        // The model names its materials by file ("/mt_c0801f0001_fac_a.mtrl"), the capture by game path;
+        // FFXIV's face slot overwrites race and face id digits, so a multi-face sculpt or second-clan
+        // face loads mt_c0801f0002_... or mt_c1301f0101_... under a different face name in the model.
         var fileName = FileName(materialPath);
-        var name = model.Materials.FirstOrDefault(m => string.Equals(FileName(m), fileName, StringComparison.OrdinalIgnoreCase));
-        return name is null ? [] : model.MeshesOf(name);
+        if (model.Materials.FirstOrDefault(m => string.Equals(FileName(m), fileName, StringComparison.OrdinalIgnoreCase)) is { } exact)
+            return model.MeshesOf(exact);
+        if (FaceMaterialSuffix(fileName) is not { } suffix)
+            return [];
+        var matches = model.Materials.Where(m => string.Equals(FaceMaterialSuffix(FileName(m)), suffix, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return matches.Count switch
+        {
+            0 => [],
+            1 => model.MeshesOf(matches[0]),
+            _ => matches.SelectMany(model.MeshesOf).ToList(),
+        };
     }
+
+    private static string? FaceMaterialSuffix(string fileName)
+        => FaceMaterialName.Match(fileName) is { Success: true } match ? match.Groups["rest"].Value : null;
 
     /// <summary> The face's brows and lashes materials: those drawn with the hair shader. </summary>
     public static IReadOnlyList<NeckSeamMaterialInput> BrowsMaterials(NeckSeamModelInput face) => HairMaterials(face).Select(m => m.Input).ToList();

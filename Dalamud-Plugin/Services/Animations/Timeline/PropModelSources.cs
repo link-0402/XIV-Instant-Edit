@@ -10,7 +10,7 @@ namespace InstantEdit.Services.Animations.Timeline;
 /// <summary>What a model from a mod can be as a prop (<see cref="PropModelSources.Classify"/>).</summary>
 internal enum PropModelKind
 {
-    /// <summary>Skinned to <c>n_root</c>/<c>n_hara</c> alone (or a weapon): rides a single bone.</summary>
+    /// <summary>Skinned to <c>n_root</c>/<c>n_hara</c> alone, a weapon, or a single bone the actor lacks (rerooted to <c>n_root</c>): rides a single bone.</summary>
     SingleBone,
 
     /// <summary>Skinned to bones the actor has: it bends with them.</summary>
@@ -72,7 +72,8 @@ internal static partial class PropModelSources
     /// <summary>
     /// What a model can be as a prop: a weapon always a single-bone one; anything else a single-bone one when its meshes are
     /// skinned to <c>n_root</c> or <c>n_hara</c> alone, one that bends when every other bone it uses is in
-    /// <paramref name="actorBones"/>, and unusable when it can't be read or uses a bone the actor lacks.
+    /// <paramref name="actorBones"/>, a single-bone one (rerooted to <c>n_root</c> on copy) when it uses only one bone the
+    /// actor lacks, and unusable when it can't be read or uses multiple bones the actor lacks.
     /// </summary>
     internal static PropModelKind Classify(string sourceModel, byte[] mdl, IReadOnlySet<string> actorBones)
     {
@@ -83,7 +84,22 @@ internal static partial class PropModelSources
         var others = bones.Where(bone => !IsRootBone(bone)).ToArray();
         if (others.Length == 0)
             return PropModelKind.SingleBone;
-        return others.All(actorBones.Contains) ? PropModelKind.Bends : PropModelKind.Unusable;
+        if (others.All(actorBones.Contains))
+            return PropModelKind.Bends;
+        return bones.Count == 1 ? PropModelKind.SingleBone : PropModelKind.Unusable;
+    }
+
+    /// <summary>
+    /// When <paramref name="mdl"/> uses a single bone other than <c>n_root</c>/<c>n_hara</c> (such as a minion's
+    /// <c>n_body_a</c>), renames that bone to <c>n_root</c> so the private <c>w9901</c> weapon skeleton can draw it;
+    /// returns <paramref name="mdl"/> unchanged otherwise.
+    /// </summary>
+    internal static byte[] RerootSingleBone(byte[] mdl)
+    {
+        if (UsedBones(mdl) is not { Count: 1 } bones || IsRootBone(bones[0]))
+            return mdl;
+        var target = bones[0];
+        return ModelMaterialRewriter.RewriteBones(mdl, bone => string.Equals(bone, target, StringComparison.OrdinalIgnoreCase) ? "n_root" : null);
     }
 
     /// <summary>The bone names the model's bone tables use, in first-use order, <c>n_root</c> included; none when it can't be read.</summary>

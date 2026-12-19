@@ -411,6 +411,31 @@ internal static class PoseEditorFixture
         check(PoseGizmo.Into(Quaternion.Identity, pitch, drag) == (pitch, drag) &&
               Degrees(PoseGizmo.RootTurn(framedHead, framedHead), Quaternion.Identity) < 1e-3f,
             "a head held as the frames have it changes nothing");
+
+        // PropPlaceGizmo: matrix placement on a rotated attach bone, plus Translate and Rotate round-trips.
+        var propBonePos = new Vector3(.3f, 1.1f, -.2f);
+        var propBoneRot = Q(Vector3.UnitY, 90);
+        var atchBase = new AtchEntry("j_te_r", 1, new Vector3(.1f, .2f, .05f), new Vector3(.2f, -.3f, .1f));
+        var propPlace = new TimelinePropPlace(1, true, null, new Vector3(.05f, -.1f, .02f), new Vector3(.1f, .2f, -.15f), 1);
+        var propBefore = PropPlaceGizmo.Matrix(propBonePos, propBoneRot, atchBase, propPlace);
+        var expectedPos = propBonePos + Vector3.Transform(atchBase.Offset + propPlace.Move, propBoneRot);
+        var expectedRot = Quaternion.Normalize(propBoneRot * PropPlaceGizmo.FromRadians(atchBase.Rotation + propPlace.Turn));
+        check(Near(propBefore.Translation, expectedPos) && Degrees(PoseGizmo.Rotation(propBefore), expectedRot) < 1e-3f,
+            "PropPlaceGizmo.Matrix places the prop on its attach bone with vanilla offset/rotation plus place deltas");
+
+        var modelShift = new Vector3(.4f, -.25f, .15f);
+        var propTranslated = PoseGizmo.Bone(propBefore.Translation + modelShift, PoseGizmo.Rotation(propBefore));
+        var movedLocal = PropPlaceGizmo.Moved(propBoneRot, propPlace, propBefore, propTranslated);
+        var afterMove = PropPlaceGizmo.Matrix(propBonePos, propBoneRot, atchBase, propPlace with { Move = movedLocal });
+        check(Near(afterMove.Translation, propBefore.Translation + modelShift, 1e-4f),
+            "PropPlaceGizmo.Moved converts a character-space drag into bone-local Move");
+
+        var targetWorldRot = Quaternion.Normalize(Q(Vector3.UnitX, 35) * Q(Vector3.UnitZ, -20) * expectedRot);
+        var propRotated = PoseGizmo.Bone(propBefore.Translation, targetWorldRot);
+        var turnedLocal = PropPlaceGizmo.Turned(propBoneRot, atchBase, propRotated);
+        var afterTurn = PropPlaceGizmo.Matrix(propBonePos, propBoneRot, atchBase, propPlace with { Turn = turnedLocal });
+        check(Degrees(PoseGizmo.Rotation(afterTurn), targetWorldRot) < 1e-2f,
+            "PropPlaceGizmo.Turned converts a character-space rotation into attach Turn radians");
     }
 
     /// <summary>

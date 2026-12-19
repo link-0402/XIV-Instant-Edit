@@ -708,6 +708,11 @@ internal sealed class AnimationSkeletonIndex(AnimationModService animationMods, 
                     : $"No matching source skeleton found (needs {bones} bones and {channels.ReferenceFloats} float channels). A matching skeleton is required to retarget this animation."
                 : "No source skeleton matches this animation's tracks, float channels and partitions.");
         var chosen = ranked.FirstOrDefault(c => SelectionId(c) == selectedIdentity);
+        // A face, hair or other exact-model clip tied between the game's own skeleton at its path and modded copies plays
+        // on the game's: the game's files there were made on it. Body clips keep asking, the user's choice. By fingerprint
+        // (baseline is the game's file at the path): a collection copy of the same bytes may stand in for it after grouping.
+        if (chosen == null && exactModel && baseline != null)
+            chosen = ranked.FirstOrDefault(c => c.Rank == ranked[0].Rank && c.Skeleton.Fingerprint == baseline.Fingerprint);
         if (chosen == null && (ranked.Length == 1 || ranked[0].Rank > ranked[1].Rank)) chosen = ranked[0];
         return chosen == null ? new(SkeletonResolutionState.Ambiguous, ranked, Reason: "Several skeletons fit equally well. Choose the source skeleton.") :
             new(SkeletonResolutionState.Matched, ranked, chosen);
